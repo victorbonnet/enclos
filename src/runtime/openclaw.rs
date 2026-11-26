@@ -289,6 +289,14 @@ impl RuntimeAdapter for OpenClaw {
     fn create_agent(&self, name: &AgentName) -> SandboxCommand {
         SandboxCommand::from_words(&["enclos-openclaw-agent", "add", name.as_str()])
     }
+    fn after_create_agent(&self, _name: &AgentName) -> Vec<SandboxCommand> {
+        // Turn OpenClaw's legacy (v1) browser-relay login off by default;
+        // v2 clients are unaffected. The key is sandbox-wide and cannot be
+        // hot-reloaded, so setting it here runs before the post-create
+        // Gateway restart. Applies to every managed OpenClaw sandbox that
+        // creates an agent; the adopt path does not run this hook.
+        vec![setting("browser.extensionRelay.allowLegacyAuth", "false")]
+    }
     fn agent_delete_mode(&self) -> AgentDeleteMode {
         AgentDeleteMode::RuntimeService
     }
@@ -1077,6 +1085,20 @@ mod tests {
     fn save(home: &Path, text: &str) {
         std::fs::create_dir_all(home.join(".openclaw")).unwrap();
         std::fs::write(home.join(CONFIG), text).unwrap();
+    }
+
+    #[test]
+    fn after_create_agent_turns_legacy_browser_relay_auth_off() {
+        let name: AgentName = "scout".parse().unwrap();
+        let after: Vec<String> = OpenClaw
+            .after_create_agent(&name)
+            .iter()
+            .map(SandboxCommand::shown)
+            .collect();
+        assert_eq!(
+            after,
+            ["openclaw config set browser.extensionRelay.allowLegacyAuth false"]
+        );
     }
 
     #[test]
