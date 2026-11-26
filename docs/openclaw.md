@@ -208,6 +208,14 @@ For a native dashboard handoff, run `enclos connect claw -- openclaw dashboard
 material; keep it out of logs and issue reports. enclos does not manufacture an
 unauthenticated dashboard URL.
 
+When enclos creates an OpenClaw agent, it sets
+`browser.extensionRelay.allowLegacyAuth=false`, turning the legacy (v1) browser
+relay login off; v2 clients are unaffected. Any v1-only Chrome extension or
+external CDP client will stop working and must be updated to v2 first. Agents
+adopted with `enclos agent add` and sandboxes created before this change keep
+OpenClaw's default (`true`) until the key is set by hand (`openclaw config set
+browser.extensionRelay.allowLegacyAuth false` before the Gateway starts).
+
 Removal uses the native owner helper and requires the authenticated managed
 Gateway to be ready: `enclos agent rm claw/scout`. If a deletion is unconfirmed,
 refresh native discovery with `enclos agent list claw` before retrying; no
