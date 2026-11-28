@@ -48,15 +48,26 @@ fn free_port_except_skips_the_ports_it_is_given() {
     let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
     let (_dir, engine, name) = with_sandbox_on(FakeBackend::available(BackendKind::Seatbelt));
     let used = engine.state.get(&name).unwrap().unwrap().proxy_port;
+    // The turn keeps this run's proxies apart, not other programs on the
+    // host: a port free in one call may be taken, or another freed, by the
+    // next. So only what each call promises whatever the host does is
+    // checked: a port in the range that no sandbox here has and that is not
+    // in `skip`. Which port each call finds, and that a port found free is
+    // found again, are not.
+    let range = crate::model::sandbox::PORT_FIRST..=crate::model::sandbox::PORT_LAST;
     let first = engine.free_port().unwrap();
     // The port a sandbox here has is never handed out again.
     assert_ne!(first, used);
     let next = engine.free_port_except(&[first]).unwrap();
     assert_ne!(next, first);
+    assert_ne!(next, used);
     let third = engine.free_port_except(&[first, next]).unwrap();
     assert_ne!(third, first);
     assert_ne!(third, next);
-    assert_eq!(engine.free_port().unwrap(), first);
+    assert_ne!(third, used);
+    for port in [first, next, third] {
+        assert!(range.contains(&port), "{port} is outside {range:?}");
+    }
 }
 
 #[test]
