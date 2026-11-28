@@ -422,7 +422,6 @@ fn create(
 mod tests {
     use super::*;
     use crate::model::sandbox::BackendKind;
-    use std::os::unix::fs::PermissionsExt;
 
     fn actor() -> Actor {
         Actor {
@@ -441,8 +440,7 @@ mod tests {
     fn fake_host(body: &str) -> (tempfile::TempDir, Host) {
         let dir = tempfile::tempdir().unwrap();
         let executable = dir.path().join("enclos");
-        std::fs::write(&executable, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        crate::test_scripts::write_script(&executable, body);
         let host = Host::new(Layout::at(dir.path().join("data")), executable);
         (dir, host)
     }
