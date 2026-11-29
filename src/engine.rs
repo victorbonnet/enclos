@@ -89,6 +89,8 @@ pub use status::{
     Presence, RuntimeStatus, RuntimeVersions, SandboxStatus, ServiceLine, ServiceState, StatusView,
     Suggestion, Unlisted, human_bytes, printable_line,
 };
+#[cfg(test)]
+pub(crate) use usage::parse_usage_fixture;
 pub use usage::{
     AgentRecords, AgentUsage, ChatUsage, Cost, CostKind, HourUsage, ModelUsage, PricesRead,
     REPORT_FORMAT, SandboxUsage, Tokens, Total, UsageView,

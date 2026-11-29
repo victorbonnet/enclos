@@ -5410,7 +5410,14 @@ fn usage_reads_each_agents_records_inside_the_sandbox_and_removes_its_report() {
          insert into sessions values
              ('s1', 'enclos', 'gpt', 'Weather', 4102444800, 4102444800, 26, 83087, 6084,
               762752, 'included', 0.0),
-             ('old', 'cli', 'gpt', 'Old', 1, 1, 1, 9, 9, 9, 'included', 0.0);",
+             ('old', 'cli', 'gpt', 'Old', 1, 1, 1, 9, 9, 9, 'included', 0.0);
+         with recursive hours(n) as (
+             values (1) union all select n + 1 from hours where n < 1001
+         ), models(name) as (values ('aux-a'), ('aux-b'))
+         insert into sessions
+         select name || n, 'cli', name, null, 4102444800 + n * 3600,
+                4102444800 + n * 3600, 1, 10, 0, 0, 'included', 0.0
+         from hours cross join models;",
     )
     .unwrap();
     drop(db);
@@ -5428,9 +5435,12 @@ fn usage_reads_each_agents_records_inside_the_sandbox_and_removes_its_report() {
     let Fact::Known(records) = by_name("default") else {
         panic!("{agents:?}")
     };
-    let [model] = records.models.as_slice() else {
-        panic!("{records:?}")
-    };
+    assert_eq!(records.models.len(), 3);
+    let model = records
+        .models
+        .iter()
+        .find(|model| model.model.as_deref() == Some("gpt"))
+        .unwrap();
     // The old chat is outside the window, and a count the table does not
     // keep is not provided, never 0.
     assert_eq!(model.chats, 1);
@@ -5440,6 +5450,23 @@ fn usage_reads_each_agents_records_inside_the_sandbox_and_removes_its_report() {
     assert_eq!(model.tokens.cache_write, None);
     assert_eq!(model.cost.kind, crate::engine::CostKind::Included);
     assert_eq!(records.top[0].title.as_deref(), Some("Weather"));
+    let hours = records.hours.as_ref().unwrap();
+    assert_eq!(hours.len(), 2000);
+    let combined = &hours[1];
+    assert_eq!(combined.at, 4_102_444_800 + 3600);
+    assert_eq!(combined.folded_from, Some(combined.at));
+    assert_eq!(combined.model, None);
+    assert_eq!(combined.calls, Some(2));
+    assert_eq!(combined.tokens.input, Some(20));
+    assert_eq!(
+        hours.iter().filter(|row| row.folded_from.is_some()).count(),
+        3
+    );
+    assert_eq!(hours.iter().filter_map(|row| row.calls).sum::<u64>(), 2028);
+    assert_eq!(
+        hours.iter().filter_map(|row| row.tokens.input).sum::<u64>(),
+        103_107
+    );
     assert_eq!(by_name("scout"), &Fact::Absent);
     let left = std::fs::read_dir(&lab.home)
         .unwrap()

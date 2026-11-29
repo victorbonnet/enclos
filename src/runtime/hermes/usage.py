@@ -29,6 +29,8 @@ Whatever goes wrong is written into the report (`error`), never to the
 terminal: enclos sends this program's output nowhere.
 """
 
+from heapq import heappop, heappush
+from itertools import groupby
 import json
 import math
 import os
@@ -36,6 +38,10 @@ import sqlite3
 import sys
 
 FORMAT = 1
+# Match the receiver's MAX_REPORT_BYTES in src/engine/usage.rs.
+MAX_REPORT_BYTES = 1 << 20
+REPORT_TOO_LARGE = "usage report exceeds 1 MiB"
+FOLD_OVERFLOW = "folded hour count exceeds unsigned 64-bit range"
 MAX_MODELS = 50
 TOP_CHATS = 5
 MAX_TEXT = 200
@@ -82,7 +88,13 @@ def count(value):
     """A count Hermes stored: a whole number of at least 0, else unknown."""
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         return None
-    return min(value, MAX_COUNT)
+    return checked_count(value)
+
+
+def checked_count(value):
+    if value > MAX_COUNT:
+        raise OverflowError("usage count exceeds unsigned 64-bit range")
+    return value
 
 
 def amount(value):
@@ -139,7 +151,7 @@ class Sum:
                 self.incomplete.add(f)
             else:
                 self.known.add(f)
-                self.values[f] = min(self.values[f] + v, MAX_COUNT)
+                self.values[f] = checked_count(self.values[f] + v)
         if money is not None:
             self.cost = (self.cost or 0.0) + money
             self.statuses.add(status if isinstance(status, str) else "unknown")
@@ -256,7 +268,7 @@ def read_agent(path, since):
         models.setdefault((model, provider), Sum(kept)).add(sid, values, money, status)
         hours.setdefault((chat_hour.get(sid), model, provider), Sum(kept)).add(sid, values, money, status)
         by_chat.setdefault(sid, Sum(kept)).add(sid, values, money, status)
-        seen = attributed.setdefault(sid, dict.fromkeys(FIELDS, 0) | {"money": 0.0})
+        seen = attributed.setdefault(sid, dict(dict.fromkeys(FIELDS, 0), money=0.0))
         for f in FIELDS:
             seen[f] += count(values[f]) or 0
         seen["money"] += money or 0.0
@@ -306,16 +318,14 @@ def read_agent(path, since):
         rest = merged([s for _, s in ordered[MAX_MODELS - 1:]], kept)
         report = report[: MAX_MODELS - 1] + [rest.entry("{} other models".format(len(ordered) - MAX_MODELS + 1), None)]
     listed.sort(key=lambda c: -sum(c["tokens"][t] or 0 for t in SENT))
-    return {"found": True, "models": report, "top": listed[:TOP_CHATS], "hours": by_hour(hours, kept)}
+    return {"found": True, "models": report, "top": listed[:TOP_CHATS], "hours": by_hour(hours)}
 
 
 def hour_of(when):
     """The start of the hour that holds `when` (Unix seconds), or None."""
     when = amount(when)
-    # Past the latest time enclos reads (year 9999), the whole report would
-    # be refused: such a chat is left out of `hours` instead.
     if when is None or when >= MAX_TIME:
-        return None
+        raise Unread("a chat has no reportable activity hour")
     return int(when // 3600) * 3600
 
 
@@ -329,33 +339,26 @@ def merged(sums, kept):
         out.statuses |= s.statuses
         for f in FIELDS:
             if out.values[f] is not None and s.values[f] is not None:
-                out.values[f] = min(out.values[f] + s.values[f], MAX_COUNT)
+                out.values[f] = checked_count(out.values[f] + s.values[f])
         if s.cost is not None:
             out.cost = (out.cost or 0.0) + s.cost
     return out
 
 
-def by_hour(hours, kept):
+def by_hour(hours):
     """`hours` as the report lists them, oldest first, at most MAX_HOURS
     rows: past them, the oldest hours are each summed in one row naming no
     model, and, with more hours than that still, the oldest rows in one,
-    at the latest of their hours, so the agent's totals stay whole. A chat
-    with no known time is left out."""
+    at the latest of their hours, so the agent's totals stay whole."""
     keyed = {}
     for (at, model, provider), s in hours.items():
-        if at is not None:
-            keyed.setdefault(at, []).append((model, provider, s))
+        keyed.setdefault(at, []).append((model, provider, s))
     rows = sum(len(v) for v in keyed.values())
-    for at in sorted(keyed):
-        if rows <= MAX_HOURS:
-            break
-        if len(keyed[at]) > 1:
-            rows -= len(keyed[at]) - 1
-            keyed[at] = [(None, None, merged([s for _, _, s in keyed[at]], kept))]
     listed = []
     for at in sorted(keyed):
+        group = []
         for model, provider, s in sorted(keyed[at], key=lambda m: (str(m[0]), str(m[1]))):
-            listed.append(
+            group.append(
                 {
                     "at": at,
                     "model": text(model),
@@ -364,26 +367,171 @@ def by_hour(hours, kept):
                     "tokens": s.tokens(),
                 }
             )
+        if rows > MAX_HOURS and len(group) > 1:
+            rows -= len(group) - 1
+            group = [fold_hours(group)]
+        listed.extend(group)
     if len(listed) > MAX_HOURS:
         cut = len(listed) - MAX_HOURS + 1
-        oldest = [s for at in sorted(keyed) for _, _, s in keyed[at]][:cut]
-        listed = [
-            {
-                "at": listed[cut - 1]["at"],
-                "model": None,
-                "model_provider": None,
-                "calls": merged(oldest, kept).value("calls"),
-                "tokens": merged(oldest, kept).tokens(),
-            }
-        ] + listed[cut:]
+        listed = [fold_hours(listed[:cut])] + listed[cut:]
     return listed
 
 
-def write(out, report):
+def fold_hours(rows):
+    def total(values):
+        known = [value for value in values if value is not None]
+        if not known:
+            return None
+        result = sum(known)
+        if result > MAX_COUNT:
+            raise OverflowError(FOLD_OVERFLOW)
+        return result
+
+    return {
+        "at": rows[-1]["at"],
+        "model": None,
+        "model_provider": None,
+        "folded": True,
+        "folded_from": rows[0].get("folded_from", rows[0]["at"]),
+        "calls": total(row["calls"] for row in rows),
+        "tokens": {key: total(row["tokens"][key] for row in rows) for key in TOKENS},
+    }
+
+
+def encode(report):
+    return json.dumps(report, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+
+
+def error_report(message):
+    return {"format": FORMAT, "agents": [], "error": message}
+
+
+def row_size(row):
+    return len(encode(row)) + 1  # Include the comma, except after the last row.
+
+
+def combine_models(hours, sizes, size, overflows):
+    """Combine the oldest same-hour groups across agents until the report fits."""
+    candidates = []
+    for index, rows in enumerate(hours):
+        start = 0
+        for at, group in groupby(rows, key=lambda row: row["at"]):
+            end = start + sum(1 for _ in group)
+            if end - start > 1:
+                candidates.append((at, index, start, end))
+            start = end
+
+    replacements = [{} for _ in hours]
+    for _, index, start, end in sorted(candidates):
+        if size <= MAX_REPORT_BYTES:
+            break
+        try:
+            row = fold_hours(hours[index][start:end])
+        except OverflowError:
+            overflows.add(index)
+            continue
+        length = row_size(row)
+        saved = sum(sizes[index][start:end]) - length
+        if saved > 0:
+            size -= saved
+            replacements[index][start] = (end, row, length)
+
+    for index, changes in enumerate(replacements):
+        if not changes:
+            continue
+        rows, lengths = [], []
+        cursor = 0
+        for start, (end, row, length) in changes.items():
+            rows.extend(hours[index][cursor:start])
+            lengths.extend(sizes[index][cursor:start])
+            rows.append(row)
+            lengths.append(length)
+            cursor = end
+        hours[index] = rows + hours[index][cursor:]
+        sizes[index] = lengths + sizes[index][cursor:]
+    return size
+
+
+def combine_oldest_hours(hours, sizes, size, overflows):
+    """Fold one prefix per agent, choosing the oldest next hour across agents."""
+    pending = []
+    for index, rows in enumerate(hours):
+        if rows:
+            heappush(pending, (rows[0]["at"], index))
+    ends = [0] * len(hours)
+    folded = [None] * len(hours)
+    folded_sizes = [0] * len(hours)
+    while size > MAX_REPORT_BYTES and pending:
+        at, index = heappop(pending)
+        rows = hours[index]
+        start = end = ends[index]
+        # Include earlier rows that did not save bytes when folded alone.
+        while end < len(rows) and rows[end]["at"] <= at:
+            end += 1
+        prefix = [folded[index]] if folded[index] is not None else []
+        try:
+            row = fold_hours(prefix + rows[start:end])
+        except OverflowError:
+            # A longer prefix for this agent would also overflow.
+            overflows.add(index)
+            continue
+        length = row_size(row)
+        saved = folded_sizes[index] + sum(sizes[index][start:end]) - length
+        if saved > 0:
+            size -= saved
+            folded[index], folded_sizes[index], ends[index] = row, length, end
+        if end < len(rows):
+            heappush(pending, (rows[end]["at"], index))
+    for index, row in enumerate(folded):
+        if row is not None:
+            hours[index] = [row] + hours[index][ends[index]:]
+            sizes[index] = [folded_sizes[index]] + sizes[index][ends[index]:]
+    return size
+
+
+def bounded_report(report):
+    # Count the fixed fields and each encoded hour plus its comma once.
+    agents = report["agents"]
+    hours = [a.get("hours", []) for a in agents]
+    without_rows = [dict(a, hours=[]) if "hours" in a else a for a in agents]
+    size = len(encode(dict(report, agents=without_rows)))
+    if size > MAX_REPORT_BYTES:
+        return encode(error_report(REPORT_TOO_LARGE))
+    sizes = [[row_size(row) for row in rows] for rows in hours]
+    size += sum(sum(lengths) - 1 for lengths in sizes if lengths)
+    if size <= MAX_REPORT_BYTES:
+        return encode(report)
+
+    overflows = set()
+    size = combine_models(hours, sizes, size, overflows)
+    if size > MAX_REPORT_BYTES:
+        size = combine_oldest_hours(hours, sizes, size, overflows)
+    compacted = [
+        dict(a, hours=hours[i]) if "hours" in a else a
+        for i, a in enumerate(agents)
+    ]
+    # Preserve full records if the other folds were enough. Otherwise let
+    # only the affected agent fall back to plugin reports.
+    for index in sorted(overflows):
+        if size <= MAX_REPORT_BYTES:
+            break
+        error = {"agent": agents[index]["agent"], "error": FOLD_OVERFLOW}
+        saved = len(encode(without_rows[index])) + sum(sizes[index]) - 1 - len(encode(error))
+        if saved > 0:
+            size -= saved
+            compacted[index] = error
+    if size > MAX_REPORT_BYTES:
+        return encode(error_report(REPORT_TOO_LARGE))
+    return encode(dict(report, agents=compacted))
+
+
+def write(out, data):
+    if len(data) > MAX_REPORT_BYTES:
+        data = encode(error_report(REPORT_TOO_LARGE))
     # Created here, never replaced: enclos checks that it reads a plain file.
     fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump(report, f, allow_nan=False)
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
 
 
 def main(argv):
@@ -395,14 +543,16 @@ def main(argv):
         for agent in agents:
             try:
                 read = read_agent(agent_db(home, agent), since)
-            except (sqlite3.Error, OSError, Unread) as e:
+            except (sqlite3.Error, OSError, Unread, OverflowError) as e:
                 read = {"error": text("state.db: {}".format(e))}
             read["agent"] = agent
             report["agents"].append(read)
-        write(out, report)
+        data = bounded_report(report)
     except Exception as e:
         # Said in the report, which enclos shows escaped, never on a terminal.
-        write(out, {"format": FORMAT, "agents": [], "error": text("{}: {}".format(type(e).__name__, e))})
+        message = text("{}: {}".format(type(e).__name__, e))
+        data = encode(error_report(message.encode("utf-8", errors="replace").decode("utf-8")))
+    write(out, data)
 
 
 if __name__ == "__main__":

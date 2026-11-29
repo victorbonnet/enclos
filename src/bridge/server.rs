@@ -3534,19 +3534,24 @@ fn run_session(
                             )),
                             false => None,
                         };
+                        let ask = crate::bridge::store::WindowAsk {
+                            owner: Some(person),
+                            since,
+                            outside,
+                            series: bucket.map(|b| (b, offset)),
+                            scope,
+                            sum: scope != crate::bridge::store::Scope::Host,
+                        };
+                        if let Some(why) = runtime.as_ref().and_then(|r| r.window_refusal(&ask)) {
+                            link.send(ToDevice::Error(ErrorBody {
+                                of: Some(message.id),
+                                code: ErrorCode::OperationFailed,
+                                message: why.into(),
+                            }))?;
+                            continue;
+                        }
                         store
-                            .usage_report_with(
-                                &crate::bridge::store::WindowAsk {
-                                    owner: Some(person),
-                                    since,
-                                    outside,
-                                    series: bucket.map(|b| (b, offset)),
-                                    scope,
-                                    sum: scope != crate::bridge::store::Scope::Host,
-                                },
-                                &prices.list,
-                                runtime.as_deref(),
-                            )
+                            .usage_report_with(&ask, &prices.list, runtime.as_deref())
                             .and_then(|window| {
                                 let mut reporters = match outside {
                                     true => store.outside_reporters()?,
@@ -8020,6 +8025,211 @@ printf '%s\n' '{"sandbox":"lab","runtime":"hermes","installed":true,"login":"enc
         assert_eq!(agents.len(), enclos_protocol::usage::MAX_REPORT_AGENTS);
         assert_eq!(agents[0].agent, "lab/a000");
         assert!(agents.windows(2).all(|w| w[0].agent < w[1].agent));
+    }
+
+    #[test]
+    fn usage_windows_refuse_to_split_folded_runtime_hours() {
+        let folder = tempfile::tempdir().unwrap();
+        let bridge = bridge(folder.path());
+        let phone = paired(&bridge, "n-pixel");
+        let store = Store::open(&bridge.store).unwrap();
+        store.set_host(PERSON).unwrap();
+        let at = crate::bridge::store::now().div_euclid(3600) * 3600 - 3600;
+        let from = at - 7200;
+        store.conversation("c-app", "lab", "main", PERSON).unwrap();
+        call_usage(&store, "lab/main", call("c-app", None, 1, 99), at)
+            .unwrap()
+            .unwrap();
+        let fixture = format!(
+            r#"{{"format":1,"agents":[{{"agent":"main","found":true,"hours":[
+                {{"at":{at},"folded":true,"folded_from":{from},"calls":7,"tokens":{{"input":42}}}}
+            ]}},{{"agent":"scout","error":"folded hour count exceeds unsigned 64-bit range"}}]}}"#
+        );
+        let agents = crate::engine::parse_usage_fixture(&fixture, &["main", "scout"]);
+        store
+            .conversation("c-scout", "lab", "scout", PERSON)
+            .unwrap();
+        call_usage(&store, "lab/scout", call("c-scout", None, 1, 13), at)
+            .unwrap()
+            .unwrap();
+        bridge.hub.runtime_usage.seed(&crate::engine::UsageView {
+            since: crate::model::Timestamp::from_second(from).unwrap(),
+            sandboxes: vec![crate::engine::SandboxUsage {
+                name: "lab".parse().unwrap(),
+                runtime: None,
+                agents: crate::engine::Fact::Known(agents),
+                total: None,
+            }],
+            total: Default::default(),
+            prices: crate::engine::PricesRead {
+                override_file: "prices.toml".into(),
+                override_read: crate::pricing::OverrideRead::Absent,
+            },
+        });
+
+        let (mut device, _) = connect(&bridge, &phone);
+        let mut ask = |id, since, bucket, agent: Option<&str>, offset| {
+            device.send(
+                id,
+                FromDevice::UsageGet {
+                    since: u64::try_from(since).unwrap(),
+                    bucket,
+                    offset,
+                    sandbox: Some("lab".into()),
+                    agent: agent.map(str::to_owned),
+                    cost: false,
+                },
+            );
+            device.receive()
+        };
+
+        for (id, since, bucket, reason) in [
+            ("straddle", from + 3600, None, "window starts"),
+            ("series", from, Some(3600), "multiple series buckets"),
+        ] {
+            let response = ask(id, since, bucket, None, None);
+            assert!(
+                matches!(&response, Some(ToDevice::Error(e))
+                    if e.of.as_ref().is_some_and(|of| of.as_str() == id)
+                        && e.code == ErrorCode::OperationFailed && e.message.contains(reason)),
+                "{response:?}"
+            );
+        }
+        let Some(ToDevice::UsageReport { agents, .. }) = ask("whole", from, None, None, None)
+        else {
+            panic!("expected a report for the entire folded span");
+        };
+        assert_eq!(agents.len(), 2);
+        assert!(agents[0].outside);
+        assert_eq!(agents[0].total.calls, 7);
+        assert_eq!(agents[0].total.tokens.input, Some(42));
+        assert_eq!(agents[1].total.tokens.input, Some(13));
+        assert!(!agents[1].outside);
+
+        // Put the entire span in one local day, even when it crosses UTC midnight.
+        let offset =
+            i32::try_from((12 - from.div_euclid(3600)).rem_euclid(24) - 12).unwrap() * 3600;
+        let Some(ToDevice::UsageReport { series, sum, .. }) =
+            ask("day", from, Some(86400), Some("main"), Some(offset))
+        else {
+            panic!("expected a series with the whole folded span in one bucket");
+        };
+        assert_eq!(series.len(), 1);
+        assert_eq!(series[0].points.len(), 1);
+        assert_eq!(series[0].points[0].calls, 7);
+        assert_eq!(sum.len(), 1);
+        assert_eq!(sum[0].at, u64::try_from(from).unwrap());
+        assert_eq!(sum[0].tokens, Some(42));
+        assert_eq!(sum[0].cost.unwrap().unpriced, 42);
+
+        let Some(ToDevice::UsageReport { agents, .. }) =
+            ask("scoped", from + 3600, Some(3600), Some("scout"), None)
+        else {
+            panic!("expected a report for the unaffected scope");
+        };
+        assert_eq!(agents.len(), 1);
+        assert_eq!(agents[0].total.tokens.input, Some(13));
+
+        let Some(ToDevice::UsageReport { agents, .. }) = ask("after", at + 3600, None, None, None)
+        else {
+            panic!("expected a report for a window after the folded span");
+        };
+        assert!(agents.is_empty());
+
+        let guest = "another@example.com";
+        *bridge.whois_login.lock().unwrap() = guest.to_owned();
+        *bridge.node.lock().unwrap() = "n-guest".to_owned();
+        let guest_phone = paired_as(&bridge, "n-guest", guest);
+        store.conversation("c-guest", "lab", "main", guest).unwrap();
+        call_usage(&store, "lab/main", call("c-guest", None, 1, 21), at)
+            .unwrap()
+            .unwrap();
+        let (mut guest_device, _) = connect_as(&bridge, &guest_phone, guest);
+        guest_device.send(
+            "guest",
+            FromDevice::UsageGet {
+                since: u64::try_from(from + 3600).unwrap(),
+                bucket: Some(3600),
+                offset: None,
+                sandbox: Some("lab".into()),
+                agent: None,
+                cost: false,
+            },
+        );
+        let Some(ToDevice::UsageReport {
+            agents, outside, ..
+        }) = guest_device.receive()
+        else {
+            panic!("expected the guest's own conversation usage");
+        };
+        assert!(!outside);
+        assert_eq!(agents.len(), 1);
+        assert_eq!(agents[0].total.calls, 1);
+        assert_eq!(agents[0].total.tokens.input, Some(21));
+    }
+
+    #[test]
+    fn usage_with_models_combined_in_one_hour_keeps_the_series_and_unpriced_tokens() {
+        let folder = tempfile::tempdir().unwrap();
+        let bridge = bridge(folder.path());
+        let phone = paired(&bridge, "n-pixel");
+        let store = Store::open(&bridge.store).unwrap();
+        store.set_host(PERSON).unwrap();
+        let at = crate::bridge::store::now().div_euclid(3600) * 3600 - 3600;
+        let fixture = format!(
+            r#"{{"format":1,"agents":[{{"agent":"main","found":true,"hours":[
+                {{"at":{at},"model":null,"model_provider":null,"folded":true,"folded_from":{at},"calls":2,"tokens":{{"input":30}}}}
+            ]}}]}}"#
+        );
+        bridge.hub.runtime_usage.seed(&crate::engine::UsageView {
+            since: crate::model::Timestamp::from_second(at).unwrap(),
+            sandboxes: vec![crate::engine::SandboxUsage {
+                name: "lab".parse().unwrap(),
+                runtime: None,
+                agents: crate::engine::Fact::Known(crate::engine::parse_usage_fixture(
+                    &fixture,
+                    &["main"],
+                )),
+                total: None,
+            }],
+            total: Default::default(),
+            prices: crate::engine::PricesRead {
+                override_file: "prices.toml".into(),
+                override_read: crate::pricing::OverrideRead::Absent,
+            },
+        });
+        let (mut device, _) = connect(&bridge, &phone);
+        let since = u64::try_from(at).unwrap();
+        device.send(
+            "combined",
+            FromDevice::UsageGet {
+                since,
+                bucket: Some(3600),
+                offset: None,
+                sandbox: Some("lab".into()),
+                agent: None,
+                cost: true,
+            },
+        );
+        let Some(ToDevice::UsageReport {
+            agents,
+            series,
+            sum,
+            ..
+        }) = device.receive()
+        else {
+            panic!("expected an hourly series for combined models");
+        };
+        assert_eq!(agents.len(), 1);
+        assert!(agents[0].outside);
+        assert_eq!(agents[0].total.calls, 2);
+        assert_eq!(agents[0].total.tokens.input, Some(30));
+        assert_eq!(series.len(), 1);
+        assert_eq!(series[0].points.len(), 1);
+        assert_eq!(sum.len(), 1);
+        assert_eq!(sum[0].at, since);
+        assert_eq!(sum[0].tokens, Some(30));
+        assert_eq!(sum[0].cost.unwrap().unpriced, 30);
     }
 
     #[test]
