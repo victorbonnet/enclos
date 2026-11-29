@@ -9,7 +9,7 @@ SOURCE = Path(os.environ.get('ENCLOS_HERMES_SOURCE', Path.home() / '.hermes/herm
 sys.path[:0] = [str(SOURCE), str(ROOT)]
 sys.modules['gateway.run'] = types.ModuleType('gateway.run')  # never bootstrap a gateway
 
-async def main():
+async def main(scenario):
     from enclos.adapter import EnclosAdapter, FileAdmissionRefused
     from gateway.platforms import webhook_ingress as ingress
     from gateway.session_authority import native_write_started
@@ -67,6 +67,19 @@ async def main():
         print(label, answer, 'staging-release',bool(releases), flush=True)
         return answer
     with patch.object(ingress,'producer_scope',scope), patch.object(ingress,'_delivery_turn',turn), patch.object(ingress,'_prepared',prepared), patch.object(ingress,'_committed',return_value=None), patch.object(ingress,'_release_preparation',no_release), patch.object(lifecycle,'has_hook',return_value=False), patch.object(live,'was_consumed',return_value=False), patch.object(live,'may_answer_live_turn',return_value=False), patch.object(ingress,'_admit_native',after_write):
+        if scenario == 'muted-idle':
+            # An idle muted delivery must enter live-turn routing and settle before any write.
+            adapter._incoming.captured = Mock()
+            with patch.object(runner._mute_drops, 'return_value', True), \
+                    patch.object(ingress, '_release_preparation', new_callable=AsyncMock) as release_preparation:
+                assert await classify('muted idle delivery') == 'success', 'muted idle delivery must settle without a native write'
+                runner._hm_pending_reply_intercepts.assert_awaited_once_with(event, event.source, 'session')
+                release_preparation.assert_awaited_once_with(authority, {'native_text_v1': {}})
+                adapter._incoming.captured.assert_not_called()
+                assert releases == [event.media_urls]
+            verify()
+            return
+
         assert await classify('ordinary path after write-start') == 'OSError'
         with patch.object(live,'may_answer_live_turn',return_value=True), patch.object(ingress,'_admit_once',after_write):
             assert await classify('live-turn prepared path after write-start') == 'OSError', 'prepared write uncertainty must survive marker restoration'
@@ -78,16 +91,6 @@ async def main():
             adapter._incoming.captured = lambda paths, receipt: None
             assert await classify('ordinary no-hooks positive') == 'success'
             assert not releases
-        # Even with no running turn, pending prompt or hook, real ingress prepares
-        # a muted delivery so live-turn routing can consume it before any write.
-        with patch.object(runner._mute_drops, 'return_value', True), \
-                patch.object(ingress, '_release_preparation', new_callable=AsyncMock) as release_preparation, \
-                patch.object(adapter._incoming, 'captured') as mark_captured:
-            assert await classify('muted idle delivery') == 'success'
-            runner._hm_pending_reply_intercepts.assert_awaited_once_with(event, event.source, 'session')
-            release_preparation.assert_awaited_once_with(authority, {'native_text_v1': {}})
-            mark_captured.assert_not_called()
-            assert releases == [event.media_urls]
     with patch.object(ingress,'admit_producer',transient):
         assert await classify('runtime_draining before write') == 'terminal FileAdmissionRefused'
         assert releases == [event.media_urls]
@@ -120,8 +123,12 @@ async def main():
     assert not adapter._native_admissions
     verify()
 
+scenario, = sys.argv[1:]
+if scenario not in ('classification', 'muted-idle'):
+    raise SystemExit(f'Unknown native admission fixture scenario: {scenario}')
+
 with tempfile.TemporaryDirectory() as temporary:
     os.environ['HERMES_HOME']=temporary
     os.environ.pop('HERMES_PROFILE',None)
-    asyncio.run(main())
+    asyncio.run(main(scenario))
 print('Synthetic classification controls only; no real admission commit/model/gateway executed.')
