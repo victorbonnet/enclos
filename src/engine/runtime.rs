@@ -4,7 +4,7 @@
 //! the runtime's own command, through `enclos connect` (ADR 0024).
 
 use std::fs::{File, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, Seek, SeekFrom, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -24,7 +24,7 @@ use crate::model::runtime::{RuntimeKind, RuntimeVersion};
 use crate::model::sandbox::{BackendKind, SandboxName};
 use crate::policy::file::PolicyFile;
 use crate::runtime::{FreshDefaults, RuntimeAdapter, adapter};
-use crate::state::StateLock;
+use crate::state::{StateLock, StateStore};
 
 /// How `runtime install` ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,6 +113,17 @@ struct InstallPlan {
     fresh_install: bool,
     /// Whether an earlier attempt's fresh-install record names this runtime.
     fresh_install_recorded: bool,
+    /// The valid fresh-install record already on disk, if any, preserving its
+    /// exact bytes so rollback can restore it verbatim.
+    prior_fresh_install: Option<PriorFreshInstall>,
+}
+
+/// A valid prior fresh-install record read from disk, keeping its exact bytes
+/// so rollback restores them verbatim rather than re-serializing.
+#[derive(Clone)]
+struct PriorFreshInstall {
+    kind: RuntimeKind,
+    bytes: Vec<u8>,
 }
 
 impl Engine {
@@ -190,6 +201,37 @@ impl Engine {
         confirm: Confirm,
         limit: Option<Duration>,
     ) -> Result<Planned<InstallEnd>> {
+        self.install_runtime_inner(
+            by,
+            name,
+            runtime,
+            confirm,
+            limit,
+            &mut FreshInstallOps::real(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn install_runtime_with_ops(
+        &self,
+        by: &Actor,
+        name: &SandboxName,
+        runtime: &dyn RuntimeAdapter,
+        confirm: Confirm,
+        ops: &mut FreshInstallOps,
+    ) -> Result<Planned<InstallEnd>> {
+        self.install_runtime_inner(by, name, runtime, confirm, None, ops)
+    }
+
+    fn install_runtime_inner(
+        &self,
+        by: &Actor,
+        name: &SandboxName,
+        runtime: &dyn RuntimeAdapter,
+        confirm: Confirm,
+        limit: Option<Duration>,
+        ops: &mut FreshInstallOps,
+    ) -> Result<Planned<InstallEnd>> {
         let deadline = limit.map(|limit| Instant::now() + limit);
         let kind = runtime.kind();
         let plan = self.plan_install(name, runtime)?;
@@ -218,28 +260,40 @@ impl Engine {
                     return Err(needs_confirmation(kind, name, &plan.also));
                 }
                 // The record first: one that cannot be written leaves the
-                // policy as it was. One this attempt wrote goes again if the
-                // policy cannot be saved, as nothing ran in the home; one an
-                // earlier attempt left stays, as its installer did run.
-                if plan.fresh_install {
-                    self.record_pending_fresh_install(lock, name, kind)?;
+                // policy as it was. An earlier attempt's matching record is
+                // already on disk and left untouched. One this attempt writes
+                // is rolled back if syncing its folder or saving the policy
+                // fails, restoring any prior different-runtime record.
+                let mut written_record = None;
+                if plan.fresh_install && !plan.fresh_install_recorded {
+                    written_record = Some(self.record_pending_fresh_install(
+                        lock,
+                        name,
+                        kind,
+                        plan.prior_fresh_install.as_ref(),
+                        ops,
+                    )?);
                 }
                 let saved =
                     self.save_policy_for_runtime(lock, by, name, &plan.overrides, Some(kind));
                 let version = match saved {
-                    Ok(version) => version,
-                    Err(error) if plan.fresh_install && !plan.fresh_install_recorded => {
-                        return Err(match self.clear_pending_fresh_install(name) {
-                            Ok(()) => error,
-                            Err(left) => Error::CleanupFailed {
-                                error: Box::new(error),
-                                left: format!(
-                                    "the fresh-install record this attempt wrote, although nothing ran in the home: {left}. Remove it before installing again, or the next install treats {kind}'s files in the home as its own"
-                                ),
-                            },
-                        });
+                    Ok(version) => {
+                        drop(written_record);
+                        version
                     }
-                    Err(error) => return Err(error),
+                    Err(error) => {
+                        if let Some(record_file) = written_record {
+                            return Err(self.rollback_pending_fresh_install(
+                                name,
+                                kind,
+                                plan.prior_fresh_install.as_ref(),
+                                record_file,
+                                error,
+                                ops,
+                            ));
+                        }
+                        return Err(error);
+                    }
                 };
                 Ok((version, plan.fresh_install))
             },
@@ -372,12 +426,23 @@ impl Engine {
                             }
                         ),
                     }),
-                    (Ok(()), Err(error)) => Err(Error::FailedAfter {
-                        error: Box::new(error),
-                        done: format!(
-                            "recording {kind} as installed in sandbox {name}, under a policy with {kind}'s destinations; its version was not asked. Once the cause is fixed, `enclos runtime install {kind} --sandbox {name}` again removes the record and asks the version"
-                        ),
-                    }),
+                    (Ok(()), Err(error)) => {
+                        let done = match ops.has_pending_policy(&*self.state, name) {
+                            Ok(true) => format!(
+                                "recording {kind} as installed in sandbox {name}, under a policy with {kind}'s destinations (including its pending policy change); its version was not asked. Once the cause is fixed, apply the pending policy with `enclos policy apply {name}` or discard it with `enclos policy discard {name}`, then running `enclos runtime install {kind} --sandbox {name}` again runs the installer again, removes the record, and asks the version"
+                            ),
+                            Ok(false) => format!(
+                                "recording {kind} as installed in sandbox {name}, under a policy with {kind}'s destinations; its version was not asked. Once the cause is fixed, running `enclos runtime install {kind} --sandbox {name}` again runs the installer again, removes the record, and asks the version"
+                            ),
+                            Err(pending_err) => format!(
+                                "recording {kind} as installed in sandbox {name}, under a policy with {kind}'s destinations; its version was not asked (and enclos could not check whether a policy change is pending: {pending_err}). Once the cause is fixed, if a policy change is pending, apply it with `enclos policy apply {name}` or discard it with `enclos policy discard {name}` first; then running `enclos runtime install {kind} --sandbox {name}` again runs the installer again, removes the record, and asks the version"
+                            ),
+                        };
+                        Err(Error::FailedAfter {
+                            error: Box::new(error),
+                            done,
+                        })
+                    }
                 }
             },
         )?;
@@ -549,7 +614,14 @@ impl Engine {
             also.retain(|c| *c != listen_change(true));
         }
         let may_be_fresh = record.runtime.is_none() && !runtime.after_fresh_install().is_empty();
-        let fresh_install_recorded = may_be_fresh && self.pending_fresh_install(name, kind)?;
+        let prior_fresh_install = if may_be_fresh {
+            self.read_pending_fresh_install(name, kind)?
+        } else {
+            None
+        };
+        let fresh_install_recorded = prior_fresh_install
+            .as_ref()
+            .is_some_and(|prior| prior.kind == kind);
         let fresh_install = if fresh_install_recorded {
             true
         } else if may_be_fresh {
@@ -574,6 +646,7 @@ impl Engine {
             backend: record.backend,
             fresh_install,
             fresh_install_recorded,
+            prior_fresh_install,
         })
     }
 
@@ -629,14 +702,19 @@ impl Engine {
             .join("fresh-install-init")
     }
 
-    /// Whether the fresh-install record names `kind`. A record naming another
-    /// runtime is not this one's. One that does not read as a runtime, which
-    /// enclos never writes, is refused rather than guessed at.
-    fn pending_fresh_install(&self, name: &SandboxName, kind: RuntimeKind) -> Result<bool> {
+    /// Reads the fresh-install record, returning the runtime it names and its
+    /// exact bytes if any. A record naming another runtime is preserved as
+    /// that runtime's; one marked uncommitted after a failed rollback or
+    /// otherwise not naming a runtime is refused rather than guessed at.
+    fn read_pending_fresh_install(
+        &self,
+        name: &SandboxName,
+        kind: RuntimeKind,
+    ) -> Result<Option<PriorFreshInstall>> {
         let path = self.fresh_install_record(name);
         let text = match std::fs::read_to_string(&path) {
             Ok(text) => text,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
             Err(e) => {
                 return Err(Error::Session {
                     what: format!(
@@ -646,8 +724,20 @@ impl Engine {
                 });
             }
         };
+        if text == FRESH_INSTALL_UNCOMMITTED {
+            return Err(Error::Session {
+                what: format!(
+                    "the fresh-install record {} was left uncommitted after a failed rollback, so enclos cannot tell whether {kind}'s files in the sandbox home predate enclos. Remove {} before installing again if no prior fresh install ran there (removing it makes the install treat existing files as pre-existing, and set no fresh-install default)",
+                    path.display(),
+                    path.display()
+                ),
+            });
+        }
         match text.strip_suffix('\n').map(str::parse::<RuntimeKind>) {
-            Some(Ok(recorded)) => Ok(recorded == kind),
+            Some(Ok(recorded)) => Ok(Some(PriorFreshInstall {
+                kind: recorded,
+                bytes: text.into_bytes(),
+            })),
             _ => Err(Error::Session {
                 what: format!(
                     "the fresh-install record {} does not name a runtime, and enclos writes it only whole, so something else changed it. enclos cannot tell whether {kind}'s files in the sandbox home predate enclos. Look at it and put back what was there; removing it makes the install treat those files as pre-existing, and set no fresh-install default",
@@ -657,16 +747,22 @@ impl Engine {
         }
     }
 
-    /// Writes the fresh-install record in one step: beside it first, synced,
-    /// then renamed over it, and its folder synced, so that a crash leaves no
-    /// record or a whole one, never a part. A part left beside it by a crash
-    /// is written over by the next attempt.
+    /// Writes the fresh-install record via a synced temporary file and rename,
+    /// opening its folder before the rename and syncing the folder afterwards.
+    /// If the post-rename directory sync fails, rolls back to `prior` (or
+    /// disarms the newly published file if rollback fails). Returns the open
+    /// writable handle so a subsequent policy-save failure can roll back and,
+    /// if needed, disarm it too. Syncing reduces durability windows on normal
+    /// filesystems but does not guarantee crash-proof durability if directory
+    /// sync fails or power is lost mid-rollback.
     fn record_pending_fresh_install(
         &self,
         _lock: &StateLock,
         name: &SandboxName,
         kind: RuntimeKind,
-    ) -> Result<()> {
+        prior: Option<&PriorFreshInstall>,
+        ops: &mut FreshInstallOps,
+    ) -> Result<File> {
         let path = self.fresh_install_record(name);
         let part = path.with_extension("new");
         let failed = |at: &Path, e: std::io::Error| Error::Session {
@@ -685,14 +781,138 @@ impl Engine {
         writeln!(file, "{kind}")
             .and_then(|()| file.sync_all())
             .map_err(|e| failed(&part, e))?;
-        drop(file);
-        std::fs::rename(&part, &path).map_err(|e| failed(&path, e))?;
         let folder = path
             .parent()
             .expect("the record is in the sandbox's folder");
-        File::open(folder)
-            .and_then(|dir| dir.sync_all())
-            .map_err(|e| failed(folder, e))
+        let dir = File::open(folder).map_err(|e| {
+            let _ = ops.remove_file(&part);
+            failed(folder, e)
+        })?;
+        ops.rename_file(&part, &path)
+            .map_err(|e| failed(&path, e))?;
+        if let Err(e) = ops.sync_dir(&dir) {
+            return Err(self.rollback_pending_fresh_install(
+                name,
+                kind,
+                prior,
+                file,
+                failed(folder, e),
+                ops,
+            ));
+        }
+        Ok(file)
+    }
+
+    /// Undoes a newly published fresh-install record when directory sync or
+    /// policy save fails before the installer runs: removes it when there was
+    /// no prior record, or restores `prior`'s exact bytes when another
+    /// runtime's record was there before. Reports cleanup or folder-sync
+    /// failures truthfully via [`Error::CleanupFailed`], and if removing or
+    /// restoring fails, overwrites the open file handle with
+    /// [`FRESH_INSTALL_UNCOMMITTED`] so a retry cannot silently mistake the
+    /// leftover record for genuine fresh-install provenance.
+    fn rollback_pending_fresh_install(
+        &self,
+        name: &SandboxName,
+        kind: RuntimeKind,
+        prior: Option<&PriorFreshInstall>,
+        mut record_file: File,
+        error: Error,
+        ops: &mut FreshInstallOps,
+    ) -> Error {
+        let path = self.fresh_install_record(name);
+        let part = path.with_extension("new");
+        let folder = path
+            .parent()
+            .expect("the record is in the sandbox's folder");
+        match prior {
+            None => {
+                let _ = ops.remove_file(&part);
+                match ops.remove_file(&path) {
+                    Ok(()) => match File::open(folder).and_then(|dir| ops.sync_dir(&dir)) {
+                        Ok(()) => error,
+                        Err(sync_err) => Error::CleanupFailed {
+                            error: Box::new(error),
+                            left: format!(
+                                "an unsynced removal of the fresh-install record {} this attempt wrote: the file was removed, but syncing its folder {} failed ({sync_err}), so a crash or power loss could restore the record",
+                                path.display(),
+                                folder.display()
+                            ),
+                        },
+                    },
+                    Err(e) if e.kind() == ErrorKind::NotFound => error,
+                    Err(remove_err) => match disarm_fresh_install_record(&mut record_file) {
+                        Ok(()) => Error::CleanupFailed {
+                            error: Box::new(error),
+                            left: format!(
+                                "the fresh-install record {} this attempt wrote could not be removed ({remove_err}); enclos marked it uncommitted so a retry will not treat {kind}'s files in the home as its own. Remove {} before installing again",
+                                path.display(),
+                                path.display()
+                            ),
+                        },
+                        Err(disarm_err) => Error::CleanupFailed {
+                            error: Box::new(error),
+                            left: format!(
+                                "the fresh-install record {} this attempt wrote, although nothing ran in the home: removing it failed ({remove_err}) and marking it uncommitted failed ({disarm_err}). Remove {} before installing again, or the next install treats {kind}'s files in the home as its own",
+                                path.display(),
+                                path.display()
+                            ),
+                        },
+                    },
+                }
+            }
+            Some(prev) => {
+                let prev_kind = prev.kind;
+                let restore = (|| -> std::io::Result<()> {
+                    let mut restored = OpenOptions::new()
+                        .write(true)
+                        .create(true)
+                        .truncate(true)
+                        .mode(0o600)
+                        .open(&part)?;
+                    restored.write_all(&prev.bytes)?;
+                    restored.sync_all()?;
+                    drop(restored);
+                    ops.rename_file(&part, &path)?;
+                    Ok(())
+                })();
+                match restore {
+                    Ok(()) => match File::open(folder).and_then(|dir| ops.sync_dir(&dir)) {
+                        Ok(()) => error,
+                        Err(sync_err) => Error::CleanupFailed {
+                            error: Box::new(error),
+                            left: format!(
+                                "an unsynced restore of {prev_kind}'s prior fresh-install record {}: the prior record was put back, but syncing its folder {} failed ({sync_err}), so a crash or power loss could leave {kind}'s record in its place",
+                                path.display(),
+                                folder.display()
+                            ),
+                        },
+                    },
+                    Err(restore_err) => {
+                        let _ = ops.remove_file(&part);
+                        match disarm_fresh_install_record(&mut record_file) {
+                            Ok(()) => Error::CleanupFailed {
+                                error: Box::new(error),
+                                left: format!(
+                                    "restoring {prev_kind}'s prior fresh-install record {} failed ({restore_err}); enclos marked {} uncommitted so a retry will not mistake it for {kind}'s fresh install. Restore `{prev_kind}` or remove {} before installing again",
+                                    path.display(),
+                                    path.display(),
+                                    path.display()
+                                ),
+                            },
+                            Err(disarm_err) => Error::CleanupFailed {
+                                error: Box::new(error),
+                                left: format!(
+                                    "restoring {prev_kind}'s prior fresh-install record {} failed ({restore_err}) and marking the new {kind} record uncommitted failed ({disarm_err}). Restore `{prev_kind}` or remove {} before installing again, or the next install treats {kind}'s files in the home as its own",
+                                    path.display(),
+                                    path.display()
+                                ),
+                            },
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Removes the fresh-install record, and any part of one a crash left,
@@ -714,6 +934,93 @@ impl Engine {
             }
         }
         Ok(())
+    }
+}
+
+/// Written into an open fresh-install record handle when rollback fails after
+/// publication, so a subsequent retry cannot silently mistake the leftover
+/// record for genuine fresh-install provenance.
+const FRESH_INSTALL_UNCOMMITTED: &str = "uncommitted\n";
+
+fn disarm_fresh_install_record(file: &mut File) -> std::io::Result<()> {
+    file.seek(SeekFrom::Start(0))?;
+    file.set_len(0)?;
+    file.write_all(FRESH_INSTALL_UNCOMMITTED.as_bytes())?;
+    file.sync_all()
+}
+
+#[cfg(not(test))]
+struct FreshInstallOps;
+
+#[cfg(not(test))]
+impl FreshInstallOps {
+    fn real() -> Self {
+        Self
+    }
+
+    fn sync_dir(&mut self, dir: &File) -> std::io::Result<()> {
+        dir.sync_all()
+    }
+
+    fn remove_file(&mut self, path: &Path) -> std::io::Result<()> {
+        std::fs::remove_file(path)
+    }
+
+    fn rename_file(&mut self, from: &Path, to: &Path) -> std::io::Result<()> {
+        std::fs::rename(from, to)
+    }
+
+    fn has_pending_policy(&mut self, state: &dyn StateStore, name: &SandboxName) -> Result<bool> {
+        Ok(state.pending_policy(name)?.is_some())
+    }
+}
+
+#[cfg(test)]
+pub(super) type SyncDirHook = Box<dyn FnMut(&File) -> std::io::Result<()>>;
+#[cfg(test)]
+pub(super) type RemoveFileHook = Box<dyn FnMut(&Path) -> std::io::Result<()>>;
+#[cfg(test)]
+pub(super) type RenameFileHook = Box<dyn FnMut(&Path, &Path) -> std::io::Result<()>>;
+#[cfg(test)]
+pub(super) type CheckPendingPolicyHook = Box<dyn FnMut(&SandboxName) -> Result<bool>>;
+
+#[cfg(test)]
+pub(super) struct FreshInstallOps {
+    pub(super) sync_dir: SyncDirHook,
+    pub(super) remove_file: RemoveFileHook,
+    pub(super) rename_file: RenameFileHook,
+    pub(super) check_pending_policy: Option<CheckPendingPolicyHook>,
+}
+
+#[cfg(test)]
+impl FreshInstallOps {
+    pub(super) fn real() -> Self {
+        Self {
+            sync_dir: Box::new(|dir| dir.sync_all()),
+            remove_file: Box::new(|path| std::fs::remove_file(path)),
+            rename_file: Box::new(|from, to| std::fs::rename(from, to)),
+            check_pending_policy: None,
+        }
+    }
+
+    fn sync_dir(&mut self, dir: &File) -> std::io::Result<()> {
+        (self.sync_dir)(dir)
+    }
+
+    fn remove_file(&mut self, path: &Path) -> std::io::Result<()> {
+        (self.remove_file)(path)
+    }
+
+    fn rename_file(&mut self, from: &Path, to: &Path) -> std::io::Result<()> {
+        (self.rename_file)(from, to)
+    }
+
+    fn has_pending_policy(&mut self, state: &dyn StateStore, name: &SandboxName) -> Result<bool> {
+        if let Some(check) = &mut self.check_pending_policy {
+            check(name)
+        } else {
+            Ok(state.pending_policy(name)?.is_some())
+        }
     }
 }
 
