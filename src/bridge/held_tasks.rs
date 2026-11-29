@@ -3623,9 +3623,7 @@ mod tests {
         transfer_with_new_text(&hub, &store);
         checkpoint.1.wait();
         worker.join().unwrap().unwrap();
-        let frames = drain(&rx, 300);
-        assert_eq!(frames, [notice("tap")]);
-        assert!(!carries_marker(&frames));
+        assert_eq!(drain(&rx, 300), [notice("tap")]);
         assert!(
             from_bridge
                 .recv_timeout(Duration::from_millis(200))
@@ -3710,9 +3708,7 @@ mod tests {
         checkpoint.1.wait();
         worker.join().unwrap().unwrap();
         let rpc = rpc_id(&phone.id, OWNER, &MessageId::new("tap").unwrap());
-        let frames = drain(&rx, 300);
-        assert_eq!(frames, [notice("tap")]);
-        assert!(!carries_marker(&frames));
+        assert_eq!(drain(&rx, 300), [notice("tap")]);
         assert_eq!(kept(&hub, &rpc), notice("tap"));
         assert_eq!(
             resume_lines(&store),
@@ -3776,9 +3772,7 @@ mod tests {
             resume("t1", 0),
         )
         .unwrap();
-        let replay = drain(&rx, 300);
-        assert_eq!(replay, [notice("tap")]);
-        assert!(!carries_marker(&replay));
+        assert_eq!(drain(&rx, 300), [notice("tap")]);
         assert_eq!(kept(&hub, &rpc), *original_error);
         assert_eq!(
             resume_lines(&store),
@@ -3812,7 +3806,6 @@ mod tests {
         assert_eq!(err.of, Some(MessageId::new("tap").unwrap()));
         assert_eq!(err.code, ErrorCode::Conflict);
         assert_eq!(err.message, "This request id names another resume.");
-        assert!(!err.message.contains(MARKER));
         assert!(drain(&rx, 200).is_empty());
         assert!(
             from_bridge
@@ -3836,5 +3829,36 @@ mod tests {
             assert!(store.remove_device(&phone.id).unwrap());
             store.add_device(&again).unwrap();
         });
+    }
+
+    /// Answered while the device was paired, then the device's pairing row is
+    /// removed without changing the host's person or card owner: replaying the
+    /// same request reaches `vetted`'s absent-device-row branch and delivers
+    /// no frame on the device's live stream, and the runtime is not asked again.
+    #[test]
+    fn a_replay_after_unpairing_is_sent_no_answer() {
+        let (_dir, hub, store, phone, rx) = fixture();
+        let (_plugin, from_bridge, connection, sent) = sent_resume(&hub, &store, &phone, &rx);
+        hub.held_task_resumed(&store, AGENT, &connection, &sent);
+        assert!(matches!(
+            drain(&rx, 300).last(),
+            Some(ToDevice::HeldTaskResult { .. })
+        ));
+        assert!(store.remove_device(&phone.id).unwrap());
+        assert!(store.device(&phone.id).unwrap().is_none());
+        hub.held_task_resume(
+            &store,
+            &phone,
+            OWNER,
+            MessageId::new("tap").unwrap(),
+            resume("t1", 0),
+        )
+        .unwrap();
+        assert_eq!(drain(&rx, 300), []);
+        assert!(
+            from_bridge
+                .recv_timeout(Duration::from_millis(200))
+                .is_err()
+        );
     }
 }
