@@ -208,13 +208,99 @@ For a native dashboard handoff, run `enclos connect claw -- openclaw dashboard
 material; keep it out of logs and issue reports. enclos does not manufacture an
 unauthenticated dashboard URL.
 
-When enclos creates an OpenClaw agent, it sets
-`browser.extensionRelay.allowLegacyAuth=false`, turning the legacy (v1) browser
-relay login off; v2 clients are unaffected. Any v1-only Chrome extension or
-external CDP client will stop working and must be updated to v2 first. Agents
-adopted with `enclos agent add` and sandboxes created before this change keep
-OpenClaw's default (`true`) until the key is set by hand (`openclaw config set
-browser.extensionRelay.allowLegacyAuth false` before the Gateway starts).
+### The legacy browser-relay login
+
+A fresh install turns off OpenClaw's legacy (v1) browser-relay login. When
+`enclos runtime install openclaw` installs into a sandbox that has no runtime
+recorded and no `~/.openclaw/openclaw.json` or `~/.openclaw/agents` yet, it runs
+`openclaw config set browser.extensionRelay.allowLegacyAuth false --strict-json
+--expect-current-absent` in the sandbox after the installer and before it
+records OpenClaw as installed; `enclos --dry-run runtime install openclaw
+--sandbox claw` lists it. The key is sandbox-wide: it covers the adopted implicit
+`main` and every later agent, and `agent add` and imports never set it. A
+v1-only Chrome extension or external CDP client is then refused; update it to
+v2 first. Both flags are in the `config set` source of the retained OpenClaw
+2026.11.6, 2026.11.10, 2026.11.11 and 2026.11.12 packages. A fresh managed install was
+checked with OpenClaw 2026.11.11 on Linux. No live Gateway has shown that it
+refuses the v1 login and still accepts v2 clients (design §14).
+
+**A first install that fails or is interrupted.** Before its installer runs,
+the install writes a fresh-install record, `fresh-install-init` in the
+sandbox's folder beside its home, where the sandbox cannot write. It writes the
+record to a temporary file first, then renames it into place, so a crash leaves
+either no record or a complete one. Because of this record, a retry still sets
+the default even though the failed attempt left OpenClaw's files in the home.
+The record is removed once OpenClaw is recorded. On a retry:
+
+- If the key already holds `false`, the retry leaves it.
+- If you set it by hand to `true`, or to any value other than `false`, the
+  retry keeps your value, still installs, and warns. The `runtime installed`
+  audit entry says so, and `--json` gives it as `fresh_default_kept`.
+- If enclos cannot read OpenClaw's settings, the retry refuses to install.
+- If the record does not name a runtime, the install refuses and changes
+  nothing. Removing the record makes the install treat the home's OpenClaw
+  files as pre-existing, and set nothing.
+
+**Existing sandboxes.** enclos never sets the key in these cases:
+
+- a sandbox where OpenClaw was recorded before this enclos;
+- a reinstall or an upgrade;
+- a home that already had OpenClaw files.
+
+It also keeps any value you set, `true` included, through `agent add`, imports
+and upgrades. An export never carries the `browser` section, and one whose
+shared settings do is refused as host-owned configuration. OpenClaw 2026.11.6
+documents `true` as its default for a migration window, to be set to `false`
+once every relay client uses v2, and its `doctor` warns while it is on. To turn
+the legacy login off in such a sandbox, or back on with `true`, name any agent
+enclos tracks, or the default one; the setting applies to the whole sandbox:
+
+```bash
+enclos runtime configure claw/main --set browser.extensionRelay.allowLegacyAuth=false
+```
+
+**Service order and reload.** On Linux (bubblewrap), with the Gateway installed,
+`runtime configure` asks for confirmation (`--yes`). It then stops the Gateway,
+runs OpenClaw's write, and installs the Gateway again, which then starts with the
+new value. While its Gateway runs, OpenClaw refuses a config write from another
+PID namespace (#337). Do not run `enclos connect claw -- openclaw config set …`
+for this on Linux, because `connect` starts the Gateway first. `agent add`
+follows the same order when it creates an agent on Linux: it stops the Gateway
+before OpenClaw's create command, and installs it again once the agent is
+recorded, or after a failed create.
+
+On macOS (Seatbelt), `runtime configure` leaves the Gateway running, and
+OpenClaw's own reload applies the change. OpenClaw 2026.11.6's reload table
+lists this key as replacing the browser control service, not restarting the
+Gateway, under its default `gateway.reload.mode` (`hybrid`); with `off`, the
+change waits for a restart. No running Gateway has shown this yet. `enclos
+sandbox restart claw` restarts the Gateway if the change does not take effect.
+How a client already connected over the v1 login behaves when the key changes
+has not been tested.
+
+**A browser relay that is already running.** On either backend, turning the key
+off does not change an OpenClaw browser relay that already listens on the
+browser profile's port. In OpenClaw 2026.11.6, Gateway browser control joins
+such a browser relay rather than starting a second one. If it still permits the
+legacy login, browser control refuses it ("its owner must retire it") until it
+exits. An example is OpenClaw's standalone browser relay, which Chrome's native
+host starts, started while the key was `true`. Stopping the Gateway leaves that
+standalone browser relay running. By OpenClaw's documentation, it exits ten
+minutes after its last extension and CDP client disconnect, or when an update
+replaces its installation. This was read in the source, not run. Whether a
+standalone browser relay runs inside an enclos sandbox has not been tested.
+
+Tests with a stand-in OpenClaw and a stand-in service manager cover:
+
+- the fresh-install write, including for the adopted `main`;
+- retries after a failed installer, a failed write and an interrupted record;
+- refusal of an invalid record;
+- keeping a hand-set `true`;
+- leaving existing sandboxes unchanged through create, import and upgrade;
+- the migration command;
+- the stop/write/start order on bubblewrap.
+
+These tests do not establish OpenClaw's own behavior.
 
 Removal uses the native owner helper and requires the authenticated managed
 Gateway to be ready: `enclos agent rm claw/scout`. If a deletion is unconfirmed,

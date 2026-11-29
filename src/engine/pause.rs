@@ -1245,18 +1245,31 @@ pub(super) struct Restart {
 }
 
 impl Restart {
+    pub(super) fn is_empty(&self) -> bool {
+        self.installed.is_empty()
+    }
+
+    pub(super) fn stop_plan(&self) -> Vec<String> {
+        self.installed
+            .iter()
+            .map(|(_, l)| format!("stop service {l}, which ends a chat in progress"))
+            .collect()
+    }
+
+    pub(super) fn start_plan(&self, agent: &str) -> Vec<String> {
+        self.installed
+            .iter()
+            .map(|(_, l)| format!("install service {l} again, so that it serves agent {agent}"))
+            .collect()
+    }
+
     /// What the restart adds to the plan of adding `agent`: nothing when
     /// no runtime service is installed.
     pub(super) fn plan(&self, agent: &str) -> Vec<String> {
-        let stop = self
-            .installed
-            .iter()
-            .map(|(_, l)| format!("stop service {l}, which ends a chat in progress"));
-        let start = self
-            .installed
-            .iter()
-            .map(|(_, l)| format!("install service {l} again, so that it serves agent {agent}"));
-        stop.chain(start).collect()
+        self.stop_plan()
+            .into_iter()
+            .chain(self.start_plan(agent))
+            .collect()
     }
 
     /// The confirmation `agent add` asks for while it would restart a

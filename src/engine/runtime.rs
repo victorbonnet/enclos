@@ -3,6 +3,9 @@
 //! `staging.rs`, and a runtime's agents are in `agents.rs`. Logging it in is
 //! the runtime's own command, through `enclos connect` (ADR 0024).
 
+use std::fs::{File, OpenOptions};
+use std::io::{ErrorKind, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -20,7 +23,8 @@ use crate::model::policy::PolicyVersion;
 use crate::model::runtime::{RuntimeKind, RuntimeVersion};
 use crate::model::sandbox::{BackendKind, SandboxName};
 use crate::policy::file::PolicyFile;
-use crate::runtime::{RuntimeAdapter, adapter};
+use crate::runtime::{FreshDefaults, RuntimeAdapter, adapter};
+use crate::state::StateLock;
 
 /// How `runtime install` ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,6 +52,11 @@ pub struct InstallEnd {
     /// recorded, for a runtime whose home holds none enclos reads (ADR
     /// 0074, proposed); or why it was not recorded. None when not asked.
     pub version: Option<std::result::Result<RuntimeVersion, String>>,
+    /// After a fresh install, a fresh-install default enclos did not set
+    /// because the runtime's settings already held another value, as a
+    /// person who set it after an earlier attempt failed leaves it: kept as
+    /// it is, and said ([`FreshDefaults::Kept`]). None otherwise.
+    pub kept: Option<String>,
 }
 
 /// How long an install whose installer runs past its time limit
@@ -98,6 +107,10 @@ struct InstallPlan {
     /// The sandbox's backend: its host, as the plan names it, where the
     /// installer is downloaded, and who reaches what the sandbox listens on.
     backend: BackendKind,
+    /// Whether this is a genuinely fresh install (no prior runtime recorded
+    /// and no pre-existing native state in the home) with fresh-install
+    /// initialization commands to run before recording the runtime.
+    fresh_install: bool,
 }
 
 impl Engine {
@@ -189,18 +202,25 @@ impl Engine {
         // installer lands beside the home, where the sandbox cannot write.
         let (command, sha256) = self.stage_install(name, runtime)?;
         let target = format!("{name} {kind}");
-        let version = self.write(
+        let (version, fresh_install) = self.write(
             by,
             "runtime install",
             Some(target.clone()),
-            |v: &PolicyVersion| format!("policy v{}, installer sha256 {sha256}", v.version),
+            |(v, _): &(PolicyVersion, bool)| {
+                format!("policy v{}, installer sha256 {sha256}", v.version)
+            },
             |lock| {
                 // Checked again under the lock: the policy may have changed.
                 let plan = self.plan_install(name, runtime)?;
                 if confirm == Confirm::Ask && !plan.also.is_empty() {
                     return Err(needs_confirmation(kind, name, &plan.also));
                 }
-                self.save_policy_for_runtime(lock, by, name, &plan.overrides, Some(kind))
+                let version =
+                    self.save_policy_for_runtime(lock, by, name, &plan.overrides, Some(kind))?;
+                if plan.fresh_install {
+                    self.record_pending_fresh_install(lock, name, kind)?;
+                }
+                Ok((version, plan.fresh_install))
             },
         )?;
         let ran = match deadline {
@@ -231,22 +251,90 @@ impl Engine {
                 login: runtime.login(),
                 stopped_after,
                 version: None,
+                kept: None,
             };
             let why = format!("the installer {}", failed.ended());
             (failed.policy, failed.recorded) = self.undo_install(by, name, kind, &why)?;
             return Ok(Planned::Done(failed));
         }
+        let mut kept = None;
+        if fresh_install {
+            let found = match runtime.fresh_defaults(&self.sandbox_home(name)) {
+                Ok(found) => found,
+                Err(why) => {
+                    let msg = format!(
+                        "cannot read {kind}'s settings ({why}) before initializing fresh defaults"
+                    );
+                    let (policy, _) = self.undo_install(by, name, kind, &msg)?;
+                    return Err(Error::Session {
+                        what: format!(
+                            "enclos cannot read {kind}'s settings in sandbox {name} ({why}) after the installer ran, so it cannot verify fresh defaults. Nothing was recorded as installed, and policy v{policy} is without {kind}'s destinations. Inspect the sandbox home with `enclos connect {name}`, then run `enclos runtime install {kind} --sandbox {name}` again"
+                        ),
+                    });
+                }
+            };
+            // Set by an earlier attempt: nothing to do. Set otherwise by a
+            // person, after an earlier attempt failed: theirs, kept as it is
+            // and said, never replaced.
+            if let FreshDefaults::Kept(what) = found {
+                kept = Some(what);
+            } else if found == FreshDefaults::Absent {
+                for init in runtime.after_fresh_install() {
+                    let shown_init = init.shown();
+                    let init_ran = match deadline {
+                        None => self
+                            .run_in_sandbox(by, name, init, "runtime fresh-install init")
+                            .map(|end| (end, false)),
+                        Some(deadline) => self.run_in_sandbox_within(
+                            by,
+                            name,
+                            init,
+                            "runtime fresh-install init",
+                            deadline,
+                        ),
+                    };
+                    match init_ran {
+                        Ok((ended, false)) if ended.exit == 0 => {}
+                        Ok((ended, init_timed_out)) => {
+                            let why = if init_timed_out {
+                                format!(
+                                    "`{shown_init}` did not finish within the install's time limit"
+                                )
+                            } else {
+                                format!("`{shown_init}` exited with {}", ended.exit)
+                            };
+                            let (policy, _) = self.undo_install(by, name, kind, &why)?;
+                            return Err(Error::Session {
+                                what: format!(
+                                    "{why} while initializing fresh {kind} defaults in sandbox {name}: its output above says why. Nothing was recorded as installed, and policy v{policy} is without {kind}'s destinations. Fix the cause, then run `enclos runtime install {kind} --sandbox {name}` again"
+                                ),
+                            });
+                        }
+                        Err(e) => {
+                            self.undo_install(by, name, kind, &e.to_string())?;
+                            return Err(e);
+                        }
+                    }
+                }
+            }
+        }
         self.write(
             by,
             "runtime installed",
             Some(target),
-            |_| "recorded".to_owned(),
+            |_| match &kept {
+                Some(what) => {
+                    format!("recorded; fresh-install default not set, as {what}: kept as it is")
+                }
+                None => "recorded".to_owned(),
+            },
             |lock| {
                 let mut record = self.state.get(name)?.ok_or_else(|| Error::NoSuchSandbox {
                     name: name.to_string(),
                 })?;
                 record.runtime = Some(kind);
                 self.state.put(lock, &record)?;
+                self.clear_pending_fresh_install(name)?;
                 // A change made while the installer ran was resolved without
                 // the runtime's destinations, as it was not recorded yet.
                 self.resolve_with_runtime(lock, by, name)
@@ -270,6 +358,7 @@ impl Engine {
             login: runtime.login(),
             stopped_after: None,
             version: reported,
+            kept,
         }))
     }
 
@@ -424,6 +513,22 @@ impl Engine {
         if asks && listening {
             also.retain(|c| *c != listen_change(true));
         }
+        let fresh_install = if record.runtime.is_none() && !runtime.after_fresh_install().is_empty()
+        {
+            if self.pending_fresh_install(name, kind)? {
+                true
+            } else {
+                runtime
+                    .is_fresh_home(&self.sandbox_home(name))
+                    .map_err(|why| Error::Session {
+                        what: format!(
+                            "enclos cannot read {kind}'s state in sandbox {name} ({why}), so it cannot tell whether native settings already exist. Look at the sandbox home with `enclos connect {name}` first"
+                        ),
+                    })?
+            }
+        } else {
+            false
+        };
         Ok(InstallPlan {
             overrides,
             active: active.version.version,
@@ -433,6 +538,7 @@ impl Engine {
             also,
             proxy_runs: self.proxy_runs(name)?,
             backend: record.backend,
+            fresh_install,
         })
     }
 
@@ -474,6 +580,105 @@ impl Engine {
     /// The sandbox's home folder, which is `~` for everything that runs in it.
     pub fn sandbox_home(&self, name: &SandboxName) -> PathBuf {
         self.layout.sandbox_home(name.as_str())
+    }
+
+    /// The fresh-install record: a file beside the sandbox home, in the
+    /// sandbox's folder, which the host writes and the sandbox cannot,
+    /// naming the runtime whose fresh install began there and has not been
+    /// recorded yet. It outlives a failed or interrupted attempt, so that a
+    /// retry still sets the fresh-install defaults although that attempt's
+    /// installer left native files in the home.
+    pub(super) fn fresh_install_record(&self, name: &SandboxName) -> PathBuf {
+        self.layout
+            .sandbox_dir(name.as_str())
+            .join("fresh-install-init")
+    }
+
+    /// Whether the fresh-install record names `kind`. A record naming another
+    /// runtime is not this one's. One that does not read as a runtime, which
+    /// enclos never writes, is refused rather than guessed at.
+    fn pending_fresh_install(&self, name: &SandboxName, kind: RuntimeKind) -> Result<bool> {
+        let path = self.fresh_install_record(name);
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(e) => {
+                return Err(Error::Session {
+                    what: format!(
+                        "enclos cannot read the fresh-install record {}: {e}, so it cannot tell whether {kind}'s files in the sandbox home predate enclos",
+                        path.display()
+                    ),
+                });
+            }
+        };
+        match text.strip_suffix('\n').map(str::parse::<RuntimeKind>) {
+            Some(Ok(recorded)) => Ok(recorded == kind),
+            _ => Err(Error::Session {
+                what: format!(
+                    "the fresh-install record {} does not name a runtime, and enclos writes it only whole, so something else changed it. enclos cannot tell whether {kind}'s files in the sandbox home predate enclos. Look at it and put back what was there; removing it makes the install treat those files as pre-existing, and set no fresh-install default",
+                    path.display()
+                ),
+            }),
+        }
+    }
+
+    /// Writes the fresh-install record in one step: beside it first, synced,
+    /// then renamed over it, and its folder synced, so that a crash leaves no
+    /// record or a whole one, never a part. A part left beside it by a crash
+    /// is written over by the next attempt.
+    fn record_pending_fresh_install(
+        &self,
+        _lock: &StateLock,
+        name: &SandboxName,
+        kind: RuntimeKind,
+    ) -> Result<()> {
+        let path = self.fresh_install_record(name);
+        let part = path.with_extension("new");
+        let failed = |at: &Path, e: std::io::Error| Error::Session {
+            what: format!(
+                "enclos cannot write the fresh-install record {}: {e}",
+                at.display()
+            ),
+        };
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&part)
+            .map_err(|e| failed(&part, e))?;
+        writeln!(file, "{kind}")
+            .and_then(|()| file.sync_all())
+            .map_err(|e| failed(&part, e))?;
+        drop(file);
+        std::fs::rename(&part, &path).map_err(|e| failed(&path, e))?;
+        let folder = path
+            .parent()
+            .expect("the record is in the sandbox's folder");
+        File::open(folder)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|e| failed(folder, e))
+    }
+
+    /// Removes the fresh-install record, and any part of one a crash left,
+    /// once the runtime is recorded.
+    fn clear_pending_fresh_install(&self, name: &SandboxName) -> Result<()> {
+        let path = self.fresh_install_record(name);
+        for file in [path.with_extension("new"), path] {
+            match std::fs::remove_file(&file) {
+                Ok(()) => {}
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(Error::Session {
+                        what: format!(
+                            "enclos cannot remove the fresh-install record {}: {e}",
+                            file.display()
+                        ),
+                    });
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -523,6 +728,14 @@ impl InstallPlan {
         changes.push(format!(
             "run the installer in sandbox {name} under that policy, in this terminal, and record {kind} as its runtime if the installer exits 0"
         ));
+        if self.fresh_install {
+            for init in runtime.after_fresh_install() {
+                changes.push(format!(
+                    "run `{}` in sandbox {name} to initialize fresh {kind} defaults before recording {kind}",
+                    init.shown()
+                ));
+            }
+        }
         if runtime.version_command(Path::new("")).is_some() {
             changes.push(format!(
                 "then ask {kind} its version in sandbox {name}, and record it for `enclos status`"
