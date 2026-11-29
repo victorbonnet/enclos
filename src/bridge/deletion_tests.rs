@@ -295,6 +295,7 @@ fn removed_agent_finishes_deletion_but_kept_native_data_requires_its_channel() {
                 &lock,
                 &SandboxRecord {
                     name: "lab".parse().unwrap(),
+                    instance_id: "inst-deletion-test".to_owned(),
                     backend: BackendKind::Seatbelt,
                     created_from: "minimal".parse().unwrap(),
                     state: SandboxState::Stopped,

@@ -34,7 +34,7 @@ use crate::lifecycle::process::{PsError, reference_of_child};
 use crate::lifecycle::slice::SliceLimits;
 use crate::model::limits::CpuShare;
 use crate::model::now;
-use crate::model::sandbox::{BackendKind, SandboxName, SandboxState};
+use crate::model::sandbox::{BackendKind, SandboxName, SandboxRecord, SandboxState};
 use crate::model::session::{SessionId, SessionKind, SessionRecord};
 use crate::state::StateLock;
 
@@ -297,6 +297,34 @@ impl Engine {
         starting: Starting,
         before_recording: impl FnOnce() -> Result<T>,
     ) -> Result<Started<T>> {
+        let mut spawned = false;
+        self.start_session_with_spawn_hook(
+            lock,
+            name,
+            command,
+            starting,
+            |_, _| Ok(()),
+            &mut spawned,
+            before_recording,
+        )
+    }
+
+    /// [`Engine::start_session`], calling `before_spawn` under the state
+    /// lock right before the backend's wrapper process is spawned; an error
+    /// from it spawns nothing. `spawned` says whether the wrapper was
+    /// spawned. A spawned wrapper says nothing of the program it wraps: it
+    /// may fail or exit before that program runs.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn start_session_with_spawn_hook<T>(
+        &self,
+        lock: &StateLock,
+        name: &SandboxName,
+        command: &[OsString],
+        starting: Starting,
+        before_spawn: impl FnOnce(&StateLock, &SandboxRecord) -> Result<()>,
+        spawned: &mut bool,
+        before_recording: impl FnOnce() -> Result<T>,
+    ) -> Result<Started<T>> {
         if let Some(what) = self.scopes.as_ref().and_then(Scopes::refusal) {
             return Err(Error::Session { what });
         }
@@ -410,12 +438,17 @@ impl Engine {
             } => Some((listener.as_fd(), "ENCLOS_DASHBOARD_FD")),
             _ => None,
         };
+        // Establish any pre-spawn durable state (such as an install's
+        // `started` record) right before spawning, so no sandboxed code can
+        // change the home before that state is in place.
+        before_spawn(lock, &record)?;
         let (child, marked) =
             marker
                 .spawn_with(&mut wrapped, extra)
                 .map_err(|e| Error::Session {
                     what: failed_spawn(&named, scope.as_ref().map(Scope::systemd_run), &e),
                 })?;
+        *spawned = true;
         let recorded = (|| -> Result<(SessionRecord, T)> {
             let prepared = before_recording()?;
             // Read even if the program already exited: it is still a

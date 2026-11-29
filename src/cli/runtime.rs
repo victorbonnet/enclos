@@ -127,6 +127,12 @@ pub fn run(engine: &Engine, by: &Actor, confirm: Confirm, args: RuntimeArgs) -> 
             end.policy
         ),
     };
+    // A failed fresh install may keep its record, which the next install
+    // refuses until the home is inspected: say so before "run it again".
+    let left = end
+        .record_left_note(&sandbox)
+        .map(|note| format!(". {note}"))
+        .unwrap_or_default();
     if output::json() {
         let code = match end.installed {
             true => exit::OK,
@@ -144,11 +150,12 @@ pub fn run(engine: &Engine, by: &Actor, confirm: Confirm, args: RuntimeArgs) -> 
                 "policy_version": end.policy,
                 "login": format!("enclos connect {sandbox} -- {}", end.login),
                 "fresh_default_kept": end.kept,
+                "fresh_install_record_left": end.record_left.as_ref().map(|p| p.display().to_string()),
             }),
             code,
             || {
                 format!(
-                    "the {shown} installer {ended} in sandbox {sandbox}. {after}. Fix the cause, then run `enclos runtime install {runtime} --sandbox {sandbox}` again"
+                    "the {shown} installer {ended} in sandbox {sandbox}. {after}{left}. Fix the cause, then run `enclos runtime install {runtime} --sandbox {sandbox}` again"
                 )
             },
         ));
@@ -156,7 +163,7 @@ pub fn run(engine: &Engine, by: &Actor, confirm: Confirm, args: RuntimeArgs) -> 
     super::connect::report_end(&sandbox, &end.end);
     if !end.installed {
         eprintln!(
-            "enclos: the {shown} installer {ended} in sandbox {sandbox}; its output above says why. {after}. Fix the cause, then run `enclos runtime install {runtime} --sandbox {sandbox}` again."
+            "enclos: the {shown} installer {ended} in sandbox {sandbox}; its output above says why. {after}{left}. Fix the cause, then run `enclos runtime install {runtime} --sandbox {sandbox}` again."
         );
         return Ok(exit::ERROR);
     }

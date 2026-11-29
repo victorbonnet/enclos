@@ -116,6 +116,7 @@ fn a_create_that_waited_for_the_lock_checks_the_name_again() {
     let (_dir, engine, _) = with_sandbox_on(FakeBackend::available(BackendKind::Seatbelt));
     let first = SandboxRecord {
         name: "lab".parse().unwrap(),
+        instance_id: "inst-lab-first".to_owned(),
         backend: BackendKind::Seatbelt,
         created_from: "assistant".parse().unwrap(),
         state: SandboxState::Created,
@@ -660,6 +661,7 @@ fn a_sandbox_without_an_active_policy_says_how_to_create_it_again() {
     // older build could leave.
     let lab = SandboxRecord {
         name: "lab".parse().unwrap(),
+        instance_id: "inst-lab".to_owned(),
         backend: BackendKind::Seatbelt,
         created_from: "assistant".parse().unwrap(),
         state: SandboxState::Created,

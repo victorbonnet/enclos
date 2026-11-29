@@ -18,6 +18,7 @@ pub(super) fn store() -> (TempDir, SqliteStateStore) {
 pub(super) fn record(name: &str) -> SandboxRecord {
     SandboxRecord {
         name: name.parse().unwrap(),
+        instance_id: format!("inst-{name}"),
         backend: BackendKind::Seatbelt,
         created_from: "assistant".parse().unwrap(),
         proxy_port: 41000,
@@ -1720,20 +1721,21 @@ fn migrates_from_13_to_14_and_documented_reversal_matches_13() {
     let lock = store.lock().unwrap();
     let migrated = store.migrate(&lock).unwrap();
     assert_eq!(migrated.from, 13);
-    assert_eq!(migrated.to, 14);
-    assert_eq!(schema::current(), 14);
+    assert_eq!(migrated.to, schema::current());
+    assert_eq!(schema::current(), 15);
 
-    // Existing sandbox row is untouched.
+    // Existing sandbox row is untouched and receives a non-empty instance_id.
     let home: SandboxName = "home".parse().unwrap();
     let rec = store.get(&home).unwrap().unwrap();
     assert_eq!(rec.state, SandboxState::Running);
+    assert!(!rec.instance_id.is_empty());
     assert!(store.host_pause().unwrap().is_none());
     assert!(store.sandbox_pauses().unwrap().is_empty());
 
     // Documented reversal yields a database the 13-table schema accepts.
     let conn = Connection::open(&store.db).unwrap();
     conn.execute_batch(
-        "DROP TABLE sandbox_pauses; DROP TABLE host_pause; PRAGMA user_version = 13;",
+        "ALTER TABLE sandboxes DROP COLUMN instance_id; DROP TABLE sandbox_pauses; DROP TABLE host_pause; PRAGMA user_version = 13;",
     )
     .unwrap();
     let expected13 = Connection::open_in_memory().unwrap();
@@ -1741,4 +1743,32 @@ fn migrates_from_13_to_14_and_documented_reversal_matches_13() {
         expected13.execute_batch(sql).unwrap();
     }
     assert_eq!(columns(&conn).unwrap(), columns(&expected13).unwrap());
+}
+
+#[test]
+fn migration_15_assigns_unique_instance_ids_to_existing_sandboxes() {
+    let (_dir, store) = store();
+    let conn = Connection::open(&store.db).unwrap();
+    for sql in &schema::MIGRATIONS[..14] {
+        conn.execute_batch(sql).unwrap();
+    }
+    conn.pragma_update(None, "user_version", 14u32).unwrap();
+    conn.execute_batch(
+        "INSERT INTO sandboxes (name, backend, state, created_at)
+             VALUES ('home', 'seatbelt', 'created', '2026-01-02T03:04:05.678Z'),
+                    ('work', 'bubblewrap', 'stopped', '2026-01-02T03:04:06.678Z');",
+    )
+    .unwrap();
+    drop(conn);
+
+    let lock = store.lock().unwrap();
+    let migrated = store.migrate(&lock).unwrap();
+    assert_eq!(migrated.from, 14);
+    assert_eq!(migrated.to, 15);
+
+    let home = store.get(&"home".parse().unwrap()).unwrap().unwrap();
+    let work = store.get(&"work".parse().unwrap()).unwrap().unwrap();
+    assert!(!home.instance_id.is_empty());
+    assert!(!work.instance_id.is_empty());
+    assert_ne!(home.instance_id, work.instance_id);
 }

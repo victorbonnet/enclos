@@ -228,9 +228,17 @@ refuses the v1 login and still accepts v2 clients (design §14).
 the install writes a fresh-install record, `fresh-install-init` in the
 sandbox's folder beside its home, where the sandbox cannot write. It writes the
 record to a temporary file first, then renames it into place, so a crash leaves
-either no record or a complete one. Because of this record, a retry still sets
-the default even though the failed attempt left OpenClaw's files in the home.
-The record is removed once OpenClaw is recorded. On a retry:
+either no record or a complete one. The record names the sandbox instance and
+says how far the attempt got: right before the installer starts, and again once
+the installer itself exited 0. Neither starting the sandbox's wrapper nor its
+exit status shows that the installer ran, so the install's command writes a
+receipt, `.enclos-installer-<attempt>` in the home, holding a value given to
+that attempt alone, and only after the installer exited 0. The record says the
+installer succeeded only once enclos has read that receipt, and enclos then
+removes it. Once the record says the installer succeeded, a retry after a
+failed default step still sets the default even though OpenClaw's files are in
+the home. The record is removed once OpenClaw is recorded. On a retry after the
+installer succeeded:
 
 - If the key already holds `false`, the retry leaves it.
 - If you set it by hand to `true`, or to any value other than `false`, the
@@ -240,6 +248,17 @@ The record is removed once OpenClaw is recorded. On a retry:
 - If the record does not name a runtime, the install refuses and changes
   nothing. Removing the record makes the install treat the home's OpenClaw
   files as pre-existing, and set nothing.
+- If the record still says the installer was about to start, enclos never saw
+  that installer succeed: enclos stopped, the wrapper or the installer failed,
+  the session ended without the attempt's receipt, or the time limit ended it.
+  The installer may never have run, so the record cannot show whose files are
+  in the home. The failed install says it kept the record (`--json` gives it
+  as `fresh_install_record_left`), and the next install refuses, changes
+  nothing in the home, keeps the record as it is, and asks you to inspect the
+  home. If enclos stopped after the installer exited 0 and before it read the
+  receipt, the refusal also names the receipt left in the home: no later
+  install reads it, and you remove it too. Removing the record then makes the
+  install treat those files as pre-existing, and set nothing.
 
 **Existing sandboxes.** enclos never sets the key in these cases:
 

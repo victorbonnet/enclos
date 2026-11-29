@@ -234,6 +234,37 @@ impl Engine {
         self.run_in_sandbox_signalled(by, name, command, audit_name, kind, deadline, false)
     }
 
+    /// Runs a runtime installer command in the sandbox with `before_spawn`
+    /// invoked under the state lock immediately before the backend's wrapper
+    /// is spawned, and reports via `spawned` whether the wrapper was spawned
+    /// (which does not say the installer inside it ran).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_in_sandbox_for_install(
+        &self,
+        by: &Actor,
+        name: &SandboxName,
+        command: SandboxCommand,
+        audit_name: &str,
+        deadline: Option<Instant>,
+        before_spawn: impl FnOnce(
+            &crate::state::StateLock,
+            &crate::model::sandbox::SandboxRecord,
+        ) -> Result<()>,
+        spawned: &mut bool,
+    ) -> Result<(SessionEnd, bool)> {
+        self.run_in_sandbox_with_hook(
+            by,
+            name,
+            command,
+            audit_name,
+            CommandKind::Interactive,
+            deadline,
+            false,
+            before_spawn,
+            spawned,
+        )
+    }
+
     /// [`Engine::run_in_sandbox_as`]; with `then_end`, a signal this
     /// process received while it waited then ends it
     /// ([`Engine::run_exec_in_sandbox_then_signalled`]).
@@ -247,6 +278,36 @@ impl Engine {
         kind: CommandKind,
         deadline: Option<Instant>,
         then_end: bool,
+    ) -> Result<(SessionEnd, bool)> {
+        let mut spawned = false;
+        self.run_in_sandbox_with_hook(
+            by,
+            name,
+            command,
+            audit_name,
+            kind,
+            deadline,
+            then_end,
+            |_, _| Ok(()),
+            &mut spawned,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_in_sandbox_with_hook(
+        &self,
+        by: &Actor,
+        name: &SandboxName,
+        command: SandboxCommand,
+        audit_name: &str,
+        kind: CommandKind,
+        deadline: Option<Instant>,
+        then_end: bool,
+        before_spawn: impl FnOnce(
+            &crate::state::StateLock,
+            &crate::model::sandbox::SandboxRecord,
+        ) -> Result<()>,
+        spawned: &mut bool,
     ) -> Result<(SessionEnd, bool)> {
         let (command, reads) = command.into_parts();
         let summary = |started: &Started<KeepWaiting>| format!("session {}", started.session.id);
@@ -268,7 +329,15 @@ impl Engine {
                 group,
                 reads: &reads,
             };
-            let started = self.start_session(lock, name, &command, starting, KeepWaiting::new);
+            let started = self.start_session_with_spawn_hook(
+                lock,
+                name,
+                &command,
+                starting,
+                before_spawn,
+                spawned,
+                KeepWaiting::new,
+            );
             self.failed_on_error(lock, name, audit_name, started)
         })?;
 

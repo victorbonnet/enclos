@@ -199,6 +199,10 @@ pub enum SandboxState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SandboxRecord {
     pub name: SandboxName,
+    /// Durable unique identity for this sandbox instance, so removing and
+    /// recreating a sandbox with the same name never shares instance-scoped
+    /// state such as runtime install provenance.
+    pub instance_id: String,
     pub backend: BackendKind,
     /// The template it was created from. Its `policy.toml` may name
     /// another since; the active policy's inputs say which it is built on.

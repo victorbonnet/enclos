@@ -140,6 +140,9 @@ pub const MIGRATIONS: &[&str] = &[
         by_user   TEXT NOT NULL,
         by_host   TEXT NOT NULL
     ) STRICT;",
+    // 15: durable per-instance identity for each sandbox record
+    "ALTER TABLE sandboxes ADD COLUMN instance_id TEXT NOT NULL DEFAULT '';
+    UPDATE sandboxes SET instance_id = lower(hex(randomblob(16))) WHERE instance_id = '';",
 ];
 
 /// The schema version this enclos reads and writes.

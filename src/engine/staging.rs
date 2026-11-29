@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use super::Engine;
+use super::runtime::InstallerReceipt;
 use crate::error::{Error, Result};
 use crate::layout::LayoutError;
 use crate::model::runtime::RuntimeKind;
@@ -131,11 +132,16 @@ impl Engine {
     /// adapter's files into the home from inside the sandbox, under its
     /// policy, then runs the installer, with the installer's SHA-256. The
     /// command reads those files and the installer, and nothing else
-    /// staged.
+    /// staged. With a `receipt`, the command runs the installer as its
+    /// child and, only once the installer itself exited 0, writes the
+    /// receipt's nonce to the receipt's file in the home: the evidence a
+    /// fresh install needs that its installer ran, which the session's
+    /// exit status alone is not.
     pub(super) fn stage_install(
         &self,
         name: &SandboxName,
         runtime: &dyn RuntimeAdapter,
+        receipt: Option<&InstallerReceipt>,
     ) -> Result<(SandboxCommand, String)> {
         let dir = self.layout.sandbox_installers(name.as_str());
         std::fs::create_dir_all(&dir).map_err(io(&dir))?;
@@ -143,7 +149,16 @@ impl Engine {
         let staged = stage_files(&dir, &files, runtime.kind())?;
         let (installer, sha256) = download_installer(self.downloader.as_ref(), &dir, runtime)?;
         let mut script = home_files_script(&staged);
-        script.push_str("exec /bin/bash \"$0\" \"$@\"\n");
+        match receipt {
+            None => script.push_str("exec /bin/bash \"$0\" \"$@\"\n"),
+            Some(receipt) => script.push_str(&format!(
+                "/bin/bash \"$0\" \"$@\" || exit $?\n\
+                 umask 077\n\
+                 printf '%s\\n' {} > \"$HOME\"/{}\n",
+                sh_word(&receipt.nonce),
+                sh_word(&receipt.file_name),
+            )),
+        }
         let mut reads: Vec<PathBuf> = staged.into_iter().map(|(path, _)| path).collect();
         reads.push(installer.clone());
         let mut words: Vec<OsString> = vec![
