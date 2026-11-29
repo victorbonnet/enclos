@@ -20,3 +20,13 @@ Dependabot also opens weekly update PRs for crates, actions and the Rust toolcha
 - Don't contradict an ADR silently: if a change goes against one, say so and propose a new ADR that supersedes it.
 - Propose a new ADR only when a decision is hard to reverse, surprising without context, and the result of a real trade-off. Name it `docs/adr/NNNN-slug.md` with the next number. Keep it short: a title and the context, decision and reason in a few sentences; add "Considered options" or "Consequences" only when they help. Every ADR starts with `status:` front matter: `proposed`, `accepted`, or `superseded by NNNN`.
 - Keep three kinds of statement apart: decided (an accepted ADR or plain design text), proposed (an ADR with `status: proposed`), and to verify (behavior not yet shown by a prototype, listed in the design's "Awaiting prototype verification" section). Never describe security behavior as tested or enforced until code and probes show it; when a prototype settles an item, move it out of that list and record the result.
+
+## Generic or runtime-specific
+
+enclos runs more than one runtime (Hermes, OpenClaw). Before designing or building a feature, decide which side each part is on, and say so.
+
+- **Generic** is what a person meets in enclos and its app, named in enclos's words (`GLOSSARY.md`): a held task, a question, a runtime approval, a routine, an agent's activity. The protocol, the bridge, the app and the CLI speak only these concepts and never a runtime's own feature names (no `kanban`, `block_kind`, `TaskFlow`).
+- **Runtime-specific** is how one runtime provides it. It lives in that runtime's adapter (`src/runtime/<runtime>`) and channel plugin (`channels/<runtime>`), which map the runtime's own state onto the generic concept (Hermes: a kanban task blocked for the person's input becomes a held task). New code outside those folders doesn't branch on which runtime it is; it asks the adapter, or the capabilities the plugin's `hello` announces. Existing branches on `RuntimeKind` move behind the adapter when that code is next changed.
+- **A generic feature is an optional capability.** A runtime announces it only once it works for that runtime; where it is missing, the person sees nothing or a stated fallback, never a control that fails.
+- **Every spec and ADR that touches runtimes has a "Runtimes" section**: the generic concept, how each supported runtime maps onto it ("not supported, because …" and "to verify" are valid answers), and what a person sees where it is missing.
+- **One team's way of working is not a concept.** How a team stages its work on a runtime (spec, design, build, review) is a use of that runtime; the app shows the stages or labels a runtime or agent reports and does not define its own.
