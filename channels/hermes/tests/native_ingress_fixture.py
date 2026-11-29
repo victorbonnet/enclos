@@ -31,7 +31,8 @@ async def main(root):
         config=SimpleNamespace(multiplex_profiles=False),
         _adapter_flag=lambda *a: False, _adapter_profile_for_source=lambda s: None,
         _is_user_authorized_for_source=lambda *a, **kw: True,
-        _session_key_for_source=store._generate_session_key, _adapter_for_source=lambda s: adapter, _is_session_running=lambda k: False)
+        _session_key_for_source=store._generate_session_key, _adapter_for_source=lambda s: adapter,
+        _is_session_running=lambda k: False, _mute_drops=lambda event: False)
     authority = SessionAuthority(runner, profile_id='fixture', instance_id='test', **({'persistence': db} if CURRENT else {'db': db}),
         epoch=begin_runtime_epoch(db, instance_id='test'))
     runner.session_authority = authority

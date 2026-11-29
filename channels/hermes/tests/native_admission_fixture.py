@@ -2,7 +2,7 @@
 import asyncio, os, sys, tempfile, types
 from pathlib import Path
 from contextlib import asynccontextmanager
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = Path(os.environ.get('ENCLOS_HERMES_SOURCE', Path.home() / '.hermes/hermes-agent')).resolve()
@@ -20,9 +20,16 @@ async def main():
     from native_source_fixture import verify
     verify()
     print("Verified Hermes source:", SOURCE, flush=True)
+    runner = types.SimpleNamespace(
+        _mute_drops=Mock(return_value=False),
+        _session_key_for_source=lambda source: 'session',
+        _hm_pending_reply_intercepts=AsyncMock(return_value=None),
+        _is_session_running=lambda key: False,
+    )
+    authority = types.SimpleNamespace(runner=runner, profile_id='fixture')
     @asynccontextmanager
     async def scope(adapter, event):
-        yield types.SimpleNamespace(runner=object(), profile_id='fixture')
+        yield authority
     @asynccontextmanager
     async def turn(key):
         yield
@@ -39,7 +46,11 @@ async def main():
         raise RuntimeStoreError('runtime_draining')
     async def unknown(*a):
         raise ValueError('synthetic deterministic preparation refusal')
-    event=types.SimpleNamespace(media_urls=['/synthetic/no-file-read'], message_id='fixture')
+    event = types.SimpleNamespace(
+        media_urls=['/synthetic/no-file-read'], message_id='fixture',
+        source=types.SimpleNamespace(platform=Platform.TELEGRAM, chat_id='chat'),
+        get_command=lambda: None,
+    )
     releases=[]
     adapter=types.SimpleNamespace(platform=Platform.TELEGRAM, _incoming=types.SimpleNamespace(
         release=lambda p: releases.append(list(p)), admission_ended=lambda p: None))
@@ -67,6 +78,16 @@ async def main():
             adapter._incoming.captured = lambda paths, receipt: None
             assert await classify('ordinary no-hooks positive') == 'success'
             assert not releases
+        # Even with no running turn, pending prompt or hook, real ingress prepares
+        # a muted delivery so live-turn routing can consume it before any write.
+        with patch.object(runner._mute_drops, 'return_value', True), \
+                patch.object(ingress, '_release_preparation', new_callable=AsyncMock) as release_preparation, \
+                patch.object(adapter._incoming, 'captured') as mark_captured:
+            assert await classify('muted idle delivery') == 'success'
+            runner._hm_pending_reply_intercepts.assert_awaited_once_with(event, event.source, 'session')
+            release_preparation.assert_awaited_once_with(authority, {'native_text_v1': {}})
+            mark_captured.assert_not_called()
+            assert releases == [event.media_urls]
     with patch.object(ingress,'admit_producer',transient):
         assert await classify('runtime_draining before write') == 'terminal FileAdmissionRefused'
         assert releases == [event.media_urls]
