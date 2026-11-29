@@ -96,6 +96,15 @@ pub use usage::{
     REPORT_FORMAT, SandboxUsage, Tokens, Total, UsageView,
 };
 
+#[cfg(test)]
+pub(crate) fn read_usage_fixture(
+    path: &std::path::Path,
+    home: &std::path::Path,
+    names: &[&str],
+) -> std::result::Result<Vec<AgentUsage>, String> {
+    usage::read_report(path, home).map(|text| parse_usage_fixture(&text, names))
+}
+
 use std::path::PathBuf;
 use std::time::Duration;
 

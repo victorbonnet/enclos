@@ -8028,6 +8028,255 @@ printf '%s\n' '{"sandbox":"lab","runtime":"hermes","installed":true,"login":"enc
     }
 
     #[test]
+    fn usage_at_the_report_byte_limit_reaches_the_bridge() {
+        use crate::engine::{Fact, PricesRead, SandboxUsage, UsageView};
+
+        const LIMIT: usize = 1 << 20;
+        const HOURS: u64 = 240;
+        const AGENTS: u64 = 12;
+        let folder = tempfile::tempdir().unwrap();
+        let home = folder.path();
+        let latest = u64::try_from(crate::bridge::store::now()).unwrap() / 3600 * 3600 - 7200;
+        let first = latest - (HOURS - 1) * 3600;
+        let names: Vec<_> = (1..=AGENTS).map(|i| format!("agent-{i:02}")).collect();
+        let long_model = "🦉\"\\".repeat(60);
+        let long_provider = "🦉".repeat(200);
+        for (index, name) in (1..=AGENTS).zip(&names) {
+            let profile = home.join(".hermes/profiles").join(name);
+            std::fs::create_dir_all(&profile).unwrap();
+            let db = rusqlite::Connection::open(profile.join("state.db")).unwrap();
+            db.execute_batch(
+                "CREATE TABLE sessions(id TEXT, started_at INTEGER, model TEXT,
+                    billing_provider TEXT, api_call_count INTEGER, input_tokens INTEGER);",
+            )
+            .unwrap();
+            db.execute(
+                "WITH RECURSIVE hours(n) AS (
+                    VALUES (0) UNION ALL SELECT n + 1 FROM hours WHERE n + 1 < ?1
+                 )
+                 INSERT INTO sessions
+                 SELECT 's' || n, ?2 + n * 3600, ?3, ?4, ?5, (n + 1) * ?5
+                 FROM hours",
+                rusqlite::params![
+                    HOURS as i64,
+                    first as i64,
+                    long_model,
+                    long_provider,
+                    index as i64
+                ],
+            )
+            .unwrap();
+            // A priced model in each of the final two hours. The last hour
+            // has two models, even though the cross-hour folds start much earlier.
+            db.execute(
+                "UPDATE sessions SET model = 'claude-opus-5-5', billing_provider = 'anthropic'
+                 WHERE started_at = ?1",
+                [latest as i64 - 3600],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO sessions VALUES ('extra', ?1, 'claude-opus-5-5', 'anthropic', 2, 100)",
+                [latest as i64],
+            )
+            .unwrap();
+        }
+
+        let report = home.join("report.json");
+        let child = std::process::Command::new("python3")
+            .args(["-I", "-c", include_str!("../runtime/hermes/usage.py")])
+            .arg(&report)
+            .arg(first.to_string())
+            .args(&names)
+            .env("HOME", home)
+            .output()
+            .unwrap();
+        assert!(child.status.success(), "{child:?}");
+        let mut data = std::fs::read(&report).unwrap();
+        assert!(data.len() <= LIMIT, "producer wrote {} bytes", data.len());
+        eprintln!("usage producer wrote {} bytes (limit {LIMIT})", data.len());
+        let asked: Vec<_> = names.iter().map(String::as_str).collect();
+
+        // JSON whitespace preserves the producer's records and gives two
+        // valid documents exactly one byte apart across the reader's cap.
+        data.resize(LIMIT, b' ');
+        std::fs::write(&report, &data).unwrap();
+        let agents = crate::engine::read_usage_fixture(&report, home, &asked).unwrap();
+        data.push(b' ');
+        std::fs::write(&report, &data).unwrap();
+        assert_eq!(
+            crate::engine::read_usage_fixture(&report, home, &asked).unwrap_err(),
+            format!("is larger than {LIMIT} bytes")
+        );
+        assert_eq!(agents.len() as u64, AGENTS);
+        let totals = |index| (HOURS * index + 2, HOURS * (HOURS + 1) / 2 * index + 100);
+        for (index, (agent, name)) in (1..=AGENTS).zip(agents.iter().zip(&names)) {
+            assert_eq!(&agent.agent, name);
+            let Fact::Known(records) = &agent.usage else {
+                panic!("missing records for {name}");
+            };
+            let hours = records.hours.as_ref().unwrap();
+            let oldest = hours.first().unwrap();
+            let last = hours.last().unwrap();
+            assert_eq!(oldest.folded_from, Some(first as i64));
+            let span = (oldest.at as u64 - first) / 3600 + 1;
+            assert!(span > 1 && span < HOURS - 2);
+            assert_eq!(oldest.calls, Some(span * index));
+            assert_eq!(oldest.tokens.input, Some(span * (span + 1) / 2 * index));
+            assert!(oldest.model.is_none() && oldest.model_provider.is_none());
+            assert_eq!(hours.len() as u64, HOURS - span + 1);
+            assert!(hours.windows(2).all(|w| w[1].at - w[0].at == 3600));
+            for h in &hours[1..hours.len() - 1] {
+                assert!(h.folded_from.is_none() && h.model.is_some() && h.model_provider.is_some());
+                assert_eq!(h.calls, Some(index));
+                assert_eq!(
+                    h.tokens.input,
+                    Some(((h.at as u64 - first) / 3600 + 1) * index)
+                );
+            }
+            assert_eq!(last.at, latest as i64);
+            assert_eq!(last.folded_from, Some(last.at));
+            assert!(last.model.is_none() && last.model_provider.is_none());
+            assert_eq!(last.calls, Some(index + 2));
+            assert_eq!(last.tokens.input, Some(HOURS * index + 100));
+            let (calls, input) = totals(index);
+            assert_eq!(hours.iter().map(|h| h.calls.unwrap()).sum::<u64>(), calls);
+            assert_eq!(
+                hours.iter().map(|h| h.tokens.input.unwrap()).sum::<u64>(),
+                input
+            );
+            assert_eq!(
+                records.models.iter().map(|m| m.calls.unwrap()).sum::<u64>(),
+                calls
+            );
+            assert_eq!(
+                records
+                    .models
+                    .iter()
+                    .map(|m| m.tokens.input.unwrap())
+                    .sum::<u64>(),
+                input
+            );
+            assert_eq!(records.models.len(), 2);
+            let priced = records
+                .models
+                .iter()
+                .find(|m| {
+                    m.model.as_deref() == Some("claude-opus-5-5")
+                        && m.model_provider.as_deref() == Some("anthropic")
+                })
+                .unwrap();
+            assert_eq!(priced.calls, Some(index + 2));
+            assert_eq!(priced.tokens.input, Some((HOURS - 1) * index + 100));
+        }
+
+        let bridge = bridge(home);
+        let phone = paired(&bridge, "n-pixel");
+        let store = Store::open(&bridge.store).unwrap();
+        store.set_host(PERSON).unwrap();
+        let guest = "another@example.com";
+        for (conversation, owner, input) in [("c-host", PERSON, 99), ("c-guest", guest, 21)] {
+            store
+                .conversation(conversation, "lab", &names[0], owner)
+                .unwrap();
+            call_usage(
+                &store,
+                "lab/agent-01",
+                call(conversation, None, 1, input),
+                latest as i64,
+            )
+            .unwrap()
+            .unwrap();
+        }
+        bridge.hub.runtime_usage.seed(&UsageView {
+            since: crate::model::Timestamp::from_second(first as i64).unwrap(),
+            sandboxes: vec![SandboxUsage {
+                name: "lab".parse().unwrap(),
+                runtime: None,
+                agents: Fact::Known(agents),
+                total: Default::default(),
+            }],
+            total: Default::default(),
+            prices: PricesRead {
+                override_file: "prices.toml".into(),
+                override_read: crate::pricing::OverrideRead::Absent,
+            },
+        });
+        let request = |device: &mut PhoneLink, id, since, bucket, agent: Option<String>| {
+            device.send(
+                id,
+                FromDevice::UsageGet {
+                    since,
+                    bucket,
+                    offset: None,
+                    sandbox: Some("lab".into()),
+                    agent,
+                    cost: true,
+                },
+            );
+            device.receive()
+        };
+        let (mut device, _) = connect(&bridge, &phone);
+        let Some(ToDevice::UsageReport { of, agents, .. }) =
+            request(&mut device, "whole", first, None, None)
+        else {
+            panic!("expected the whole report");
+        };
+        assert_eq!(of.as_str(), "whole");
+        assert_eq!(agents.len() as u64, AGENTS);
+        for (index, (agent, name)) in (1..=AGENTS).zip(agents.iter().zip(&names)) {
+            assert_eq!(agent.agent, format!("lab/{name}"));
+            assert!(agent.outside);
+            let (calls, input) = totals(index);
+            assert_eq!(agent.total.calls, calls);
+            assert_eq!(agent.total.tokens.input, Some(input));
+        }
+        let cut = first + 3600;
+        assert!(matches!(request(&mut device, "cut", cut, None, None),
+            Some(ToDevice::Error(e)) if e.code == ErrorCode::OperationFailed
+                && e.of.as_ref().is_some_and(|of| of.as_str() == "cut")
+                && e.message.contains("window starts")));
+        let Some(ToDevice::UsageReport { series, sum, .. }) = request(
+            &mut device,
+            "recent",
+            latest - 3600,
+            Some(3600),
+            Some(names[0].clone()),
+        ) else {
+            panic!("expected the recent hours' series");
+        };
+        assert_eq!(series.len(), 1);
+        assert_eq!(series[0].points.len(), 2);
+        let [priced, combined] = sum.as_slice() else {
+            panic!("expected two hourly points");
+        };
+        assert_eq!(priced.at, latest - 3600);
+        assert!(priced.cost.unwrap().usd_micros > 0);
+        assert_eq!(combined.at, latest);
+        assert_eq!((combined.calls, combined.tokens), (3, Some(HOURS + 100)));
+        let cost = combined.cost.unwrap();
+        assert_eq!(cost.usd_micros, 0);
+        assert_eq!(cost.unpriced, HOURS + 100);
+
+        *bridge.whois_login.lock().unwrap() = guest.into();
+        *bridge.node.lock().unwrap() = "n-guest".into();
+        let guest_phone = paired_as(&bridge, "n-guest", guest);
+        let (mut device, _) = connect_as(&bridge, &guest_phone, guest);
+        let Some(ToDevice::UsageReport {
+            agents, outside, ..
+        }) = request(&mut device, "guest", cut, None, None)
+        else {
+            panic!("expected the guest's own window across the fold");
+        };
+        assert!(!outside);
+        let [agent] = agents.as_slice() else {
+            panic!("expected only the guest's agent");
+        };
+        assert_eq!(agent.agent, "lab/agent-01");
+        assert_eq!(agent.total.calls, 1);
+        assert_eq!(agent.total.tokens.input, Some(21));
+    }
+
+    #[test]
     fn usage_windows_refuse_to_split_folded_runtime_hours() {
         let folder = tempfile::tempdir().unwrap();
         let bridge = bridge(folder.path());
