@@ -315,8 +315,41 @@ impl Lab {
         secrets: Option<Box<dyn crate::secrets::Stores>>,
         root: &super::Root,
     ) -> Lab {
-        let (dir, engine, name) =
-            super::policy::with_sandbox_under(FakeBackend::available(BackendKind::Seatbelt), root);
+        Lab::build_on(BackendKind::Seatbelt, services, stop, secrets, root)
+    }
+
+    fn on_backend(
+        backend: BackendKind,
+        services: Option<Box<dyn crate::service::ServiceManager>>,
+    ) -> Lab {
+        let root = if backend == BackendKind::Bubblewrap {
+            super::Root {
+                parent: std::env::temp_dir(),
+                leaf: "e".to_owned(),
+            }
+        } else {
+            super::Root::usual()
+        };
+        Lab::build_on(backend, services, None, None, &root)
+    }
+
+    fn build_on(
+        backend: BackendKind,
+        services: Option<Box<dyn crate::service::ServiceManager>>,
+        stop: Option<crate::engine::StopMembers>,
+        secrets: Option<Box<dyn crate::secrets::Stores>>,
+        root: &super::Root,
+    ) -> Lab {
+        let (dir, engine) =
+            super::engine_under(vec![Box::new(FakeBackend::available(backend))], root);
+        done(engine.init(&alice(), Confirm::Yes).unwrap());
+        let name: SandboxName = "home".parse().unwrap();
+        let spec = crate::engine::SandboxSpec {
+            name: name.clone(),
+            backend,
+            template: "assistant".parse().unwrap(),
+        };
+        done(engine.create_sandbox(&alice(), spec, Confirm::Yes).unwrap());
         let engine = match services {
             Some(services) => engine.with_services(services),
             None => engine,
@@ -330,12 +363,31 @@ impl Lab {
             None => engine,
         };
         let proxy = dir.path().join("proxy.sh");
-        crate::test_scripts::write_script(
-            &proxy,
-            &format!(
-                "echo \"fake proxy on port $5\" >&2\nexec /usr/bin/perl -e '{FAKE_PROXY}' \"$5\""
-            ),
-        );
+        if backend == BackendKind::Bubblewrap {
+            let socket = engine.layout.proxy_socket("home");
+            let sock_dir = socket.parent().unwrap();
+            let sock_name = socket.file_name().unwrap().to_string_lossy();
+            let unix_proxy = "use IO::Socket::UNIX; my $p = getppid(); my $path = $ARGV[0]; \
+                 unlink $path; \
+                 my $s = IO::Socket::UNIX->new(Local => $path, Type => SOCK_STREAM, Listen => 16) or die \"unix: $!\\n\"; \
+                 my $w = \"\"; vec($w, fileno($s), 1) = 1; \
+                 while (getppid() == $p) { if (select(my $r = $w, undef, undef, 1) > 0) { my $c = $s->accept(); close $c if $c; } }";
+            crate::test_scripts::write_script(
+                &proxy,
+                &format!(
+                    "mkdir -p '{}'\ncd '{}'\nexec /usr/bin/perl -e '{unix_proxy}' '{sock_name}'",
+                    sock_dir.display(),
+                    sock_dir.display()
+                ),
+            );
+        } else {
+            crate::test_scripts::write_script(
+                &proxy,
+                &format!(
+                    "echo \"fake proxy on port $5\" >&2\nexec /usr/bin/perl -e '{FAKE_PROXY}' \"$5\""
+                ),
+            );
+        }
         let home = engine.layout.sandbox_home("home");
         Lab {
             _dir: dir,
@@ -5871,4 +5923,1339 @@ fn configure_stops_a_service_that_refuses_its_commands_meanwhile() {
     fake.stopped.borrow_mut().clear();
     done(configure(Confirm::Ask, &runtime).unwrap());
     assert!(fake.stopped.borrow().is_empty());
+}
+
+/// OpenClaw's adapter with a local test installer that installs a realistic
+/// `openclaw` stub (backed by python3) into `~/.local/share/openclaw/bin/openclaw`.
+/// The stub actually reads and mutates `~/.openclaw/openclaw.json`, supports
+/// `config set <key> <value> [--strict-json] [--expect-current-absent]`,
+/// `agents add <name>`, and `--version`, and records every invocation in
+/// `$HOME/openclaw-calls`.
+struct TestOpenClaw {
+    url: String,
+}
+
+impl TestOpenClaw {
+    fn new(dir: &Path) -> TestOpenClaw {
+        let script = r#"#!/bin/sh
+set -eu
+mkdir -p "$HOME/.local/share/openclaw/bin" "$HOME/.local/share/openclaw/tools/node/bin"
+if [ -f "$HOME/installer-creates-config-then-fails" ]; then
+    mkdir -p "$HOME/.openclaw/agents"
+    printf '{}' > "$HOME/.openclaw/openclaw.json"
+    exit 12
+fi
+cat > "$HOME/.local/share/openclaw/tools/node/bin/node" <<'NODE_STUB'
+#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+# transfer.py calls: node --input-type=module -e <source> <op> <agent> <file> <agent_dir> <cred_json>
+if "-e" in args:
+    idx = args.index("-e")
+    rest = args[idx + 2:]
+    if rest:
+        op = rest[0]
+        if op == "check" and len(rest) >= 3:
+            Path(rest[2]).write_text(json.dumps("2026.11.5"))
+            sys.exit(0)
+        if op in ("prepare", "import"):
+            sys.exit(0)
+sys.stderr.write(f"unexpected node args: {args}\n")
+sys.exit(2)
+NODE_STUB
+chmod 700 "$HOME/.local/share/openclaw/tools/node/bin/node"
+cat > "$HOME/.local/share/openclaw/bin/openclaw" <<'STUB'
+#!/usr/bin/env python3
+import json, os, shutil, sys
+from pathlib import Path
+
+home = Path(os.environ["HOME"])
+with (home / "openclaw-calls").open("a") as log:
+    log.write(" ".join(sys.argv[1:]) + "\n")
+
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("OpenClaw 2026.11.5 (test)")
+    sys.exit(0)
+
+if (home / "openclaw-fails").exists():
+    sys.exit(7)
+
+cfg_path = Path(os.environ.get("OPENCLAW_CONFIG_PATH", str(home / ".openclaw" / "openclaw.json")))
+
+def load_cfg():
+    if not cfg_path.exists():
+        return {}
+    return json.loads(cfg_path.read_text())
+
+def save_cfg(data):
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_path.write_text(json.dumps(data))
+
+def merge_patch(target, patch):
+    if not isinstance(patch, dict):
+        return patch
+    if not isinstance(target, dict):
+        target = {}
+    out = dict(target)
+    for k, v in patch.items():
+        if v is None:
+            out.pop(k, None)
+        elif isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = merge_patch(out[k], v)
+        else:
+            out[k] = v
+    return out
+
+if len(args) >= 4 and args[0] == "config" and args[1] == "set":
+    key, raw_val = args[2], args[3]
+    flags = args[4:]
+    if (home / "openclaw-config-writes-empty-then-fails").exists():
+        save_cfg({})
+        sys.exit(9)
+    if (home / "openclaw-config-writes-corrupt-then-fails").exists():
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        cfg_path.write_text('{"browser":')
+        sys.exit(9)
+    if (home / "openclaw-config-fails").exists():
+        sys.exit(9)
+    cfg = load_cfg()
+    parts = key.split(".")
+    cur = cfg
+    exists = True
+    for p in parts[:-1]:
+        if isinstance(cur, dict) and p in cur:
+            cur = cur[p]
+        else:
+            exists = False
+            break
+    if exists and isinstance(cur, dict) and parts[-1] in cur:
+        if "--expect-current-absent" in flags:
+            sys.stderr.write("key already present\n")
+            sys.exit(1)
+    if "--strict-json" in flags:
+        val = json.loads(raw_val)
+    else:
+        try:
+            val = json.loads(raw_val)
+        except Exception:
+            val = raw_val
+    cur = cfg
+    for p in parts[:-1]:
+        if p not in cur or not isinstance(cur[p], dict):
+            cur[p] = {}
+        cur = cur[p]
+    cur[parts[-1]] = val
+    save_cfg(cfg)
+    if (home / "openclaw-config-writes-false-then-fails").exists():
+        sys.exit(9)
+    sys.exit(0)
+
+if len(args) >= 4 and args[0] == "config" and args[1] == "patch" and args[2] == "--file":
+    patch = json.loads(Path(args[3]).read_text())
+    cfg = merge_patch(load_cfg(), patch)
+    save_cfg(cfg)
+    sys.exit(0)
+
+if len(args) >= 3 and args[0] == "agents" and args[1] == "add":
+    name = args[2]
+    if (home / "openclaw-create-fails").exists():
+        sys.exit(11)
+    cfg = load_cfg()
+    agents = cfg.setdefault("agents", {})
+    entries = agents.setdefault("entries", {})
+    entries.setdefault("main", {})
+    entries[name] = {}
+    save_cfg(cfg)
+    sys.exit(0)
+
+if args[:3] == ["backup", "sqlite", "verify"]:
+    sys.exit(0)
+
+if args[:3] == ["backup", "sqlite", "restore"] and "--target" in args:
+    snap = Path(args[3])
+    target = Path(args[args.index("--target") + 1])
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(snap / "database.sqlite", target)
+    sys.exit(0)
+
+if args[:2] == ["plugins", "inspect"]:
+    print("[]")
+    sys.exit(0)
+
+if args[:2] == ["skills", "list"]:
+    print("[]")
+    sys.exit(0)
+
+sys.stderr.write(f"unexpected openclaw args: {args}\n")
+sys.exit(2)
+STUB
+chmod 700 "$HOME/.local/share/openclaw/bin/openclaw"
+"#;
+        let installer = dir.join("openclaw-install.sh");
+        std::fs::write(&installer, script).unwrap();
+        TestOpenClaw {
+            url: format!("file://{}", installer.display()),
+        }
+    }
+}
+
+impl RuntimeAdapter for TestOpenClaw {
+    fn kind(&self) -> RuntimeKind {
+        RuntimeKind::OpenClaw
+    }
+    fn version(&self) -> &'static str {
+        crate::runtime::openclaw::OpenClaw.version()
+    }
+    fn endpoints(&self) -> &'static str {
+        crate::runtime::openclaw::OpenClaw.endpoints()
+    }
+    fn installer(&self) -> Installer {
+        Installer {
+            url: self.url.clone(),
+            args: Vec::new(),
+        }
+    }
+    fn home_files(&self, backend: BackendKind) -> Vec<HomeFile> {
+        crate::runtime::openclaw::OpenClaw.home_files(backend)
+    }
+    fn login(&self) -> String {
+        crate::runtime::openclaw::OpenClaw.login()
+    }
+    fn create_agent(&self, name: &AgentName) -> SandboxCommand {
+        crate::runtime::openclaw::OpenClaw.create_agent(name)
+    }
+    fn is_fresh_home(&self, home: &Path) -> std::result::Result<bool, Unreadable> {
+        crate::runtime::openclaw::OpenClaw.is_fresh_home(home)
+    }
+    fn fresh_defaults(
+        &self,
+        home: &Path,
+    ) -> std::result::Result<crate::runtime::FreshDefaults, Unreadable> {
+        crate::runtime::openclaw::OpenClaw.fresh_defaults(home)
+    }
+    fn after_fresh_install(&self) -> Vec<SandboxCommand> {
+        crate::runtime::openclaw::OpenClaw.after_fresh_install()
+    }
+    fn after_create_agent(&self, name: &AgentName) -> Vec<SandboxCommand> {
+        crate::runtime::openclaw::OpenClaw.after_create_agent(name)
+    }
+    fn agent_files(&self, name: &AgentName) -> String {
+        crate::runtime::openclaw::OpenClaw.agent_files(name)
+    }
+    fn talk(&self, agent: &AgentName) -> String {
+        crate::runtime::openclaw::OpenClaw.talk(agent)
+    }
+    fn services(&self) -> Vec<crate::runtime::RuntimeService> {
+        crate::runtime::openclaw::OpenClaw.services()
+    }
+    fn agents_in(&self, home: &Path) -> std::result::Result<Vec<RuntimeAgentName>, Unreadable> {
+        crate::runtime::openclaw::OpenClaw.agents_in(home)
+    }
+    fn default_agent(
+        &self,
+        home: &Path,
+    ) -> std::result::Result<Option<RuntimeAgentName>, Unreadable> {
+        crate::runtime::openclaw::OpenClaw.default_agent(home)
+    }
+    fn configure_pauses(&self, backend: BackendKind) -> bool {
+        crate::runtime::openclaw::OpenClaw.configure_pauses(backend)
+    }
+    fn set_setting(
+        &self,
+        agent: &RuntimeAgentName,
+        key: &str,
+        value: &str,
+    ) -> Option<SandboxCommand> {
+        crate::runtime::openclaw::OpenClaw.set_setting(agent, key, value)
+    }
+    fn version_command(&self, report: &Path) -> Option<SandboxCommand> {
+        crate::runtime::openclaw::OpenClaw.version_command(report)
+    }
+    fn reported_version(&self, text: &str) -> std::result::Result<String, String> {
+        crate::runtime::openclaw::OpenClaw.reported_version(text)
+    }
+}
+
+fn read_openclaw_allow_legacy_auth(home: &Path) -> Option<serde_json::Value> {
+    let path = home.join(".openclaw/openclaw.json");
+    let text = std::fs::read_to_string(path).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    value
+        .pointer("/browser/extensionRelay/allowLegacyAuth")
+        .cloned()
+}
+
+#[test]
+fn fresh_openclaw_install_disables_legacy_relay_auth_including_implicit_main_adoption() {
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let lab = Lab::new();
+    let runtime = TestOpenClaw::new(lab._dir.path());
+
+    // Fresh install sets browser.extensionRelay.allowLegacyAuth=false.
+    let end = done(
+        lab.engine
+            .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
+            .unwrap(),
+    );
+    assert!(end.installed);
+    assert_eq!(
+        read_openclaw_allow_legacy_auth(&lab.home),
+        Some(serde_json::Value::Bool(false)),
+        "fresh install must write boolean false"
+    );
+
+    // Adopting implicit main keeps the false default without running create.
+    let main = done(
+        lab.engine
+            .add_agent(&alice(), &lab.name, "main".parse().unwrap(), Confirm::Yes)
+            .unwrap(),
+    );
+    assert_eq!(main.how, crate::engine::agents::Added::Adopted);
+    assert_eq!(
+        read_openclaw_allow_legacy_auth(&lab.home),
+        Some(serde_json::Value::Bool(false))
+    );
+
+    // Creating a second agent also keeps the false default.
+    let scout = done(
+        lab.engine
+            .add_agent(&alice(), &lab.name, "scout".parse().unwrap(), Confirm::Yes)
+            .unwrap(),
+    );
+    assert!(matches!(
+        scout.how,
+        crate::engine::agents::Added::Created(_)
+    ));
+    assert_eq!(
+        read_openclaw_allow_legacy_auth(&lab.home),
+        Some(serde_json::Value::Bool(false))
+    );
+}
+
+#[test]
+fn openclaw_preserves_existing_settings_and_explicit_true_override_across_create_and_upgrade() {
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let lab = Lab::new();
+    let runtime = TestOpenClaw::new(lab._dir.path());
+
+    // 1. Fresh install sets false, then operator explicitly overrides to true.
+    assert!(
+        done(
+            lab.engine
+                .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
+                .unwrap()
+        )
+        .installed
+    );
+    assert_eq!(
+        read_openclaw_allow_legacy_auth(&lab.home),
+        Some(serde_json::Value::Bool(false))
+    );
+    done(
+        lab.engine
+            .add_agent(&alice(), &lab.name, "main".parse().unwrap(), Confirm::Yes)
+            .unwrap(),
+    );
+    let setting: crate::engine::configure::Setting = "browser.extensionRelay.allowLegacyAuth=true"
+        .parse()
+        .unwrap();
+    done(
+        lab.engine
+            .configure_agent(
+                &alice(),
+                &lab.name,
+                Some(&"main".parse().unwrap()),
+                None,
+                &[setting],
+                Confirm::Yes,
+            )
+            .unwrap(),
+    );
+    assert_eq!(
+        read_openclaw_allow_legacy_auth(&lab.home),
+        Some(serde_json::Value::Bool(true))
+    );
+
+    // Creating another agent MUST NOT overwrite the explicit true override.
+    done(
+        lab.engine
+            .add_agent(&alice(), &lab.name, "scout".parse().unwrap(), Confirm::Yes)
+            .unwrap(),
+    );
+    assert_eq!(
+        read_openclaw_allow_legacy_auth(&lab.home),
+        Some(serde_json::Value::Bool(true)),
+        "creating a new agent must not overwrite explicit true override"
+    );
+
+    // Reinstalling/upgrading OpenClaw MUST NOT overwrite the explicit true override.
+    assert!(
+        done(
+            lab.engine
+                .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
+                .unwrap()
+        )
+        .installed
+    );
+    assert_eq!(
+        read_openclaw_allow_legacy_auth(&lab.home),
+        Some(serde_json::Value::Bool(true)),
+        "upgrading OpenClaw must not overwrite explicit true override"
+    );
+
+    // 2. Older/pre-existing sandbox with absent key keeps it absent across create and upgrade.
+    let old = Lab::new();
+    let old_runtime = TestOpenClaw::new(old._dir.path());
+    std::fs::create_dir_all(old.home.join(".openclaw")).unwrap();
+    std::fs::write(old.home.join(".openclaw/openclaw.json"), "{}").unwrap();
+    assert!(
+        done(
+            old.engine
+                .install_runtime_with(&alice(), &old.name, &old_runtime, Confirm::Yes)
+                .unwrap()
+        )
+        .installed
+    );
+    assert_eq!(
+        read_openclaw_allow_legacy_auth(&old.home),
+        None,
+        "pre-existing openclaw.json must not be mutated on install"
+    );
+    done(
+        old.engine
+            .add_agent(&alice(), &old.name, "scout".parse().unwrap(), Confirm::Yes)
+            .unwrap(),
+    );
+    assert_eq!(
+        read_openclaw_allow_legacy_auth(&old.home),
+        None,
+        "creating an agent in a pre-existing sandbox must not mutate absent setting"
+    );
+}
+
+#[test]
+fn openclaw_agent_add_pauses_running_gateway_on_bubblewrap_and_resumes_on_failure() {
+    use crate::runtime::ServiceName;
+    use crate::service::ServiceLabel;
+    use crate::service::fake::FakeServices;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let fake = Rc::new(FakeServices::default());
+    let lab = Lab::on_backend(BackendKind::Bubblewrap, Some(Box::new(Rc::clone(&fake))));
+    let runtime = TestOpenClaw::new(lab._dir.path());
+    assert!(
+        done(
+            lab.engine
+                .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
+                .unwrap()
+        )
+        .installed
+    );
+    let log = lab.home.join("openclaw-calls");
+    let count = |log: &Path| {
+        std::fs::read_to_string(log)
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+
+    let gateway = lab
+        .engine
+        .label(&lab.name, Unit::Runtime(ServiceName::new("gateway")))
+        .unwrap();
+    fake.seed(gateway.as_str());
+
+    // Dry-run shows gateway stopped BEFORE create command, and started again after.
+    let Planned::DryRun(plan) = lab
+        .engine
+        .add_agent(
+            &alice(),
+            &lab.name,
+            "scout".parse().unwrap(),
+            Confirm::DryRun,
+        )
+        .unwrap()
+    else {
+        panic!("dry run added agent");
+    };
+    assert_eq!(
+        plan.changes.first(),
+        Some(&format!(
+            "stop service {gateway}, which ends a chat in progress"
+        ))
+    );
+    assert_eq!(
+        plan.changes.last(),
+        Some(&format!(
+            "install service {gateway} again, so that it serves agent home/scout"
+        ))
+    );
+
+    // Confirmed success: gateway stops before native agent create and starts again after.
+    let seen: Rc<RefCell<Vec<(&str, usize)>>> = Rc::default();
+    for (hook, what) in [(&fake.on_stop, "stop"), (&fake.on_start, "start")] {
+        let (seen, log) = (Rc::clone(&seen), log.clone());
+        *hook.borrow_mut() = Some(Box::new(move |l: &ServiceLabel| {
+            if l.service() == "gateway" {
+                seen.borrow_mut().push((what, count(&log)));
+            }
+        }));
+    }
+    let before = count(&log);
+    done(
+        lab.engine
+            .add_agent(&alice(), &lab.name, "scout".parse().unwrap(), Confirm::Yes)
+            .unwrap(),
+    );
+    let after = count(&log);
+    assert!(after > before, "native agent create ran");
+    assert_eq!(*seen.borrow(), [("stop", before), ("start", after)]);
+
+    // Failure during native create: gateway still stops before create and resumes afterwards,
+    // and no untracked/recorded agent is added.
+    seen.borrow_mut().clear();
+    std::fs::write(lab.home.join("openclaw-create-fails"), "").unwrap();
+    let before_fail = count(&log);
+    let err = lab
+        .engine
+        .add_agent(&alice(), &lab.name, "ranger".parse().unwrap(), Confirm::Yes)
+        .unwrap_err();
+    assert!(err.to_string().contains("exit 11"), "{err}");
+    let after_fail = count(&log);
+    assert!(after_fail > before_fail);
+    assert_eq!(
+        *seen.borrow(),
+        [("stop", before_fail), ("start", after_fail)]
+    );
+    assert!(
+        !lab.engine
+            .agents(&lab.name)
+            .unwrap()
+            .iter()
+            .any(|a| a.name.as_str() == "ranger")
+    );
+}
+
+/// The documented change for a sandbox installed before the default: on
+/// bubblewrap, with the Gateway installed, `runtime configure` asks first,
+/// stops it before OpenClaw's write and installs it again after, and the
+/// setting then reads as the boolean OpenClaw's guard needs, other settings
+/// kept. Later agents leave it as it is.
+#[test]
+fn openclaw_existing_sandbox_migrates_with_runtime_configure_around_a_stopped_gateway() {
+    use crate::runtime::ServiceName;
+    use crate::service::ServiceLabel;
+    use crate::service::fake::FakeServices;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let fake = Rc::new(FakeServices::default());
+    let lab = Lab::on_backend(BackendKind::Bubblewrap, Some(Box::new(Rc::clone(&fake))));
+    let runtime = TestOpenClaw::new(lab._dir.path());
+    std::fs::create_dir_all(lab.home.join(".openclaw")).unwrap();
+    std::fs::write(
+        lab.home.join(".openclaw/openclaw.json"),
+        r#"{"gateway":{"mode":"local"}}"#,
+    )
+    .unwrap();
+    assert!(
+        done(
+            lab.engine
+                .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
+                .unwrap()
+        )
+        .installed
+    );
+    assert_eq!(read_openclaw_allow_legacy_auth(&lab.home), None);
+    let gateway = lab
+        .engine
+        .label(&lab.name, Unit::Runtime(ServiceName::new("gateway")))
+        .unwrap();
+    fake.seed(gateway.as_str());
+
+    let main: AgentName = "main".parse().unwrap();
+    let setting = || -> crate::engine::configure::Setting {
+        "browser.extensionRelay.allowLegacyAuth=false"
+            .parse()
+            .unwrap()
+    };
+    let configure = |confirm| {
+        lab.engine.configure_agent(
+            &alice(),
+            &lab.name,
+            Some(&main),
+            None,
+            &[setting()],
+            confirm,
+        )
+    };
+    assert!(matches!(
+        configure(Confirm::Ask),
+        Err(Error::NeedsConfirmation { .. })
+    ));
+    let Planned::DryRun(plan) = configure(Confirm::DryRun).unwrap() else {
+        panic!("a dry run configured");
+    };
+    let at = |text: &str| {
+        plan.changes
+            .iter()
+            .position(|c| c.contains(text))
+            .unwrap_or_else(|| panic!("{text} in {:?}", plan.changes))
+    };
+    let write = at("openclaw config set browser.extensionRelay.allowLegacyAuth false");
+    assert!(at(&format!("stop service {gateway}")) < write);
+    assert!(write < at(&format!("install service {gateway} again")));
+    assert_eq!(read_openclaw_allow_legacy_auth(&lab.home), None);
+
+    let log = lab.home.join("openclaw-calls");
+    let writes = |log: &Path| {
+        std::fs::read_to_string(log)
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| l.starts_with("config set browser.extensionRelay.allowLegacyAuth"))
+            .count()
+    };
+    let seen: Rc<RefCell<Vec<(&str, usize)>>> = Rc::default();
+    for (hook, what) in [(&fake.on_stop, "stop"), (&fake.on_start, "start")] {
+        let (seen, log) = (Rc::clone(&seen), log.clone());
+        *hook.borrow_mut() = Some(Box::new(move |l: &ServiceLabel| {
+            if l.service() == "gateway" {
+                seen.borrow_mut().push((what, writes(&log)));
+            }
+        }));
+    }
+    done(configure(Confirm::Yes).unwrap());
+    assert_eq!(*seen.borrow(), [("stop", 0), ("start", 1)]);
+    assert_eq!(
+        read_openclaw_allow_legacy_auth(&lab.home),
+        Some(serde_json::Value::Bool(false))
+    );
+    assert_eq!(
+        runtime.fresh_defaults(&lab.home),
+        Ok(crate::runtime::FreshDefaults::Applied),
+        "OpenClaw's settings, as enclos parses them, hold the boolean"
+    );
+    let cfg: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(lab.home.join(".openclaw/openclaw.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(cfg.pointer("/gateway/mode"), Some(&"local".into()));
+
+    *fake.on_stop.borrow_mut() = None;
+    *fake.on_start.borrow_mut() = None;
+    for agent in ["main", "scout"] {
+        done(
+            lab.engine
+                .add_agent(&alice(), &lab.name, agent.parse().unwrap(), Confirm::Yes)
+                .unwrap(),
+        );
+    }
+    assert_eq!(
+        read_openclaw_allow_legacy_auth(&lab.home),
+        Some(serde_json::Value::Bool(false))
+    );
+    assert_eq!(writes(&log), 1, "agent add writes the setting no more");
+}
+
+#[test]
+fn openclaw_fresh_install_init_failure_rolls_back_and_retry_applies_default() {
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+
+    // 1. Installer creates `.openclaw/openclaw.json` (`{}`) and `.openclaw/agents/`
+    // before failing: `undo_install` keeps the sandbox home, and retry MUST NOT
+    // silently skip initialization and leave `allowLegacyAuth` absent (legacy-on).
+    {
+        let lab = Lab::new();
+        let runtime = TestOpenClaw::new(lab._dir.path());
+        std::fs::write(lab.home.join("installer-creates-config-then-fails"), "").unwrap();
+        let end = done(
+            lab.engine
+                .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
+                .unwrap(),
+        );
+        assert!(!end.installed);
+        assert_eq!(lab.runtime(), None);
+        assert!(lab.home.join(".openclaw/openclaw.json").exists());
+        assert!(lab.home.join(".openclaw/agents").exists());
+        assert_eq!(read_openclaw_allow_legacy_auth(&lab.home), None);
+
+        // Retry after fixing installer: pending fresh-install provenance ensures
+        // initialization still runs and writes boolean `false`.
+        std::fs::remove_file(lab.home.join("installer-creates-config-then-fails")).unwrap();
+        let end = done(
+            lab.engine
+                .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
+                .unwrap(),
+        );
+        assert!(end.installed);
+        assert_eq!(lab.runtime(), Some(RuntimeKind::OpenClaw));
+        assert_eq!(
+            read_openclaw_allow_legacy_auth(&lab.home),
+            Some(serde_json::Value::Bool(false)),
+            "retry after installer created native config before failing must still apply false"
+        );
+    }
+
+    // 2. Interrupted init that created `.openclaw/openclaw.json` without the key
+    // and failed: retry must still apply `false`.
+    {
+        let lab = Lab::new();
+        let runtime = TestOpenClaw::new(lab._dir.path());
+        let Planned::DryRun(fresh_plan) = lab
+            .engine
+            .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::DryRun)
+            .unwrap()
+        else {
+            panic!("dry run installed");
+        };
+        assert!(
+            fresh_plan.changes.iter().any(|c| c.contains(
+                "browser.extensionRelay.allowLegacyAuth false --strict-json --expect-current-absent"
+            )),
+            "{:?}",
+            fresh_plan.changes
+        );
+
+        std::fs::write(lab.home.join("openclaw-config-writes-empty-then-fails"), "").unwrap();
+        let err = lab
+            .engine
+            .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("exited with 9")
+                && err
+                    .to_string()
+                    .contains("Nothing was recorded as installed"),
+            "{err}"
+        );
+        assert_eq!(lab.runtime(), None);
+        assert!(lab.home.join(".openclaw/openclaw.json").exists());
+        assert_eq!(read_openclaw_allow_legacy_auth(&lab.home), None);
+
+        std::fs::remove_file(lab.home.join("openclaw-config-writes-empty-then-fails")).unwrap();
+        let end = done(
+            lab.engine
+                .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
+                .unwrap(),
+        );
+        assert!(end.installed);
+        assert_eq!(lab.runtime(), Some(RuntimeKind::OpenClaw));
+        assert_eq!(
+            read_openclaw_allow_legacy_auth(&lab.home),
+            Some(serde_json::Value::Bool(false))
+        );
+
+        // Dry-run of a subsequent upgrade does NOT plan fresh-install initialization.
+        let Planned::DryRun(upgrade_plan) = lab
+            .engine
+            .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::DryRun)
+            .unwrap()
+        else {
+            panic!("dry run installed");
+        };
+        assert!(
+            !upgrade_plan
+                .changes
+                .iter()
+                .any(|c| c.contains("browser.extensionRelay.allowLegacyAuth")),
+            "{:?}",
+            upgrade_plan.changes
+        );
+    }
+
+    // 3. Interrupted init that committed `allowLegacyAuth: false` before failing/timing out:
+    // retry recognizes the default is already satisfied instead of failing on
+    // `--expect-current-absent`, and records OpenClaw installed with `false`.
+    {
+        let lab = Lab::new();
+        let runtime = TestOpenClaw::new(lab._dir.path());
+        std::fs::write(lab.home.join("openclaw-config-writes-false-then-fails"), "").unwrap();
+        let err = lab
+            .engine
+            .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
+            .unwrap_err();
+        assert!(err.to_string().contains("exited with 9"), "{err}");
+        assert_eq!(lab.runtime(), None);
+        assert_eq!(
+            read_openclaw_allow_legacy_auth(&lab.home),
+            Some(serde_json::Value::Bool(false))
+        );
+
+        std::fs::remove_file(lab.home.join("openclaw-config-writes-false-then-fails")).unwrap();
+        let end = done(
+            lab.engine
+                .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
+                .unwrap(),
+        );
+        assert!(end.installed);
+        assert_eq!(lab.runtime(), Some(RuntimeKind::OpenClaw));
+        assert_eq!(
+            read_openclaw_allow_legacy_auth(&lab.home),
+            Some(serde_json::Value::Bool(false))
+        );
+    }
+
+    // 4. Partially-written/corrupt `openclaw.json` from an interrupted init fails
+    // closed on retry instead of silently skipping initialization.
+    {
+        let lab = Lab::new();
+        let runtime = TestOpenClaw::new(lab._dir.path());
+        std::fs::write(
+            lab.home.join("openclaw-config-writes-corrupt-then-fails"),
+            "",
+        )
+        .unwrap();
+        let err = lab
+            .engine
+            .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
+            .unwrap_err();
+        assert!(err.to_string().contains("exited with 9"), "{err}");
+        assert_eq!(lab.runtime(), None);
+
+        std::fs::remove_file(lab.home.join("openclaw-config-writes-corrupt-then-fails")).unwrap();
+        let err = lab
+            .engine
+            .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("invalid OpenClaw JSON5 settings")
+                && err
+                    .to_string()
+                    .contains("Nothing was recorded as installed"),
+            "{err}"
+        );
+        assert_eq!(lab.runtime(), None);
+    }
+
+    // 5. A person sets `true` by hand after a fresh install failed: the retry
+    // keeps it, runs no fresh-install write over it, installs, and says so in
+    // its end and its audit entry rather than refusing.
+    {
+        let lab = Lab::new();
+        let runtime = TestOpenClaw::new(lab._dir.path());
+        std::fs::write(lab.home.join("openclaw-config-writes-empty-then-fails"), "").unwrap();
+        let err = lab
+            .engine
+            .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
+            .unwrap_err();
+        assert!(err.to_string().contains("exited with 9"), "{err}");
+        assert!(lab.engine.fresh_install_record(&lab.name).exists());
+        std::fs::remove_file(lab.home.join("openclaw-config-writes-empty-then-fails")).unwrap();
+        std::fs::write(
+            lab.home.join(".openclaw/openclaw.json"),
+            r#"{"gateway":{"mode":"local"},"browser":{"extensionRelay":{"allowLegacyAuth":true}}}"#,
+        )
+        .unwrap();
+        let calls = || std::fs::read_to_string(lab.home.join("openclaw-calls")).unwrap();
+        let writes_before = calls().matches("config set").count();
+        let end = done(
+            lab.engine
+                .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
+                .unwrap(),
+        );
+        assert!(end.installed);
+        assert_eq!(lab.runtime(), Some(RuntimeKind::OpenClaw));
+        assert_eq!(
+            end.kept.as_deref(),
+            Some("browser.extensionRelay.allowLegacyAuth is true")
+        );
+        assert_eq!(
+            calls().matches("config set").count(),
+            writes_before,
+            "no fresh-install write runs over a value a person set"
+        );
+        assert_eq!(
+            read_openclaw_allow_legacy_auth(&lab.home),
+            Some(serde_json::Value::Bool(true)),
+            "retry must never overwrite an explicit true"
+        );
+        let cfg: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(lab.home.join(".openclaw/openclaw.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(cfg.pointer("/gateway/mode"), Some(&"local".into()));
+        assert_eq!(
+            lab.summary("runtime installed"),
+            "recorded; fresh-install default not set, as browser.extensionRelay.allowLegacyAuth is true: kept as it is"
+        );
+        assert!(!lab.engine.fresh_install_record(&lab.name).exists());
+
+        // An upgrade afterwards neither warns again nor touches it.
+        let end = done(
+            lab.engine
+                .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
+                .unwrap(),
+        );
+        assert!(end.installed);
+        assert_eq!(end.kept, None);
+        assert_eq!(
+            read_openclaw_allow_legacy_auth(&lab.home),
+            Some(serde_json::Value::Bool(true))
+        );
+    }
+}
+
+/// The record names the runtime whose fresh install began, whole, beside the
+/// home where the sandbox cannot write; a crash while writing it leaves at
+/// most a part beside it, which the next attempt writes over and removes.
+#[test]
+fn the_fresh_install_record_is_written_whole_and_an_interrupted_write_is_retried() {
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+
+    // A failed attempt leaves the whole record, private to the host's user,
+    // outside the home, and no part beside it.
+    {
+        let lab = Lab::new();
+        let runtime = TestOpenClaw::new(lab._dir.path());
+        let record = lab.engine.fresh_install_record(&lab.name);
+        assert!(!record.starts_with(&lab.home));
+        std::fs::write(lab.home.join("installer-creates-config-then-fails"), "").unwrap();
+        let end = done(
+            lab.engine
+                .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
+                .unwrap(),
+        );
+        assert!(!end.installed);
+        assert_eq!(std::fs::read_to_string(&record).unwrap(), "openclaw\n");
+        assert_eq!(
+            std::fs::metadata(&record).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(!record.with_extension("new").exists());
+    }
+
+    // enclos stopped while writing the record, before the rename: the part
+    // is beside it and no record, and the installer has not run, so the home
+    // is still fresh. The retry treats it as fresh, sets `false`, and leaves
+    // neither file.
+    {
+        let lab = Lab::new();
+        let runtime = TestOpenClaw::new(lab._dir.path());
+        let record = lab.engine.fresh_install_record(&lab.name);
+        std::fs::write(record.with_extension("new"), "open").unwrap();
+        let end = done(
+            lab.engine
+                .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
+                .unwrap(),
+        );
+        assert!(end.installed);
+        assert_eq!(
+            read_openclaw_allow_legacy_auth(&lab.home),
+            Some(serde_json::Value::Bool(false))
+        );
+        assert!(!record.exists());
+        assert!(!record.with_extension("new").exists());
+    }
+
+    // enclos stopped after the installer wrote native files, the record
+    // whole (as a kill or a power loss leaves it, with no undo): the retry
+    // still owes the default, and sets it.
+    {
+        let lab = Lab::new();
+        let runtime = TestOpenClaw::new(lab._dir.path());
+        let record = lab.engine.fresh_install_record(&lab.name);
+        std::fs::write(&record, "openclaw\n").unwrap();
+        std::fs::create_dir_all(lab.home.join(".openclaw/agents")).unwrap();
+        std::fs::write(lab.home.join(".openclaw/openclaw.json"), "{}").unwrap();
+        let end = done(
+            lab.engine
+                .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
+                .unwrap(),
+        );
+        assert!(end.installed);
+        assert_eq!(end.kept, None);
+        assert_eq!(
+            read_openclaw_allow_legacy_auth(&lab.home),
+            Some(serde_json::Value::Bool(false))
+        );
+        assert!(!record.exists());
+    }
+}
+
+/// A record enclos did not write whole is refused, not guessed at: the
+/// install changes nothing. One naming another runtime is not OpenClaw's.
+#[test]
+fn an_invalid_fresh_install_record_is_refused_and_another_runtimes_is_not_this_ones() {
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    for invalid in ["", "openclaw", "open", "OpenClaw\n", "openclaw\nopenclaw\n"] {
+        let lab = Lab::new();
+        let runtime = TestOpenClaw::new(lab._dir.path());
+        let record = lab.engine.fresh_install_record(&lab.name);
+        std::fs::write(&record, invalid).unwrap();
+        std::fs::create_dir_all(lab.home.join(".openclaw")).unwrap();
+        std::fs::write(lab.home.join(".openclaw/openclaw.json"), "{}").unwrap();
+        let policy = lab.engine.policy(&lab.name).unwrap().version.version;
+        let entries = lab.engine.audit(None).unwrap().len();
+        for confirm in [Confirm::DryRun, Confirm::Yes] {
+            let err = lab
+                .engine
+                .install_runtime_with(&alice(), &lab.name, &runtime, confirm)
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("does not name a runtime"),
+                "{invalid:?}: {err}"
+            );
+        }
+        assert_eq!(lab.runtime(), None);
+        assert_eq!(
+            lab.engine.policy(&lab.name).unwrap().version.version,
+            policy
+        );
+        assert_eq!(lab.engine.audit(None).unwrap().len(), entries);
+        assert!(!lab.home.join("openclaw-calls").exists(), "nothing ran");
+        assert_eq!(std::fs::read_to_string(&record).unwrap(), invalid);
+    }
+
+    // Hermes's record says nothing of OpenClaw's files: they predate this
+    // install, which keeps them as they are; recording OpenClaw then
+    // removes the record.
+    let lab = Lab::new();
+    let runtime = TestOpenClaw::new(lab._dir.path());
+    let record = lab.engine.fresh_install_record(&lab.name);
+    std::fs::write(&record, "hermes\n").unwrap();
+    std::fs::create_dir_all(lab.home.join(".openclaw")).unwrap();
+    std::fs::write(lab.home.join(".openclaw/openclaw.json"), "{}").unwrap();
+    let end = done(
+        lab.engine
+            .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
+            .unwrap(),
+    );
+    assert!(end.installed);
+    assert_eq!(read_openclaw_allow_legacy_auth(&lab.home), None);
+    assert!(!record.exists());
+}
+
+/// Builds a valid `openclaw-data-v1` archive staged in `lab`'s installers folder
+/// so `Engine::import_agent_data` exercises the real `transfer.py` restore path.
+fn stage_valid_openclaw_export(lab: &Lab, agent: &str) -> crate::engine::import::Archive {
+    stage_openclaw_export(lab, agent, "{}")
+}
+
+/// [`stage_valid_openclaw_export`] with the export's `shared_config`.
+fn stage_openclaw_export(
+    lab: &Lab,
+    agent: &str,
+    shared_config: &str,
+) -> crate::engine::import::Archive {
+    let installers = lab.engine.layout.sandbox_installers(lab.name.as_str());
+    std::fs::create_dir_all(&installers).unwrap();
+    let staged = installers.join(format!("agent-{agent}.test.data"));
+    let script = r#"
+import hashlib, json, sqlite3, sys, tarfile, tempfile
+from pathlib import Path
+
+home = Path(sys.argv[1]).resolve()
+agent = sys.argv[2]
+out = Path(sys.argv[3])
+shared_config = json.loads(sys.argv[4])
+
+with tempfile.TemporaryDirectory() as tmp:
+    data = Path(tmp) / "data"
+    snap = data / "snapshot" / "snap-1"
+    snap.mkdir(parents=True)
+    (snap / "manifest.json").write_text(json.dumps({
+        "database": {"role": "agent", "agentId": agent}
+    }))
+    with sqlite3.connect(snap / "database.sqlite") as db:
+        db.execute("create table session_nodes(entry_json text)")
+        db.execute("insert into session_nodes values (?)", (json.dumps({"status": "done"}),))
+    ws = data / "workspace"
+    ws.mkdir()
+    (ws / "README.txt").write_text("imported workspace\n")
+    (data / "agent").mkdir()
+    manifest = {
+        "format": "openclaw-data-v1",
+        "version": "2026.11.5",
+        "home": str(home),
+        "agent": agent,
+        "snapshot": "snap-1",
+        "workspace": f"workspaces/{agent}",
+        "agent_config": {},
+        "shared_config": shared_config,
+        "plugins": [],
+        "routes": {},
+        "sharedAuth": {"profiles": {}},
+        "localAuth": {"profiles": {}},
+        "bindings": [],
+        "legacy_bindings": [],
+        "host_reference": {},
+    }
+    (data / "manifest.json").write_text(json.dumps(manifest))
+    with tarfile.open(out, "w:gz") as tar:
+        for p in sorted(data.rglob("*")):
+            tar.add(p, arcname=str(p.relative_to(data)), recursive=False)
+print(hashlib.sha256(out.read_bytes()).hexdigest())
+"#;
+    let output = std::process::Command::new("python3")
+        .args(["-c", script])
+        .arg(&lab.home)
+        .arg(agent)
+        .arg(&staged)
+        .arg(shared_config)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "failed to build openclaw-data-v1 fixture: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let sha256 = String::from_utf8(output.stdout).unwrap().trim().to_owned();
+    crate::engine::import::Archive {
+        path: staged,
+        sha256,
+    }
+}
+
+#[test]
+fn openclaw_import_preserves_explicit_true_override_and_existing_state() {
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+
+    // 1. Fresh sandbox with explicit operator override to `true`: an actual
+    // successful engine import of `openclaw-data-v1` must succeed and preserve
+    // `browser.extensionRelay.allowLegacyAuth == true`.
+    {
+        let lab = Lab::new();
+        let runtime = TestOpenClaw::new(lab._dir.path());
+        assert!(
+            done(
+                lab.engine
+                    .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
+                    .unwrap()
+            )
+            .installed
+        );
+        done(
+            lab.engine
+                .add_agent(&alice(), &lab.name, "main".parse().unwrap(), Confirm::Yes)
+                .unwrap(),
+        );
+        let setting: crate::engine::configure::Setting =
+            "browser.extensionRelay.allowLegacyAuth=true"
+                .parse()
+                .unwrap();
+        done(
+            lab.engine
+                .configure_agent(
+                    &alice(),
+                    &lab.name,
+                    Some(&"main".parse().unwrap()),
+                    None,
+                    &[setting],
+                    Confirm::Yes,
+                )
+                .unwrap(),
+        );
+        assert_eq!(
+            read_openclaw_allow_legacy_auth(&lab.home),
+            Some(serde_json::Value::Bool(true))
+        );
+
+        let archive = stage_valid_openclaw_export(&lab, "imported");
+        let added = done(
+            lab.engine
+                .import_agent_data(
+                    &alice(),
+                    &lab.name,
+                    "imported".parse().unwrap(),
+                    crate::engine::import::ImportArchive::Staged(archive),
+                    Some(("openclaw-data-v1", "{}")),
+                    Confirm::Yes,
+                )
+                .unwrap(),
+        );
+        assert_eq!(added.agent.name.as_str(), "imported");
+        assert!(matches!(
+            added.how,
+            crate::engine::agents::Added::Imported { .. }
+        ));
+        assert!(
+            lab.engine
+                .agents(&lab.name)
+                .unwrap()
+                .iter()
+                .any(|a| a.name.as_str() == "imported")
+        );
+        assert_eq!(
+            read_openclaw_allow_legacy_auth(&lab.home),
+            Some(serde_json::Value::Bool(true)),
+            "successful import must preserve explicit true override"
+        );
+        assert_restored(&lab, "imported");
+    }
+
+    // 2. Pre-existing sandbox with absent `allowLegacyAuth` and existing settings:
+    // install, successful create, and successful import must all preserve both
+    // the absent key and existing settings.
+    {
+        let lab = Lab::new();
+        let runtime = TestOpenClaw::new(lab._dir.path());
+        std::fs::create_dir_all(lab.home.join(".openclaw")).unwrap();
+        std::fs::write(
+            lab.home.join(".openclaw/openclaw.json"),
+            r#"{"gateway":{"mode":"local"}}"#,
+        )
+        .unwrap();
+        assert!(
+            done(
+                lab.engine
+                    .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
+                    .unwrap()
+            )
+            .installed
+        );
+        assert_eq!(read_openclaw_allow_legacy_auth(&lab.home), None);
+
+        let scout = done(
+            lab.engine
+                .add_agent(&alice(), &lab.name, "scout".parse().unwrap(), Confirm::Yes)
+                .unwrap(),
+        );
+        assert!(matches!(
+            scout.how,
+            crate::engine::agents::Added::Created(_)
+        ));
+        assert_eq!(read_openclaw_allow_legacy_auth(&lab.home), None);
+
+        let archive = stage_valid_openclaw_export(&lab, "imported");
+        let imported = done(
+            lab.engine
+                .import_agent_data(
+                    &alice(),
+                    &lab.name,
+                    "imported".parse().unwrap(),
+                    crate::engine::import::ImportArchive::Staged(archive),
+                    Some(("openclaw-data-v1", "{}")),
+                    Confirm::Yes,
+                )
+                .unwrap(),
+        );
+        assert_eq!(imported.agent.name.as_str(), "imported");
+        assert!(matches!(
+            imported.how,
+            crate::engine::agents::Added::Imported { .. }
+        ));
+        assert_eq!(
+            read_openclaw_allow_legacy_auth(&lab.home),
+            None,
+            "successful create and import in a pre-existing sandbox must keep absent key absent"
+        );
+        let cfg: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(lab.home.join(".openclaw/openclaw.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.pointer("/gateway/mode"),
+            Some(&serde_json::Value::String("local".into())),
+            "existing gateway settings must be preserved across install, create, and import"
+        );
+        assert_restored(&lab, "imported");
+    }
+}
+
+/// What a successful `openclaw-data-v1` restore leaves, so that an import
+/// test cannot pass on an import that did nothing: the agent in OpenClaw's
+/// roster through its config patch, its database and workspace restored, and
+/// no write of the legacy relay setting.
+fn assert_restored(lab: &Lab, agent: &str) {
+    let cfg: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(lab.home.join(".openclaw/openclaw.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        cfg.pointer(&format!("/agents/entries/{agent}")).is_some(),
+        "{cfg}"
+    );
+    assert!(
+        lab.home
+            .join(format!(
+                ".openclaw/agents/{agent}/agent/openclaw-agent.sqlite"
+            ))
+            .is_file()
+    );
+    assert_eq!(
+        std::fs::read_to_string(lab.home.join(format!("workspaces/{agent}/README.txt"))).unwrap(),
+        "imported workspace\n"
+    );
+    let calls = std::fs::read_to_string(lab.home.join("openclaw-calls")).unwrap();
+    assert!(calls.lines().any(|l| l.starts_with("config patch --file")));
+    assert!(
+        !calls
+            .lines()
+            .skip_while(|l| !l.starts_with("backup sqlite verify"))
+            .any(|l| l.contains("extensionRelay")),
+        "the import wrote the legacy relay setting: {calls}"
+    );
+}
+
+/// A fresh sandbox keeps its default through an import, and an export that
+/// carries a `browser` section of its own is refused as host-owned
+/// configuration, recording nothing and changing nothing.
+#[test]
+fn openclaw_import_keeps_the_fresh_default_and_refuses_an_export_carrying_browser_settings() {
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let lab = Lab::new();
+    let runtime = TestOpenClaw::new(lab._dir.path());
+    assert!(
+        done(
+            lab.engine
+                .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
+                .unwrap()
+        )
+        .installed
+    );
+    done(
+        lab.engine
+            .add_agent(&alice(), &lab.name, "main".parse().unwrap(), Confirm::Yes)
+            .unwrap(),
+    );
+    let import = |agent: &str, archive| {
+        lab.engine.import_agent_data(
+            &alice(),
+            &lab.name,
+            agent.parse().unwrap(),
+            crate::engine::import::ImportArchive::Staged(archive),
+            Some(("openclaw-data-v1", "{}")),
+            Confirm::Yes,
+        )
+    };
+
+    let archive = stage_openclaw_export(
+        &lab,
+        "carried",
+        r#"{"browser":{"extensionRelay":{"allowLegacyAuth":true}}}"#,
+    );
+    let before = std::fs::read_to_string(lab.home.join(".openclaw/openclaw.json")).unwrap();
+    let err = import("carried", archive).unwrap_err();
+    assert!(
+        err.to_string().contains("could not import agent carried"),
+        "{err}"
+    );
+    assert!(
+        !lab.engine
+            .agents(&lab.name)
+            .unwrap()
+            .iter()
+            .any(|a| a.name.as_str() == "carried")
+    );
+    assert_eq!(
+        std::fs::read_to_string(lab.home.join(".openclaw/openclaw.json")).unwrap(),
+        before
+    );
+
+    let added = done(import("imported", stage_valid_openclaw_export(&lab, "imported")).unwrap());
+    assert!(matches!(
+        added.how,
+        crate::engine::agents::Added::Imported { .. }
+    ));
+    assert_restored(&lab, "imported");
+    assert_eq!(
+        read_openclaw_allow_legacy_auth(&lab.home),
+        Some(serde_json::Value::Bool(false))
+    );
 }

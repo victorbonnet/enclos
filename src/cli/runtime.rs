@@ -143,6 +143,7 @@ pub fn run(engine: &Engine, by: &Actor, confirm: Confirm, args: RuntimeArgs) -> 
                 "runtime_version_unrecorded": end.version.as_ref().and_then(|v| v.as_ref().err()),
                 "policy_version": end.policy,
                 "login": format!("enclos connect {sandbox} -- {}", end.login),
+                "fresh_default_kept": end.kept,
             }),
             code,
             || {
@@ -170,6 +171,11 @@ pub fn run(engine: &Engine, by: &Actor, confirm: Confirm, args: RuntimeArgs) -> 
     if let Some(Err(why)) = &end.version {
         eprintln!(
             "enclos: {shown}'s version is not recorded, so `enclos status` cannot say whether it is outdated until the next install records it: {why}."
+        );
+    }
+    if let Some(what) = &end.kept {
+        eprintln!(
+            "enclos: warning: {what} in sandbox {sandbox}, set before this install could set its fresh-install default, as after an earlier install failed: enclos kept it as it is. `enclos runtime configure` changes it."
         );
     }
     Ok(exit::OK)

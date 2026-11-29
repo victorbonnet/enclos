@@ -273,6 +273,22 @@ impl fmt::Display for BuiltinAgent {
     }
 }
 
+/// What a fresh install finds where its runtime's fresh-install defaults
+/// go ([`RuntimeAdapter::fresh_defaults`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FreshDefaults {
+    /// Not set: the install runs
+    /// [`after_fresh_install`](RuntimeAdapter::after_fresh_install).
+    Absent,
+    /// Already what `after_fresh_install` sets, as an earlier attempt that
+    /// failed after setting them leaves them.
+    Applied,
+    /// Set to something else, as a person who set it by hand after an
+    /// earlier attempt failed leaves it: kept as it is, and the install
+    /// says so. Names the setting and what it holds, never a secret.
+    Kept(String),
+}
+
 pub trait RuntimeAdapter {
     fn kind(&self) -> RuntimeKind;
     /// The adapter's version, recorded in policy snapshots (ADR 0018).
@@ -289,6 +305,29 @@ pub trait RuntimeAdapter {
     /// enclos shows it, never runs it (ADR 0024).
     fn login(&self) -> String;
     fn create_agent(&self, name: &AgentName) -> SandboxCommand;
+    /// Whether `home` has no pre-existing native state for this runtime, so
+    /// [`after_fresh_install`](Self::after_fresh_install) may apply defaults
+    /// for a genuinely fresh managed sandbox without mutating pre-existing
+    /// state. `Ok(false)` (the default): no fresh-install initialization.
+    fn is_fresh_home(&self, _home: &Path) -> Result<bool, Unreadable> {
+        Ok(false)
+    }
+    /// What `home` holds where [`after_fresh_install`](Self::after_fresh_install)
+    /// sets its defaults, read after the installer of a fresh install ran:
+    /// an earlier attempt that failed or was stopped may have set them, or a
+    /// person may have set them meanwhile. Read with bounded, link-safe host
+    /// reads (ADR 0023). [`FreshDefaults::Absent`] (the default): run them.
+    fn fresh_defaults(&self, _home: &Path) -> Result<FreshDefaults, Unreadable> {
+        Ok(FreshDefaults::Absent)
+    }
+    /// The runtime's own commands run in the sandbox right after a genuinely
+    /// fresh install (no runtime was recorded before and
+    /// [`is_fresh_home`](Self::is_fresh_home) returned `Ok(true)` before the
+    /// installer ran), before the runtime is recorded as installed. Never runs
+    /// on upgrades/reinstalls or when pre-existing native state was present.
+    fn after_fresh_install(&self) -> Vec<SandboxCommand> {
+        Vec::new()
+    }
     /// The runtime's own commands run in the sandbox right after
     /// [`create_agent`](Self::create_agent) made `name`, such as undoing
     /// what it copied from another agent that is that agent's alone. An
