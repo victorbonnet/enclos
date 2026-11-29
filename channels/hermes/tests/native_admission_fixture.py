@@ -2,14 +2,14 @@
 import asyncio, os, sys, tempfile, types
 from pathlib import Path
 from contextlib import asynccontextmanager
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = Path(os.environ.get('ENCLOS_HERMES_SOURCE', Path.home() / '.hermes/hermes-agent')).resolve()
 sys.path[:0] = [str(SOURCE), str(ROOT)]
 sys.modules['gateway.run'] = types.ModuleType('gateway.run')  # never bootstrap a gateway
 
-async def main():
+async def main(scenario):
     from enclos.adapter import EnclosAdapter, FileAdmissionRefused
     from gateway.platforms import webhook_ingress as ingress
     from gateway.session_authority import native_write_started
@@ -20,9 +20,16 @@ async def main():
     from native_source_fixture import verify
     verify()
     print("Verified Hermes source:", SOURCE, flush=True)
+    runner = types.SimpleNamespace(
+        _mute_drops=Mock(return_value=False),
+        _session_key_for_source=lambda source: 'session',
+        _hm_pending_reply_intercepts=AsyncMock(return_value=None),
+        _is_session_running=lambda key: False,
+    )
+    authority = types.SimpleNamespace(runner=runner, profile_id='fixture')
     @asynccontextmanager
     async def scope(adapter, event):
-        yield types.SimpleNamespace(runner=object(), profile_id='fixture')
+        yield authority
     @asynccontextmanager
     async def turn(key):
         yield
@@ -39,7 +46,11 @@ async def main():
         raise RuntimeStoreError('runtime_draining')
     async def unknown(*a):
         raise ValueError('synthetic deterministic preparation refusal')
-    event=types.SimpleNamespace(media_urls=['/synthetic/no-file-read'], message_id='fixture')
+    event = types.SimpleNamespace(
+        media_urls=['/synthetic/no-file-read'], message_id='fixture',
+        source=types.SimpleNamespace(platform=Platform.TELEGRAM, chat_id='chat'),
+        get_command=lambda: None,
+    )
     releases=[]
     adapter=types.SimpleNamespace(platform=Platform.TELEGRAM, _incoming=types.SimpleNamespace(
         release=lambda p: releases.append(list(p)), admission_ended=lambda p: None))
@@ -56,6 +67,19 @@ async def main():
         print(label, answer, 'staging-release',bool(releases), flush=True)
         return answer
     with patch.object(ingress,'producer_scope',scope), patch.object(ingress,'_delivery_turn',turn), patch.object(ingress,'_prepared',prepared), patch.object(ingress,'_committed',return_value=None), patch.object(ingress,'_release_preparation',no_release), patch.object(lifecycle,'has_hook',return_value=False), patch.object(live,'was_consumed',return_value=False), patch.object(live,'may_answer_live_turn',return_value=False), patch.object(ingress,'_admit_native',after_write):
+        if scenario == 'muted-idle':
+            # An idle muted delivery must enter live-turn routing and settle before any write.
+            adapter._incoming.captured = Mock()
+            with patch.object(runner._mute_drops, 'return_value', True), \
+                    patch.object(ingress, '_release_preparation', new_callable=AsyncMock) as release_preparation:
+                assert await classify('muted idle delivery') == 'success', 'muted idle delivery must settle without a native write'
+                runner._hm_pending_reply_intercepts.assert_awaited_once_with(event, event.source, 'session')
+                release_preparation.assert_awaited_once_with(authority, {'native_text_v1': {}})
+                adapter._incoming.captured.assert_not_called()
+                assert releases == [event.media_urls]
+            verify()
+            return
+
         assert await classify('ordinary path after write-start') == 'OSError'
         with patch.object(live,'may_answer_live_turn',return_value=True), patch.object(ingress,'_admit_once',after_write):
             assert await classify('live-turn prepared path after write-start') == 'OSError', 'prepared write uncertainty must survive marker restoration'
@@ -99,8 +123,12 @@ async def main():
     assert not adapter._native_admissions
     verify()
 
+scenario, = sys.argv[1:]
+if scenario not in ('classification', 'muted-idle'):
+    raise SystemExit(f'Unknown native admission fixture scenario: {scenario}')
+
 with tempfile.TemporaryDirectory() as temporary:
     os.environ['HERMES_HOME']=temporary
     os.environ.pop('HERMES_PROFILE',None)
-    asyncio.run(main())
+    asyncio.run(main(scenario))
 print('Synthetic classification controls only; no real admission commit/model/gateway executed.')
