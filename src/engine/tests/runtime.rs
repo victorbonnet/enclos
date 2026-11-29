@@ -6931,6 +6931,178 @@ fn an_invalid_fresh_install_record_is_refused_and_another_runtimes_is_not_this_o
     assert!(!record.exists());
 }
 
+/// A fresh-install record that cannot be written fails the install before
+/// it changes anything: the active policy, its version, its history and
+/// `policy.toml` stay as they were, the installer never runs, and no audit
+/// entry says a policy was applied.
+#[test]
+fn a_fresh_install_record_that_cannot_be_written_leaves_the_policy_as_it_was() {
+    use crate::model::audit::AuditResult;
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let lab = Lab::new();
+    let runtime = TestOpenClaw::new(lab._dir.path());
+    let record = lab.engine.fresh_install_record(&lab.name);
+    // The part cannot be opened as a file.
+    std::fs::create_dir(record.with_extension("new")).unwrap();
+    let before = lab.engine.policy(&lab.name).unwrap();
+    let toml = lab.engine.layout.read_policy("home").unwrap();
+    let history = lab.engine.state.policy_history(&lab.name).unwrap().len();
+
+    let err = lab
+        .engine
+        .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("cannot write the fresh-install record"),
+        "{err}"
+    );
+
+    let after = lab.engine.policy(&lab.name).unwrap();
+    assert_eq!(after.version.version, before.version.version);
+    assert_eq!(after.snapshot.id, before.snapshot.id);
+    assert_eq!(after.snapshot.policy, before.snapshot.policy);
+    assert_eq!(lab.engine.layout.read_policy("home").unwrap(), toml);
+    assert_eq!(
+        lab.engine.state.policy_history(&lab.name).unwrap().len(),
+        history
+    );
+    assert_eq!(lab.runtime(), None);
+    assert!(!record.exists());
+    assert!(!lab.home.join("openclaw-calls").exists(), "nothing ran");
+
+    let entries = lab.engine.audit(None).unwrap();
+    let install = entries
+        .iter()
+        .rfind(|e| e.intent.command == "runtime install")
+        .expect("an audit entry for the attempt");
+    let outcome = &install
+        .finished
+        .as_ref()
+        .expect("its entry is closed")
+        .outcome;
+    assert_eq!(outcome.result, AuditResult::Failed, "{outcome:?}");
+    assert!(
+        outcome
+            .message
+            .contains("cannot write the fresh-install record"),
+        "{outcome:?}"
+    );
+    assert!(
+        !entries
+            .iter()
+            .any(|e| e.intent.command == "runtime installed"),
+        "nothing was recorded"
+    );
+}
+
+/// The record is written before the policy is saved. A policy that cannot be
+/// saved then takes back the record this attempt wrote, as nothing ran in the
+/// home, and keeps the one an earlier attempt left, whose installer did.
+#[test]
+fn a_policy_that_cannot_be_saved_keeps_the_fresh_install_record_as_it_was() {
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    for earlier in [false, true] {
+        let lab = Lab::new();
+        let runtime = TestOpenClaw::new(lab._dir.path());
+        let record = lab.engine.fresh_install_record(&lab.name);
+        if earlier {
+            std::fs::write(&record, "openclaw\n").unwrap();
+            std::fs::create_dir_all(lab.home.join(".openclaw")).unwrap();
+            std::fs::write(lab.home.join(".openclaw/openclaw.json"), "{}").unwrap();
+        }
+        // `policy.toml` cannot be replaced.
+        let policy_file = lab.engine.layout.policy_file("home");
+        std::fs::create_dir(policy_file.with_extension("toml.new")).unwrap();
+        let before = lab.engine.policy(&lab.name).unwrap().version.version;
+
+        let err = lab
+            .engine
+            .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
+            .unwrap_err();
+        assert!(err.to_string().contains("policy.toml.new"), "{err}");
+        assert_eq!(
+            lab.engine.policy(&lab.name).unwrap().version.version,
+            before
+        );
+        assert_eq!(lab.runtime(), None);
+        assert!(!lab.home.join("openclaw-calls").exists(), "nothing ran");
+        assert!(!record.with_extension("new").exists());
+        match earlier {
+            false => assert!(!record.exists(), "this attempt's record is taken back"),
+            true => assert_eq!(std::fs::read_to_string(&record).unwrap(), "openclaw\n"),
+        }
+    }
+}
+
+/// The installer succeeded and the runtime is recorded, then the
+/// fresh-install record cannot be removed: the install fails saying what it
+/// did and how to recover, its policy is resolved with the runtime's
+/// destinations, and the settings already in the home stay as they were.
+#[test]
+fn a_fresh_install_record_that_cannot_be_removed_fails_after_recording_the_runtime() {
+    use crate::model::audit::AuditResult;
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let lab = Lab::new();
+    let runtime = TestOpenClaw::new(lab._dir.path());
+    // Settings already in the home: not a fresh install.
+    std::fs::create_dir_all(lab.home.join(".openclaw")).unwrap();
+    std::fs::write(lab.home.join(".openclaw/openclaw.json"), "{}").unwrap();
+    let record = lab.engine.fresh_install_record(&lab.name);
+    // A part that cannot be removed as a file.
+    std::fs::create_dir(record.with_extension("new")).unwrap();
+    let before = lab.engine.policy(&lab.name).unwrap().version.version;
+
+    let err = lab
+        .engine
+        .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
+        .unwrap_err();
+    let Error::FailedAfter { error, done } = &err else {
+        panic!("not said as done: {err}");
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("cannot remove the fresh-install record"),
+        "{err}"
+    );
+    assert!(
+        done.contains("recording openclaw as installed in sandbox home"),
+        "{done}"
+    );
+    assert!(
+        done.contains("enclos runtime install openclaw --sandbox home"),
+        "{done}"
+    );
+
+    assert_eq!(lab.runtime(), Some(RuntimeKind::OpenClaw));
+    assert!(lab.engine.policy(&lab.name).unwrap().version.version > before);
+    assert!(lab.allows("registry.npmjs.org"));
+    assert_eq!(read_openclaw_allow_legacy_auth(&lab.home), None);
+    assert_eq!(
+        std::fs::read_to_string(lab.home.join(".openclaw/openclaw.json")).unwrap(),
+        "{}"
+    );
+
+    let entries = lab.engine.audit(None).unwrap();
+    let installed = entries
+        .iter()
+        .rfind(|e| e.intent.command == "runtime installed")
+        .expect("an audit entry for recording it");
+    let outcome = &installed
+        .finished
+        .as_ref()
+        .expect("its entry is closed")
+        .outcome;
+    assert_eq!(outcome.result, AuditResult::Failed, "{outcome:?}");
+    assert!(
+        outcome
+            .message
+            .contains("after recording openclaw as installed"),
+        "{outcome:?}"
+    );
+}
+
 /// Builds a valid `openclaw-data-v1` archive staged in `lab`'s installers folder
 /// so `Engine::import_agent_data` exercises the real `transfer.py` restore path.
 fn stage_valid_openclaw_export(lab: &Lab, agent: &str) -> crate::engine::import::Archive {

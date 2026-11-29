@@ -111,6 +111,8 @@ struct InstallPlan {
     /// and no pre-existing native state in the home) with fresh-install
     /// initialization commands to run before recording the runtime.
     fresh_install: bool,
+    /// Whether an earlier attempt's fresh-install record names this runtime.
+    fresh_install_recorded: bool,
 }
 
 impl Engine {
@@ -215,11 +217,30 @@ impl Engine {
                 if confirm == Confirm::Ask && !plan.also.is_empty() {
                     return Err(needs_confirmation(kind, name, &plan.also));
                 }
-                let version =
-                    self.save_policy_for_runtime(lock, by, name, &plan.overrides, Some(kind))?;
+                // The record first: one that cannot be written leaves the
+                // policy as it was. One this attempt wrote goes again if the
+                // policy cannot be saved, as nothing ran in the home; one an
+                // earlier attempt left stays, as its installer did run.
                 if plan.fresh_install {
                     self.record_pending_fresh_install(lock, name, kind)?;
                 }
+                let saved =
+                    self.save_policy_for_runtime(lock, by, name, &plan.overrides, Some(kind));
+                let version = match saved {
+                    Ok(version) => version,
+                    Err(error) if plan.fresh_install && !plan.fresh_install_recorded => {
+                        return Err(match self.clear_pending_fresh_install(name) {
+                            Ok(()) => error,
+                            Err(left) => Error::CleanupFailed {
+                                error: Box::new(error),
+                                left: format!(
+                                    "the fresh-install record this attempt wrote, although nothing ran in the home: {left}. Remove it before installing again, or the next install treats {kind}'s files in the home as its own"
+                                ),
+                            },
+                        });
+                    }
+                    Err(error) => return Err(error),
+                };
                 Ok((version, plan.fresh_install))
             },
         )?;
@@ -334,16 +355,30 @@ impl Engine {
                 })?;
                 record.runtime = Some(kind);
                 self.state.put(lock, &record)?;
-                self.clear_pending_fresh_install(name)?;
+                // Recorded: a failure from here says so. The record is not
+                // read again while a runtime is recorded.
+                let cleared = self.clear_pending_fresh_install(name);
                 // A change made while the installer ran was resolved without
                 // the runtime's destinations, as it was not recorded yet.
-                self.resolve_with_runtime(lock, by, name)
-                    .map_err(|error| Error::FailedAfter {
+                match (self.resolve_with_runtime(lock, by, name), cleared) {
+                    (Ok(()), Ok(())) => Ok(()),
+                    (Err(error), cleared) => Err(Error::FailedAfter {
                         error: Box::new(error),
                         done: format!(
-                            "recording {kind} as installed in sandbox {name}; a policy change made while its installer ran was not resolved again with {kind}'s destinations, which the next change of the policy, such as `enclos policy edit {name}`, does"
+                            "recording {kind} as installed in sandbox {name}; a policy change made while its installer ran was not resolved again with {kind}'s destinations, which the next change of the policy, such as `enclos policy edit {name}`, does{}",
+                            match cleared {
+                                Ok(()) => String::new(),
+                                Err(left) => format!("; and {left}"),
+                            }
                         ),
-                    })
+                    }),
+                    (Ok(()), Err(error)) => Err(Error::FailedAfter {
+                        error: Box::new(error),
+                        done: format!(
+                            "recording {kind} as installed in sandbox {name}, under a policy with {kind}'s destinations; its version was not asked. Once the cause is fixed, `enclos runtime install {kind} --sandbox {name}` again removes the record and asks the version"
+                        ),
+                    }),
+                }
             },
         )?;
         let reported = self
@@ -513,19 +548,18 @@ impl Engine {
         if asks && listening {
             also.retain(|c| *c != listen_change(true));
         }
-        let fresh_install = if record.runtime.is_none() && !runtime.after_fresh_install().is_empty()
-        {
-            if self.pending_fresh_install(name, kind)? {
-                true
-            } else {
-                runtime
-                    .is_fresh_home(&self.sandbox_home(name))
-                    .map_err(|why| Error::Session {
-                        what: format!(
-                            "enclos cannot read {kind}'s state in sandbox {name} ({why}), so it cannot tell whether native settings already exist. Look at the sandbox home with `enclos connect {name}` first"
-                        ),
-                    })?
-            }
+        let may_be_fresh = record.runtime.is_none() && !runtime.after_fresh_install().is_empty();
+        let fresh_install_recorded = may_be_fresh && self.pending_fresh_install(name, kind)?;
+        let fresh_install = if fresh_install_recorded {
+            true
+        } else if may_be_fresh {
+            runtime
+                .is_fresh_home(&self.sandbox_home(name))
+                .map_err(|why| Error::Session {
+                    what: format!(
+                        "enclos cannot read {kind}'s state in sandbox {name} ({why}), so it cannot tell whether native settings already exist. Look at the sandbox home with `enclos connect {name}` first"
+                    ),
+                })?
         } else {
             false
         };
@@ -539,6 +573,7 @@ impl Engine {
             proxy_runs: self.proxy_runs(name)?,
             backend: record.backend,
             fresh_install,
+            fresh_install_recorded,
         })
     }
 
