@@ -87,6 +87,41 @@ pub struct StopReport {
     pub survivors: Vec<(SessionId, Vec<Survivor>)>,
 }
 
+/// How far a failed [`Engine::stop_services_and_sessions`] got, as its own
+/// call path saw it: never read back from the audit log or the clock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StopPhase {
+    /// It failed before asking the service manager any stop: reading the
+    /// sessions, checking the audit log, listing the services, or writing
+    /// the entry that opens their removal. It stopped nothing.
+    BeforeStops,
+    /// A stop it asked failed. The services before that one were removed;
+    /// that one and those after it are still installed, and the manager may
+    /// have taken that stop and not finished it.
+    AtStop,
+    /// Every stop it asked was done (none, when none was installed), and
+    /// something after failed: recording the removal's result, or ending
+    /// the sessions under the lock.
+    AfterStops,
+}
+
+/// A failed [`Engine::stop_services_and_sessions`]: its error, as the
+/// step that failed gave it, and how far it got.
+#[derive(Debug)]
+pub(super) struct StopFailure {
+    pub error: Box<Error>,
+    pub phase: StopPhase,
+}
+
+impl StopFailure {
+    fn new(error: Error, phase: StopPhase) -> StopFailure {
+        StopFailure {
+            error: Box::new(error),
+            phase,
+        }
+    }
+}
+
 /// What a sandbox's folder held before `sandbox create` wrote to it, so
 /// that a failed create can put it back.
 enum Before {
@@ -493,12 +528,20 @@ impl Engine {
     /// session, leaving the sandbox's recorded state and its services'
     /// secrets file as they were: for `enclos runtime update`, which starts
     /// the services again afterwards (ADR 0074).
+    ///
+    /// A failure keeps its error as it was and says how far the call got
+    /// ([`StopPhase`]), from the call path itself: whether it had asked the
+    /// service manager any stop, and whether one it asked failed.
     pub(super) fn stop_services_and_sessions(
         &self,
         by: &Actor,
         name: &SandboxName,
-    ) -> Result<StopReport> {
-        let open = self.state.sessions(name, true)?;
+    ) -> std::result::Result<StopReport, StopFailure> {
+        let before = |error: Error| StopFailure::new(error, StopPhase::BeforeStops);
+        let open = self
+            .state
+            .sessions(name, true)
+            .map_err(|e| before(e.into()))?;
         let ran: Vec<SessionId> = match self.look_open(name, &open) {
             Ok(look) => open
                 .iter()
@@ -509,10 +552,35 @@ impl Engine {
         };
         // Services first, outside the state lock, so a runtime service told
         // to end can record its end under the lock (as `stop_sandbox` does).
-        self.audit.check()?;
-        let services = self
-            .remove_services(by, name, "for runtime update", IfUnrecorded::Stop, &[])?
-            .into_result()?;
+        self.audit.check().map_err(|e| before(e.into()))?;
+        // `remove_services` fails only before its first stop: listing the
+        // services or writing the entry that opens their removal. Once it
+        // returns, each stop it asked was done unless one failed, and it
+        // asked none after that one.
+        let removal = self
+            .remove_services(by, name, "for runtime update", IfUnrecorded::Stop, &[])
+            .map_err(before)?;
+        let phase = match removal.failed {
+            Some(_) => StopPhase::AtStop,
+            None => StopPhase::AfterStops,
+        };
+        let services = removal
+            .into_result()
+            .map_err(|error| StopFailure::new(error, phase))?;
+        self.end_sessions_for_update(by, name, &ran, services)
+            .map_err(|error| StopFailure::new(error, StopPhase::AfterStops))
+    }
+
+    /// The rest of [`Engine::stop_services_and_sessions`], once its services
+    /// are removed: ends the open sessions under the lock. `ran` is the
+    /// sessions whose processes ran before the removal.
+    fn end_sessions_for_update(
+        &self,
+        by: &Actor,
+        name: &SandboxName,
+        ran: &[SessionId],
+        services: Vec<ServiceLabel>,
+    ) -> Result<StopReport> {
         let lock = self.state.lock()?;
         if self.state.sessions(name, true)?.is_empty() {
             return Ok(StopReport {

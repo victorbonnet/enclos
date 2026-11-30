@@ -1,15 +1,22 @@
 //! launchd user agents (macOS): one job file per unit in
 //! `~/Library/LaunchAgents`, loaded into the user's login session.
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use super::{ServiceError, ServiceLabel, ServiceManager, ServiceStatus, ServiceUnit};
+use super::{RunState, ServiceError, ServiceLabel, ServiceManager, ServiceStatus, ServiceUnit};
 
 pub struct Launchd {
     /// The folder job files go in: `~/Library/LaunchAgents`.
     agents_dir: PathBuf,
+    /// Jobs whose `bootout` launchd took (exit 0, or 36 while it is still
+    /// ending the job) and that were not seen unloaded after it, at the end
+    /// of the wait or because launchd could not be asked: launchd may still
+    /// be ending them, which `launchctl print` does not say (see
+    /// `run_state`). Only this process's own bootouts.
+    ending: RefCell<Vec<ServiceLabel>>,
 }
 
 /// `launchctl print` of a service the domain does not have.
@@ -34,6 +41,17 @@ impl Launchd {
     pub fn for_user(user_home: &Path) -> Launchd {
         Launchd {
             agents_dir: user_home.join("Library/LaunchAgents"),
+            ending: RefCell::default(),
+        }
+    }
+
+    /// Notes whether launchd is still ending `label` after a bootout it
+    /// took, given whether the job is unloaded now.
+    fn note_ending(&self, label: &ServiceLabel, unloaded: bool) {
+        let mut ending = self.ending.borrow_mut();
+        ending.retain(|l| l != label);
+        if !unloaded {
+            ending.push(label.clone());
         }
     }
 
@@ -79,20 +97,50 @@ impl Launchd {
         why_slow: &str,
     ) -> Result<(), ServiceError> {
         if self.status(label)? == ServiceStatus::NotLoaded {
+            self.note_ending(label, true);
             return Ok(());
         }
         let out = launchctl(&["bootout", &Self::target(label)?])?;
+        self.after_bootout(
+            label,
+            &out,
+            wait,
+            why_slow,
+            || self.status(label),
+            UNLOAD_POLL,
+        )
+    }
+
+    /// What follows a `bootout` of `label` that exited as `out`: waits up
+    /// to `wait` for `status` to say the job is unloaded, asking every
+    /// `poll`, and notes whether launchd is still ending it.
+    fn after_bootout(
+        &self,
+        label: &ServiceLabel,
+        out: &std::process::Output,
+        wait: Duration,
+        why_slow: &str,
+        status: impl Fn() -> Result<ServiceStatus, ServiceError>,
+        poll: Duration,
+    ) -> Result<(), ServiceError> {
         let wait = wait_after_bootout(out.status.success(), out.status.code(), wait);
-        if !until_unloaded(|| self.status(label), wait, UNLOAD_POLL)? {
-            let why = match wait.is_zero() {
-                true => String::from_utf8_lossy(&out.stderr).trim().to_owned(),
-                false => format!("it was still loaded after {} s{why_slow}", wait.as_secs()),
-            };
-            return Err(ServiceError {
-                what: format!("launchd did not stop {label}: {why}"),
-            });
+        // One launchd took is under way from now until the job is seen
+        // unloaded, also when launchd cannot be asked meanwhile; one it
+        // refused (no wait) is not.
+        if !wait.is_zero() {
+            self.note_ending(label, false);
         }
-        Ok(())
+        if until_unloaded(status, wait, poll)? {
+            self.note_ending(label, true);
+            return Ok(());
+        }
+        let why = match wait.is_zero() {
+            true => String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+            false => format!("it was still loaded after {} s{why_slow}", wait.as_secs()),
+        };
+        Err(ServiceError {
+            what: format!("launchd did not stop {label}: {why}"),
+        })
     }
 }
 
@@ -272,6 +320,22 @@ impl ServiceManager for Launchd {
         })
     }
 
+    /// Unloaded is stopped; a job still loaded after a bootout launchd took
+    /// and was not seen finishing is being stopped, as launchd may still be
+    /// ending it; any other loaded job runs, or waits to be started again.
+    /// A bootout launchd refused with another exit may also leave a job it
+    /// ends later, which reads as running: the caller cannot rely on it.
+    fn run_state(&self, label: &ServiceLabel) -> Result<RunState, ServiceError> {
+        if self.status(label)? == ServiceStatus::NotLoaded {
+            self.note_ending(label, true);
+            return Ok(RunState::Stopped);
+        }
+        Ok(match self.ending.borrow().contains(label) {
+            true => RunState::Stopping,
+            false => RunState::Runs,
+        })
+    }
+
     /// From the job files: `start` writes one before loading it, and `stop`
     /// removes it only once the job is unloaded.
     fn installed(&self, prefix: &str) -> Result<Vec<ServiceLabel>, ServiceError> {
@@ -422,6 +486,78 @@ mod tests {
             })
         };
         assert!(until_unloaded(failing, Duration::from_secs(5), poll).is_err());
+    }
+
+    /// A job whose bootout launchd took is noted as being ended until it
+    /// is seen unloaded, once however often it was noted.
+    #[test]
+    fn a_bootout_left_under_way_is_noted_until_the_job_is_unloaded() {
+        let launchd = Launchd::for_user(Path::new("/Users/alice"));
+        let job = label("enclos.12345678.home.proxy");
+        launchd.note_ending(&job, false);
+        launchd.note_ending(&job, false);
+        assert_eq!(*launchd.ending.borrow(), std::slice::from_ref(&job));
+        launchd.note_ending(&job, true);
+        assert!(launchd.ending.borrow().is_empty());
+    }
+
+    /// `bootout` exiting with `code`.
+    fn exited(code: i32) -> std::process::Output {
+        use std::os::unix::process::ExitStatusExt;
+        std::process::Output {
+            status: std::process::ExitStatus::from_raw(code << 8),
+            stdout: Vec::new(),
+            stderr: b"Boot-out failed".to_vec(),
+        }
+    }
+
+    /// A bootout launchd took stays noted as under way when launchd cannot
+    /// be asked whether the job is gone after it, so that `run_state` reads
+    /// the job, still loaded, as being stopped rather than running. One
+    /// launchd refused is not noted; one seen unloaded is cleared.
+    #[test]
+    fn a_bootout_launchd_took_stays_noted_when_launchd_cannot_be_asked_after_it() {
+        let launchd = Launchd::for_user(Path::new("/Users/alice"));
+        let job = label("enclos.12345678.home.proxy");
+        let wait = Duration::from_secs(5);
+        let poll = Duration::from_millis(1);
+        let unanswered = || {
+            Err(ServiceError {
+                what: "launchctl print did not answer".into(),
+            })
+        };
+        for code in [0, IN_PROGRESS] {
+            let out = exited(code);
+            assert!(
+                launchd
+                    .after_bootout(&job, &out, wait, "", unanswered, poll)
+                    .is_err()
+            );
+            assert_eq!(
+                *launchd.ending.borrow(),
+                std::slice::from_ref(&job),
+                "exit {code}"
+            );
+            let unloaded = || Ok(ServiceStatus::NotLoaded);
+            launchd
+                .after_bootout(&job, &out, wait, "", unloaded, poll)
+                .unwrap();
+            assert!(launchd.ending.borrow().is_empty(), "exit {code}");
+        }
+        let refused = exited(5);
+        assert!(
+            launchd
+                .after_bootout(&job, &refused, wait, "", unanswered, poll)
+                .is_err()
+        );
+        assert!(launchd.ending.borrow().is_empty());
+        let loaded = || Ok(ServiceStatus::Loaded);
+        assert!(
+            launchd
+                .after_bootout(&job, &exited(0), Duration::from_millis(5), "", loaded, poll)
+                .is_err()
+        );
+        assert_eq!(*launchd.ending.borrow(), std::slice::from_ref(&job));
     }
 
     #[test]

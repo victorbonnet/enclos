@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use super::Engine;
 use super::policy::{adapter_layer, differences, listen_change};
 use super::releases::{LatestRelease, Releases};
+use super::sandbox::{StopFailure, StopPhase};
 use super::service::STOP_GRACE;
 use super::session::{END_WAIT, SessionEnd, UpdateLog, spoken};
 use super::status::{Fact, bridge_activity};
@@ -24,6 +25,7 @@ use crate::model::runtime::{RuntimeKind, RuntimeVersion};
 use crate::model::sandbox::{BackendKind, SandboxName, SandboxState};
 use crate::policy::file::PolicyFile;
 use crate::runtime::{RuntimeAdapter, adapter};
+use crate::service::{RunState, ServiceError, ServiceLabel};
 
 /// How `runtime install` ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -527,8 +529,125 @@ impl Engine {
         let mut update_log = UpdateLog::new(log_path.clone())?;
         let deadline = limit.map(|l| Instant::now() + l);
 
-        // Step 6: stop the sandbox's services and end its sessions.
-        self.stop_services_and_sessions(by, name)?;
+        // What step 6 is about to remove and what each was doing, read just
+        // before it, so that a failed step 6 can tell what it stopped from
+        // what was stopped before it began, as by hand: only a running
+        // sandbox's services are put back. A
+        // state the manager cannot give here is not known, not "running".
+        // A listing that fails here comes before any stop: the updater did
+        // not run and nothing was stopped, and the run is in the audit log
+        // as failed, as a failed step 6 is.
+        let before_step_six: Vec<(ServiceLabel, Doing)> = match installed && was_running {
+            true => match self.installed_labels(name) {
+                Ok(labels) => labels
+                    .into_iter()
+                    .map(|label| {
+                        let state = self.services.run_state(&label);
+                        (label, state)
+                    })
+                    .collect(),
+                Err(error) => {
+                    let shown = kind.display_name();
+                    let mut said = format!(
+                        "the {shown} updater did not run in sandbox {name}: its services could not be listed before stopping them ({error}), so none was stopped and no session was ended."
+                    );
+                    if let Some(b) = &before {
+                        said.push_str(&format!(" {shown} {b} stays recorded."));
+                    }
+                    said.push_str(&format!(
+                        " Fix the cause, then run `enclos runtime update {name}` again."
+                    ));
+                    let reason = format!("the updater did not run: {error}");
+                    let target = Some(format!("{name} {kind}"));
+                    let _ = self.write_with_outcome(
+                        by,
+                        "runtime update",
+                        target,
+                        |_| Outcome::failed(reason),
+                        |_| Ok(()),
+                    );
+                    return Err(Error::WithContext {
+                        error: Box::new(error),
+                        what: said,
+                    });
+                }
+            },
+            false => Vec::new(),
+        };
+
+        // Step 6: stop the sandbox's services and end its sessions. A stop
+        // that fails part way (the proxy, removed last, refusing after the
+        // runtime's services were removed) leaves the updater unrun, and the
+        // sandbox is put back as it was: a running one gets back the
+        // services step 6 removed, as `sandbox start` installs them (ADR
+        // 0074). The run is in the audit log as failed, as a step-7 failure
+        // is.
+        if let Err(StopFailure { error, phase }) = self.stop_services_and_sessions(by, name) {
+            let shown = kind.display_name();
+            let mut reason = format!("the updater did not run: {error}");
+            let mut said = format!(
+                "the {shown} updater did not run in sandbox {name}: its services and sessions could not be stopped ({error})."
+            );
+            if let Some(b) = &before {
+                said.push_str(&format!(" {shown} {b} stays recorded."));
+            }
+            match self.put_back_after_step_six(by, name, &error, phase, &before_step_six) {
+                PutBack::Nothing => {}
+                PutBack::NotStopped(left) => {
+                    let reported = match &left.maybe_stopping {
+                        Some(_) => " as far as the service manager reports",
+                        None => "",
+                    };
+                    match left.removed_idle.as_slice() {
+                        [] => said.push_str(&format!(
+                            " The update stopped none of its services{reported}."
+                        )),
+                        idle => {
+                            let list = listed(idle);
+                            let them = if idle.len() == 1 { "it" } else { "them" };
+                            reason.push_str(&format!("; removed {list}, stopped before the update"));
+                            said.push_str(&format!(
+                                " The update stopped none of its running services{reported}, and removed {list}, stopped before it began: `enclos sandbox start {name}` installs {them} again."
+                            ));
+                        }
+                    }
+                    if let Some(label) = &left.maybe_stopping {
+                        reason.push_str(&format!("; {label} may still be stopping"));
+                        said.push_str(&format!(
+                            " The service manager reports {label} running, but may still be ending it after the stop that failed: if it stops, `enclos sandbox start {name}` starts it again."
+                        ));
+                    }
+                }
+                PutBack::StartedMeanwhile => said.push_str(
+                    " A start that ran meanwhile installed its services again, and they stay as it left them.",
+                ),
+                PutBack::StartedAgain => said.push_str(" Its services are running again."),
+                PutBack::NotStartedAgain(e) => {
+                    reason.push_str(&format!("; its services were not started again ({e})"));
+                    said.push_str(&format!(
+                        " Its services were not started again ({e}): `enclos sandbox start {name}` starts them."
+                    ));
+                }
+                PutBack::CannotTell(e) => {
+                    reason.push_str(&format!("; its services were left as they were ({e})"));
+                    said.push_str(&format!(
+                        " Whether the update stopped its services could not be told ({e}), so they were left as they were: if one does not run, `enclos sandbox start {name}` starts them."
+                    ));
+                }
+            }
+            said.push_str(&format!(
+                " Fix the cause, then run `enclos runtime update {name}` again."
+            ));
+            let target = Some(format!("{name} {kind}"));
+            let _ = self.write_with_outcome(
+                by,
+                "runtime update",
+                target,
+                |_| Outcome::failed(reason),
+                |_| Ok(()),
+            );
+            return Err(Error::WithContext { error, what: said });
+        }
 
         // Step 7: run the updater command(s) in order. On any error, still
         // start the services again when they were installed.
@@ -569,7 +688,8 @@ impl Engine {
                     {
                         note = Some(format!("its services were not started again ({e})"));
                     } else if (!was_running || stopped)
-                        && let Err(e) = self.stop_services_and_sessions(by, name)
+                        && let Err(StopFailure { error: e, .. }) =
+                            self.stop_services_and_sessions(by, name)
                     {
                         note = Some(format!("its sessions were not ended ({e})"));
                     }
@@ -704,7 +824,10 @@ impl Engine {
             }
         };
         let stopped = stopped_since(&state_now, was_running);
-        let services = if installed && was_running && !stopped {
+        // The same decision the dry run and the confirmation state
+        // (`plan_update`), here with the state read now.
+        let decided = services_after(installed, was_running, stopped);
+        let services = if decided == ServicesAfter::StartedAgain {
             if let Err(error) = self.start_sandbox(by, name) {
                 let lost = format!("its services were not started again ({error})");
                 let _ = self.write_with_outcome(
@@ -723,7 +846,7 @@ impl Engine {
                 // session left open — the proxy it started for itself — as
                 // `sandbox stop` ends sessions; its result is the update's,
                 // not a second failure.
-                if let Err(error) = self.stop_services_and_sessions(by, name) {
+                if let Err(StopFailure { error, .. }) = self.stop_services_and_sessions(by, name) {
                     let lost = format!("its sessions were not ended ({error})");
                     let _ = self.write_with_outcome(
                         by,
@@ -732,15 +855,12 @@ impl Engine {
                         |_| outcome(Some(lost)),
                         |_| Ok(()),
                     );
-                    return Err(error);
+                    return Err(*error);
                 }
             }
-            if stopped {
-                ServicesAfter::NotInstalled
-            } else {
-                // Running with no services installed, before and after.
-                ServicesAfter::NotInstalledRunning
-            }
+            // `NotInstalled` when stopped; otherwise running with no
+            // services installed, before and after.
+            decided
         };
 
         // Step 10: one `runtime update` audit entry for the run, after the
@@ -762,6 +882,77 @@ impl Engine {
             stopped_after,
             log: log_path,
         }))
+    }
+
+    /// Puts back what a failed step 6 of `runtime update` stopped, as far as
+    /// what it finds now shows it stopped anything. `before` is each
+    /// service installed just before step 6
+    /// with what it was doing, and is empty unless the sandbox was running
+    /// with services; [`step_six_left`] compares it with what is there now.
+    ///
+    /// Nothing is guessed: a start that ran meanwhile keeps the services it
+    /// installed, a sandbox stopped meanwhile stays stopped, services that
+    /// ran before and still do are not removed and installed again, a
+    /// service stopped before step 6 (by hand, or given up on) is not
+    /// counted as step 6's, and when the record, the installed services or
+    /// what one was or is doing cannot be read nothing is started. `phase`
+    /// is how far step 6 got, as its own call path reports it: only a stop
+    /// it asked and that failed ([`StopPhase::AtStop`]) may have left the
+    /// first service still installed being stopped by the manager. The
+    /// audit log is not read for this. The
+    /// services are started again, as `sandbox start` starts them, only
+    /// when the sandbox still runs and one that ran before step 6 is gone,
+    /// stopped, or still being stopped by the manager; that start removes
+    /// such a one first, waiting for a stop under way, so it also tries
+    /// again the removal that failed.
+    ///
+    /// The check and the start are not one step under the lock (a start
+    /// removes the services outside it, as a stop does): a `sandbox stop` or
+    /// `sandbox start` that runs between them is not seen, as at steps 7
+    /// and 9.
+    fn put_back_after_step_six(
+        &self,
+        by: &Actor,
+        name: &SandboxName,
+        error: &Error,
+        phase: StopPhase,
+        before: &[(ServiceLabel, Doing)],
+    ) -> PutBack {
+        if before.is_empty() {
+            return PutBack::Nothing;
+        }
+        // Step 6 found the services installed again under the lock, after it
+        // removed them: they are that start's, and it recorded the sandbox
+        // running.
+        if matches!(error.root(), Error::StartedWhileStopping { .. }) {
+            return PutBack::StartedMeanwhile;
+        }
+        match self.record(name) {
+            Err(e) => return PutBack::CannotTell(e),
+            // Stopped meanwhile: it stays stopped, with none installed.
+            Ok(r) if stopped_since(&r.state, true) => return PutBack::Nothing,
+            Ok(_) => {}
+        }
+        let now = match self.installed_labels(name) {
+            Err(e) => return PutBack::CannotTell(e),
+            Ok(now) => now,
+        };
+        // Whether a stop step 6 asked failed, so the manager may have taken
+        // it and not finished it. Before any stop (the listing, the audit
+        // log, the state) nothing was asked; after every stop was done (the
+        // removal's result not recorded, the sessions not ended) none
+        // failed. The error alone cannot tell these apart: a refused stop
+        // and a refused listing are both the manager's.
+        let asked = phase == StopPhase::AtStop;
+        match step_six_left(before, &now, |l| self.services.run_state(l), asked) {
+            StepSixLeft::CannotTell(e) => return PutBack::CannotTell(e.into()),
+            StepSixLeft::NotStopped(left) => return PutBack::NotStopped(left),
+            StepSixLeft::Stopped => {}
+        }
+        match self.start_sandbox(by, name) {
+            Ok(_) => PutBack::StartedAgain,
+            Err(e) => PutBack::NotStartedAgain(e),
+        }
     }
 
     /// Running work reported by the bridge's activity store for sandbox `name`.
@@ -1099,6 +1290,142 @@ fn stopped_since(state: &SandboxState, was_running: bool) -> bool {
     }
 }
 
+/// What a failed step 6 of `runtime update` did to the services it was
+/// stopping ([`Engine::put_back_after_step_six`]).
+enum PutBack {
+    /// The sandbox was not running with services, or was stopped meanwhile:
+    /// nothing is installed again.
+    Nothing,
+    /// No service that ran before step 6 is known stopped by it.
+    NotStopped(Untouched),
+    /// A start that ran meanwhile installed them again.
+    StartedMeanwhile,
+    /// They were removed, and are installed again.
+    StartedAgain,
+    /// They were removed, and could not be installed again.
+    NotStartedAgain(Error),
+    /// The record, the installed services, or what one was or is doing
+    /// could not be read, so they were left as they were.
+    CannotTell(Error),
+}
+
+/// What the service manager says a unit is doing, or why it cannot.
+pub(super) type Doing = std::result::Result<RunState, ServiceError>;
+
+/// What a failed step 6 did to the services that were installed just before
+/// it, given what is installed now ([`step_six_left`]).
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum StepSixLeft {
+    /// One that ran before step 6 is gone, stopped, or being stopped, or
+    /// one being stopped before it is gone or is the one it was stopping:
+    /// the sandbox is to be started again.
+    Stopped,
+    /// None that ran is known stopped.
+    NotStopped(Untouched),
+    /// None that ran is known stopped, and what one was or is doing could
+    /// not be read: it may have been.
+    CannotTell(ServiceError),
+}
+
+/// What a failed step 6 that stopped no running service left changed.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct Untouched {
+    /// The one whose stop failed, which the manager reports running: it
+    /// may have taken that stop and not finished it, as launchd's `bootout`
+    /// can be, so it may yet stop.
+    pub maybe_stopping: Option<ServiceLabel>,
+    /// Those stopped before step 6 began that it removed.
+    pub removed_idle: Vec<ServiceLabel>,
+}
+
+/// Compares what each service was doing just before step 6 (`before`, in
+/// the order step 6 removes them, the proxy last) with what is installed
+/// `now` and what `run_state` says of each still installed. `asked` is
+/// whether step 6 asked the manager a stop and failed in a way that may
+/// come from it.
+///
+/// Step 6 removes them in order and stops at the first that fails, so
+/// those gone are the ones it removed, and the first still installed is
+/// the one it was stopping when `asked`. One stopped before step 6 counts
+/// for nothing whatever it does now. One the manager was already stopping
+/// before step 6 counts for nothing either while still installed, unless
+/// it is the one step 6 was stopping; removed, it counts as one that ran.
+/// One whose state before could not be read and that is gone counts as
+/// stopped (it was installed, step 6 removed it); still installed and
+/// stopped, it cannot be told from one stopped by hand.
+pub(super) fn step_six_left(
+    before: &[(ServiceLabel, Doing)],
+    now: &[ServiceLabel],
+    run_state: impl Fn(&ServiceLabel) -> Doing,
+    asked: bool,
+) -> StepSixLeft {
+    let mut unknown = None;
+    let mut left = Untouched::default();
+    let mut first_installed = true;
+    for (label, was) in before {
+        let idle = matches!(was, Ok(RunState::Stopped));
+        if !now.contains(label) {
+            match idle {
+                true => left.removed_idle.push(label.clone()),
+                false => return StepSixLeft::Stopped,
+            }
+            continue;
+        }
+        let failed_at = std::mem::replace(&mut first_installed, false) && asked;
+        // Still installed, step 6 asked no stop of it unless it failed at
+        // it: one the manager was already stopping goes where that stop
+        // takes it, as one stopped before does.
+        let stopping_unasked = matches!(was, Ok(RunState::Stopping)) && !failed_at;
+        if idle || stopping_unasked {
+            continue;
+        }
+        match (run_state(label), was) {
+            (Ok(RunState::Stopping), _) | (Ok(RunState::Stopped), Ok(_)) => {
+                return StepSixLeft::Stopped;
+            }
+            (Ok(RunState::Stopped), Err(e)) => {
+                unknown.get_or_insert_with(|| e.clone());
+            }
+            (Ok(RunState::Runs), _) => {
+                if failed_at {
+                    left.maybe_stopping = Some(label.clone());
+                }
+            }
+            (Err(e), _) => {
+                unknown.get_or_insert(e);
+            }
+        }
+    }
+    match unknown {
+        Some(e) => StepSixLeft::CannotTell(e),
+        None => StepSixLeft::NotStopped(left),
+    }
+}
+
+/// Labels as a message lists them: `a, b`.
+fn listed(labels: &[ServiceLabel]) -> String {
+    labels
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// What step 9 of `runtime update` leaves of the sandbox's services, and what
+/// its dry run and confirmation say it will: they are started again only when
+/// they were `installed` and the sandbox `was_running` when the update began
+/// and has not been `stopped` since (ADR 0074). A stopped sandbox stays
+/// stopped with none installed, even with stray units installed before.
+fn services_after(installed: bool, was_running: bool, stopped: bool) -> ServicesAfter {
+    if installed && was_running && !stopped {
+        ServicesAfter::StartedAgain
+    } else if stopped {
+        ServicesAfter::NotInstalled
+    } else {
+        ServicesAfter::NotInstalledRunning
+    }
+}
+
 fn plan_update(
     name: &SandboxName,
     kind: RuntimeKind,
@@ -1106,6 +1433,9 @@ fn plan_update(
     installed: bool,
     running: bool,
 ) -> Plan {
+    // Before the update, the sandbox is stopped exactly when it is not
+    // running (`stopped_since` with the state just read).
+    let after = services_after(installed, running, !running);
     let mut changes = Vec::new();
     if installed {
         changes.push(format!(
@@ -1127,17 +1457,17 @@ fn plan_update(
         "run the {kind} updater in sandbox {name} under its active policy (v{policy})"
     ));
     changes.push(format!("record the version {kind} then reports"));
-    if installed {
-        changes.push(format!("start the services of sandbox {name} again"));
-    } else if running {
-        changes.push(format!(
-            "leave sandbox {name} running with no service installed"
-        ));
-    } else {
-        changes.push(format!(
-            "keep sandbox {name} stopped with no service installed"
-        ));
-    }
+    // Step 9's decision (`services_after`): a sandbox recorded stopped with
+    // stray units installed has them stopped and is not started again.
+    changes.push(match after {
+        ServicesAfter::StartedAgain => format!("start the services of sandbox {name} again"),
+        ServicesAfter::NotInstalledRunning => {
+            format!("leave sandbox {name} running with no service installed")
+        }
+        ServicesAfter::NotInstalled => {
+            format!("keep sandbox {name} stopped with no service installed")
+        }
+    });
     Plan {
         changes,
         ..Plan::default()

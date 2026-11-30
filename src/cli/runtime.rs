@@ -386,20 +386,51 @@ fn update(
     sandbox: SandboxName,
     limit: Option<Duration>,
 ) -> Result<u8> {
-    if !output::json() && confirm != Confirm::DryRun {
+    // Note 6, as Victor settled it on 2026-11-24: the command asks before it
+    // stops anything in a terminal, and never on the bridge's call — a tap on
+    // the phone must never wait on a prompt, and that call passes
+    // `--time-limit` from a process with no terminal. `--yes` therefore
+    // answers the question instead of being a no-op, and `--dry-run` already
+    // ends below without asking.
+    //
+    // With JSON (`--json`, or stdout piped), what is said to the person at
+    // the terminal — the preflight's warnings, the plan, the question and
+    // its answer — goes to stderr: stdout holds one document, the run's
+    // result, as a script reads it (design §10): the plan's document then
+    // the result's would be two documents, which no reader takes.
+    let json = output::json();
+    let asks = asks_before_updating(confirm, limit, std::io::stdin().is_terminal());
+    let say = |text: &str| match json {
+        true => {
+            eprint!("{text}");
+            let _ = std::io::stderr().flush();
+        }
+        false => {
+            print!("{text}");
+            let _ = std::io::stdout().flush();
+        }
+    };
+    // The preflight's warnings, what the update interrupts among them (ADR
+    // 0074): in text before the update goes ahead, and, asked at a terminal,
+    // before the question whatever the output, so the person answering has
+    // read them. With JSON and no question, the
+    // result's document holds them.
+    if (!json && confirm != Confirm::DryRun) || asks {
         let pre = engine.update_preflight(&sandbox)?;
         let shown = pre.kind.display_name();
         match &pre.running_work {
             RunningWork::Count { count: n, agents } if *n > 0 => {
-                println!(
-                    "This interrupts {} ({}).",
+                say(&format!(
+                    "This interrupts {} ({}).\n",
                     count(*n, "running task", "running tasks"),
                     agents.join(", ")
-                );
+                ));
             }
             RunningWork::Count { .. } => {}
             RunningWork::Unknown(why) => {
-                println!("Cannot tell how many running tasks this interrupts: {why}.");
+                say(&format!(
+                    "Cannot tell how many running tasks this interrupts: {why}.\n"
+                ));
             }
         }
         if !pre.policy_missing.is_empty() {
@@ -408,37 +439,43 @@ fn update(
                 .iter()
                 .map(|d| format!("`enclos policy allow {sandbox} {d}`"))
                 .collect();
-            println!(
-                "The policy of sandbox {sandbox} does not allow {}, which the {shown} updater may need: {}. The update goes ahead.",
+            say(&format!(
+                "The policy of sandbox {sandbox} does not allow {}, which the {shown} updater may need: {}. The update goes ahead.\n",
                 pre.policy_missing.join(", "),
                 allow_cmds.join(", ")
-            );
+            ));
         }
         if let Some(rel) = &pre.release
             && !rel.checked
         {
-            println!(
-                "{shown} {} is out, not checked with this enclos yet; the update goes ahead.",
+            say(&format!(
+                "{shown} {} is out, not checked with this enclos yet; the update goes ahead.\n",
                 rel.version
-            );
+            ));
         }
     }
-    // Note 6, as Victor settled it on 2026-11-24: the command asks before it
-    // stops anything in a terminal, and never on the bridge's call — a tap on
-    // the phone must never wait on a prompt, and that call passes
-    // `--time-limit` from a process with no terminal. `--yes` therefore
-    // answers the question instead of being a no-op, and `--dry-run` already
-    // ends above without asking.
     let mut confirm = confirm;
-    if asks_before_updating(confirm, limit, std::io::stdin().is_terminal()) {
+    if asks {
         if let Planned::DryRun(plan) = engine.update_runtime(by, &sandbox, Confirm::DryRun)? {
-            output::show_plan(&plan);
+            for change in &plan.changes {
+                say(&format!("Would {change}.\n"));
+            }
         }
-        print!("Update sandbox {sandbox} now? [y/N] ");
-        let _ = std::io::stdout().flush();
+        say(&format!("Update sandbox {sandbox} now? [y/N] "));
         let mut answer = String::new();
         if std::io::stdin().read_line(&mut answer).is_err() || !answered_yes(&answer) {
-            println!("Nothing was changed.");
+            say("Nothing was changed.\n");
+            if json {
+                return Ok(output::conclude(
+                    json!({
+                        "sandbox": sandbox.to_string(),
+                        "updated": false,
+                        "declined": true,
+                    }),
+                    exit::OK,
+                    String::new,
+                ));
+            }
             return Ok(exit::OK);
         }
         // The person answered the question the command asked; the engine is
