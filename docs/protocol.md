@@ -642,7 +642,7 @@ the card is current and resumable. `resume` currently reads false and
 defaults to false when omitted. The card's legacy `resumable` field still
 applies on the legacy path. Decision entries of `open_items` carry the same availability
 vocabulary and an optional `episode`. Legacy clients keep their existing
-immediate alerts for explicit person decisions even with a newer adapter.
+immediate pushes for explicit person decisions even with a newer adapter.
 An opted-in client needs support for the sealed `held_decision_reminder`
 preview with generic `text` and no conversation routing fields. Open it into
 a fresh, authenticated projection. The outer `seq` is the associated
@@ -663,8 +663,17 @@ outcome is unconfirmed. A duplicate request still remembered by the bridge
 returns unconfirmed without dispatch. Source replay protection is required
 across a bridge restart or cache eviction. Refresh before deciding again.
 Conditional answers are live requests with no conversation-message fallback.
-While a card is invalidated after a conditional answer attempt, legacy
-Answer and Resume also return `conflict` and require a refresh.
+Before dispatch, the bridge durably records the source action revision and
+episode. Further answers and legacy Resume return `conflict` while that
+attempt remains unresolved, including across disconnects and bridge restarts.
+A fresh snapshot from the active decision source with a different action
+revision or episode can restore actions on a held card. The source must
+advance the action revision when reconciling an attempt that leaves the
+decision open, and must never reuse a revision within an episode after
+advancing it. A snapshot of the same version, an omitted episode, or a
+legacy report cannot restore actions. This can leave the card blocked if
+the source cannot reconcile the attempt, including if the bridge stopped
+after recording the attempt and before sending it.
 
 ### Reported feature progress
 

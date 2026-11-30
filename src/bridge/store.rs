@@ -582,6 +582,8 @@ fn upgrade(db: &Connection) -> rusqlite::Result<()> {
     add_column(db, "questions", "confirmed", "INTEGER NOT NULL DEFAULT 0")?;
     // What the person answered a held card with (ADR 0073, proposed).
     add_column(db, "held_tasks", "answer", "TEXT")?;
+    add_column(db, "held_tasks", "conditional_answer_revision", "TEXT")?;
+    add_column(db, "held_tasks", "conditional_answer_episode", "TEXT")?;
     // Home is never archived (ADR 0049): a Home archived by a development
     // build from before that rule is restored, with a new revision so a
     // device that saw it archived takes the change.

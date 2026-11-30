@@ -24,6 +24,7 @@ pub struct StoredHeldTask {
     pub runtime_revision: HeldTaskRevision,
     pub owner: String,
     recipient: Option<String>,
+    pub conditional_answer_pending_refresh: bool,
 }
 
 impl StoredHeldTask {
@@ -40,7 +41,8 @@ pub struct HeldTaskChange {
 }
 
 const HELD_COLUMNS: &str =
-    "SELECT h.agent, h.conversation, h.body, h.state, h.revision, c.owner, h.task, h.answer, r.person
+    "SELECT h.agent, h.conversation, h.body, h.state, h.revision, c.owner, h.task, h.answer, r.person,
+            h.conditional_answer_revision IS NOT NULL
      FROM held_tasks h JOIN conversations c ON c.id = h.conversation
      LEFT JOIN held_decision_recipients r ON r.agent=h.agent AND r.task=h.task";
 
@@ -117,6 +119,7 @@ fn read_card(row: &rusqlite::Row) -> rusqlite::Result<Row> {
         runtime_revision: task.revision,
         owner,
         recipient: row.get(8)?,
+        conditional_answer_pending_refresh: row.get(9)?,
     }))
 }
 
@@ -265,6 +268,26 @@ fn leave(
 }
 
 impl Store {
+    /// Commit the refusal before sending, so a crash or a lost receipt cannot
+    /// let a legacy action bypass the source's conditional mutation.
+    pub(in crate::bridge) fn record_conditional_answer(
+        &self,
+        agent: &str,
+        task: &HeldTaskId,
+        revision: &HeldTaskRevision,
+        episode: &HeldTaskRevision,
+    ) -> rusqlite::Result<()> {
+        let written = self.db.execute(
+            "UPDATE held_tasks SET conditional_answer_revision=?3, conditional_answer_episode=?4
+             WHERE agent=?1 AND task=?2 AND conditional_answer_revision IS NULL",
+            params![agent, task.as_str(), revision.as_str(), episode.as_str()],
+        )?;
+        if written != 1 {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
+        Ok(())
+    }
+
     pub fn quiet_decisions(&self, device: &str) -> rusqlite::Result<bool> {
         self.db.query_row(
             "SELECT EXISTS(SELECT 1 FROM quiet_decision_devices WHERE device=?1)",
@@ -445,6 +468,19 @@ impl Store {
             listed.insert(task.task.as_str());
             let body = serde_json::to_string(task)
                 .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+            // Legacy reports and snapshots with no episode cannot reconcile
+            // an attempt. A newer report of the same version can still have
+            // been read before the source processed the answer.
+            if task.decision_owner.is_some()
+                && let Some(episode) = &task.episode
+            {
+                tx.execute(
+                    "UPDATE held_tasks SET conditional_answer_revision=NULL, conditional_answer_episode=NULL
+                     WHERE agent=?1 AND task=?2
+                       AND (conditional_answer_revision<>?3 OR conditional_answer_episode<>?4)",
+                    params![agent, task.task.as_str(), task.revision.as_str(), episode.id.as_str()],
+                )?;
+            }
             let current = card_in(&tx, agent, task.task.as_str())?;
             let settled = task.ask.as_ref().is_some_and(|ask| ask.settled);
             let message = match &current {
