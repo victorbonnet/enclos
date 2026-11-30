@@ -95,7 +95,8 @@ workspace, dependency policy, Hermes plugin, OpenClaw launchers, emitted entry
 point and channel tests. The channel uses only Node's standard library and public
 OpenClaw SDK entry points; generated JavaScript ships with the Rust binary.
 
-Native SDK tests additionally require the exact tested package:
+Native SDK tests additionally require an OpenClaw package that matches the
+expected version:
 
 ```sh
 ENCLOS_OPENCLAW_PACKAGE=/path/to/openclaw \
@@ -103,26 +104,26 @@ ENCLOS_OPENCLAW_PACKAGE=/path/to/openclaw \
 ```
 
 Without this variable, native-package tests explicitly skip. Standard transport,
-protocol, routing, files and authority tests still run. CI installs the tested
-2026.11.10 SDK package in a disposable prefix and runs the native tests too.
-Changing the tested runtime version requires updating and re-running the native
-contract probes; the runtime installer itself remains official/as served.
+protocol, routing, files and authority tests still run. CI installs only the
+tested SDK release, 2026.11.12, in a disposable prefix. The retained minimum
+requires a separate run. SDK tests exercise selected interfaces. Source
+contracts cited for 2026.11.5 remain unverified for later releases, and Gateway
+loading of the shipped plugin requires separate evidence.
 
-To check stable OpenClaw 2026.11.10 with an explicit exact-version expectation:
+To check OpenClaw 2026.11.12 with an explicit exact-version expectation:
 
 ```sh
 ENCLOS_OPENCLAW_PACKAGE=/path/to/openclaw \
-ENCLOS_OPENCLAW_EXPECTED_VERSION=2026.11.10 \
+ENCLOS_OPENCLAW_EXPECTED_VERSION=2026.11.12 \
   node --test channels/openclaw/tests/*.test.js
 ```
 
 The override must be a nonempty release version and must exactly match the
-installed package. Without it, the expectation is `TESTED_OPENCLAW` (2026.11.10).
-The explicit expectation is independent of the installed package: a different
-installed version fails the check. The same override checks the minimum,
-2026.11.5, exactly (for example `ENCLOS_OPENCLAW_EXPECTED_VERSION=2026.11.5`),
-with no change to the production minimum. This test-only override does not change the
-production minimum or known-checked releases.
+installed package. Without it, the expectation is `TESTED_OPENCLAW` (2026.11.12).
+The exact match catches cases where the package under test differs from the
+requested release. For a manual SDK run against the retained minimum, set
+`ENCLOS_OPENCLAW_EXPECTED_VERSION=2026.11.5` and point
+`ENCLOS_OPENCLAW_PACKAGE` at that release. The override applies only to tests.
 
 ## Historical combined-stack checks (superseded)
 

@@ -38,7 +38,7 @@ test('the installed package exports what enclos usage\'s reader loads from it (#
   }
 });
 
-test('the installed public SDK registers the package and builds isolated session keys', { skip: !installed }, async () => {
+test('the installed public SDK registers a channel entry directly and builds isolated session keys', { skip: !installed }, async () => {
   assertOpenClawVersion(JSON.parse(readFileSync(path.join(installed, 'package.json'))).version, expectedVersion);
   const sdk = await import(pathToFileURL(path.join(installed, 'dist/plugin-sdk/channel-core.js')));
   const routing = await import(pathToFileURL(path.join(installed, 'dist/plugin-sdk/routing.js')));

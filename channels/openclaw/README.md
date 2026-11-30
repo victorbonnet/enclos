@@ -7,9 +7,10 @@ route to the host. Text and unsolicited output are baseline. Typing, native
 command discovery, files, exact tool events and sandbox policy requests are negotiated
 only when their native adapters/hooks have been registered.
 
-The package is tested against **OpenClaw 2026.11.10**. The channel requires
-OpenClaw 2026.11.5 or newer and checks the native interfaces at account startup. The
-SDK is experimental. This does not change enclos's installer-as-served policy.
+CI runs the native SDK tests with **OpenClaw 2026.11.12**. The channel requires
+OpenClaw 2026.11.5 or newer and checks the native interfaces at account startup.
+CI covers only the tested release. Source observations cited for 2026.11.5
+remain unverified for later releases. The SDK is experimental.
 There are no runtime dependencies besides Node's standard library and the host's
 public `openclaw/plugin-sdk` entry points.
 
@@ -241,12 +242,12 @@ JavaScript ships with enclos. No TypeScript compiler or upstream development
 dependencies are installed. The transport tests use disposable Unix sockets and
 fake secrets, and read the Rust/Hermes wire fixtures. Native SDK registration and
 session-key checks are optional when the exact installed package is unavailable.
-The approval source harness uses public SDK lifecycle calls and an in-memory
+The approval test harness uses public SDK lifecycle calls and an in-memory
 canonical resolver transport: it verifies native action sets, exact reviewer
 parameters and receipts without starting a gateway client or executing a command.
-Live gateway/plugin loading, Seatbelt socket reachability and real model/scheduled
-output are recorded separately in `prototype/m5/`; source/fixture tests alone do
-not establish those behaviors.
+The SDK tests exercise selected interfaces directly. Gateway plugin loading,
+including acceptance of the shipped build metadata, requires a separate check.
+See `prototype/m5/` for live observations.
 
 The channel keeps the latest 10,000 inbound receipts per account and preserves
 in-flight receipts until dispatch finishes. It retains up to 4,096 conversation
