@@ -647,6 +647,13 @@ source = "litellm@6c5aec07b49da18435ec19ba0879552f1951cc8a"
 
 [[models]]
 model_provider = "gemini"
+id = "genie-4"
+input = 1.5
+output = 9.0
+source = "litellm@30ec106f17994afed1a7690dd8e1ed34fa0f22f0"
+
+[[models]]
+model_provider = "gemini"
 id = "learnlm-1.5-pro-experimental"
 input = 0.0
 output = 0.0
@@ -1818,6 +1825,14 @@ source = "litellm@6c5aec07b49da18435ec19ba0879552f1951cc8a"
 
 [[models]]
 model_provider = "openai"
+id = "gpt-6-astra-healthcare"
+input = 10.0
+output = 50.0
+cache_read = 1.0
+source = "litellm@30ec106f17994afed1a7690dd8e1ed34fa0f22f0"
+
+[[models]]
+model_provider = "openai"
 id = "gpt-6-astra-law"
 input = 10.0
 output = 50.0
@@ -1848,8 +1863,8 @@ id = "gpt-6-rosalind"
 input = 10.0
 output = 50.0
 cache_read = 1.0
-cache_write = 18.75
-source = "litellm@6c5aec07b49da18435ec19ba0879552f1951cc8a"
+cache_write = 12.5
+source = "litellm@30ec106f17994afed1a7690dd8e1ed34fa0f22f0"
 
 [[models]]
 model_provider = "openai"
@@ -1871,6 +1886,14 @@ source = "litellm@6c5aec07b49da18435ec19ba0879552f1951cc8a"
 
 [[models]]
 model_provider = "openai"
+id = "gpt-6.1-sol-healthcare"
+input = 2.0
+output = 10.0
+cache_read = 0.1
+source = "litellm@30ec106f17994afed1a7690dd8e1ed34fa0f22f0"
+
+[[models]]
+model_provider = "openai"
 id = "gpt-6.1-terra"
 input = 1.0
 output = 5.0
@@ -1889,6 +1912,15 @@ source = "litellm@6c5aec07b49da18435ec19ba0879552f1951cc8a"
 
 [[models]]
 model_provider = "openai"
+id = "gpt-6.2-astra-healthcare"
+input = 8.0
+output = 40.0
+cache_read = 0.4
+cache_write = 10.0
+source = "litellm@30ec106f17994afed1a7690dd8e1ed34fa0f22f0"
+
+[[models]]
+model_provider = "openai"
 id = "gpt-6.2-astra-law"
 input = 8.0
 output = 40.0
@@ -1904,6 +1936,15 @@ output = 10.0
 cache_read = 0.1
 cache_write = 2.5
 source = "litellm@6c5aec07b49da18435ec19ba0879552f1951cc8a"
+
+[[models]]
+model_provider = "openai"
+id = "gpt-6.2-sol-healthcare"
+input = 2.0
+output = 10.0
+cache_read = 0.1
+cache_write = 2.5
+source = "litellm@30ec106f17994afed1a7690dd8e1ed34fa0f22f0"
 
 [[models]]
 model_provider = "openai"
@@ -2403,11 +2444,27 @@ source = "litellm@6c5aec07b49da18435ec19ba0879552f1951cc8a"
 
 [[models]]
 model_provider = "xai"
+id = "grok-4.6-latest"
+input = 2.0
+output = 6.0
+cache_read = 0.5
+source = "litellm@30ec106f17994afed1a7690dd8e1ed34fa0f22f0"
+
+[[models]]
+model_provider = "xai"
 id = "grok-4.7"
 input = 2.0
 output = 6.0
 cache_read = 0.5
 source = "litellm@6c5aec07b49da18435ec19ba0879552f1951cc8a"
+
+[[models]]
+model_provider = "xai"
+id = "grok-4.7-latest"
+input = 2.0
+output = 6.0
+cache_read = 0.5
+source = "litellm@30ec106f17994afed1a7690dd8e1ed34fa0f22f0"
 
 [[models]]
 model_provider = "xai"
