@@ -263,6 +263,7 @@ class EnclosAdapter(BasePlatformAdapter):
         self._questions.bridge_supports = "questions" in hello.get("capabilities", [])
         self._questions.bridge_runtime_supports = "runtime_approvals" in hello.get("capabilities", [])
         self._held.bridge_supports = "held_tasks" in hello.get("capabilities", [])
+        self._held.decision_snapshots = "held_task_decisions" in hello.get("capabilities", [])
         self._reporter.bridge = frozenset(hello.get("capabilities", []))
         # An older bridge would answer each `usage` as an unknown type.
         self._bridge_usage = "usage" in hello.get("capabilities", [])
@@ -289,6 +290,8 @@ class EnclosAdapter(BasePlatformAdapter):
                 capabilities.append("abort")
             if self._held.native:
                 capabilities.append("held_tasks")
+                if self._held.decision_snapshots:
+                    capabilities.append("held_task_decisions")
             if self._pings is not None:
                 capabilities.append("task_events")
             capabilities.extend(self._reporter.capabilities)

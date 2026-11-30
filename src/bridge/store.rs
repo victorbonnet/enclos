@@ -666,6 +666,24 @@ CREATE TABLE IF NOT EXISTS held_tasks (
     answer TEXT,
     PRIMARY KEY (agent, task)
 );
+CREATE TABLE IF NOT EXISTS hold_reminder_claims (
+    person TEXT NOT NULL,
+    agent TEXT NOT NULL,
+    task TEXT NOT NULL,
+    episode TEXT NOT NULL,
+    started_at INTEGER NOT NULL,
+    PRIMARY KEY (person, agent, task, episode)
+);
+CREATE TABLE IF NOT EXISTS held_decision_recipients (
+    agent TEXT NOT NULL,
+    task TEXT NOT NULL,
+    person TEXT NOT NULL,
+    PRIMARY KEY (agent, task),
+    FOREIGN KEY (agent, task) REFERENCES held_tasks(agent, task) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS quiet_decision_devices (
+    device TEXT PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE
+);
 CREATE TABLE IF NOT EXISTS agent_names (agent TEXT PRIMARY KEY, revision INTEGER NOT NULL CHECK(typeof(revision) = 'integer' AND revision >= 0), display_name TEXT);
 CREATE TABLE IF NOT EXISTS agent_avatars (agent TEXT PRIMARY KEY, revision INTEGER NOT NULL CHECK(revision>=0), version TEXT, image BLOB);
 CREATE TABLE IF NOT EXISTS approvals (id TEXT PRIMARY KEY, body TEXT NOT NULL, state TEXT NOT NULL);

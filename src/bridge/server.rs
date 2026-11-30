@@ -34,6 +34,8 @@ mod authority;
 #[path = "avatars.rs"]
 mod avatars;
 pub(crate) use avatars::normalize as normalize_photo;
+#[path = "decision_projection.rs"]
+mod decision_projection;
 #[path = "deletions.rs"]
 mod deletions;
 #[path = "forget.rs"]
@@ -301,6 +303,7 @@ struct Hub {
     open_item_devices: Mutex<HashSet<String>>,
     /// Resumes of held tasks sent to plugins, and each agent's connection.
     held_tasks: Mutex<held_tasks::HeldTaskRequests>,
+    decision_projection: Mutex<decision_projection::Projection>,
     task_boards: task_boards::TaskBoards,
     /// The last read of what the agents' runtimes recorded of their usage
     /// (issue #366).
@@ -821,6 +824,7 @@ impl Hub {
             open_items: Mutex::new(HashMap::new()),
             open_item_devices: Mutex::new(HashSet::new()),
             held_tasks: Mutex::new(Default::default()),
+            decision_projection: Mutex::new(Default::default()),
             task_boards: task_boards::TaskBoards::default(),
             runtime_usage: Default::default(),
             task_details: Mutex::new(Default::default()),
@@ -900,6 +904,19 @@ impl Hub {
         seq: i64,
         text: &str,
     ) {
+        self.push_conversation_if_away(store, person, agent, conversation, (seq, text), false);
+    }
+
+    fn push_conversation_if_away(
+        &self,
+        store: &Store,
+        person: &str,
+        agent: &str,
+        conversation: &str,
+        message: (i64, &str),
+        legacy_decisions_only: bool,
+    ) {
+        let (seq, text) = message;
         let Some((pusher, _)) = &self.push else {
             return;
         };
@@ -930,6 +947,10 @@ impl Hub {
             if device.person != person {
                 continue;
             }
+            if legacy_decisions_only && !store.quiet_decisions(&device.id).is_ok_and(|quiet| !quiet)
+            {
+                continue;
+            }
             let Some(token) = device.push_token else {
                 continue;
             };
@@ -940,6 +961,7 @@ impl Hub {
                 push_key: device.push_key,
                 seq,
                 preview: preview.clone(),
+                decision_is_current: None,
             });
         }
     }
@@ -1354,6 +1376,14 @@ impl Hub {
                     // plugin) fails now, not after 15 minutes; a routine
                     // control waiting on it gets its answer.
                     FromPlugin::Error(error) => {
+                        if hub.conditional_answer_reply(
+                            &agent,
+                            generation,
+                            error.of.as_ref(),
+                            Err(error.code),
+                        ) {
+                            continue;
+                        }
                         if hub.delete_answer(
                             &agent,
                             generation,
@@ -1413,6 +1443,32 @@ impl Hub {
                     }
                     FromPlugin::HeldTaskResumed { of } => {
                         hub.held_task_resumed(&store, &agent, &routine_connection, &of);
+                    }
+                    FromPlugin::HeldTaskAnswered { of } => {
+                        hub.conditional_answer_reply(&agent, generation, Some(&of), Ok(()));
+                    }
+                    FromPlugin::HeldTaskSnapshot(snapshot) => {
+                        if !hub.agents().contains(&endpoint) {
+                            break;
+                        }
+                        let result = hub.held_task_snapshot(
+                            &store,
+                            &agent,
+                            &routine_connection,
+                            generation,
+                            snapshot,
+                        );
+                        if result.is_ok() && hub.remind_held(&store, &agent).is_err() {
+                            eprintln!("enclos app: could not evaluate delayed decision reminders");
+                        }
+                        held_tasks::acknowledge_report(&mut acks, &message.id, result);
+                    }
+                    FromPlugin::FeatureProgress(snapshot) => {
+                        if !hub.agents().contains(&endpoint) {
+                            break;
+                        }
+                        let result = hub.report_feature_progress(&agent, generation, snapshot);
+                        held_tasks::acknowledge_report(&mut acks, &message.id, result);
                     }
                     FromPlugin::QuestionAsk {
                         conversation,
@@ -2244,6 +2300,14 @@ const NO_ROOM: &str = "the message's details leave no room for its text in a dev
 
 /// Whether `body` fits one device-leg message once sealed, with an id as
 /// long as [`new_id`] makes.
+fn unsupported_hold_action(of: MessageId) -> ToDevice {
+    ToDevice::Error(ErrorBody {
+        of: Some(of),
+        code: ErrorCode::Unsupported,
+        message: "This decision source cannot apply the action at the reviewed version.".into(),
+    })
+}
+
 pub(super) fn fits_device(body: &ToDevice) -> bool {
     let id = MessageId::new("f".repeat(36)).expect("a valid id");
     encode_line(&Envelope::new(id, body.clone())).len() <= MAX_DEVICE_MESSAGE
@@ -3199,6 +3263,12 @@ fn connection(
         .lock()
         .expect("not poisoned")
         .remove(&device.id);
+    store
+        .set_quiet_decisions(
+            &device.id,
+            device_capabilities.contains(&Capability::HeldTaskDecisions),
+        )
+        .map_err(|error| error.to_string())?;
     link.send(ToDevice::Authenticated {
         person: person.clone(),
         capabilities: hub.capabilities(&person),
@@ -3726,11 +3796,22 @@ fn run_session(
                     link.send(ToDevice::Error(error))?;
                 }
             }
+            FromDevice::FeatureProgressGet { agent } => {
+                link.send(hub.feature_progress(store, device, person, message.id, agent))?;
+            }
+            FromDevice::HeldTaskStatusGet { agent } => {
+                link.send(hub.held_task_status(store, device, person, message.id, agent))?;
+            }
             FromDevice::HeldTaskResume {
                 agent,
                 task,
                 revision,
             } => {
+                if hub.uses_decision_snapshot_controls(store, device, person, &agent, task.as_str())
+                {
+                    link.send(unsupported_hold_action(message.id))?;
+                    continue;
+                }
                 let request = held_tasks::ResumeRequest {
                     agent,
                     task,
@@ -3747,11 +3828,24 @@ fn run_session(
                 revision,
                 answer,
             } => {
+                let conditional = hub.uses_decision_snapshot_controls(
+                    store,
+                    device,
+                    person,
+                    &agent,
+                    task.as_str(),
+                );
                 let request = held_tasks::ResumeRequest {
                     agent,
                     task,
                     revision,
                 };
+                if conditional {
+                    let result = hub
+                        .answer_held_decision(store, device, person, message.id, request, answer);
+                    link.send(result.unwrap_or_else(ToDevice::Error))?;
+                    continue;
+                }
                 match hub.held_task_answer(store, device, person, &message.id, &request, &answer) {
                     Err(error) => link.send(ToDevice::Error(error))?,
                     Ok((conversation, said, card)) => {

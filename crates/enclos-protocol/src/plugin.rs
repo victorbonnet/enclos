@@ -54,6 +54,17 @@ pub enum FromBridge {
         person: Person,
         device: String,
     },
+    /// Apply one supported answer at an exact source version and episode.
+    /// The envelope id is the stable idempotency key for this request.
+    #[serde(rename = "held_task.answer")]
+    HeldTaskAnswer {
+        task: HeldTaskId,
+        revision: crate::HeldTaskRevision,
+        episode: crate::HeldTaskRevision,
+        person: Person,
+        device: String,
+        answer: crate::held_task::HeldTaskAnswer,
+    },
     /// The detail of one of the agent's tasks, by the runtime's id
     /// (`task_details`): a read, which the plugin answers `task.detail` or
     /// an `error` (`not_found` for a task that is not the agent's).
@@ -167,6 +178,7 @@ pub enum FromBridge {
 
 /// The `type`s of [`FromBridge`].
 pub const FROM_BRIDGE_TYPES: &[&str] = &[
+    "held_task.answer",
     "question.answer",
     "question.sync",
     "held_task.resume",
@@ -214,9 +226,17 @@ pub enum FromPlugin {
     HeldTasks {
         tasks: Vec<crate::held_task::HeldTask>,
     },
+    #[serde(rename = "held_tasks.snapshot")]
+    HeldTaskSnapshot(crate::held_task::HoldSnapshot),
+    #[serde(rename = "feature_progress")]
+    FeatureProgress(crate::feature_progress::Snapshot),
     /// The runtime resumed the task a `held_task.resume` named.
     #[serde(rename = "held_task.resumed")]
     HeldTaskResumed { of: MessageId },
+    /// The source applied a conditional answer. The source also reports
+    /// the resulting state in a new decision snapshot.
+    #[serde(rename = "held_task.answered")]
+    HeldTaskAnswered { of: MessageId },
     /// The plugin's answer to the bridge's `hello`.
     #[serde(rename = "hello")]
     Hello {
@@ -316,6 +336,9 @@ pub enum FromPlugin {
 
 /// The `type`s of [`FromPlugin`].
 pub const FROM_PLUGIN_TYPES: &[&str] = &[
+    "held_tasks.snapshot",
+    "held_task.answered",
+    "feature_progress",
     "question.ask",
     "question.update",
     "routine.response",
@@ -443,6 +466,17 @@ pub enum Capability {
     /// It reports its runtime's held tasks and resumes one (`held_tasks`,
     /// `held_task.resume`); requires the bridge's matching hello capability.
     HeldTasks,
+    /// Full, current hold snapshots with explicit person/team/unknown ownership.
+    HeldTaskDecisions,
+    /// Stable source episode identity and trusted start time.
+    HoldEpisodes,
+    /// Fresh snapshots explicitly mark episodes eligible for a reminder.
+    HoldReminders,
+    HoldAnswerChoice,
+    HoldAnswerText,
+    HoldAnswerAgent,
+    /// Explicit feature associations and stage observations.
+    FeatureProgress,
     /// It reports what the agent is doing (`agent.activity`).
     Activity,
     /// It reports the agent's tasks (`task.update`, `tasks`).

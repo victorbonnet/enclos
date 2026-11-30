@@ -124,6 +124,9 @@ impl Hub {
                 .question_time(&q.definition.id)
                 .map_err(|e| e.to_string())?;
             items.push(OpenItem {
+                availability: None,
+                observed_at: None,
+                episode: None,
                 version: format!("question:{}", q.definition.id),
                 id: q.definition.id.to_string(),
                 kind: if q.definition.approval.is_some() {
@@ -145,17 +148,39 @@ impl Hub {
                 .indexed_held_tasks_for(person)
                 .map_err(|e| e.to_string())?
             {
+                use enclos_protocol::feature_progress::Availability;
+                use enclos_protocol::held_task::DecisionOwner;
+                if held.decision_owner == Some(DecisionOwner::Team) {
+                    continue;
+                }
+                if held.decision_owner.is_some() && !self.serves(&held.info.agent) {
+                    continue;
+                }
+                let (availability, observed_at) = held.decision_owner.map_or((None, None), |_| {
+                    let (availability, observed_at) = self.hold_snapshot_status(&held.info.agent);
+                    (
+                        Some(if availability == Availability::Unknown {
+                            Availability::Stale
+                        } else {
+                            availability
+                        }),
+                        observed_at,
+                    )
+                });
                 // An ask is the person's decision, whatever the block kind says: the
                 // plugin applies this rule and the bridge applies it again, so a hold
                 // that carries a question still shows under "Needs you" even when a
                 // sender marks it `team`.
-                let waits_on = if held.info.ask.is_some() {
+                let waits_on = if held.decision_owner.is_none() && held.info.ask.is_some() {
                     WaitsOn::Person
                 } else {
                     held.waits_on
                 };
                 let h = held.info;
                 items.push(OpenItem {
+                    availability,
+                    observed_at,
+                    episode: held.episode,
                     version: format!("held:{}", h.revision),
                     id: h.task.to_string(),
                     kind: OpenItemKind::HeldTask,
@@ -175,6 +200,9 @@ impl Hub {
                 .filter(|a| matches!(a.state.as_str(), "pending" | "applying" | "failed"))
             {
                 items.push(OpenItem {
+                    availability: None,
+                    observed_at: None,
+                    episode: None,
                     version: format!("policy:{}:{}", a.revision, a.state),
                     id: a.request,
                     kind: OpenItemKind::PolicyRequest,

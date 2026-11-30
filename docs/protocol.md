@@ -597,6 +597,75 @@ Every id and label passes the shared rule of `enclos_protocol::visible` (no cont
 
 ## Held tasks
 
+### Negotiated decision snapshots
+
+`held_task_decisions` in both channel hellos selects `held_tasks.snapshot`
+in place of `held_tasks`. The report has a strictly increasing positive
+`revision` per connection, `observed_at` as Unix seconds, and a complete
+`tasks` array of at most 32 entries. An incomplete read sends no current
+snapshot. A later acknowledged complete snapshot may release absent tasks.
+Only the active channel may supply the report. At 45 seconds without a
+current observation, the last-known projection is stale.
+
+- `decision_owner` is `person`, `team` or `unknown`. Missing or unrecognized
+  values are unknown. A team wait stays out of Needs you. Unknown stays in
+  Needs you and has no reminder or conditional action.
+- If separately negotiated, `hold_episodes` permits `episode` with a
+  stable opaque `id` and trusted `started_at` in Unix seconds. Omission
+  means unknown. The source must retain its identity across revisions and
+  restarts and use a new identity on release and re-hold or change of recipient.
+- With `hold_reminders` as well, `episode.reminder_eligible: true` explicitly
+  permits consideration. The host requires 15 minutes by the source clock
+  and by observed monotonic continuity, deduplicates before enqueue, and
+  sends only when away to paired devices with a push token that opted in.
+  Delivery may remain unknown even after a durable claim.
+
+A device opts in by naming `held_task_decisions` in `auth.capabilities`.
+The authenticated capability of the same name advertises host support.
+`held_tasks.status` takes an `agent` and returns a correlated response
+(`of`) with `availability` (`current`, `stale`, `unknown`, or `unsupported`),
+`observed_at` when known,
+`episodes`, `reminders`, and `answer_forms`. Negotiate scope and freshness
+per source. Decision entries of `open_items` carry the same availability
+vocabulary and an optional `episode`. Legacy clients keep their existing
+alerts even with a newer adapter. The sealed preview of a quiet reminder
+has `kind: "held_decision_reminder"` and generic `text`, without a task
+title, decision or answer. It uses the associated message sequence on the
+outer push envelope. Clients refresh the projection on opening this type.
+
+`hold_answer_choice`, `hold_answer_text` and `hold_answer_agent` advertise
+conditional support independently. The bridge forwards a supported live
+`held_task.answer` only at the reviewed card revision, translating to its
+source `revision` and `episode`. The source atomically checks the version,
+episode and action, and applies the answer at most once using the bridge
+envelope ID for idempotency. It returns `held_task.answered` with `of` on
+acceptance, and reports the resulting state in a new snapshot. The bridge
+returns a correlated acknowledgement or an error. On a lost receipt the
+outcome is unconfirmed. Refresh before deciding again. This path does not
+queue or replay an answer as a conversation message.
+
+### Reported feature progress
+
+With `feature_progress` in both channel hellos, a channel may send a
+full `feature_progress` frame with `revision`, `observed_at` (Unix seconds)
+and `features`. The source keeps revisions ordered across reconnects and
+sends a fresh authoritative observation on connect. Up to eight features
+per agent are allowed, with their opaque `id`, `label` and up to eight
+`stages` each. A stage has a `label`, optional `owner`, `status`, `reason`,
+and `wait` (`person`, `team`, `scheduled`, `failure` or `unknown`).
+Labels are bounded and stripped of hidden characters. Multiple simultaneous
+stages preserve the reported order. No agent or feature associations are
+derived by the bridge.
+
+A device can ask `feature_progress.get` with an `agent` if advertised at
+authentication. The reply is correlated by `of` and reports the agent,
+`availability`, and the optional `snapshot`. A fresh, explicit empty
+snapshot is different from unavailable data. The bridge retains last-known
+reports in memory, scoped to the recipient and agent, and rejects older
+revisions during the bridge run. See [ADR 0080](adr/0080-quiet-held-decisions-and-reported-progress.md).
+
+### Legacy held-task reports
+
 A held task is background work an agent's runtime started that has stopped and waits for a person before it runs again, such as a blocked task on Hermes's kanban board ([ADR 0066](adr/0066-held-tasks-stay-with-the-runtime.md), proposed). The runtime keeps the task: its definition, state, retries and history. enclos keeps no second board and never runs or retries the work; the bridge keeps a card for each held task, not the task. An optional `held_tasks` capability, in both the bridge's and the plugin's `hello`, carries them; the types are `enclos_protocol::held_task`. What is built so far, and what is still to verify, is in [design §14](design.md#14-awaiting-prototype-verification).
 
 **The plugin's report.** A plugin that announces `held_tasks` to a bridge that announced it sends `held_tasks` with `tasks`: every task held now that its own agent started, less those its runtime wakes that agent for and that the agent has not handed to the person ([ADR 0072](adr/0072-a-held-task-asks-the-person-only-when-its-agent-says-so.md), proposed; Hermes below), after the `hello`, and again whenever one is held, changes or is no longer held. It reads them from the runtime's own state, prompted by the runtime's events or a periodic read, never from the text of the runtime's notifications. The message is the whole list, not a change: a task absent from it is no longer held. So it is not kept in the plugin's outbox: the bridge acknowledges it once stored, and one lost or refused is replaced by the next, or by the one after the next `hello`. Each task has:

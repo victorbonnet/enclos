@@ -223,6 +223,7 @@ fn fcm_answers_are_sorted_into_sent_gone_and_failed() {
 
 fn job(device: &str, seq: i64) -> Job {
     Job {
+        decision_is_current: None,
         device: device.to_owned(),
         person: "alice@example.com".to_owned(),
         token: format!("token-{device}"),

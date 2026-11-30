@@ -551,7 +551,6 @@ impl PushService for Fcm {
 
 /// One push to make: a device, the token it gave, its `push_key`, and the
 /// preview's plaintext (`docs/protocol.md`, Notifications).
-#[derive(Clone, PartialEq, Eq)]
 pub struct Job {
     pub device: String,
     pub person: String,
@@ -559,6 +558,8 @@ pub struct Job {
     pub push_key: Vec<u8>,
     pub seq: i64,
     pub preview: Vec<u8>,
+    /// Optional final check specific to a delayed decision reminder.
+    pub decision_is_current: Option<Box<dyn Fn() -> bool + Send>>,
 }
 
 impl std::fmt::Debug for Job {
@@ -638,7 +639,16 @@ fn work(waiting: Receiver<Job>, mut service: Box<dyn PushService>, host: &str, s
             }
             let sent = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 match payload(host, &job) {
-                    Ok(payload) => service.send(&job.token, &payload),
+                    Ok(payload) => {
+                        if job
+                            .decision_is_current
+                            .as_ref()
+                            .is_some_and(|check| !check())
+                        {
+                            return None;
+                        }
+                        service.send(&job.token, &payload)
+                    }
                     Err(why) => Some(Outcome::Failed(why)),
                 }
             }));
@@ -659,7 +669,11 @@ fn work(waiting: Receiver<Job>, mut service: Box<dyn PushService>, host: &str, s
 /// bridge cannot vouch for.
 fn still_paired(path: &Path, job: &Job) -> bool {
     match Store::open(path).and_then(|store| store.device(&job.device)) {
-        Ok(Some(device)) => device.push_token.as_deref() == Some(job.token.as_str()),
+        Ok(Some(device)) => {
+            device.person == job.person
+                && device.push_key == job.push_key
+                && device.push_token.as_deref() == Some(job.token.as_str())
+        }
         Ok(None) => false,
         Err(e) => {
             eprintln!(

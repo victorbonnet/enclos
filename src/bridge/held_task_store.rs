@@ -4,7 +4,8 @@
 //! stored together.
 use super::*;
 use enclos_protocol::held_task::{
-    ANSWERED_IN_CONVERSATION, HeldTask, HeldTaskAsk, HeldTaskInfo, HeldTaskState, WaitsOn,
+    ANSWERED_IN_CONVERSATION, DecisionOwner, HeldTask, HeldTaskAsk, HeldTaskInfo, HeldTaskState,
+    HoldEpisode, WaitsOn,
 };
 use enclos_protocol::{ConversationId, HeldTaskId, HeldTaskRevision};
 
@@ -18,10 +19,19 @@ pub struct StoredHeldTask {
     /// The raw task's own `waits_on`, the plugin legs' to read, which a
     /// device never sees on the card.
     pub waits_on: WaitsOn,
+    pub decision_owner: Option<DecisionOwner>,
+    pub episode: Option<HoldEpisode>,
     pub runtime_revision: HeldTaskRevision,
     pub owner: String,
+    recipient: Option<String>,
 }
 
+impl StoredHeldTask {
+    pub fn visible_to(&self, person: &str) -> bool {
+        self.owner == person
+            && (self.decision_owner.is_none() || self.recipient.as_deref() == Some(person))
+    }
+}
 /// A card that changed, and the history message the change added, if any.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeldTaskChange {
@@ -30,8 +40,9 @@ pub struct HeldTaskChange {
 }
 
 const HELD_COLUMNS: &str =
-    "SELECT h.agent, h.conversation, h.body, h.state, h.revision, c.owner, h.task, h.answer
-     FROM held_tasks h JOIN conversations c ON c.id = h.conversation";
+    "SELECT h.agent, h.conversation, h.body, h.state, h.revision, c.owner, h.task, h.answer, r.person
+     FROM held_tasks h JOIN conversations c ON c.id = h.conversation
+     LEFT JOIN held_decision_recipients r ON r.agent=h.agent AND r.task=h.task";
 
 /// A state a card is stored in: never [`HeldTaskState::Unknown`], which
 /// only a device reads, for a state from a newer bridge.
@@ -101,8 +112,11 @@ fn read_card(row: &rusqlite::Row) -> rusqlite::Result<Row> {
             revision,
         },
         waits_on: task.waits_on,
+        decision_owner: task.decision_owner,
+        episode: task.episode,
         runtime_revision: task.revision,
         owner,
+        recipient: row.get(8)?,
     }))
 }
 
@@ -149,6 +163,9 @@ fn card_in(db: &Connection, agent: &str, task: &str) -> rusqlite::Result<Option<
 /// What a card's first history message says: readable on its own, so an
 /// app that does not know held tasks still tells the person.
 pub fn held_text(task: &HeldTask) -> String {
+    if task.decision_owner.is_some() {
+        return "A task is held. Open its card for details.".into();
+    }
     // What the agent wrote for the person comes first (ADR 0073).
     if let Some(ask) = task.ask.as_ref().filter(|ask| !ask.settled) {
         return ask.text(&task.title);
@@ -231,25 +248,100 @@ fn leave(
         "UPDATE held_tasks SET state = ?3, revision = revision + 1 WHERE agent = ?1 AND task = ?2",
         params![info.agent, info.task.as_str(), state_text(state)],
     )?;
-    let message = add_message(
-        tx,
-        info.conversation.as_str(),
-        &info.task,
-        &left_text(state, &info.title),
-        "status",
-    )?;
+    let message = if card.decision_owner.is_none() {
+        Some(add_message(
+            tx,
+            info.conversation.as_str(),
+            &info.task,
+            &left_text(state, &info.title),
+            "status",
+        )?)
+    } else {
+        None
+    };
     let card = card_in(tx, &info.agent, info.task.as_str())?
         .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
-    Ok(HeldTaskChange {
-        card,
-        message: Some(message),
-    })
+    Ok(HeldTaskChange { card, message })
 }
 
 impl Store {
+    pub fn quiet_decisions(&self, device: &str) -> rusqlite::Result<bool> {
+        self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM quiet_decision_devices WHERE device=?1)",
+            [device],
+            |row| row.get(0),
+        )
+    }
+
+    pub fn set_quiet_decisions(&self, device: &str, enabled: bool) -> rusqlite::Result<()> {
+        let query = if enabled {
+            "INSERT OR IGNORE INTO quiet_decision_devices(device) VALUES (?1)"
+        } else {
+            "DELETE FROM quiet_decision_devices WHERE device=?1"
+        };
+        self.db.execute(query, [device]).map(drop)
+    }
+
+    pub fn held_notice_seq(&self, conversation: &str, task: &str) -> rusqlite::Result<Option<i64>> {
+        self.db.query_row(
+            "SELECT MAX(seq) FROM messages WHERE conversation=?1 AND held_task=?2 AND kind='notify'",
+            params![conversation, task],
+            |row| row.get(0),
+        )
+    }
+
+    pub fn claim_hold_reminder(
+        &self,
+        person: &str,
+        agent: &str,
+        task: &str,
+        episode: &HoldEpisode,
+        revision: u64,
+        observed_at: i64,
+    ) -> rusqlite::Result<bool> {
+        const RETENTION: i64 = 30 * 24 * 60 * 60;
+        let revision = i64::try_from(revision).map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.db,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        // A high-water mark prevents old, pruned episodes from becoming
+        // eligible again after a wall-clock rollback or restart.
+        let newest = tx
+            .query_row(
+                "SELECT CAST(value AS INTEGER) FROM settings WHERE name='hold_reminder_clock'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+        if observed_at < newest || episode.started_at <= observed_at.saturating_sub(RETENTION) {
+            return Ok(false);
+        }
+        tx.execute(
+            "INSERT INTO settings (name, value) VALUES ('hold_reminder_clock', ?1)
+             ON CONFLICT(name) DO UPDATE SET value=excluded.value",
+            [observed_at],
+        )?;
+        tx.execute(
+            "DELETE FROM hold_reminder_claims WHERE started_at<=?1",
+            [observed_at.saturating_sub(RETENTION)],
+        )?;
+        let count = tx.execute(
+            "INSERT OR IGNORE INTO hold_reminder_claims(person,agent,task,episode,started_at)
+             SELECT ?1,?2,?3,?4,?6 WHERE (SELECT COUNT(*) FROM hold_reminder_claims) < 8192
+             AND EXISTS (SELECT 1 FROM settings WHERE name='host_person' AND value=?1)
+             AND EXISTS (SELECT 1 FROM held_tasks h JOIN conversations c ON c.id=h.conversation
+                 JOIN held_decision_recipients r ON r.agent=h.agent AND r.task=h.task
+                 WHERE c.owner=?1 AND r.person=?1 AND h.agent=?2 AND h.task=?3 AND h.revision=?5 AND h.state='held')",
+            params![person, agent, task, episode.id.as_str(), revision, episode.started_at],
+        )?;
+        tx.commit()?;
+        Ok(count == 1)
+    }
     /// Agent `agent`'s card for `task`.
     pub fn held_task(&self, agent: &str, task: &str) -> rusqlite::Result<Option<StoredHeldTask>> {
-        card_in(&self.db, agent, task)
+        Ok(card_in(&self.db, agent, task)?.filter(|card| card.visible_to(&card.owner)))
     }
 
     /// The card a history message of conversation `conversation` links to.
@@ -267,7 +359,7 @@ impl Store {
             )
             .optional()?
         {
-            Some(row) => usable(Ok(row)),
+            Some(row) => Ok(usable(Ok(row))?.filter(|card| card.visible_to(&card.owner))),
             None => Ok(None),
         }
     }
@@ -275,7 +367,9 @@ impl Store {
     /// Every card still `held` in `person`'s conversations, oldest first:
     /// what each sync sends, whatever its `since`.
     pub fn held_tasks_for(&self, person: &str) -> rusqlite::Result<Vec<StoredHeldTask>> {
-        cards(&self.db, "c.owner = ?1 AND h.state = 'held'", person)
+        let mut held = cards(&self.db, "c.owner = ?1 AND h.state = 'held'", person)?;
+        held.retain(|card| card.visible_to(person));
+        Ok(held)
     }
 
     /// What each sync sends: every card still `held` in `person`'s
@@ -283,11 +377,13 @@ impl Store {
     /// agent (ADR 0073), so a device that missed an answer's reply learns
     /// it was taken. "Needs you" reads only the held ones.
     pub fn synced_held_tasks_for(&self, person: &str) -> rusqlite::Result<Vec<StoredHeldTask>> {
-        cards(
+        let mut held = cards(
             &self.db,
             "c.owner = ?1 AND h.state IN ('held', 'answered')",
             person,
-        )
+        )?;
+        held.retain(|card| card.visible_to(person));
+        Ok(held)
     }
 
     /// Skip unreadable historical cards just as native card sync does;
@@ -316,6 +412,7 @@ impl Store {
         )?;
         let mut changes = Vec::new();
         let mut listed = std::collections::HashSet::new();
+        let owner = self.host_person()?;
         for task in tasks {
             listed.insert(task.task.as_str());
             let body = serde_json::to_string(task)
@@ -332,7 +429,7 @@ impl Store {
                     if matches!(
                         card.info.state,
                         HeldTaskState::Held | HeldTaskState::Answered
-                    ) =>
+                    ) && (card.decision_owner.is_none() || card.recipient == owner) =>
                 {
                     let stored: String = tx.query_row(
                         "SELECT body FROM held_tasks WHERE agent = ?1 AND task = ?2",
@@ -340,7 +437,9 @@ impl Store {
                         |row| row.get(0),
                     )?;
                     let stored = serde_json::from_str::<HeldTask>(&stored).ok();
-                    if stored.as_ref() == Some(task) {
+                    if stored.as_ref() == Some(task)
+                        && (task.decision_owner.is_none() || card.recipient == owner)
+                    {
                         continue;
                     }
                     let conversation = card.info.conversation.as_str();
@@ -353,7 +452,14 @@ impl Store {
                                 .and_then(|stored| stored.ask.as_ref())
                                 .is_some_and(|before| before.same_question(ask))
                     });
-                    let new_hold = stored.as_ref().is_some_and(|s| s.since != task.since);
+                    let new_hold =
+                        stored
+                            .as_ref()
+                            .is_some_and(|s| match (&s.episode, &task.episode) {
+                                (Some(before), Some(now)) => before.id != now.id,
+                                _ if task.decision_owner.is_some() => false,
+                                _ => s.since != task.since,
+                            });
                     if answered && (asks || new_hold) {
                         tx.execute(
                             "UPDATE held_tasks SET body = ?3, state = 'held', answer = NULL,
@@ -373,13 +479,17 @@ impl Store {
                              revision = revision + 1 WHERE agent = ?1 AND task = ?2",
                             params![agent, task.task.as_str(), body, ANSWERED_IN_CONVERSATION],
                         )?;
-                        Some(add_message(
-                            &tx,
-                            conversation,
-                            &task.task,
-                            &format!("Answered in the conversation: {}", task.title),
-                            "status",
-                        )?)
+                        if task.decision_owner.is_some() {
+                            None
+                        } else {
+                            Some(add_message(
+                                &tx,
+                                conversation,
+                                &task.task,
+                                &format!("Answered in the conversation: {}", task.title),
+                                "status",
+                            )?)
+                        }
                     } else {
                         tx.execute(
                             "UPDATE held_tasks SET body = ?3, revision = revision + 1
@@ -439,6 +549,13 @@ impl Store {
                     )?)
                 }
             };
+            if task.decision_owner.is_some() {
+                tx.execute(
+                    "INSERT INTO held_decision_recipients(agent,task,person) VALUES (?1,?2,?3)
+                     ON CONFLICT(agent,task) DO UPDATE SET person=excluded.person",
+                    params![agent, task.task.as_str(), owner.as_deref().unwrap_or("")],
+                )?;
+            }
             let card = card_in(&tx, agent, task.task.as_str())?
                 .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
             changes.push(HeldTaskChange { card, message });
@@ -503,7 +620,9 @@ impl Store {
             "h.agent = ?1 AND h.state IN ('held', 'answered')",
             agent,
         )? {
-            changes.push(leave(&tx, &card, HeldTaskState::Expired)?);
+            if card.decision_owner.is_none() {
+                changes.push(leave(&tx, &card, HeldTaskState::Expired)?);
+            }
         }
         tx.commit()?;
         Ok(changes)
@@ -600,8 +719,48 @@ mod tests {
             resume: "Runs it again with a fresh retry budget.".into(),
             resumable: true,
             waits_on: WaitsOn::Person,
+            decision_owner: None,
+            episode: None,
             ask: None,
         }
+    }
+
+    #[test]
+    fn expired_reminder_claims_cannot_reappear_after_a_clock_rollback() {
+        let (_dir, store, home) = store();
+        store.claim_host(OWNER).unwrap();
+        let mut old = task("old", "Synthetic decision");
+        old.decision_owner = Some(DecisionOwner::Person);
+        let mut new = task("new", "Synthetic decision");
+        new.decision_owner = Some(DecisionOwner::Person);
+        let old_episode = HoldEpisode {
+            id: HeldTaskRevision::new("source-old").unwrap(),
+            started_at: 1_000,
+            reminder_eligible: true,
+        };
+        let new_episode = HoldEpisode {
+            id: HeldTaskRevision::new("source-new").unwrap(),
+            started_at: 1_000 + 31 * 24 * 60 * 60,
+            reminder_eligible: true,
+        };
+        old.episode = Some(old_episode.clone());
+        new.episode = Some(new_episode.clone());
+        store.report_held_tasks(AGENT, &home, &[old, new]).unwrap();
+        let claim = |task, episode: &HoldEpisode| {
+            store
+                .claim_hold_reminder(OWNER, AGENT, task, episode, 0, episode.started_at + 900)
+                .unwrap()
+        };
+        assert!(claim("old", &old_episode));
+        assert!(claim("new", &new_episode));
+        let count = store
+            .db
+            .query_row("SELECT COUNT(*) FROM hold_reminder_claims", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap();
+        assert_eq!(count, 1);
+        assert!(!claim("old", &old_episode));
     }
 
     #[test]
