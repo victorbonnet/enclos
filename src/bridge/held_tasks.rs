@@ -127,6 +127,12 @@ impl HeldTaskRequests {
             .values()
             .any(|entry| entry.agent == agent && entry.task.as_str() == task)
     }
+
+    fn answer_invalidated(&self, request: &ResumeRequest) -> bool {
+        self.invalidated_tasks
+            .get(&request.agent)
+            .is_some_and(|tasks| tasks.contains(&request.task))
+    }
 }
 
 #[derive(Clone)]
@@ -356,10 +362,7 @@ impl Hub {
                     refuse(ErrorCode::Unsupported, "This answer form is unavailable.")
                 })?;
             if card.decision_owner != Some(DecisionOwner::Person)
-                || requests
-                    .invalidated_tasks
-                    .get(&request.agent)
-                    .is_some_and(|tasks| tasks.contains(&request.task))
+                || requests.answer_invalidated(&request)
                 || !requests
                     .observations
                     .get(&request.agent)
@@ -452,10 +455,7 @@ impl Hub {
                 || !pending.is_some_and(|pending| {
                     requests.connections.get(&request.agent) == Some(&pending.connection)
                 })
-                || requests
-                    .invalidated_tasks
-                    .get(&request.agent)
-                    .is_some_and(|tasks| tasks.contains(&request.task))
+                || requests.answer_invalidated(&request)
                 || !requests
                     .observations
                     .get(&request.agent)
@@ -1227,6 +1227,9 @@ impl Hub {
             .held_task_authority(store, device, person, request)
             .and_then(waiting)
             .map_err(|(code, why)| refuse(code, why.as_str()))?;
+        if admission.answer_invalidated(request) {
+            return Err(refuse(ErrorCode::Conflict, CHANGED));
+        }
         if card.decision_owner.is_some()
             && !store.quiet_decisions(&device.id).is_ok_and(|quiet| !quiet)
         {
@@ -1345,7 +1348,7 @@ impl Hub {
         request: ResumeRequest,
     ) -> Result<(), ErrorBody> {
         let rpc = rpc_id(&device.id, person, &original);
-        {
+        let card = {
             let requests = self.held_tasks.lock().expect("not poisoned");
             if let Some(answer) = self.replayed(&requests, &rpc, &request, &original)? {
                 drop(requests);
@@ -1356,11 +1359,15 @@ impl Hub {
             if requests.pending.contains_key(rpc.as_str()) {
                 return Ok(());
             }
-        }
-        let card = self
-            .held_task_authority(store, device, person, &request)
-            .and_then(waiting)
-            .map_err(|(code, why)| failure(original.clone(), code, why))?;
+            let card = self
+                .held_task_authority(store, device, person, &request)
+                .and_then(waiting)
+                .map_err(|(code, why)| failure(original.clone(), code, why))?;
+            if requests.answer_invalidated(&request) {
+                return Err(failure(original, ErrorCode::Conflict, CHANGED));
+            }
+            card
+        };
         // Said only to whoever may resume the card as it is, and before the
         // channel is opened: the runtime is not asked.
         if card.decision_owner.is_some()
@@ -1463,6 +1470,9 @@ impl Hub {
             .held_task_authority(store, device, person, &request)
             .and_then(waiting)
             .map_err(|(code, why)| failure(original.clone(), code, why))?;
+        if requests.answer_invalidated(&request) {
+            return Err(failure(original, ErrorCode::Conflict, CHANGED));
+        }
         if card.decision_owner.is_some()
             && !store.quiet_decisions(&device.id).is_ok_and(|quiet| !quiet)
         {
@@ -2070,7 +2080,6 @@ mod tests {
         let (_dir, mut hub, store, legacy, _) = fixture();
         let quiet = device("quiet", OWNER);
         store.add_device(&quiet).unwrap();
-        store.set_quiet_decisions(&quiet.id, true).unwrap();
         for device in [&legacy, &quiet] {
             store.set_push_token(&device.id, "synthetic-token").unwrap();
         }
@@ -2081,16 +2090,33 @@ mod tests {
             &hub,
             vec![Capability::HeldTasks, Capability::HeldTaskDecisions],
         );
-        let mut person = task("person");
-        person.decision_owner = Some(DecisionOwner::Person);
+        let unknown = task("unknown");
         say(
             &mut plugin,
-            "snapshot",
+            "unknown-snapshot",
             FromPlugin::HeldTaskSnapshot(HoldSnapshot {
                 revision: 1,
                 observed_at: now(),
                 truncated: false,
-                tasks: vec![person, task("unknown")],
+                tasks: vec![unknown.clone()],
+            }),
+        );
+        assert!(matches!(
+            plugin_frame(&replies).body,
+            FromBridge::Ack { .. }
+        ));
+        assert!(jobs.try_recv().is_err());
+        store.set_quiet_decisions(&quiet.id, true).unwrap();
+        let mut person = task("person");
+        person.decision_owner = Some(DecisionOwner::Person);
+        say(
+            &mut plugin,
+            "person-snapshot",
+            FromPlugin::HeldTaskSnapshot(HoldSnapshot {
+                revision: 2,
+                observed_at: now(),
+                truncated: false,
+                tasks: vec![person, unknown],
             }),
         );
         assert!(matches!(
@@ -2314,6 +2340,8 @@ mod tests {
         let (_dir, hub, store, phone, _) = fixture();
         let second = device("second", OWNER);
         store.add_device(&second).unwrap();
+        store.set_quiet_decisions(&phone.id, true).unwrap();
+        assert!(!store.quiet_decisions(&second.id).unwrap());
         let (mut plugin, replies) = fake_plugin(
             &hub,
             vec![
@@ -2453,6 +2481,47 @@ mod tests {
             assert!(state.invalidated_tasks[AGENT].contains(&HeldTaskId::new("decision").unwrap()));
             assert!(!state.reminder_candidates[AGENT].contains_key("decision"));
         }
+        // The latest card is still held at revision 1. A legacy device with
+        // that revision must wait for the source to reconcile the answer.
+        let legacy_request = resume("decision", 1);
+        let card = store.held_task(AGENT, "decision").unwrap().unwrap();
+        assert_eq!(card.info.revision, legacy_request.revision);
+        assert_eq!(card.info.state, HeldTaskState::Held);
+        assert_eq!(
+            hub.held_task_answer(
+                &store,
+                &second,
+                OWNER,
+                &MessageId::new("legacy-answer").unwrap(),
+                &legacy_request,
+                &HeldTaskAnswer::Agent,
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::Conflict,
+        );
+        assert_eq!(
+            hub.held_task_resume(
+                &store,
+                &second,
+                OWNER,
+                MessageId::new("legacy-resume").unwrap(),
+                legacy_request,
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::Conflict,
+        );
+        assert!(replies.try_recv().is_err());
+        assert_eq!(
+            store
+                .held_task(AGENT, "decision")
+                .unwrap()
+                .unwrap()
+                .info
+                .state,
+            HeldTaskState::Held,
+        );
         assert_eq!(
             hub.answer_held_decision(
                 &store,

@@ -621,8 +621,11 @@ current observation, the last-known projection is stale.
   restarts and use a new identity on release and re-hold or change of recipient.
 - With `hold_reminders` as well, `episode.reminder_eligible: true` explicitly
   permits consideration. The host requires 15 minutes by the source clock
-  and by observed monotonic continuity, deduplicates before enqueue, and
-  sends only when away to paired devices with a push token that opted in.
+  and by observed monotonic continuity. Continuity starts over if consecutive
+  reports arrive at least 45 seconds apart or if the elapsed source time
+  differs from the elapsed monotonic time by at least 3 seconds. The host
+  deduplicates before enqueue and sends only when away to paired devices
+  with a push token that opted in.
   Delivery may remain unknown even after a durable claim.
 
 A device opts in by naming `held_task_decisions` in `auth.capabilities`.
@@ -660,6 +663,8 @@ outcome is unconfirmed. A duplicate request still remembered by the bridge
 returns unconfirmed without dispatch. Source replay protection is required
 across a bridge restart or cache eviction. Refresh before deciding again.
 Conditional answers are live requests with no conversation-message fallback.
+While a card is invalidated after a conditional answer attempt, legacy
+Answer and Resume also return `conflict` and require a refresh.
 
 ### Reported feature progress
 
