@@ -12,7 +12,11 @@ all-features = true
 [advisories]
 # Vulnerabilities and unmaintained crates are denied by default
 yanked = "deny"
-ignore = []
+ignore = [
+    # Temporary owner-approved advisory exception. This ignore applies globally.
+    # Security owns the recheck and removal by 2026-12-29.
+    "RUSTSEC-2026-0620",
+]
 
 [licenses]
 # Permissive licenses compatible with MIT. Ask before adding to this list.
