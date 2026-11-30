@@ -411,10 +411,16 @@ pub enum ToDevice {
         availability: crate::feature_progress::Availability,
         #[serde(skip_serializing_if = "Option::is_none")]
         observed_at: Option<i64>,
+        /// The last complete read exceeded the projection limit.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        truncated: bool,
         /// Independently negotiated with the source.
         episodes: bool,
         reminders: bool,
         answer_forms: Vec<crate::held_task::HoldAnswerForm>,
+        /// Resume for snapshot cards. Absent on older bridges and defaults to unavailable.
+        #[serde(default)]
+        resume: bool,
     },
     #[serde(rename = "feature_progress")]
     FeatureProgress {

@@ -292,7 +292,7 @@ pub enum Outcome {
     /// FCM no longer knows the token: the app was removed, or its data
     /// cleared. The bridge forgets it until the device gives a new one.
     Unregistered,
-    /// Not sent, and why, in a line for `app status` and `app log`.
+    /// Failed submission or missing confirmation, for `app status` and `app log`.
     Failed(String),
 }
 
@@ -507,7 +507,7 @@ impl Fcm {
             Ok(answer) => answer,
             Err(e) => {
                 return (
-                    Outcome::Failed(reason(&format!("cannot reach FCM: {e}"))),
+                    Outcome::Failed(reason(&format!("FCM submission was not confirmed: {e}"))),
                     0,
                 );
             }
@@ -618,20 +618,30 @@ impl Pusher {
     }
 }
 
-fn work(waiting: Receiver<Job>, mut service: Box<dyn PushService>, host: &str, store: &Path) {
-    while let Ok(first) = waiting.recv() {
-        // The newest for each device of those waiting: a phone shows the
-        // last message, then syncs the rest, so one push per device does.
-        let mut newest: HashMap<String, Job> = HashMap::new();
-        for job in std::iter::once(first).chain(waiting.try_iter()) {
-            match newest.get(&job.device) {
-                Some(kept) if kept.seq >= job.seq => {}
-                _ => {
-                    newest.insert(job.device.clone(), job);
-                }
+/// Chat previews share a per-device message cursor. Decision reminders
+/// have independent claims and can refer to an older message sequence.
+fn batch(jobs: impl IntoIterator<Item = Job>) -> Vec<Job> {
+    let mut newest: HashMap<String, Job> = HashMap::new();
+    let mut reminders = Vec::new();
+    for job in jobs {
+        if job.decision_is_current.is_some() {
+            reminders.push(job);
+            continue;
+        }
+        match newest.get(&job.device) {
+            Some(kept) if kept.seq >= job.seq => {}
+            _ => {
+                newest.insert(job.device.clone(), job);
             }
         }
-        for job in newest.into_values() {
+    }
+    reminders.extend(newest.into_values());
+    reminders
+}
+
+fn work(waiting: Receiver<Job>, mut service: Box<dyn PushService>, host: &str, store: &Path) {
+    while let Ok(first) = waiting.recv() {
+        for job in batch(std::iter::once(first).chain(waiting.try_iter())) {
             // A device unpaired, or that gave another token, while its push
             // waited gets none: the push was for the device as it was.
             if !still_paired(store, &job) {

@@ -34,8 +34,9 @@ pub enum Wait {
 pub enum Availability {
     Current,
     Stale,
-    Unknown,
     Unsupported,
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

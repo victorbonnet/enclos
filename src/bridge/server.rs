@@ -2300,14 +2300,6 @@ const NO_ROOM: &str = "the message's details leave no room for its text in a dev
 
 /// Whether `body` fits one device-leg message once sealed, with an id as
 /// long as [`new_id`] makes.
-fn unsupported_hold_action(of: MessageId) -> ToDevice {
-    ToDevice::Error(ErrorBody {
-        of: Some(of),
-        code: ErrorCode::Unsupported,
-        message: "This decision source cannot apply the action at the reviewed version.".into(),
-    })
-}
-
 pub(super) fn fits_device(body: &ToDevice) -> bool {
     let id = MessageId::new("f".repeat(36)).expect("a valid id");
     encode_line(&Envelope::new(id, body.clone())).len() <= MAX_DEVICE_MESSAGE
@@ -3807,11 +3799,6 @@ fn run_session(
                 task,
                 revision,
             } => {
-                if hub.uses_decision_snapshot_controls(store, device, person, &agent, task.as_str())
-                {
-                    link.send(unsupported_hold_action(message.id))?;
-                    continue;
-                }
                 let request = held_tasks::ResumeRequest {
                     agent,
                     task,

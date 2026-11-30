@@ -14,11 +14,14 @@ struct Report {
 #[derive(Default)]
 pub(super) struct Projection {
     progress: HashMap<String, Report>,
+    pub(super) hold_observations: HashMap<String, (String, super::held_tasks::HoldObservation)>,
 }
 
 impl Projection {
     pub(super) fn remove_sources(&mut self, agents: &[String]) {
         self.progress.retain(|agent, _| !agents.contains(agent));
+        self.hold_observations
+            .retain(|agent, _| !agents.contains(agent));
     }
 }
 
@@ -45,19 +48,24 @@ impl Hub {
         let has =
             |capability| plugin.is_some_and(|plugin| plugin.capabilities.contains(&capability));
         let reports = has(Capability::HeldTaskDecisions);
-        let (availability, observed_at) = if plugin.is_some() && !reports {
-            (Availability::Unsupported, None)
+        let (availability, observed_at, truncated) = if plugin.is_some() && !reports {
+            (Availability::Unsupported, None, false)
         } else {
-            self.hold_snapshot_status(&agent)
+            self.hold_snapshot_status(&agent, person)
         };
         ToDevice::HeldTaskStatus {
             of,
             agent,
             availability,
             observed_at,
+            truncated,
             episodes: reports && has(Capability::HoldEpisodes),
             reminders: reports && has(Capability::HoldEpisodes) && has(Capability::HoldReminders),
-            answer_forms: if reports && has(Capability::HoldEpisodes) {
+            resume: false,
+            answer_forms: if availability == Availability::Current
+                && reports
+                && has(Capability::HoldEpisodes)
+            {
                 use enclos_protocol::held_task::HoldAnswerForm;
                 [
                     HoldAnswerForm::Choice,
@@ -65,7 +73,7 @@ impl Hub {
                     HoldAnswerForm::Agent,
                 ]
                 .into_iter()
-                .filter(|form| has(form.capability()))
+                .filter(|form| form.capability().is_some_and(has))
                 .collect()
             } else {
                 vec![]

@@ -170,16 +170,19 @@ pub enum HoldAnswerForm {
     Choice,
     Text,
     Agent,
+    #[serde(other)]
+    Unknown,
 }
 
 impl HoldAnswerForm {
-    pub fn capability(self) -> crate::plugin::Capability {
+    pub fn capability(self) -> Option<crate::plugin::Capability> {
         use crate::plugin::Capability;
-        match self {
+        Some(match self {
             Self::Choice => Capability::HoldAnswerChoice,
             Self::Text => Capability::HoldAnswerText,
             Self::Agent => Capability::HoldAnswerAgent,
-        }
+            Self::Unknown => return None,
+        })
     }
 }
 
@@ -293,11 +296,14 @@ pub struct HoldEpisode {
     pub reminder_eligible: bool,
 }
 
-/// One full report of current holds for the sending agent.
+/// One bounded report of current holds for the sending agent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HoldSnapshot {
     pub revision: u64,
     pub observed_at: i64,
+    /// A complete read exceeded the projection limit. Omission does not prove release.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
     pub tasks: Vec<HeldTask>,
 }
 
@@ -539,6 +545,37 @@ pub struct HeldTaskInfo {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn decision_snapshots_and_status_fail_closed_on_unrecognized_values() {
+        use crate::device::ToDevice;
+        use crate::feature_progress::Availability;
+        let snapshot: HoldSnapshot = serde_json::from_value(serde_json::json!({
+            "revision": 1, "observed_at": 2000, "tasks": [{
+                "task": "held", "title": "Synthetic hold", "reason": "Waiting",
+                "since": 1000, "revision": "source-revision", "resume": "",
+                "decision_owner": {"invalid": true},
+                "episode": {"id": "episode", "started_at": "yesterday", "reminder_eligible": true}
+            }]
+        }))
+        .unwrap();
+        assert!(!snapshot.truncated);
+        assert_eq!(
+            snapshot.tasks[0].decision_owner,
+            Some(DecisionOwner::Unknown)
+        );
+        assert_eq!(snapshot.tasks[0].episode, None);
+        let response: ToDevice = serde_json::from_value(serde_json::json!({
+            "type": "held_tasks.status", "of": "request", "agent": "lab/main",
+            "availability": "future", "episodes": true, "reminders": false,
+            "answer_forms": ["text", "future"]
+        }))
+        .unwrap();
+        assert!(matches!(response, ToDevice::HeldTaskStatus {
+            availability: Availability::Unknown, resume: false, answer_forms, ..
+        } if answer_forms == [HoldAnswerForm::Text, HoldAnswerForm::Unknown]));
+        assert_eq!(HoldAnswerForm::Unknown.capability(), None);
+    }
+
     use super::*;
     use crate::device::{FromDevice, ToDevice, decode_from_device, decode_to_device};
     use crate::plugin::{FromBridge, FromPlugin, decode_from_bridge, decode_from_plugin};

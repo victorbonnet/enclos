@@ -289,6 +289,7 @@ fn open_on(
                 Capability::Usage,
                 Capability::HeldTasks,
                 Capability::HeldTaskDecisions,
+                Capability::HoldSnapshotLimits,
                 Capability::HoldEpisodes,
                 Capability::HoldReminders,
                 Capability::HoldAnswerChoice,

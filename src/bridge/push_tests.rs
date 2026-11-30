@@ -7,6 +7,30 @@ use ring::signature::{KeyPair as _, RSA_PKCS1_2048_8192_SHA256, UnparsedPublicKe
 use super::*;
 use crate::bridge::store::Device;
 
+#[test]
+fn message_coalescing_preserves_independent_decision_reminders() {
+    let job = |seq, decision| Job {
+        device: "phone".into(),
+        person: "person".into(),
+        token: "synthetic-token".into(),
+        push_key: vec![],
+        seq,
+        preview: vec![],
+        decision_is_current: if decision {
+            Some(Box::new(|| true))
+        } else {
+            None
+        },
+    };
+    let kept = batch([job(10, true), job(30, false), job(20, false), job(12, true)]);
+    assert_eq!(
+        kept.iter()
+            .map(|job| (job.seq, job.decision_is_current.is_some()))
+            .collect::<Vec<_>>(),
+        [(10, true), (12, true), (30, false)],
+    );
+}
+
 /// A PEM PKCS #8 RSA key of `bits`, made by `openssl` for the test: no
 /// private key is kept in the repository.
 fn rsa_pem(bits: u32) -> String {

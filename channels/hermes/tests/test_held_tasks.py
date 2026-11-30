@@ -21,6 +21,7 @@ import threading
 import time
 import types
 import unittest
+from types import SimpleNamespace
 from pathlib import Path
 from typing import Optional
 from unittest.mock import patch
@@ -935,6 +936,37 @@ class Sent(FakeBoardCase, unittest.IsolatedAsyncioTestCase):
         with self.assertLogs("enclos.held_tasks", "ERROR"):
             await manager.refresh()
         self.assertEqual(self.sent[-1]["revision"], 2)
+
+    async def test_snapshot_overflow_prioritizes_possible_decisions_and_recovers(self):
+        for index in range(32):
+            task = f"t_team{index}"
+            self.kb.create(task)
+            self.kb.hold(task, at=3000 + index, payload={"kind": "dependency"})
+        self.kb.create("t_person")
+        self.kb.hold("t_person", at=2000, payload={"kind": "dependency"})
+        manager = self.manager()
+        manager.decision_snapshots = True
+        manager.asks = SimpleNamespace(attach=lambda held, _: [
+            dict(entry, ask={"asked": 2000, "decision": "Synthetic question"})
+            if entry["task"] == "t_person" else entry for entry in held
+        ])
+        await manager.refresh()
+        self.assertEqual(self.sent, [])
+        manager.snapshot_limits = True
+        with self.assertLogs("enclos.held_tasks", "WARNING"):
+            await manager.refresh()
+        snapshot = self.sent[-1]
+        self.assertTrue(snapshot["truncated"])
+        self.assertEqual(len(snapshot["tasks"]), 32)
+        self.assertEqual(snapshot["tasks"][0]["task"], "t_person")
+        self.assertEqual(snapshot["tasks"][0]["decision_owner"], "person")
+        self.assertNotIn("episode", snapshot["tasks"][0])
+        self.kb.move("t_team0", "ready", "unblocked")
+        await manager.refresh()
+        self.assertEqual(self.sent[-1]["revision"], snapshot["revision"] + 1)
+        self.assertEqual(len(self.sent[-1]["tasks"]), 32)
+        self.assertNotIn("truncated", self.sent[-1])
+
 
     async def test_the_timer_reads_the_board_again(self):
         manager = self.manager(refresh_seconds=0.02)

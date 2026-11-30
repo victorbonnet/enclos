@@ -157,7 +157,8 @@ impl Hub {
                     continue;
                 }
                 let (availability, observed_at) = held.decision_owner.map_or((None, None), |_| {
-                    let (availability, observed_at) = self.hold_snapshot_status(&held.info.agent);
+                    let (availability, observed_at, _) =
+                        self.hold_snapshot_status(&held.info.agent, person);
                     (
                         Some(if availability == Availability::Unknown {
                             Availability::Stale

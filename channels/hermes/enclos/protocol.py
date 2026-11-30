@@ -484,8 +484,10 @@ def held_tasks(tasks: list[dict[str, Any]]) -> dict[str, Any]:
     return _message("held_tasks", tasks=tasks)
 
 
-def held_task_snapshot(revision: int, observed_at: int, tasks: list[dict[str, Any]]) -> dict[str, Any]:
-    return _message("held_tasks.snapshot", revision=revision, observed_at=observed_at, tasks=tasks)
+def held_task_snapshot(revision: int, observed_at: int, tasks: list[dict[str, Any]],
+                       *, truncated: bool = False) -> dict[str, Any]:
+    return _message("held_tasks.snapshot", revision=revision, observed_at=observed_at,
+                    tasks=tasks, **({"truncated": True} if truncated else {}))
 
 
 def held_task_resumed(of: str) -> dict[str, Any]:

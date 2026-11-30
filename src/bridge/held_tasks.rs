@@ -87,6 +87,7 @@ pub(super) struct HeldTaskRequests {
     /// Each agent's current plugin connection, as `held_task_connected` saw it.
     connections: HashMap<String, String>,
     observations: HashMap<String, HoldObservation>,
+    invalidated_tasks: HashMap<String, HashSet<HeldTaskId>>,
     reminder_candidates: HashMap<String, HashMap<String, ReminderCandidate>>,
     conditional_answers: HashMap<String, ConditionalAnswer>,
     answered_requests: VecDeque<String>,
@@ -111,10 +112,16 @@ struct ConditionalAnswer {
     task: HeldTaskId,
     generation: u64,
     connection: String,
+    dispatched: bool,
     reply: Sender<Result<(), ErrorCode>>,
 }
 
 impl HeldTaskRequests {
+    fn knows_answer(&self, rpc: &MessageId) -> bool {
+        self.conditional_answers.contains_key(rpc.as_str())
+            || self.answered_requests.iter().any(|id| id == rpc.as_str())
+    }
+
     fn answering(&self, agent: &str, task: &str) -> bool {
         self.conditional_answers
             .values()
@@ -135,20 +142,27 @@ const DECISION_PREVIEW: &[u8] =
     br#"{"kind":"held_decision_reminder","text":"A decision is waiting. Open enclos to refresh."}"#;
 
 #[derive(Clone, Copy)]
-struct HoldObservation {
+pub(super) struct HoldObservation {
     revision: u64,
     observed_at: i64,
     received_at: std::time::Instant,
     invalidated: bool,
+    truncated: bool,
 }
 
 impl HoldObservation {
     fn current(self) -> bool {
+        self.current_at(now())
+    }
+
+    fn current_at(self, host_now: i64) -> bool {
         let fresh_for = super::decision_projection::FRESH_FOR;
-        !self.invalidated
+        self.observed_at > 0
+            && !self.invalidated
             && self.received_at.elapsed() < fresh_for
-            && super::decision_projection::report_age(self.observed_at)
-                .is_some_and(|age| age < fresh_for)
+            && host_now
+                .checked_sub(self.observed_at)
+                .is_some_and(|age| (0..fresh_for.as_secs() as i64).contains(&age))
     }
 }
 
@@ -285,6 +299,9 @@ pub(super) fn current_held_task(
     Ok(card)
 }
 
+const ANSWER_UNCONFIRMED: &str =
+    "The answer may already have been applied. Refresh the card before deciding again.";
+
 const CHANGED: &str = "The task changed since its card was shown. Refresh before deciding again.";
 
 /// `card`, when it still waits on the person: `held`, not answered.
@@ -312,9 +329,15 @@ impl Hub {
         let rpc = action_rpc_id("answ", &device.id, person, &original);
         let requester =
             Person::new(person).map_err(|_| refuse(ErrorCode::BadMessage, "Invalid person."))?;
-        let sent = {
+        let answer_kind = answer.kind();
+        let (out, message, generation, episode_id) = {
             let plugins = self.plugins.lock().expect("not poisoned");
             let mut requests = self.held_tasks.lock().expect("not poisoned");
+            self.host_authority(store, device, person)
+                .map_err(|(code, message)| failure(original.clone(), code, message))?;
+            if requests.knows_answer(&rpc) {
+                return Err(refuse(ErrorCode::Unconfirmed, ANSWER_UNCONFIRMED));
+            }
             let card = self
                 .held_task_authority(store, device, person, &request)
                 .and_then(waiting)
@@ -324,12 +347,19 @@ impl Hub {
                 .filter(|plugin| {
                     plugin.capabilities.contains(&Capability::HeldTaskDecisions)
                         && plugin.capabilities.contains(&Capability::HoldEpisodes)
-                        && plugin.capabilities.contains(&answer.form().capability())
+                        && answer
+                            .form()
+                            .capability()
+                            .is_some_and(|form| plugin.capabilities.contains(&form))
                 })
                 .ok_or_else(|| {
                     refuse(ErrorCode::Unsupported, "This answer form is unavailable.")
                 })?;
             if card.decision_owner != Some(DecisionOwner::Person)
+                || requests
+                    .invalidated_tasks
+                    .get(&request.agent)
+                    .is_some_and(|tasks| tasks.contains(&request.task))
                 || !requests
                     .observations
                     .get(&request.agent)
@@ -347,11 +377,7 @@ impl Hub {
                 .ok_or_else(|| {
                     refuse(ErrorCode::AgentUnavailable, "The source is disconnected.")
                 })?;
-            if requests
-                .answered_requests
-                .iter()
-                .any(|id| id == rpc.as_str())
-                || requests.answering(&request.agent, request.task.as_str())
+            if requests.answering(&request.agent, request.task.as_str())
                 || requests.pending.values().any(|entry| {
                     entry.request.agent == request.agent && entry.request.task == request.task
                 })
@@ -372,23 +398,6 @@ impl Hub {
             answer
                 .message(&card.info)
                 .map_err(|message| failure(original.clone(), ErrorCode::BadMessage, message))?;
-            if !log_answer(
-                store,
-                &device.id,
-                person,
-                &format!(
-                    "{} {} {} requested",
-                    request.agent,
-                    request.task,
-                    answer.kind()
-                ),
-            ) {
-                return Err(refuse(ErrorCode::Internal, NOT_READ));
-            }
-            requests.answered_requests.push_back(rpc.to_string());
-            if requests.answered_requests.len() > MAX_COMPLETED {
-                requests.answered_requests.pop_front();
-            }
             requests.conditional_answers.insert(
                 rpc.to_string(),
                 ConditionalAnswer {
@@ -396,25 +405,101 @@ impl Hub {
                     task: request.task.clone(),
                     generation: plugin.generation,
                     connection,
+                    dispatched: false,
                     reply,
                 },
             );
-            plugin
-                .out
+            (
+                Arc::clone(&plugin.out),
+                FromBridge::HeldTaskAnswer {
+                    task: request.task.clone(),
+                    revision: card.runtime_revision,
+                    episode: episode.id.clone(),
+                    person: requester,
+                    device: device.id.clone(),
+                    answer,
+                },
+                plugin.generation,
+                episode.id,
+            )
+        };
+        if !log_answer(
+            store,
+            &device.id,
+            person,
+            &format!(
+                "{} {} {} requested",
+                request.agent, request.task, answer_kind
+            ),
+        ) {
+            self.held_tasks
                 .lock()
                 .expect("not poisoned")
-                .writer
-                .send_with_id(
-                    rpc.clone(),
-                    FromBridge::HeldTaskAnswer {
-                        task: request.task.clone(),
-                        revision: card.runtime_revision,
-                        episode: episode.id,
-                        person: requester,
-                        device: device.id.clone(),
-                        answer,
-                    },
+                .conditional_answers
+                .remove(rpc.as_str());
+            return Err(refuse(ErrorCode::Internal, NOT_READ));
+        }
+        let dispatch = (|| {
+            let plugins = self.plugins.lock().expect("not poisoned");
+            let mut requests = self.held_tasks.lock().expect("not poisoned");
+            self.held_task_authority(store, device, person, &request)
+                .and_then(waiting)
+                .map_err(|(code, cause)| failure(original.clone(), code, cause))?;
+            let pending = requests.conditional_answers.get(rpc.as_str());
+            if !plugins
+                .get(&request.agent)
+                .is_some_and(|plugin| plugin.generation == generation)
+                || !pending.is_some_and(|pending| {
+                    requests.connections.get(&request.agent) == Some(&pending.connection)
+                })
+                || requests
+                    .invalidated_tasks
+                    .get(&request.agent)
+                    .is_some_and(|tasks| tasks.contains(&request.task))
+                || !requests
+                    .observations
+                    .get(&request.agent)
+                    .is_some_and(|o| o.current())
+            {
+                return Err(refuse(ErrorCode::Conflict, CHANGED));
+            }
+            let mut out = out.try_lock().map_err(|_| {
+                refuse(
+                    ErrorCode::AgentUnavailable,
+                    "The source is busy. Nothing was sent.",
                 )
+            })?;
+            requests
+                .conditional_answers
+                .get_mut(rpc.as_str())
+                .expect("answer reserved under this lock")
+                .dispatched = true;
+            requests.answered_requests.push_back(rpc.to_string());
+            if requests.answered_requests.len() > MAX_COMPLETED {
+                requests.answered_requests.pop_front();
+            }
+            drop(requests);
+            drop(plugins);
+            // Admission has committed to this live, version-conditional
+            // attempt. Keep the writer reserved through the send.
+            Ok(out.writer.send_with_id(rpc.clone(), message))
+        })();
+        let sent = match dispatch {
+            Ok(sent) => sent,
+            Err(error) => {
+                self.held_tasks
+                    .lock()
+                    .expect("not poisoned")
+                    .conditional_answers
+                    .remove(rpc.as_str());
+                log_answer(
+                    store,
+                    &device.id,
+                    person,
+                    &format!("{} {} not sent", request.agent, request.task),
+                );
+                return Err(error);
+            }
         };
         let result = if sent.is_ok() {
             result.recv_timeout(TIMEOUT).ok()
@@ -424,18 +509,27 @@ impl Hub {
         {
             let mut requests = self.held_tasks.lock().expect("not poisoned");
             requests.conditional_answers.remove(rpc.as_str());
-            if store
+            if !store
                 .held_task(&request.agent, request.task.as_str())
-                .is_ok_and(|card| card.is_some_and(|card| card.info.revision == request.revision))
+                .is_ok_and(|card| {
+                    card.is_none_or(|card| {
+                        card.info.state != HeldTaskState::Held
+                            || card.episode.is_some_and(|episode| episode.id != episode_id)
+                    })
+                })
             {
-                if let Some(observation) = requests.observations.get_mut(&request.agent) {
-                    observation.invalidated = true;
+                if let Some(candidates) = requests.reminder_candidates.get_mut(&request.agent) {
+                    candidates.remove(request.task.as_str());
                 }
-                requests.reminder_candidates.remove(&request.agent);
+                if requests.observations.contains_key(&request.agent) {
+                    requests
+                        .invalidated_tasks
+                        .entry(request.agent.clone())
+                        .or_default()
+                        .insert(request.task.clone());
+                }
             }
         }
-        self.host_authority(store, device, person)
-            .map_err(|(code, message)| failure(original.clone(), code, message))?;
         let outcome = match result {
             Some(Ok(())) => "confirmed",
             Some(Err(ErrorCode::Conflict)) => "conflict",
@@ -447,13 +541,12 @@ impl Hub {
             person,
             &format!("{} {} {outcome}", request.agent, request.task),
         );
+        self.host_authority(store, device, person)
+            .map_err(|(code, message)| failure(original.clone(), code, message))?;
         match result {
             Some(Ok(())) => Ok(ToDevice::Ack { of: original }),
             Some(Err(ErrorCode::Conflict)) => Err(refuse(ErrorCode::Conflict, CHANGED)),
-            _ => Err(refuse(
-                ErrorCode::Unconfirmed,
-                "The source did not confirm the answer. Refresh the card before deciding again.",
-            )),
+            _ => Err(refuse(ErrorCode::Unconfirmed, ANSWER_UNCONFIRMED)),
         }
     }
 
@@ -469,7 +562,9 @@ impl Hub {
         let Some(pending) = requests
             .conditional_answers
             .get(of.as_str())
-            .filter(|pending| pending.agent == agent && pending.generation == generation)
+            .filter(|pending| {
+                pending.dispatched && pending.agent == agent && pending.generation == generation
+            })
         else {
             return false;
         };
@@ -508,8 +603,7 @@ impl Hub {
         {
             let mut requests = self.held_tasks.lock().expect("not poisoned");
             requests.connections.insert(agent.into(), connection.into());
-            requests.observations.remove(agent);
-            requests.reminder_candidates.remove(agent);
+            self.stale_hold_snapshot(&mut requests, agent);
             if reports {
                 requests.expiring.remove(agent);
             } else {
@@ -567,6 +661,7 @@ impl Hub {
         let HoldSnapshot {
             revision,
             observed_at,
+            truncated,
             mut tasks,
         } = snapshot;
         let (episodes, reminders) = {
@@ -576,6 +671,10 @@ impl Hub {
                 .filter(|plugin| {
                     plugin.generation == generation
                         && plugin.capabilities.contains(&Capability::HeldTaskDecisions)
+                        && (!truncated
+                            || plugin
+                                .capabilities
+                                .contains(&Capability::HoldSnapshotLimits))
                 })
                 .ok_or((
                     ErrorCode::Unsupported,
@@ -608,6 +707,7 @@ impl Hub {
             observed_at,
             received_at: std::time::Instant::now(),
             invalidated: false,
+            truncated,
         };
         if revision == 0 || !observation.current() {
             return Err((
@@ -686,10 +786,19 @@ impl Hub {
             ));
         }
         let changes = store
-            .report_held_tasks(agent, &home, &tasks)
+            .project_held_tasks(
+                agent,
+                &home,
+                &tasks,
+                source.is_some_and(|(_, observation)| observation.truncated),
+            )
             .map_err(internal)?;
+        let mut refreshed = false;
         if let Some((_, observation)) = source {
+            admission.invalidated_tasks.remove(agent);
             let previous = admission.observations.get(agent).copied();
+            refreshed = !previous
+                .is_some_and(|prior| prior.current() && prior.truncated == observation.truncated);
             let mut candidates = admission
                 .reminder_candidates
                 .remove(agent)
@@ -726,8 +835,21 @@ impl Hub {
                 .reminder_candidates
                 .insert(agent.to_owned(), candidates);
             admission.observations.insert(agent.to_owned(), observation);
+            if let Some(person) = &host {
+                self.decision_projection
+                    .lock()
+                    .expect("not poisoned")
+                    .hold_observations
+                    .insert(agent.to_owned(), (person.clone(), observation));
+            }
         }
         drop(admission);
+        if refreshed
+            && changes.is_empty()
+            && let Some(person) = host
+        {
+            self.publish_open_items(store, &person);
+        }
         self.publish_held(store, changes);
         Ok(())
     }
@@ -735,19 +857,48 @@ impl Hub {
     pub(super) fn hold_snapshot_status(
         &self,
         agent: &str,
-    ) -> (enclos_protocol::feature_progress::Availability, Option<i64>) {
+        person: &str,
+    ) -> (
+        enclos_protocol::feature_progress::Availability,
+        Option<i64>,
+        bool,
+    ) {
         use enclos_protocol::feature_progress::Availability;
         match self
-            .held_tasks
-            .try_lock()
-            .ok()
-            .and_then(|state| state.observations.get(agent).copied())
+            .decision_projection
+            .lock()
+            .expect("not poisoned")
+            .hold_observations
+            .get(agent)
+            .filter(|(owner, _)| owner == person)
+            .map(|(_, observation)| *observation)
         {
-            Some(observation) if observation.current() => {
-                (Availability::Current, Some(observation.observed_at))
-            }
-            Some(observation) => (Availability::Stale, Some(observation.observed_at)),
-            None => (Availability::Unknown, None),
+            Some(observation) if observation.current() => (
+                Availability::Current,
+                Some(observation.observed_at),
+                observation.truncated,
+            ),
+            Some(observation) => (
+                Availability::Stale,
+                Some(observation.observed_at),
+                observation.truncated,
+            ),
+            None => (Availability::Unknown, None, false),
+        }
+    }
+
+    fn stale_hold_snapshot(&self, requests: &mut HeldTaskRequests, agent: &str) {
+        requests.observations.remove(agent);
+        requests.reminder_candidates.remove(agent);
+        requests.invalidated_tasks.remove(agent);
+        if let Some((_, observation)) = self
+            .decision_projection
+            .lock()
+            .expect("not poisoned")
+            .hold_observations
+            .get_mut(agent)
+        {
+            observation.invalidated = true;
         }
     }
 
@@ -783,11 +934,12 @@ impl Hub {
             return Ok(());
         }
         let requests = self.held_tasks.lock().expect("not poisoned");
+        let host_now = now();
         let Some(observation) = requests
             .observations
             .get(agent)
             .copied()
-            .filter(|o| o.current())
+            .filter(|o| o.current_at(host_now))
         else {
             return Ok(());
         };
@@ -814,7 +966,7 @@ impl Hub {
                 task,
                 &candidate.episode,
                 card.info.revision,
-                observation.observed_at,
+                host_now,
             )? {
                 continue;
             }
@@ -980,6 +1132,10 @@ impl Hub {
             if let Some(message) = &change.message
                 && message.kind == "notify"
                 && change.card.info.state == HeldTaskState::Held
+                && change
+                    .card
+                    .decision_owner
+                    .is_none_or(|owner| owner == enclos_protocol::held_task::DecisionOwner::Person)
             {
                 self.push_conversation_if_away(
                     store,
@@ -1061,10 +1217,24 @@ impl Hub {
     ) -> Result<(ConversationId, AnswerMessage, HeldTaskInfo), ErrorBody> {
         let refuse = |code, why: &str| failure(original.clone(), code, why);
         let admission = self.held_tasks.lock().expect("not poisoned");
+        let conditional_rpc = action_rpc_id("answ", &device.id, person, original);
+        if admission.knows_answer(&conditional_rpc) {
+            self.host_authority(store, device, person)
+                .map_err(|(code, why)| refuse(code, why.as_str()))?;
+            return Err(refuse(ErrorCode::Unconfirmed, ANSWER_UNCONFIRMED));
+        }
         let card = self
             .held_task_authority(store, device, person, request)
             .and_then(waiting)
             .map_err(|(code, why)| refuse(code, why.as_str()))?;
+        if card.decision_owner.is_some()
+            && !store.quiet_decisions(&device.id).is_ok_and(|quiet| !quiet)
+        {
+            return Err(refuse(
+                ErrorCode::Unsupported,
+                "This decision requires a conditional answer.",
+            ));
+        }
         let said = answer
             .message(&card.info)
             .map_err(|why| refuse(ErrorCode::BadMessage, why.as_str()))?;
@@ -1193,6 +1363,15 @@ impl Hub {
             .map_err(|(code, why)| failure(original.clone(), code, why))?;
         // Said only to whoever may resume the card as it is, and before the
         // channel is opened: the runtime is not asked.
+        if card.decision_owner.is_some()
+            && !store.quiet_decisions(&device.id).is_ok_and(|quiet| !quiet)
+        {
+            return Err(failure(
+                original,
+                ErrorCode::Unsupported,
+                "Resume is unavailable for decision snapshots.",
+            ));
+        }
         if !card.info.resumable {
             return Err(failure(
                 original,
@@ -1284,6 +1463,15 @@ impl Hub {
             .held_task_authority(store, device, person, &request)
             .and_then(waiting)
             .map_err(|(code, why)| failure(original.clone(), code, why))?;
+        if card.decision_owner.is_some()
+            && !store.quiet_decisions(&device.id).is_ok_and(|quiet| !quiet)
+        {
+            return Err(failure(
+                original,
+                ErrorCode::Unsupported,
+                "Resume is unavailable for decision snapshots.",
+            ));
+        }
         if !card.info.resumable {
             return Err(failure(
                 original,
@@ -1634,17 +1822,19 @@ impl Hub {
     /// The agent's channel closed: a resume sent on it may have run.
     pub(super) fn held_task_disconnected(&self, store: &Store, agent: &str, connection: &str) {
         let mut requests = self.held_tasks.lock().expect("not poisoned");
-        requests
-            .conditional_answers
-            .retain(|_, answer| answer.agent != agent || answer.connection != connection);
-        if requests
+        for answer in requests.conditional_answers.values() {
+            if answer.agent == agent && answer.connection == connection {
+                let _ = answer.reply.send(Err(ErrorCode::Unconfirmed));
+            }
+        }
+        let disconnected = requests
             .connections
             .get(agent)
-            .is_some_and(|c| c == connection)
-        {
+            .is_some_and(|c| c == connection);
+        let had_snapshot = disconnected && requests.observations.contains_key(agent);
+        if disconnected {
             requests.connections.remove(agent);
-            requests.observations.remove(agent);
-            requests.reminder_candidates.remove(agent);
+            self.stale_hold_snapshot(&mut requests, agent);
         }
         let keys: Vec<_> = requests
             .pending
@@ -1657,6 +1847,9 @@ impl Hub {
             .filter_map(|k| requests.pending.remove(&k).map(|p| (k, p)))
             .collect();
         drop(requests);
+        if had_snapshot && let Ok(Some(person)) = store.host_person() {
+            self.publish_open_items(store, &person);
+        }
         for (key, p) in pending {
             self.unconfirmed(
                 store,
@@ -1763,6 +1956,24 @@ mod tests {
         }
     }
 
+    fn test_hub(dir: &std::path::Path) -> Arc<Hub> {
+        Arc::new(Hub::new(
+            Transport::Tailscale,
+            Arc::new(|_: &str| Err("no transport in this test".to_owned())),
+            dir.join("app.db"),
+            crate::layout::Layout::at(dir.join("enclos")),
+            vec![],
+            vec![AgentEndpoint {
+                name: AGENT.into(),
+                runtime: "hermes".into(),
+                socket: dir.join("plugin.sock"),
+                token: "secret".into(),
+            }],
+            Some(OWNER.into()),
+            SILENCE,
+        ))
+    }
+
     fn fixture() -> (
         tempfile::TempDir,
         Arc<Hub>,
@@ -1771,21 +1982,7 @@ mod tests {
         Receiver<ToDevice>,
     ) {
         let dir = tempfile::tempdir().unwrap();
-        let hub = Arc::new(Hub::new(
-            Transport::Tailscale,
-            Arc::new(|_: &str| Err("no transport in this test".to_owned())),
-            dir.path().join("app.db"),
-            crate::layout::Layout::at(dir.path().join("enclos")),
-            vec![],
-            vec![AgentEndpoint {
-                name: AGENT.into(),
-                runtime: "hermes".into(),
-                socket: dir.path().join("plugin.sock"),
-                token: "secret".into(),
-            }],
-            Some(OWNER.into()),
-            SILENCE,
-        ));
+        let hub = test_hub(dir.path());
         let store = hub.store().unwrap();
         let phone = device("phone", OWNER);
         store.add_device(&phone).unwrap();
@@ -1868,12 +2065,71 @@ mod tests {
     }
 
     #[test]
+    fn quiet_decisions_split_legacy_pushes_and_refuse_resume() {
+        use enclos_protocol::held_task::{DecisionOwner, HoldSnapshot};
+        let (_dir, mut hub, store, legacy, _) = fixture();
+        let quiet = device("quiet", OWNER);
+        store.add_device(&quiet).unwrap();
+        store.set_quiet_decisions(&quiet.id, true).unwrap();
+        for device in [&legacy, &quiet] {
+            store.set_push_token(&device.id, "synthetic-token").unwrap();
+        }
+        let (pusher, jobs) = crate::bridge::push::Pusher::queued();
+        Arc::get_mut(&mut hub).unwrap().push = Some((pusher, "synthetic-host".into()));
+        hub.devices.lock().unwrap().clear();
+        let (mut plugin, replies) = fake_plugin(
+            &hub,
+            vec![Capability::HeldTasks, Capability::HeldTaskDecisions],
+        );
+        let mut person = task("person");
+        person.decision_owner = Some(DecisionOwner::Person);
+        say(
+            &mut plugin,
+            "snapshot",
+            FromPlugin::HeldTaskSnapshot(HoldSnapshot {
+                revision: 1,
+                observed_at: now(),
+                truncated: false,
+                tasks: vec![person, task("unknown")],
+            }),
+        );
+        assert!(matches!(
+            plugin_frame(&replies).body,
+            FromBridge::Ack { .. }
+        ));
+        assert_eq!(jobs.try_recv().unwrap().device, legacy.id);
+        assert!(jobs.try_recv().is_err());
+        let id = MessageId::new("request").unwrap();
+        assert!(matches!(
+            hub.held_task_status(&store, &quiet, OWNER, id.clone(), AGENT.into()),
+            ToDevice::HeldTaskStatus { resume: false, .. }
+        ));
+        assert_eq!(
+            hub.held_task_resume(&store, &quiet, OWNER, id.clone(), resume("person", 0))
+                .unwrap_err()
+                .code,
+            ErrorCode::Unsupported
+        );
+        assert!(replies.try_recv().is_err());
+        hub.held_task_resume(&store, &legacy, OWNER, id, resume("person", 0))
+            .unwrap();
+        assert!(matches!(
+            plugin_frame(&replies).body,
+            FromBridge::HeldTaskResume { .. }
+        ));
+    }
+
+    #[test]
     fn quiet_decisions_project_person_and_unknown_and_reconcile_in_place() {
         use enclos_protocol::held_task::{DecisionOwner, HoldSnapshot, WaitsOn};
         let (_dir, hub, store, phone, _) = fixture();
         let (mut plugin, replies) = fake_plugin(
             &hub,
-            vec![Capability::HeldTasks, Capability::HeldTaskDecisions],
+            vec![
+                Capability::HeldTasks,
+                Capability::HeldTaskDecisions,
+                Capability::HoldSnapshotLimits,
+            ],
         );
         let mut person = task("person");
         person.decision_owner = Some(DecisionOwner::Person);
@@ -1881,20 +2137,26 @@ mod tests {
         team.decision_owner = Some(DecisionOwner::Team);
         let unknown = task("unknown");
         let observed_at = now();
-        let send = |plugin: &mut UnixStream, revision, tasks| {
+        let send = |plugin: &mut UnixStream, revision, truncated, tasks| {
             say(
                 plugin,
                 "decision-snapshot",
                 FromPlugin::HeldTaskSnapshot(HoldSnapshot {
                     revision,
                     observed_at,
+                    truncated,
                     tasks,
                 }),
             );
             plugin_frame(&replies).body
         };
         assert!(matches!(
-            send(&mut plugin, 2, vec![person.clone(), team, unknown.clone()]),
+            send(
+                &mut plugin,
+                2,
+                false,
+                vec![person.clone(), team, unknown.clone()]
+            ),
             FromBridge::Ack { .. }
         ));
         let items = || {
@@ -1919,23 +2181,99 @@ mod tests {
         store.set_quiet_decisions(&phone.id, true).unwrap();
         assert!(hub.uses_decision_snapshot_controls(&store, &phone, OWNER, AGENT, "person"));
         assert!(matches!(
-            send(&mut plugin, 1, vec![]),
+            send(&mut plugin, 1, false, vec![]),
             FromBridge::Error(ErrorBody {
                 code: ErrorCode::Conflict,
                 ..
             })
         ));
         assert_eq!(items().len(), 2);
+        {
+            let _admission = hub.held_tasks.lock().unwrap();
+            assert_eq!(
+                hub.hold_snapshot_status(AGENT, OWNER),
+                (
+                    enclos_protocol::feature_progress::Availability::Current,
+                    Some(observed_at),
+                    false,
+                )
+            );
+        }
         let messages = store.since(OWNER, 0).unwrap().len();
         assert!(matches!(
-            send(&mut plugin, 3, vec![unknown]),
+            send(&mut plugin, 3, true, vec![unknown]),
             FromBridge::Ack { .. }
         ));
         assert_eq!(items(), [("unknown".into(), Some(WaitsOn::Unknown))]);
         assert_eq!(store.since(OWNER, 0).unwrap().len(), messages);
+        assert!(matches!(
+            hub.held_task_status(
+                &store,
+                &phone,
+                OWNER,
+                MessageId::new("limited").unwrap(),
+                AGENT.into()
+            ),
+            ToDevice::HeldTaskStatus {
+                truncated: true,
+                ..
+            }
+        ));
+        let connection = hub.held_tasks.lock().unwrap().connections[AGENT].clone();
+        hub.held_task_disconnected(&store, AGENT, &connection);
+        assert!(matches!(
+            hub.held_task_status(&store, &phone, OWNER, MessageId::new("offline").unwrap(), AGENT.into()),
+            ToDevice::HeldTaskStatus { availability: enclos_protocol::feature_progress::Availability::Stale,
+                observed_at: Some(time), .. } if time == observed_at
+        ));
+        assert!(
+            !hub.held_tasks
+                .lock()
+                .unwrap()
+                .reminder_candidates
+                .contains_key(AGENT)
+        );
+        assert_eq!(items(), [("unknown".into(), Some(WaitsOn::Unknown))]);
+        let capabilities = [Capability::HeldTasks, Capability::HeldTaskDecisions];
+        let generation = hub.plugins.lock().unwrap()[AGENT].generation;
+        hub.held_task_connected(Some(&store), AGENT, "reconnected", &capabilities);
+        let fresh = |revision, tasks| HoldSnapshot {
+            revision,
+            observed_at: now(),
+            truncated: false,
+            tasks,
+        };
+        hub.held_task_snapshot(
+            &store,
+            AGENT,
+            "reconnected",
+            generation,
+            fresh(1, vec![task("unknown")]),
+        )
+        .unwrap();
+        assert_eq!(items(), [("unknown".into(), Some(WaitsOn::Unknown))]);
+        assert!(matches!(
+            hub.hold_snapshot_status(AGENT, OWNER),
+            (
+                enclos_protocol::feature_progress::Availability::Current,
+                Some(_),
+                false
+            )
+        ));
+        hub.held_task_snapshot(&store, AGENT, "reconnected", generation, fresh(2, vec![]))
+            .unwrap();
+        assert!(items().is_empty());
         store.set_host(GUEST).unwrap();
         assert!(store.held_tasks_for(GUEST).unwrap().is_empty());
         assert!(store.held_task(AGENT, "unknown").unwrap().is_none());
+        assert_eq!(
+            hub.hold_snapshot_status(AGENT, GUEST),
+            (
+                enclos_protocol::feature_progress::Availability::Unknown,
+                None,
+                false
+            )
+        );
     }
 
     #[test]
@@ -1947,7 +2285,11 @@ mod tests {
             observed_at: 1000 + reported,
             received_at: start + Duration::from_secs(elapsed),
             invalidated: false,
+            truncated: false,
         };
+        assert!(observation(0, 0).current_at(1_000));
+        assert!(!observation(0, 0).current_at(999));
+        assert!(!observation(0, 0).current_at(1_045));
         let candidate = ReminderCandidate {
             episode: HoldEpisode {
                 id: HeldTaskRevision::new("source-episode-1").unwrap(),
@@ -1979,6 +2321,7 @@ mod tests {
                 Capability::HeldTaskDecisions,
                 Capability::HoldEpisodes,
                 Capability::HoldAnswerText,
+                Capability::HoldReminders,
             ],
         );
         let mut held = task("decision");
@@ -1986,15 +2329,19 @@ mod tests {
         held.episode = Some(HoldEpisode {
             id: HeldTaskRevision::new("source-episode-1").unwrap(),
             started_at: now(),
-            reminder_eligible: false,
+            reminder_eligible: true,
         });
+        let mut other = held.clone();
+        other.task = HeldTaskId::new("other").unwrap();
+        other.episode.as_mut().unwrap().id = HeldTaskRevision::new("source-episode-2").unwrap();
         say(
             &mut plugin,
             "reported",
             FromPlugin::HeldTaskSnapshot(HoldSnapshot {
                 revision: 1,
                 observed_at: now(),
-                tasks: vec![held],
+                truncated: false,
+                tasks: vec![held.clone(), other.clone()],
             }),
         );
         assert!(matches!(
@@ -2005,6 +2352,24 @@ mod tests {
             text: "Synthetic answer".into(),
         };
         let first = MessageId::new("first-answer").unwrap();
+        let out = Arc::clone(&hub.plugins.lock().unwrap()[AGENT].out);
+        {
+            let _busy = out.lock().unwrap();
+            let refused = hub
+                .answer_held_decision(
+                    &store,
+                    &phone,
+                    OWNER,
+                    MessageId::new("busy-answer").unwrap(),
+                    resume("decision", 0),
+                    say_this.clone(),
+                )
+                .unwrap_err();
+            assert_eq!(refused.code, ErrorCode::AgentUnavailable);
+            assert!(replies.try_recv().is_err());
+        }
+        let other_first_seen =
+            hub.held_tasks.lock().unwrap().reminder_candidates[AGENT]["other"].first_seen;
         std::thread::scope(|scope| {
             let worker = scope.spawn(|| {
                 hub.answer_held_decision(
@@ -2032,13 +2397,17 @@ mod tests {
                 )
                 .unwrap_err();
             assert_eq!(conflict.code, ErrorCode::Conflict);
+            // A text edit observed while the answer is in flight does not
+            // establish that the source has reconciled the answer.
+            held.title = "Updated synthetic hold".into();
             say(
                 &mut plugin,
-                "reconciled",
+                "intervening-report",
                 FromPlugin::HeldTaskSnapshot(HoldSnapshot {
                     revision: 2,
                     observed_at: now(),
-                    tasks: vec![],
+                    truncated: false,
+                    tasks: vec![held, other.clone()],
                 }),
             );
             assert!(matches!(
@@ -2052,7 +2421,20 @@ mod tests {
             );
             assert!(matches!(worker.join().unwrap().unwrap(), ToDevice::Ack { of } if of == first));
         });
-        assert!(
+        assert_eq!(
+            hub.held_task_answer(
+                &store,
+                &phone,
+                OWNER,
+                &first,
+                &resume("decision", 0),
+                &say_this
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::Unconfirmed,
+        );
+        assert_eq!(
             hub.answer_held_decision(
                 &store,
                 &phone,
@@ -2061,9 +2443,87 @@ mod tests {
                 resume("decision", 0),
                 say_this
             )
-            .is_err()
+            .unwrap_err()
+            .code,
+            ErrorCode::Unconfirmed,
         );
-        assert_eq!(store.since(OWNER, 0).unwrap().len(), 1);
+
+        {
+            let state = hub.held_tasks.lock().unwrap();
+            assert!(state.invalidated_tasks[AGENT].contains(&HeldTaskId::new("decision").unwrap()));
+            assert!(!state.reminder_candidates[AGENT].contains_key("decision"));
+        }
+        assert_eq!(
+            hub.answer_held_decision(
+                &store,
+                &phone,
+                OWNER,
+                MessageId::new("edited-answer").unwrap(),
+                resume("decision", 1),
+                HeldTaskAnswer::Text {
+                    text: "Synthetic answer".into()
+                },
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::Conflict
+        );
+        say(
+            &mut plugin,
+            "reconciled",
+            FromPlugin::HeldTaskSnapshot(HoldSnapshot {
+                revision: 3,
+                observed_at: now(),
+                truncated: false,
+                tasks: vec![other],
+            }),
+        );
+        assert!(matches!(
+            plugin_frame(&replies).body,
+            FromBridge::Ack { .. }
+        ));
+        assert_eq!(
+            hub.held_tasks.lock().unwrap().reminder_candidates[AGENT]["other"].first_seen,
+            other_first_seen
+        );
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                hub.answer_held_decision(
+                    &hub.store().unwrap(),
+                    &phone,
+                    OWNER,
+                    MessageId::new("revoked-answer").unwrap(),
+                    resume("other", 0),
+                    HeldTaskAnswer::Text {
+                        text: "Synthetic answer".into(),
+                    },
+                )
+            });
+            let frame = plugin_frame(&replies);
+            assert!(matches!(frame.body, FromBridge::HeldTaskAnswer { .. }));
+            store.set_host(GUEST).unwrap();
+            say(
+                &mut plugin,
+                "receipt-after-revocation",
+                FromPlugin::HeldTaskAnswered { of: frame.id },
+            );
+            assert!(worker.join().unwrap().is_err());
+        });
+        let log = store.log_lines(100).unwrap();
+        let answers: Vec<_> = log
+            .iter()
+            .filter(|line| line.event == "held_task.answer")
+            .filter_map(|line| line.reason.as_deref())
+            .collect();
+        assert!(answers.contains(&"lab/main decision text requested"));
+        assert!(answers.contains(&"lab/main decision confirmed"));
+        assert!(
+            answers
+                .iter()
+                .all(|line| !line.contains("Synthetic answer"))
+        );
+        assert!(answers.contains(&"lab/main decision not sent"));
+        assert!(answers.contains(&"lab/main other confirmed"));
         assert!(replies.try_recv().is_err());
     }
 
@@ -2129,11 +2589,20 @@ mod tests {
             if Some(&current) == snapshot.normalized().as_ref())
         );
         assert!(matches!(
-            hub.feature_progress(&store, &phone, GUEST, request, AGENT.into()),
+            hub.feature_progress(&store, &phone, GUEST, request.clone(), AGENT.into()),
             ToDevice::Error(ErrorBody {
                 code: ErrorCode::NotFound,
                 ..
             })
+        ));
+        hub.plugins.lock().unwrap().remove(AGENT);
+        assert!(matches!(
+            hub.feature_progress(&store, &phone, OWNER, request, AGENT.into()),
+            ToDevice::FeatureProgress {
+                availability: Availability::Stale,
+                snapshot: Some(_),
+                ..
+            }
         ));
     }
 
@@ -2175,7 +2644,7 @@ mod tests {
     #[test]
     fn quiet_decision_claim_survives_restart_and_final_check_cancels_revoked_push() {
         use enclos_protocol::held_task::{DecisionOwner, HoldEpisode};
-        let (_dir, mut hub, store, phone, _) = fixture();
+        let (dir, mut hub, store, phone, _) = fixture();
         let (pusher, jobs) = crate::bridge::push::Pusher::queued();
         Arc::get_mut(&mut hub).unwrap().push = Some((pusher, "synthetic-host".into()));
         hub.devices.lock().unwrap().clear();
@@ -2186,13 +2655,15 @@ mod tests {
             started_at: now() - 901,
             reminder_eligible: true,
         };
-        let mut task = task("remind");
-        task.decision_owner = Some(DecisionOwner::Person);
-        task.episode = Some(episode.clone());
+        let mut held = task("remind");
+        held.decision_owner = Some(DecisionOwner::Person);
+        held.episode = Some(episode.clone());
         let home = store.home_of(AGENT).unwrap().unwrap();
-        store.report_held_tasks(AGENT, &home, &[task]).unwrap();
-        let received_at = Instant::now();
-        {
+        store
+            .report_held_tasks(AGENT, &home, std::slice::from_ref(&held))
+            .unwrap();
+        let establish_grace = |hub: &Hub| {
+            let received_at = Instant::now();
             let mut requests = hub.held_tasks.lock().unwrap();
             requests.observations.insert(
                 AGENT.into(),
@@ -2201,6 +2672,7 @@ mod tests {
                     observed_at: now(),
                     received_at,
                     invalidated: false,
+                    truncated: false,
                 },
             );
             requests.reminder_candidates.insert(
@@ -2208,21 +2680,31 @@ mod tests {
                 HashMap::from([(
                     "remind".into(),
                     ReminderCandidate {
-                        episode,
+                        episode: episode.clone(),
                         first_seen: received_at - REMINDER_GRACE,
                         recipient: OWNER.into(),
                     },
                 )]),
             );
-        }
+        };
+        establish_grace(&hub);
         hub.remind_held(&store, AGENT).unwrap();
         let job = jobs.try_recv().unwrap();
         assert_eq!(job.preview, DECISION_PREVIEW);
         let recheck = job.decision_is_current.unwrap();
         assert!(recheck());
-        let reopened = hub.store().unwrap();
-        hub.remind_held(&reopened, AGENT).unwrap();
-        assert!(jobs.try_recv().is_err());
+        let mut restarted = test_hub(dir.path());
+        let (pusher, after_restart) = crate::bridge::push::Pusher::queued();
+        Arc::get_mut(&mut restarted).unwrap().push = Some((pusher, "synthetic-host".into()));
+        let reopened = restarted.store().unwrap();
+        assert!(restarted.held_tasks.lock().unwrap().observations.is_empty());
+        restarted.remind_held(&reopened, AGENT).unwrap();
+        assert!(after_restart.try_recv().is_err());
+        // A newly established grace on the restarted hub still cannot claim
+        // the same episode a second time.
+        establish_grace(&restarted);
+        restarted.remind_held(&reopened, AGENT).unwrap();
+        assert!(after_restart.try_recv().is_err());
         store.set_quiet_decisions(&phone.id, false).unwrap();
         assert!(!recheck());
         store.set_quiet_decisions(&phone.id, true).unwrap();
@@ -2233,6 +2715,15 @@ mod tests {
         store.set_push_token(&phone.id, "synthetic-token").unwrap();
         store.report_held_tasks(AGENT, &home, &[]).unwrap();
         assert!(!recheck());
+        held.episode = Some(HoldEpisode {
+            id: HeldTaskRevision::new("source-episode-2").unwrap(),
+            started_at: now(),
+            reminder_eligible: true,
+        });
+        store.report_held_tasks(AGENT, &home, &[held]).unwrap();
+        assert!(!recheck());
+        hub.remind_held(&store, AGENT).unwrap();
+        assert!(jobs.try_recv().is_err());
     }
 
     fn next(rx: &Receiver<ToDevice>) -> ToDevice {

@@ -533,6 +533,7 @@ class Manager:
         # Whether the connected bridge's hello announced `held_tasks`.
         self.bridge_supports = False
         self.decision_snapshots = False
+        self.snapshot_limits = False
         self._snapshot_revision = 0
         # The list last sent on this connection, and its message's id.
         self._sent: Optional[list[dict[str, Any]]] = None
@@ -662,14 +663,19 @@ class Manager:
                 self._failed("The held tasks' asks could not be read")
                 return
         held = for_the_person(held)
-        if self.decision_snapshots and (
-            not getattr(self.board, "current", False) or len(held) > MAX_TASKS
-        ):
+        if self.decision_snapshots and not getattr(self.board, "current", False):
             # An incomplete snapshot must not authoritatively release a card.
             return
+        if self.decision_snapshots and len(held) > MAX_TASKS and not self.snapshot_limits:
+            return
+        if self.decision_snapshots:
+            priority = {"person": 0, "unknown": 1, "team": 2}
+            held.sort(key=lambda entry: priority.get(entry.get("decision_owner"), 1))
         listed = held[:MAX_TASKS]
         cut = frozenset(entry["task"] for entry in held[MAX_TASKS:])
-        if cut and cut != self._cut:
+        if cut and cut != self._cut and self.decision_snapshots:
+            logger.warning("%d tasks are held; the app projection is limited to %d", len(held), MAX_TASKS)
+        elif cut and cut != self._cut:
             logger.warning("%d tasks are held; the app is sent the newest %d, and the older ones read there as "
                            "no longer held: %s", len(held), MAX_TASKS, ", ".join(sorted(cut)))
         self._cut = cut
@@ -679,7 +685,7 @@ class Manager:
             return
         if self.decision_snapshots:
             self._snapshot_revision += 1
-            message = protocol.held_task_snapshot(self._snapshot_revision, int(read_at), listed)
+            message = protocol.held_task_snapshot(self._snapshot_revision, int(read_at), listed, truncated=bool(cut))
         else:
             message = protocol.held_tasks(listed)
         reason = protocol.unsendable(message)

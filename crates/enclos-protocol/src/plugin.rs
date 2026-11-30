@@ -468,6 +468,7 @@ pub enum Capability {
     HeldTasks,
     /// Full, current hold snapshots with explicit person/team/unknown ownership.
     HeldTaskDecisions,
+    HoldSnapshotLimits,
     /// Stable source episode identity and trusted start time.
     HoldEpisodes,
     /// Fresh snapshots explicitly mark episodes eligible for a reminder.

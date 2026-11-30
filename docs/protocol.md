@@ -413,7 +413,7 @@ When an agent's message is stored for a conversation whose owner has no device c
 {"v":"1","host":"<host name>","seq":"1234","preview":"<base64url: nonce ‖ ciphertext>"}
 ```
 
-`host` is the name `enclos app serve` reads from its transport's address as it starts, as `enclos app pair` names the host in its links when given no `--url`; `host` when the address cannot be read, which `app serve` says. A device need not know the name: it opens a preview under the push's own `host`. `seq` is the message's (the last piece's, for a message stored in several). Pushes waiting together go once per device, the newest.
+`host` is the name `enclos app serve` reads from its transport's address as it starts, as `enclos app pair` names the host in its links when given no `--url`; `host` when the address cannot be read, which `app serve` says. A device need not know the name: it opens a preview under the push's own `host`. `seq` is the message's (the last piece's, for a message stored in several). Message pushes waiting together go once per device, the newest. Held decision reminders have separate claims and are dispatched independently of that batch selection.
 
 `preview` is XChaCha20-Poly1305 under the device's `push_key`, over `{"agent":"lab/main","conversation":…,"text":"<at most 120 characters>"}`, padded to 2,048 bytes (the byte `0x80`, then zeros) so its length does not tell the text's. The text is the message on one line, without hidden characters and with its markdown marks, which the app takes out. Its associated data are `v`, `host` and `seq`, so a preview opens only with the ones it was sealed with: one kept by the push service cannot come back under another `seq`. Google sees the host's name, a number and ciphertext of one size. The Android app (enclos-app; not yet tried on a phone, design §14) opens it with the `push_key` of each host it paired with, under the push's own `host`; it shows no notification for a preview that opens under none, and drops a `seq` it has already shown. It shows the notification, and fetches the message with `sync` over the tailnet when it can.
 
@@ -601,9 +601,14 @@ Every id and label passes the shared rule of `enclos_protocol::visible` (no cont
 
 `held_task_decisions` in both channel hellos selects `held_tasks.snapshot`
 in place of `held_tasks`. The report has a strictly increasing positive
-`revision` per connection, `observed_at` as Unix seconds, and a complete
-`tasks` array of at most 32 entries. An incomplete read sends no current
-snapshot. A later acknowledged complete snapshot may release absent tasks.
+`revision` per connection, `observed_at` as Unix seconds, and a
+`tasks` array of at most 32 entries. An incomplete source read sends no
+current snapshot. A complete untruncated snapshot releases absent active
+cards. With `hold_snapshot_limits` in both hellos, a complete source read
+that exceeds 32 entries sends the bounded projection with `truncated: true`.
+Omitted active cards expire from the projection without asserting release.
+The next report can restore a card when it fits again. A source must omit
+the overflow report if the bridge has not advertised this capability.
 Only the active channel may supply the report. At 45 seconds without a
 current observation, the last-known projection is stale.
 
@@ -624,14 +629,24 @@ A device opts in by naming `held_task_decisions` in `auth.capabilities`.
 The authenticated capability of the same name advertises host support.
 `held_tasks.status` takes an `agent` and returns a correlated response
 (`of`) with `availability` (`current`, `stale`, `unknown`, or `unsupported`),
-`observed_at` when known,
-`episodes`, `reminders`, and `answer_forms`. Negotiate scope and freshness
-per source. Decision entries of `open_items` carry the same availability
+`observed_at` when known, `truncated: true` when the last reported
+projection exceeded its limit,
+`episodes`, `reminders`, `answer_forms`, and `resume`. Enable a recognized answer form only on a
+current, person-directed card with an episode. Treat unrecognized
+availability as unknown and ignore unrecognized answer forms. For quiet
+snapshot cards, offer Resume only when the status explicitly allows it and
+the card is current and resumable. `resume` currently reads false and
+defaults to false when omitted. The card's legacy `resumable` field still
+applies on the legacy path. Decision entries of `open_items` carry the same availability
 vocabulary and an optional `episode`. Legacy clients keep their existing
-alerts even with a newer adapter. The sealed preview of a quiet reminder
-has `kind: "held_decision_reminder"` and generic `text`, without a task
-title, decision or answer. It uses the associated message sequence on the
-outer push envelope. Clients refresh the projection on opening this type.
+immediate alerts for explicit person decisions even with a newer adapter.
+An opted-in client needs support for the sealed `held_decision_reminder`
+preview with generic `text` and no conversation routing fields. Open it into
+a fresh, authenticated projection. The outer `seq` is the associated
+history message sequence used for authentication and may precede the
+client's latest message push. Do not compare it to the message push cursor
+or advance that cursor. Clients that only handle conversation previews
+should leave quiet decisions disabled.
 
 `hold_answer_choice`, `hold_answer_text` and `hold_answer_agent` advertise
 conditional support independently. The bridge forwards a supported live
@@ -641,8 +656,10 @@ episode and action, and applies the answer at most once using the bridge
 envelope ID for idempotency. It returns `held_task.answered` with `of` on
 acceptance, and reports the resulting state in a new snapshot. The bridge
 returns a correlated acknowledgement or an error. On a lost receipt the
-outcome is unconfirmed. Refresh before deciding again. This path does not
-queue or replay an answer as a conversation message.
+outcome is unconfirmed. A duplicate request still remembered by the bridge
+returns unconfirmed without dispatch. Source replay protection is required
+across a bridge restart or cache eviction. Refresh before deciding again.
+Conditional answers are live requests with no conversation-message fallback.
 
 ### Reported feature progress
 
