@@ -4,6 +4,7 @@
 //! queued.
 use super::*;
 use std::collections::{HashSet, VecDeque};
+use std::sync::Weak;
 use std::time::Instant;
 
 use super::super::store::{HeldTaskChange, StoredHeldTask};
@@ -45,6 +46,9 @@ struct Pending {
     /// The runtime's revision the resume was sent at.
     sent: HeldTaskRevision,
     started: Instant,
+    /// The sweep must leave the pending entry in place through dispatch,
+    /// even if waiting for the writer uses up its answer deadline.
+    dispatching: bool,
 }
 
 /// The device that asked for a resume, as it was paired when it asked.
@@ -84,6 +88,14 @@ pub(super) struct HeldTaskRequests {
     before_open: Option<std::sync::Arc<(std::sync::Barrier, std::sync::Barrier)>>,
     #[cfg(test)]
     before_send_failure_finish: Option<std::sync::Arc<(std::sync::Barrier, std::sync::Barrier)>>,
+    #[cfg(test)]
+    report_waiting_for_admission: Option<std::sync::mpsc::Sender<()>>,
+    #[cfg(test)]
+    disconnect_checkpoint: Option<std::sync::mpsc::Sender<DisconnectProgress>>,
+    /// Orders one agent's Resume recheck and write with reports and
+    /// connection lifecycle changes, including pending response removal.
+    /// Entries without a holder or waiter are pruned on the next lookup.
+    admissions: HashMap<String, Weak<Mutex<()>>>,
     /// Each agent's current plugin connection, as `held_task_connected` saw it.
     connections: HashMap<String, String>,
     pending: HashMap<String, Pending>,
@@ -100,6 +112,13 @@ pub(super) struct HeldTaskRequests {
     /// Agents whose channel connected without `held_tasks` and whose cards
     /// could not be expired then: tried again.
     expiring: HashSet<String>,
+}
+
+#[cfg(test)]
+#[derive(Debug, PartialEq, Eq)]
+enum DisconnectProgress {
+    WaitingForDispatch,
+    Completed,
 }
 
 fn failure(of: MessageId, code: ErrorCode, message: impl Into<String>) -> ErrorBody {
@@ -225,6 +244,8 @@ impl Hub {
     ) {
         let reports = capabilities.contains(&Capability::HeldTasks);
         {
+            let admission = self.held_task_admission(agent);
+            let _fence = admission.lock().expect("not poisoned");
             let mut requests = self.held_tasks.lock().expect("not poisoned");
             requests.connections.insert(agent.into(), connection.into());
             if reports {
@@ -257,6 +278,22 @@ impl Hub {
             }
             Err(e) => eprintln!("enclos app: {agent}'s held tasks could not expire yet: {e}"),
         }
+    }
+
+    /// Look up the fence under the shared lock, then let that lock go.
+    /// Callers may take the shared lock inside the fence, in that order.
+    fn held_task_admission(&self, agent: &str) -> Arc<Mutex<()>> {
+        let mut requests = self.held_tasks.lock().expect("not poisoned");
+        requests
+            .admissions
+            .retain(|_, lock| lock.strong_count() > 0);
+        let entry = requests.admissions.entry(agent.to_owned()).or_default();
+        if let Some(admission) = entry.upgrade() {
+            return admission;
+        }
+        let admission = Arc::new(Mutex::new(()));
+        *entry = Arc::downgrade(&admission);
+        admission
     }
 
     /// A plugin's `held_tasks`: every task its runtime holds now. Checked
@@ -301,13 +338,28 @@ impl Hub {
         store
             .ensure_home(agent, host.as_deref().unwrap_or(""), host.is_some())
             .map_err(internal)?;
+        let admission = self.held_task_admission(agent);
+        #[cfg(test)]
+        if matches!(
+            admission.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        ) && let Some(waiting) = self
+            .held_tasks
+            .lock()
+            .unwrap()
+            .report_waiting_for_admission
+            .take()
+        {
+            let _ = waiting.send(());
+        }
+        let fence = admission.lock().expect("not poisoned");
         self.record_unrecorded(store, Some(agent));
-        // The same lock linearizes capability updates with resume admission and dispatch.
-        let admission = self.held_tasks.lock().expect("not poisoned");
+        let requests = self.held_tasks.lock().expect("not poisoned");
         let changes = store
             .report_held_tasks(agent, &home, &tasks)
             .map_err(internal)?;
-        drop(admission);
+        drop(requests);
+        drop(fence);
         self.publish_held(store, changes);
         Ok(())
     }
@@ -601,6 +653,11 @@ impl Hub {
         // Opened if it is not: a resume is live, but the connection may
         // simply not be open yet.
         let opened = self.plugin(&request.agent);
+        // Opening itself publishes a connection under this fence. Take the
+        // fence only after opening, and sample the writer and connection
+        // while a replacement cannot publish a new connection id.
+        let admission = self.held_task_admission(&request.agent);
+        let fence = admission.lock().expect("not poisoned");
         let found = {
             let plugins = self.plugins.lock().expect("not poisoned");
             plugins.get(&request.agent).map(|plugin| {
@@ -632,6 +689,7 @@ impl Hub {
         // Another device thread may have claimed the same id meanwhile.
         if let Some(answer) = self.replayed(&requests, &rpc, &request, &original)? {
             drop(requests);
+            drop(fence);
             let asker = Asker::of(device, person);
             self.deliver_held_device(store, &asker, &request, &original, answer);
             return Ok(());
@@ -657,9 +715,10 @@ impl Hub {
                     "The agent's channel is disconnected. Nothing was sent.",
                 )
             })?;
-        // Opening a channel may have taken time. Read authority again under the
-        // lock that reports hold through their store write, and retain it through
-        // admission/audit and the actual send: no accepted revocation can slip in.
+        // Opening a channel may have taken time. Read authority again under
+        // the agent's fence and keep it through the audit and frame write.
+        // A report stored before the recheck can revoke the Resume. A report
+        // that arrives after admission waits until the write finishes.
         let card = self
             .held_task_authority(store, device, person, &request)
             .and_then(waiting)
@@ -681,6 +740,7 @@ impl Hub {
             request: request.clone(),
             sent: card.runtime_revision.clone(),
             started: Instant::now(),
+            dispatching: true,
         };
         // No resume the log cannot name: the runtime would change with no
         // record of who asked.
@@ -688,6 +748,7 @@ impl Hub {
             return Err(failure(original, ErrorCode::Internal, NOT_READ));
         }
         requests.pending.insert(rpc.to_string(), pending);
+        drop(requests);
         let sent = out.lock().expect("not poisoned").writer.send_with_id(
             rpc.clone(),
             FromBridge::HeldTaskResume {
@@ -697,31 +758,43 @@ impl Hub {
                 device: device.id.clone(),
             },
         );
-        drop(requests);
-        if let Err(e) = sent {
-            let taken = self.take_pending(&request.agent, None, &rpc);
-            if let Some((key, pending)) = taken {
-                audit(store, &pending, "unknown: not sent");
-                let answer = ToDevice::Error(failure(
-                    original,
-                    ErrorCode::Unconfirmed,
-                    format!("{e}. {UNCONFIRMED}"),
-                ));
-                #[cfg(test)]
-                {
-                    let checkpoint = self
-                        .held_tasks
-                        .lock()
-                        .expect("not poisoned")
-                        .before_send_failure_finish
-                        .take();
-                    if let Some(checkpoint) = checkpoint {
-                        checkpoint.0.wait();
-                        checkpoint.1.wait();
-                    }
+        if sent.is_ok()
+            && let Some(pending) = self
+                .held_tasks
+                .lock()
+                .expect("not poisoned")
+                .pending
+                .get_mut(rpc.as_str())
+                .filter(|pending| pending.request.agent == request.agent)
+        {
+            pending.dispatching = false;
+        }
+        let failed = sent.err().and_then(|error| {
+            self.take_pending(&request.agent, None, &rpc)
+                .map(|(key, pending)| (error, key, pending))
+        });
+        drop(fence);
+        if let Some((e, key, pending)) = failed {
+            audit(store, &pending, "unknown: not sent");
+            let answer = ToDevice::Error(failure(
+                original,
+                ErrorCode::Unconfirmed,
+                format!("{e}. {UNCONFIRMED}"),
+            ));
+            #[cfg(test)]
+            {
+                let checkpoint = self
+                    .held_tasks
+                    .lock()
+                    .expect("not poisoned")
+                    .before_send_failure_finish
+                    .take();
+                if let Some(checkpoint) = checkpoint {
+                    checkpoint.0.wait();
+                    checkpoint.1.wait();
                 }
-                self.finish(store, key, &pending, answer);
             }
+            self.finish(store, key, &pending, answer);
         }
         Ok(())
     }
@@ -855,7 +928,7 @@ impl Hub {
     }
 
     /// Takes the pending resume `of` names, if it was sent to `agent` (on
-    /// `connection`, when given).
+    /// `connection`, when given). The caller holds the agent's fence.
     fn take_pending(
         &self,
         agent: &str,
@@ -938,7 +1011,12 @@ impl Hub {
         connection: &str,
         of: &MessageId,
     ) {
-        let Some((key, pending)) = self.take_pending(agent, Some(connection), of) else {
+        let taken = {
+            let admission = self.held_task_admission(agent);
+            let _fence = admission.lock().expect("not poisoned");
+            self.take_pending(agent, Some(connection), of)
+        };
+        let Some((key, pending)) = taken else {
             self.late_resumed(store, agent, connection, of);
             return;
         };
@@ -982,7 +1060,12 @@ impl Hub {
         error: &ErrorBody,
     ) -> bool {
         let Some(of) = &error.of else { return false };
-        let Some((key, pending)) = self.take_pending(agent, Some(connection), of) else {
+        let taken = {
+            let admission = self.held_task_admission(agent);
+            let _fence = admission.lock().expect("not poisoned");
+            self.take_pending(agent, Some(connection), of)
+        };
+        let Some((key, pending)) = taken else {
             return false;
         };
         audit(
@@ -1013,6 +1096,20 @@ impl Hub {
 
     /// The agent's channel closed: a resume sent on it may have run.
     pub(super) fn held_task_disconnected(&self, store: &Store, agent: &str, connection: &str) {
+        // A read-side EOF can leave the writer usable. Keep the pending
+        // entry until dispatch (including send-failure cleanup) has ended.
+        let admission = self.held_task_admission(agent);
+        #[cfg(test)]
+        let mut checkpoint = self.held_tasks.lock().unwrap().disconnect_checkpoint.take();
+        #[cfg(test)]
+        if matches!(
+            admission.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        ) && let Some(checkpoint) = checkpoint.take()
+        {
+            let _ = checkpoint.send(DisconnectProgress::WaitingForDispatch);
+        }
+        let _fence = admission.lock().expect("not poisoned");
         let mut requests = self.held_tasks.lock().expect("not poisoned");
         if requests
             .connections
@@ -1041,6 +1138,10 @@ impl Hub {
                 "The agent disconnected.",
             );
         }
+        #[cfg(test)]
+        if let Some(checkpoint) = checkpoint {
+            let _ = checkpoint.send(DisconnectProgress::Completed);
+        }
     }
 
     /// Every second: ends the resumes the runtime left unanswered, and
@@ -1051,7 +1152,7 @@ impl Hub {
         let keys: Vec<_> = requests
             .pending
             .iter()
-            .filter(|(_, p)| p.started.elapsed() >= TIMEOUT)
+            .filter(|(_, p)| !p.dispatching && p.started.elapsed() >= TIMEOUT)
             .map(|(k, _)| k.clone())
             .collect();
         let pending: Vec<_> = keys
@@ -1186,7 +1287,21 @@ mod tests {
         hub: &Arc<Hub>,
         capabilities: Vec<Capability>,
     ) -> (UnixStream, Receiver<Envelope<FromBridge>>) {
-        let listener = UnixListener::bind(&hub.agents()[0].socket).unwrap();
+        fake_plugin_for(hub, AGENT, capabilities)
+    }
+
+    fn fake_plugin_for(
+        hub: &Arc<Hub>,
+        agent: &str,
+        capabilities: Vec<Capability>,
+    ) -> (UnixStream, Receiver<Envelope<FromBridge>>) {
+        let agents = hub.agents();
+        let endpoint = agents
+            .iter()
+            .find(|endpoint| endpoint.name == agent)
+            .unwrap();
+        let listener = UnixListener::bind(&endpoint.socket).unwrap();
+        let name = agent.split_once('/').unwrap().1.to_owned();
         let (frames, received) = channel();
         let accepted = std::thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
@@ -1199,7 +1314,7 @@ mod tests {
                     MessageId::new("hello").unwrap(),
                     FromPlugin::Hello {
                         runtime: "hermes".into(),
-                        agent: "main".into(),
+                        agent: name,
                         capabilities,
                     },
                 )))
@@ -1218,7 +1333,7 @@ mod tests {
             });
             writer
         });
-        hub.plugin(AGENT).unwrap();
+        hub.plugin(agent).unwrap();
         (accepted.join().unwrap(), received)
     }
 
@@ -1270,6 +1385,14 @@ mod tests {
             .collect()
     }
 
+    fn wait_for_resume_audit(store: &Store) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while resume_lines(store).is_empty() {
+            assert!(Instant::now() < deadline, "Resume never reached admission");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     /// A plugin with the capability, which reported `t1`; the report's
     /// ack and the card's two frames already read.
     fn reported(
@@ -1291,9 +1414,206 @@ mod tests {
     }
 
     #[test]
-    fn a_resume_revoked_while_opening_the_channel_has_no_admission_side_effects() {
+    fn a_resume_waiting_for_a_busy_writer_does_not_stall_the_shared_sweep() {
         let (_dir, hub, store, phone, rx) = fixture();
         let (_plugin, from_bridge) = reported(&hub, &rx);
+        let out = Arc::clone(&hub.plugins.lock().unwrap().get(AGENT).unwrap().out);
+        let busy = out.lock().unwrap();
+        let worker_hub = Arc::clone(&hub);
+        let worker = std::thread::spawn(move || {
+            let store = worker_hub.store().unwrap();
+            worker_hub.held_task_resume(
+                &store,
+                &phone,
+                OWNER,
+                MessageId::new("busy-writer").unwrap(),
+                resume("t1", 0),
+            )
+        });
+
+        // The persisted audit proves the worker reached admission while we
+        // still own its writer. Keep the writer busy until the sweep is tested.
+        wait_for_resume_audit(&store);
+        let sweep_hub = Arc::clone(&hub);
+        let (swept, sweep_done) = channel();
+        let sweep = std::thread::spawn(move || {
+            let store = sweep_hub.store().unwrap();
+            sweep_hub.expire_held_resumes(&store);
+            swept.send(()).unwrap();
+        });
+        let result = sweep_done.recv_timeout(Duration::from_secs(2));
+        drop(busy);
+        worker.join().unwrap().unwrap();
+        sweep.join().unwrap();
+        assert!(matches!(
+            plugin_frame(&from_bridge).body,
+            FromBridge::HeldTaskResume { .. }
+        ));
+        assert_eq!(
+            result,
+            Ok(()),
+            "the shared sweep stalled behind a busy writer"
+        );
+    }
+
+    #[test]
+    fn a_read_half_disconnect_waits_for_an_admitted_resume_to_dispatch() {
+        let (_dir, hub, store, phone, rx) = fixture();
+        let (plugin, from_bridge) = reported(&hub, &rx);
+        let out = Arc::clone(&hub.plugins.lock().unwrap().get(AGENT).unwrap().out);
+        let busy = out.lock().unwrap();
+        let (checkpoint, disconnected) = channel();
+        hub.held_tasks.lock().unwrap().disconnect_checkpoint = Some(checkpoint);
+        let worker_hub = Arc::clone(&hub);
+        let (finished, dispatched) = channel();
+        let worker = std::thread::spawn(move || {
+            let store = worker_hub.store().unwrap();
+            let result = worker_hub.held_task_resume(
+                &store,
+                &phone,
+                OWNER,
+                MessageId::new("half-close").unwrap(),
+                resume("t1", 0),
+            );
+            let _ = finished.send(result);
+        });
+
+        wait_for_resume_audit(&store);
+        // The bridge reads EOF, but the plugin can still receive the Resume.
+        plugin.shutdown(std::net::Shutdown::Write).unwrap();
+        let progress = disconnected.recv_timeout(Duration::from_secs(5));
+        let early_answer = rx.try_recv().ok();
+        drop(busy);
+        dispatched
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        worker.join().unwrap();
+        assert!(matches!(
+            plugin_frame(&from_bridge).body,
+            FromBridge::HeldTaskResume { .. }
+        ));
+        assert_eq!(
+            progress,
+            Ok(DisconnectProgress::WaitingForDispatch),
+            "disconnect published {early_answer:?} while the writer was held, then Resume reached the plugin"
+        );
+        assert_eq!(early_answer, None);
+        assert!(matches!(
+            next(&rx),
+            ToDevice::Error(ErrorBody { of: Some(of), code: ErrorCode::Unconfirmed, .. })
+                if of.as_str() == "half-close"
+        ));
+        assert!(hub.held_tasks.lock().unwrap().pending.is_empty());
+    }
+
+    #[test]
+    fn an_admitted_resume_fences_its_report_while_another_agent_reports() {
+        const OTHER: &str = "lab/other";
+        let (dir, hub, store, phone, rx) = fixture();
+        let (mut plugin, from_bridge) = reported(&hub, &rx);
+        hub.add_served([AgentEndpoint {
+            name: OTHER.into(),
+            runtime: "hermes".into(),
+            socket: dir.path().join("other.sock"),
+            token: "test".into(),
+        }]);
+        store.ensure_home(OTHER, OWNER, true).unwrap();
+        let (mut other, from_other) = fake_plugin_for(&hub, OTHER, vec![Capability::HeldTasks]);
+        let (waiting, report_waiting) = channel();
+        hub.held_tasks.lock().unwrap().report_waiting_for_admission = Some(waiting);
+
+        let out = Arc::clone(&hub.plugins.lock().unwrap().get(AGENT).unwrap().out);
+        let busy = out.lock().unwrap();
+        let worker_hub = Arc::clone(&hub);
+        let worker = std::thread::spawn(move || {
+            let store = worker_hub.store().unwrap();
+            worker_hub.held_task_resume(
+                &store,
+                &phone,
+                OWNER,
+                MessageId::new("admitted").unwrap(),
+                resume("t1", 0),
+            )
+        });
+        wait_for_resume_audit(&store);
+
+        say(
+            &mut plugin,
+            "revoke",
+            FromPlugin::HeldTasks {
+                tasks: vec![not_resumable("t1")],
+            },
+        );
+        report_waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+        // The report observed the fence held. Admission has already written
+        // its audit and installed the pending entry, but cannot write yet.
+        {
+            let mut requests = hub.held_tasks.lock().unwrap();
+            assert_eq!(requests.pending.len(), 1);
+            requests.pending.values_mut().next().unwrap().started -= TIMEOUT;
+        }
+        assert_eq!(resume_lines(&store).len(), 1);
+        assert!(
+            store
+                .held_task(AGENT, "t1")
+                .unwrap()
+                .unwrap()
+                .info
+                .resumable
+        );
+
+        say(
+            &mut other,
+            "other-report",
+            FromPlugin::HeldTasks {
+                tasks: vec![task("t2")],
+            },
+        );
+        assert!(matches!(
+            plugin_frame(&from_other).body,
+            FromBridge::Ack { of } if of.as_str() == "other-report"
+        ));
+        assert!(store.held_task(OTHER, "t2").unwrap().is_some());
+
+        let sweep_hub = Arc::clone(&hub);
+        let (swept, sweep_done) = channel();
+        let sweep = std::thread::spawn(move || {
+            let store = sweep_hub.store().unwrap();
+            sweep_hub.expire_held_resumes(&store);
+            swept.send(()).unwrap();
+        });
+        let result = sweep_done.recv_timeout(Duration::from_secs(5));
+        drop(busy);
+        worker.join().unwrap().unwrap();
+        sweep.join().unwrap();
+        assert_eq!(result, Ok(()));
+        assert_eq!(resume_lines(&store).len(), 1);
+        assert!(matches!(
+            plugin_frame(&from_bridge).body,
+            FromBridge::HeldTaskResume { .. }
+        ));
+        assert!(matches!(
+            plugin_frame(&from_bridge).body,
+            FromBridge::Ack { of } if of.as_str() == "revoke"
+        ));
+        assert!(
+            !store
+                .held_task(AGENT, "t1")
+                .unwrap()
+                .unwrap()
+                .info
+                .resumable
+        );
+        hub.expire_held_resumes(&store);
+        assert!(hub.held_tasks.lock().unwrap().pending.is_empty());
+        assert_eq!(resume_lines(&store).len(), 2);
+    }
+
+    #[test]
+    fn a_resume_revoked_while_opening_the_channel_has_no_admission_side_effects() {
+        let (_dir, hub, store, phone, rx) = fixture();
+        let (mut plugin, from_bridge) = reported(&hub, &rx);
         let checkpoint = Arc::new((std::sync::Barrier::new(2), std::sync::Barrier::new(2)));
         hub.held_tasks.lock().unwrap().before_open = Some(Arc::clone(&checkpoint));
         let worker_hub = Arc::clone(&hub);
@@ -1310,18 +1630,26 @@ mod tests {
         checkpoint.0.wait();
         // The same opaque runtime hold gets a new bridge revision when capability
         // is revoked. An in-flight request must recheck it after opening.
-        hub.held_tasks_report(&store, AGENT, vec![not_resumable("t1")])
-            .unwrap();
+        let revoked = hub.held_tasks_report(&store, AGENT, vec![not_resumable("t1")]);
         checkpoint.1.wait();
         let error = worker.join().unwrap().unwrap_err();
+        revoked.unwrap();
         assert_eq!(error.code, ErrorCode::Conflict);
         assert!(resume_lines(&store).is_empty());
         assert!(hub.held_tasks.lock().unwrap().pending.is_empty());
-        assert!(
-            from_bridge
-                .try_iter()
-                .all(|f| !matches!(f.body, FromBridge::HeldTaskResume { .. }))
+        // An ACK on the same socket marks the end of the observation:
+        // a mistakenly sent Resume would arrive before it.
+        say(
+            &mut plugin,
+            "after-refusal",
+            FromPlugin::HeldTasks {
+                tasks: vec![not_resumable("t1")],
+            },
         );
+        assert!(matches!(
+            plugin_frame(&from_bridge).body,
+            FromBridge::Ack { of } if of.as_str() == "after-refusal"
+        ));
     }
 
     #[test]
@@ -1597,6 +1925,7 @@ mod tests {
                 request: resume("t1", again.info.revision),
                 sent: again.runtime_revision.clone(),
                 started: Instant::now(),
+                dispatching: false,
             },
         );
         assert_eq!(
