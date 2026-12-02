@@ -28,7 +28,7 @@ const LATEST_RELEASE: &str = "https://registry.npmjs.org/openclaw/latest";
 /// The OpenClaw releases enclos's runtime tests passed with before this
 /// enclos release (ADR 0074, proposed): `TESTED_OPENCLAW`, which CI
 /// installs, among them.
-const CHECKED_RELEASES: &[&str] = &["2026.11.5", "2026.11.10", "2026.11.12"];
+const CHECKED_RELEASES: &[&str] = &["2026.11.5", "2026.11.10", "2026.11.12", "2026.12.1"];
 const CONFIG: &str = ".openclaw/openclaw.json";
 const MAX_CONFIG: u64 = 256 * 1024;
 const MAX_AGENTS: usize = 512;
@@ -1674,7 +1674,7 @@ mod tests {
         for (printed, expected) in [
             ("OpenClaw 2026.11.5 (e13cf15)", Some(0)),
             ("2026.11.10", Some(0)),
-            ("2026.11.12", Some(0)),
+            ("2026.12.1", Some(0)),
             ("v2026.12.0", Some(0)),
             ("2027.1.1", Some(0)),
             ("OpenClaw 2026.11.5+build.1", Some(0)),

@@ -1,7 +1,7 @@
 # OpenClaw on a Mac
 
 This guide uses the M5 OpenClaw CLI adapter. CI exercises the channel SDK
-with OpenClaw 2026.11.12. Source observations cited for 2026.11.5 remain
+with OpenClaw 2026.12.1. Source observations cited for 2026.11.5 remain
 unverified for later releases.
 The steps below create sandbox `claw` with agents `main` and `scout`. Use the Mac
 requirements and enclos installation steps in [Getting started](getting-started.md). Allow disk

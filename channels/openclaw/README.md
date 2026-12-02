@@ -7,10 +7,11 @@ route to the host. Text and unsolicited output are baseline. Typing, native
 command discovery, files, exact tool events and sandbox policy requests are negotiated
 only when their native adapters/hooks have been registered.
 
-CI runs the native SDK tests with **OpenClaw 2026.11.12**. The channel requires
+CI runs the native SDK tests with **OpenClaw 2026.12.1**. The channel requires
 OpenClaw 2026.11.5 or newer and checks the native interfaces at account startup.
 CI covers only the tested release. Source observations cited for 2026.11.5
 remain unverified for later releases. The SDK is experimental.
+The installer-as-served policy still applies.
 There are no runtime dependencies besides Node's standard library and the host's
 public `openclaw/plugin-sdk` entry points.
 
@@ -245,9 +246,11 @@ session-key checks are optional when the exact installed package is unavailable.
 The approval test harness uses public SDK lifecycle calls and an in-memory
 canonical resolver transport: it verifies native action sets, exact reviewer
 parameters and receipts without starting a gateway client or executing a command.
-The SDK tests exercise selected interfaces directly. Gateway plugin loading,
-including acceptance of the shipped build metadata, requires a separate check.
-See `prototype/m5/` for live observations.
+The SDK tests exercise selected interfaces directly. A separate loader fixture
+registered the shipped channel with 2026.12.1 build metadata on OpenClaw
+2026.11.5 and 2026.12.1. Live Gateway loading, Seatbelt socket reachability,
+and real model or scheduled output require separate verification. See
+`prototype/m5/` for historical live observations.
 
 The channel keeps the latest 10,000 inbound receipts per account and preserves
 in-flight receipts until dispatch finishes. It retains up to 4,096 conversation
