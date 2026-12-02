@@ -62,22 +62,7 @@ impl Hub {
             episodes: reports && has(Capability::HoldEpisodes),
             reminders: reports && has(Capability::HoldEpisodes) && has(Capability::HoldReminders),
             resume: false,
-            answer_forms: if availability == Availability::Current
-                && reports
-                && has(Capability::HoldEpisodes)
-            {
-                use enclos_protocol::held_task::HoldAnswerForm;
-                [
-                    HoldAnswerForm::Choice,
-                    HoldAnswerForm::Text,
-                    HoldAnswerForm::Agent,
-                ]
-                .into_iter()
-                .filter(|form| form.capability().is_some_and(has))
-                .collect()
-            } else {
-                vec![]
-            },
+            answer_forms: vec![],
         }
     }
 

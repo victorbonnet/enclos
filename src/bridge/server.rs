@@ -1376,14 +1376,6 @@ impl Hub {
                     // plugin) fails now, not after 15 minutes; a routine
                     // control waiting on it gets its answer.
                     FromPlugin::Error(error) => {
-                        if hub.conditional_answer_reply(
-                            &agent,
-                            generation,
-                            error.of.as_ref(),
-                            Err(error.code),
-                        ) {
-                            continue;
-                        }
                         if hub.delete_answer(
                             &agent,
                             generation,
@@ -1444,9 +1436,7 @@ impl Hub {
                     FromPlugin::HeldTaskResumed { of } => {
                         hub.held_task_resumed(&store, &agent, &routine_connection, &of);
                     }
-                    FromPlugin::HeldTaskAnswered { of } => {
-                        hub.conditional_answer_reply(&agent, generation, Some(&of), Ok(()));
-                    }
+                    FromPlugin::HeldTaskAnswered { .. } => {}
                     FromPlugin::HeldTaskSnapshot(snapshot) => {
                         if !hub.agents().contains(&endpoint) {
                             break;
@@ -3815,24 +3805,11 @@ fn run_session(
                 revision,
                 answer,
             } => {
-                let conditional = hub.uses_decision_snapshot_controls(
-                    store,
-                    device,
-                    person,
-                    &agent,
-                    task.as_str(),
-                );
                 let request = held_tasks::ResumeRequest {
                     agent,
                     task,
                     revision,
                 };
-                if conditional {
-                    let result = hub
-                        .answer_held_decision(store, device, person, message.id, request, answer);
-                    link.send(result.unwrap_or_else(ToDevice::Error))?;
-                    continue;
-                }
                 match hub.held_task_answer(store, device, person, &message.id, &request, &answer) {
                     Err(error) => link.send(ToDevice::Error(error))?,
                     Ok((conversation, said, card)) => {

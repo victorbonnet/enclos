@@ -614,7 +614,7 @@ current observation, the last-known projection is stale.
 
 - `decision_owner` is `person`, `team` or `unknown`. Missing or unrecognized
   values are unknown. A team wait stays out of Needs you. Unknown stays in
-  Needs you and has no reminder or conditional action.
+  Needs you without a reminder.
 - If separately negotiated, `hold_episodes` permits `episode` with a
   stable opaque `id` and trusted `started_at` in Unix seconds. Omission
   means unknown. The source must retain its identity across revisions and
@@ -634,9 +634,9 @@ The authenticated capability of the same name advertises host support.
 (`of`) with `availability` (`current`, `stale`, `unknown`, or `unsupported`),
 `observed_at` when known, `truncated: true` when the last reported
 projection exceeded its limit,
-`episodes`, `reminders`, `answer_forms`, and `resume`. Enable a recognized answer form only on a
-current, person-directed card with an episode. Treat unrecognized
-availability as unknown and ignore unrecognized answer forms. For quiet
+`episodes`, `reminders`, `answer_forms`, and `resume`. The bridge reports
+an empty `answer_forms` list. Held-task answers use the conversation-message
+path described below. Treat unrecognized availability as unknown. For quiet
 snapshot cards, offer Resume only when the status explicitly allows it and
 the card is current and resumable. `resume` currently reads false and
 defaults to false when omitted. The card's legacy `resumable` field still
@@ -651,29 +651,11 @@ client's latest message push. Do not compare it to the message push cursor
 or advance that cursor. Clients that only handle conversation previews
 should leave quiet decisions disabled.
 
-`hold_answer_choice`, `hold_answer_text` and `hold_answer_agent` advertise
-conditional support independently. The bridge forwards a supported live
-`held_task.answer` only at the reviewed card revision, translating to its
-source `revision` and `episode`. The source atomically checks the version,
-episode and action, and applies the answer at most once using the bridge
-envelope ID for idempotency. It returns `held_task.answered` with `of` on
-acceptance, and reports the resulting state in a new snapshot. The bridge
-returns a correlated acknowledgement or an error. On a lost receipt the
-outcome is unconfirmed. A duplicate request still remembered by the bridge
-returns unconfirmed without dispatch. Source replay protection is required
-across a bridge restart or cache eviction. Refresh before deciding again.
-Conditional answers are live requests with no conversation-message fallback.
-Before dispatch, the bridge durably records the source action revision and
-episode. Further answers and legacy Resume return `conflict` while that
-attempt remains unresolved, including across disconnects and bridge restarts.
-A fresh snapshot from the active decision source with a different action
-revision or episode can restore actions on a held card. The source must
-advance the action revision when reconciling an attempt that leaves the
-decision open, and must never reuse a revision within an episode after
-advancing it. A snapshot of the same version, an omitted episode, or a
-legacy report cannot restore actions. This can leave the card blocked if
-the source cannot reconcile the attempt, including if the bridge stopped
-after recording the attempt and before sending it.
+The bridge ignores source advertisements for conditional answer forms.
+An answer or Resume on a current card with an unresolved earlier answer
+from a development build returns `unconfirmed` after the normal authority
+and revision checks. Sync updates the card without resolving that outcome.
+Recovery is deferred (see [ADR 0081](adr/0081-held-task-answers-stay-in-conversations.md)).
 
 ### Reported feature progress
 

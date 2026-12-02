@@ -54,17 +54,6 @@ pub enum FromBridge {
         person: Person,
         device: String,
     },
-    /// Apply one supported answer at an exact source version and episode.
-    /// The envelope id is the stable idempotency key for this request.
-    #[serde(rename = "held_task.answer")]
-    HeldTaskAnswer {
-        task: HeldTaskId,
-        revision: crate::HeldTaskRevision,
-        episode: crate::HeldTaskRevision,
-        person: Person,
-        device: String,
-        answer: crate::held_task::HeldTaskAnswer,
-    },
     /// The detail of one of the agent's tasks, by the runtime's id
     /// (`task_details`): a read, which the plugin answers `task.detail` or
     /// an `error` (`not_found` for a task that is not the agent's).
@@ -178,7 +167,6 @@ pub enum FromBridge {
 
 /// The `type`s of [`FromBridge`].
 pub const FROM_BRIDGE_TYPES: &[&str] = &[
-    "held_task.answer",
     "question.answer",
     "question.sync",
     "held_task.resume",
@@ -233,8 +221,7 @@ pub enum FromPlugin {
     /// The runtime resumed the task a `held_task.resume` named.
     #[serde(rename = "held_task.resumed")]
     HeldTaskResumed { of: MessageId },
-    /// The source applied a conditional answer. The source also reports
-    /// the resulting state in a new decision snapshot.
+    /// Compatibility with earlier development builds. Ignored by the bridge.
     #[serde(rename = "held_task.answered")]
     HeldTaskAnswered { of: MessageId },
     /// The plugin's answer to the bridge's `hello`.
@@ -473,6 +460,7 @@ pub enum Capability {
     HoldEpisodes,
     /// Fresh snapshots explicitly mark episodes eligible for a reminder.
     HoldReminders,
+    /// Reserved wire names from earlier development builds.
     HoldAnswerChoice,
     HoldAnswerText,
     HoldAnswerAgent,

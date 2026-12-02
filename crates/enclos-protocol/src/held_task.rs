@@ -174,18 +174,6 @@ pub enum HoldAnswerForm {
     Unknown,
 }
 
-impl HoldAnswerForm {
-    pub fn capability(self) -> Option<crate::plugin::Capability> {
-        use crate::plugin::Capability;
-        Some(match self {
-            Self::Choice => Capability::HoldAnswerChoice,
-            Self::Text => Capability::HoldAnswerText,
-            Self::Agent => Capability::HoldAnswerAgent,
-            Self::Unknown => return None,
-        })
-    }
-}
-
 /// What an answer becomes: the person's message to the agent, and what
 /// the answered card says the person answered.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -195,13 +183,6 @@ pub struct AnswerMessage {
 }
 
 impl HeldTaskAnswer {
-    pub fn form(&self) -> HoldAnswerForm {
-        match self {
-            Self::Choice { .. } => HoldAnswerForm::Choice,
-            Self::Text { .. } => HoldAnswerForm::Text,
-            Self::Agent => HoldAnswerForm::Agent,
-        }
-    }
     /// The message `card`'s answer sends the agent, and the card's
     /// `answer`; `Err` says why the answer does not fit the card (a choice
     /// it does not offer, a text outside its rule).
@@ -573,7 +554,6 @@ mod tests {
         assert!(matches!(response, ToDevice::HeldTaskStatus {
             availability: Availability::Unknown, resume: false, answer_forms, ..
         } if answer_forms == [HoldAnswerForm::Text, HoldAnswerForm::Unknown]));
-        assert_eq!(HoldAnswerForm::Unknown.capability(), None);
     }
 
     use super::*;
