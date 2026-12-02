@@ -18,6 +18,11 @@ unresolved records and declines further card answers and resumes on
 those records. Disposition of those records and runtime-specific
 recovery are deferred.
 
+While an earlier answer remains unresolved, the bridge sends no reminders
+for the card. Devices opted into quiet decisions receive no push for it.
+Older devices that have yet to opt in still receive the immediate push
+when otherwise eligible.
+
 ## Runtimes
 
 - **Hermes** continues to receive held-task answers as conversation

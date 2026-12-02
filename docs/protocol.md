@@ -655,6 +655,10 @@ The bridge ignores source advertisements for conditional answer forms.
 An answer or Resume on a current card with an unresolved earlier answer
 from a development build returns `unconfirmed` after the normal authority
 and revision checks. Sync updates the card without resolving that outcome.
+While the earlier answer remains unresolved, the bridge sends no reminders
+for the card. Devices opted into quiet decisions receive no push for it.
+Older devices that have yet to opt in still receive the immediate push
+when otherwise eligible.
 Recovery is deferred (see [ADR 0081](adr/0081-held-task-answers-stay-in-conversations.md)).
 
 ### Reported feature progress
