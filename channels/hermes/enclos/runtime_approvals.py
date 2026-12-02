@@ -1,5 +1,6 @@
 """Exact Hermes approval bindings; durable cards and receipts stay in questions.Manager."""
 
+import importlib
 import inspect
 import logging
 import re
@@ -11,10 +12,42 @@ from .visible import revealed
 
 ACTIONS = ("once", "session", "always", "deny")
 
+# Hermes's approval gate, the module that holds its approval queue, by each name it has
+# had, the current one first: `approval.gate` since v0.23.6, which keeps `tools.approval`
+# as another name for that same module, and `tools.approval` alone before. Hermes's
+# gateway, its busy path and its waiting tools use the name of their own release.
+GATE_NAMES = ("approval.gate", "tools.approval")
+
+
+def _gates():
+    """The distinct modules Hermes's names for its approval gate import as, current
+    name first: one on any single release."""
+    found = []
+    for name in GATE_NAMES:
+        try:
+            module = importlib.import_module(name)
+        except Exception:
+            # Not a name this Hermes has, or one that does not load beside it.
+            continue
+        if not any(module is seen for seen in found):
+            found.append(module)
+    return found
+
+
+def gate():
+    """Hermes's approval gate: the one module whose queue the agent waits on. None when
+    no name imports, or when two import as different modules: which queue the agent
+    waits on cannot then be told, and a card bound to the other would neither show
+    nor decide what it waits for."""
+    found = _gates()
+    return found[0] if len(found) == 1 else None
+
 
 def native_api():
+    approval = gate()
+    if approval is None:
+        return None
     try:
-        from tools import approval
         from gateway.platforms.base import BasePlatformAdapter, ExecApprovalPrompt
         fields = getattr(ExecApprovalPrompt, "__dataclass_fields__", {})
         if ("request_id" in fields and "request_id" in inspect.signature(BasePlatformAdapter.send_exec_approval).parameters
@@ -136,14 +169,13 @@ def is_approval_word(event):
 
 
 def blocking(session_keys):
-    """Whether a runtime approval blocks one of `session_keys` (Hermes's
-    `tools.approval.has_blocking_approval`, the test its busy path makes). A Hermes
-    without it has no bare-word decisions either."""
-    try:
-        from tools.approval import has_blocking_approval
-    except ImportError:
-        return False
-    return any(has_blocking_approval(key) for key in session_keys if key)
+    """Whether a runtime approval blocks one of `session_keys`: Hermes's
+    `has_blocking_approval` on its approval gate (`gate`), the test its busy path
+    makes. Where Hermes's names for the gate import as different modules, a block in
+    either counts: the word is refused rather than risked. A Hermes without it has no
+    bare-word decisions either."""
+    checks = [getattr(module, "has_blocking_approval", None) for module in _gates()]
+    return any(check(key) for check in checks if callable(check) for key in session_keys if key)
 
 
 MAX_PATTERNS = 16

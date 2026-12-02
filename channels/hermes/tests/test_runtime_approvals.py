@@ -281,8 +281,9 @@ class RuntimeApprovalRefusals(unittest.IsolatedAsyncioTestCase):
 
 def hermes_words(words=None, blocked=(), languages=None):
     """Hermes's bare-word approval replies (`gateway.run_busy`, with `agent.i18n` for
-    the other languages it has) and its approval queue (`tools.approval`), with the
-    session keys in `blocked` waiting on an approval."""
+    the other languages it has) and its approval queue (its gate, `approval.gate`,
+    which `tools.approval` names too), with the session keys in `blocked` waiting on
+    an approval."""
     busy = types.ModuleType("gateway.run_busy")
 
     class GatewayBusySessionMixin:
@@ -299,12 +300,106 @@ def hermes_words(words=None, blocked=(), languages=None):
     i18n.t = lambda key, lang=None: catalogs.get(lang, {}).get(key, key)
     agent = types.ModuleType("agent")
     agent.i18n = i18n
-    approval = types.ModuleType("tools.approval")
+    approval = types.ModuleType("approval.gate")
     approval.has_blocking_approval = lambda key: key in blocked
     tools = types.ModuleType("tools")
     tools.approval = approval
+    package = types.ModuleType("approval")
+    package.gate = approval
     return {"gateway": types.ModuleType("gateway"), "gateway.run_busy": busy, "agent": agent, "agent.i18n": i18n,
-            "tools": tools, "tools.approval": approval}
+            "tools": tools, "tools.approval": approval, "approval": package, "approval.gate": approval}
+
+
+def gate_stub(name, blocked=(), exact=True):
+    """A stand-in for Hermes's approval gate under `name`: blocking the session keys in
+    `blocked`, with the exact-request API (`exact`) or without it."""
+    module = types.ModuleType(name)
+    module.has_blocking_approval = lambda key: key in blocked
+    if exact:
+        for function in ("resolve_gateway_approval_card", "list_gateway_approvals", "observe_gateway_settle"):
+            setattr(module, function, Mock(name=function))
+    return module
+
+
+def exact_base():
+    """Hermes's `gateway.platforms.base` as of the exact approval API: a prompt and a
+    `send_exec_approval` that carry the request's ID."""
+    import dataclasses
+    base = types.ModuleType("gateway.platforms.base")
+
+    @dataclasses.dataclass
+    class ExecApprovalPrompt:
+        request_id: str = ""
+
+    class BasePlatformAdapter:
+        async def send_exec_approval(self, chat_id, command, session_key, request_id=None):
+            pass
+    base.ExecApprovalPrompt, base.BasePlatformAdapter = ExecApprovalPrompt, BasePlatformAdapter
+    platforms = types.ModuleType("gateway.platforms")
+    platforms.base = base
+    return {"gateway": types.ModuleType("gateway"), "gateway.platforms": platforms, "gateway.platforms.base": base}
+
+
+class HermesApprovalGate(unittest.TestCase):
+    """Hermes v0.23.6 moved its approval gate from `tools.approval` to `approval.gate`,
+    keeping the old name for the same module: the channel binds whichever this Hermes
+    has, and only when every name it has is that one module."""
+
+    def gates(self, current, legacy):
+        package = types.ModuleType("approval")
+        tools = types.ModuleType("tools")
+        if current is not None:
+            package.gate = current
+        if legacy is not None:
+            tools.approval = legacy
+        return {**exact_base(), "approval": package, "approval.gate": current, "tools": tools,
+                "tools.approval": legacy}
+
+    def test_the_current_name_the_legacy_name_or_both_for_one_module_are_bound(self):
+        current, legacy = gate_stub("approval.gate"), gate_stub("tools.approval")
+        for modules, expected in ((self.gates(current, current), current),   # v0.23.6: one module, two names
+                                  (self.gates(current, None), current),      # the old name gone
+                                  (self.gates(None, legacy), legacy)):       # up to v0.23.5
+            with self.subTest(expected=expected.__name__), patch.dict(sys.modules, modules):
+                self.assertIs(runtime_approvals.gate(), expected)
+                self.assertIs(runtime_approvals.native_api(), expected)
+
+    def test_two_names_for_two_modules_bind_neither(self):
+        # Two queues: a card bound to the one the agent does not wait on would show a
+        # request that is not there, and its decision would reach nothing.
+        with patch.dict(sys.modules, self.gates(gate_stub("approval.gate"), gate_stub("tools.approval"))):
+            self.assertIsNone(runtime_approvals.gate())
+            self.assertIsNone(runtime_approvals.native_api())
+
+    def test_no_gate_or_one_without_the_exact_api_binds_nothing(self):
+        for modules in (self.gates(None, None), self.gates(gate_stub("approval.gate", exact=False), None),
+                        self.gates(None, gate_stub("tools.approval", exact=False))):
+            with patch.dict(sys.modules, modules):
+                self.assertIsNone(runtime_approvals.native_api())
+
+    def test_a_name_that_fails_to_load_is_passed_over_not_raised(self):
+        class Broken:
+            """Loads no `approval` package: one that raises as it loads beside this Hermes."""
+            def find_spec(self, name, path=None, target=None):
+                if name == "approval":
+                    raise RuntimeError("an approval package that does not load here")
+                return None
+        legacy = gate_stub("tools.approval")
+        with patch.dict(sys.modules, self.gates(None, legacy)), \
+                patch.object(sys, "meta_path", [Broken(), *sys.meta_path]):
+            del sys.modules["approval"], sys.modules["approval.gate"]
+            self.assertIs(runtime_approvals.gate(), legacy)
+            self.assertIs(runtime_approvals.native_api(), legacy)
+
+    def test_a_word_is_checked_on_the_gate_of_either_layout_and_on_both_when_they_differ(self):
+        for current, legacy in ((gate_stub("approval.gate", {"s-1"}), None),
+                                (None, gate_stub("tools.approval", {"s-1"})),
+                                # Split: either queue blocking refuses the word.
+                                (gate_stub("approval.gate"), gate_stub("tools.approval", {"s-1"})),
+                                (gate_stub("approval.gate", {"s-1"}), gate_stub("tools.approval"))):
+            with self.subTest(current=current, legacy=legacy), patch.dict(sys.modules, self.gates(current, legacy)):
+                self.assertTrue(runtime_approvals.blocking({"s-2", "s-1"}))
+                self.assertFalse(runtime_approvals.blocking({"s-2", None}))
 
 
 class BareApprovalWords(unittest.TestCase):
@@ -327,8 +422,8 @@ class BareApprovalWords(unittest.TestCase):
         with patch.dict(sys.modules, hermes_words(blocked={"s-1"})):
             self.assertTrue(runtime_approvals.blocking({"s-2", "s-1"}))
             self.assertFalse(runtime_approvals.blocking({"s-2", None}))
-        # A Hermes without its approval queue reads no word as a decision.
-        with patch.dict(sys.modules, {**hermes_words(blocked={"s-1"}), "tools.approval": None}):
+        # A Hermes without its approval queue, by either name, reads no word as a decision.
+        with patch.dict(sys.modules, {**hermes_words(blocked={"s-1"}), "tools.approval": None, "approval.gate": None}):
             self.assertFalse(runtime_approvals.blocking({"s-1"}))
 
     def test_hermess_lists_unreadable_the_english_one_is_refused_and_why_is_logged(self):
@@ -733,6 +828,18 @@ asyncio.run(check())
         self.assertEqual(result.returncode, 0, result.stderr)
 
 
+def hermes_gate():
+    """Hermes's approval gate by the name its own gateway imports it by: `approval.gate`
+    since v0.23.6, `tools.approval` before. Read apart from `runtime_approvals.gate`,
+    which the tests check against it."""
+    try:
+        return importlib.import_module("approval.gate")
+    except ModuleNotFoundError as error:
+        if error.name not in ("approval", "approval.gate"):
+            raise
+    return importlib.import_module("tools.approval")
+
+
 @unittest.skipUnless(os.environ.get("ENCLOS_HERMES_APPROVAL_SOURCE"), "optional pinned Hermes approval source")
 class NativeHermesRuntimeApprovals(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
@@ -747,8 +854,10 @@ class NativeHermesRuntimeApprovals(unittest.IsolatedAsyncioTestCase):
             if folder:
                 sys.path.insert(0, folder)
                 self.addCleanup(sys.path.remove, folder)
-        self.native = importlib.import_module("tools.approval")
-        self.wait = importlib.import_module("tools.approval_gateway_wait")
+        self.native = hermes_gate()
+        # The waiting tool's module is the one whose wait the gate itself calls:
+        # `approval.gateway_wait` since v0.23.6, `tools.approval_gateway_wait` before.
+        self.wait = sys.modules[self.native._await_gateway_decision.__module__]
         base = importlib.import_module("gateway.platforms.base")
         config = importlib.import_module("gateway.config")
         sys.modules.pop("enclos.adapter", None)
@@ -1000,6 +1109,54 @@ class NativeHermesRuntimeApprovals(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.updates()[-1]["answer"], {"kind": "approval", "action": "session"})
         await asyncio.sleep(0.15)
         self.assertEqual(card.state, "answered")
+
+    async def test_the_gate_the_channel_binds_is_the_one_hermes_and_its_waiting_tool_share(self):
+        # v0.23.6 moved the gate to `approval.gate` and its wait to
+        # `approval.gateway_wait`, keeping `tools.approval` as a name for that same
+        # module. Every name the channel may bind is the module the agent waits on.
+        names = []
+        for name in runtime_approvals.GATE_NAMES:
+            try:
+                module = importlib.import_module(name)
+            except ImportError:
+                continue
+            names.append(name)
+            self.assertIs(module, self.native, name)
+        self.assertIn(self.native.__name__, names)
+        self.assertIs(runtime_approvals.gate(), self.native)
+        self.assertIs(self.wait._await_gateway_decision, self.native._await_gateway_decision)
+        card, result, worker = await self.start()
+        # The request the agent waits on is the one the card shows, and it blocks the
+        # session where the channel checks a bare word, as Hermes's busy path does.
+        self.assertEqual([row["request_id"] for row in self.native.list_gateway_approvals(self.scope)],
+                         [card.native_id])
+        self.assertTrue(runtime_approvals.blocking({self.scope}))
+        self.assertTrue(self.native.has_blocking_approval(self.scope))
+        await self.manager.answer(self.answer(card, "deny"))
+        await asyncio.to_thread(worker.join, 2)
+        self.assertEqual(result["decision"]["choice"], "deny")
+        self.assertFalse(runtime_approvals.blocking({self.scope}))
+
+    async def test_a_decision_the_bridge_did_not_sign_denies_and_grants_nothing(self):
+        # The channel resolves Hermes's card with no actor of Hermes's: the bridge's
+        # signature (ADR 0060) is the decision's authority. One signed with another
+        # key is refused, and the waiting request is denied, not granted.
+        card, result, worker = await self.start()
+        _, forge = signer()
+        request = forge(protocol._message("question.answer", question=card.definition["id"], conversation="c",
+                                          answer={"kind": "approval", "action": "always"}), card)
+        await self.manager.answer(request)
+        await asyncio.to_thread(worker.join, 2)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual((result["decision"]["resolved"], result["decision"]["choice"]), (True, "deny"))
+        self.assertEqual(self.native.list_gateway_approvals(self.scope), [])
+        written = [call.args[0] for call in self.adapter._write.call_args_list]
+        self.assertIn(("error", "not_allowed", request["id"]),
+                      [(m["type"], m.get("code"), m.get("of")) for m in written])
+        self.assertNotIn({"kind": "approval", "action": "always"}, [m.get("answer") for m in written])
+        # The same request signed by the bridge now finds the card closed: nothing to grant.
+        await self.manager.answer(self.answer(card, "always"))
+        self.assertNotEqual(self.updates()[-1].get("answer"), {"kind": "approval", "action": "always"})
 
     async def test_stale_request_does_not_resolve_the_next_native_request(self):
         old, first, worker = await self.start("first-never-executed")
