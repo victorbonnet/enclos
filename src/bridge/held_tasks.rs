@@ -827,7 +827,6 @@ impl Hub {
                 continue;
             }
             if let Some(message) = &change.message
-                && !change.card.prior_answer_unresolved
                 && message.kind == "notify"
                 && change.card.info.state == HeldTaskState::Held
                 && change
@@ -3400,6 +3399,108 @@ mod tests {
         assert!(replies.try_recv().is_err());
         socket.close(None).unwrap();
         assert_eq!(thread.join().unwrap(), Err("closed".into()));
+    }
+
+    #[test]
+    fn held_task_guard_keeps_immediate_push_and_blocks_reminders() {
+        use enclos_protocol::held_task::{DecisionOwner, HoldEpisode, HoldSnapshot};
+
+        let (_dir, mut hub, store, legacy, _) = fixture();
+        let quiet = device("quiet", OWNER);
+        store.add_device(&quiet).unwrap();
+        store.set_quiet_decisions(&quiet.id, true).unwrap();
+        for device in [&legacy, &quiet] {
+            store.set_push_token(&device.id, "synthetic-token").unwrap();
+        }
+        let (pusher, jobs) = crate::bridge::push::Pusher::queued();
+        Arc::get_mut(&mut hub).unwrap().push = Some((pusher, "synthetic-host".into()));
+        hub.devices.lock().unwrap().clear();
+        let (mut plugin, replies) = fake_plugin(
+            &hub,
+            vec![
+                Capability::HeldTasks,
+                Capability::HeldTaskDecisions,
+                Capability::HoldEpisodes,
+                Capability::HoldReminders,
+            ],
+        );
+
+        let home = home_id(AGENT);
+        let mut guarded = task("guarded");
+        store
+            .report_held_tasks(AGENT, &home, std::slice::from_ref(&guarded))
+            .unwrap();
+        store.db.execute(
+            "UPDATE held_tasks SET conditional_answer_revision='e:7', conditional_answer_episode='old-episode' WHERE agent=?1 AND task='guarded'",
+            [AGENT],
+        ).unwrap();
+        store.report_held_tasks(AGENT, &home, &[]).unwrap();
+
+        let observed_at = now();
+        let mut control = task("control");
+        for held in [&mut guarded, &mut control] {
+            held.decision_owner = Some(DecisionOwner::Person);
+            held.episode = Some(HoldEpisode {
+                id: HeldTaskRevision::new("new-episode").unwrap(),
+                started_at: observed_at - REMINDER_GRACE.as_secs() as i64,
+                reminder_eligible: true,
+            });
+        }
+        guarded.revision = HeldTaskRevision::new("e:8").unwrap();
+        say(
+            &mut plugin,
+            "new-holds",
+            FromPlugin::HeldTaskSnapshot(HoldSnapshot {
+                revision: 1,
+                observed_at,
+                truncated: false,
+                tasks: vec![guarded, control],
+            }),
+        );
+        assert!(matches!(
+            plugin_frame(&replies).body,
+            FromBridge::Ack { .. }
+        ));
+        assert!(
+            store
+                .held_task(AGENT, "guarded")
+                .unwrap()
+                .unwrap()
+                .prior_answer_unresolved
+        );
+
+        let guarded_seq = store.held_notice_seq(&home, "guarded").unwrap().unwrap();
+        let control_seq = store.held_notice_seq(&home, "control").unwrap().unwrap();
+        let mut pushed = Vec::new();
+        for job in jobs.try_iter() {
+            assert_eq!(job.device, legacy.id);
+            assert!(job.decision_is_current.is_none());
+            pushed.push(job.seq);
+        }
+        pushed.sort_unstable();
+        assert_eq!(
+            pushed,
+            [guarded_seq.min(control_seq), guarded_seq.max(control_seq)]
+        );
+
+        // Make both snapshot candidates due without waiting for the grace period.
+        {
+            let mut requests = hub.held_tasks.lock().unwrap();
+            let observation = requests.observations[AGENT];
+            let candidates = requests.reminder_candidates.get_mut(AGENT).unwrap();
+            for task in ["guarded", "control"] {
+                let candidate = candidates.get_mut(task).unwrap();
+                candidate.first_seen = observation.received_at - REMINDER_GRACE;
+                assert!(reminder_due(candidate, observation));
+            }
+        }
+        hub.remind_held(&store, AGENT).unwrap();
+        let reminder = jobs.try_recv().unwrap();
+        assert_eq!(reminder.device, quiet.id);
+        assert_eq!(reminder.seq, control_seq);
+        assert_eq!(reminder.preview, DECISION_PREVIEW);
+        assert!(reminder.decision_is_current.unwrap()());
+        assert!(jobs.try_recv().is_err());
     }
 
     #[test]
