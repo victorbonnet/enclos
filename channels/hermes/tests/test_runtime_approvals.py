@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import collections
+import contextlib
 import importlib
 import json
 import os
@@ -321,6 +322,16 @@ def gate_stub(name, blocked=(), exact=True):
     return module
 
 
+def raising_gate(name):
+    """A stand-in for Hermes's approval gate under `name` whose blocking check raises."""
+    module = types.ModuleType(name)
+
+    def has_blocking_approval(key):
+        raise RuntimeError("the approval queue cannot be read")
+    module.has_blocking_approval = has_blocking_approval
+    return module
+
+
 def exact_base():
     """Hermes's `gateway.platforms.base` as of the exact approval API: a prompt and a
     `send_exec_approval` that carry the request's ID."""
@@ -401,6 +412,247 @@ class HermesApprovalGate(unittest.TestCase):
                 self.assertTrue(runtime_approvals.blocking({"s-2", "s-1"}))
                 self.assertFalse(runtime_approvals.blocking({"s-2", None}))
 
+    def test_a_check_that_raises_counts_as_a_block_whichever_gate_and_never_raises(self):
+        # The first raising used to end the test before the second was asked, and
+        # the exception reached the bridge's read loop: never evidence that nothing waits.
+        for current, legacy in ((raising_gate("approval.gate"), gate_stub("tools.approval", {"s-1"})),
+                                (raising_gate("approval.gate"), gate_stub("tools.approval")),
+                                (gate_stub("approval.gate"), raising_gate("tools.approval")),
+                                (gate_stub("approval.gate", {"s-1"}), raising_gate("tools.approval")),
+                                (raising_gate("approval.gate"), None),
+                                (None, raising_gate("tools.approval"))):
+            with self.subTest(current=current, legacy=legacy), patch.dict(sys.modules, self.gates(current, legacy)):
+                with self.assertLogs(runtime_approvals.logger, "WARNING") as logs:
+                    self.assertTrue(runtime_approvals.blocking({"s-1"}))
+                    self.assertTrue(runtime_approvals.blocking({"s-2"}))
+                    runtime_approvals.logger.warning("logged")  # where the first blocks, it logs nothing
+                self.assertTrue(all(record.exc_info for record in logs.records[:-1]))
+        # No session key: nothing is asked, so nothing is unknown.
+        with patch.dict(sys.modules, self.gates(raising_gate("approval.gate"), None)):
+            self.assertFalse(runtime_approvals.blocking({None, ""}))
+
+    def authority_modules(self, resolver=None, listed=True, actor=True):
+        """A Hermes that keeps who may answer each request: its gate (with
+        `list_gateway_approval_authority` when `listed`) and `gateway.approval_actor`
+        (when `actor`), with `resolver` as its card resolver."""
+        current = gate_stub("approval.gate")
+        if resolver is not None:
+            current.resolve_gateway_approval_card = resolver
+        if listed:
+            current.list_gateway_approval_authority = Mock(return_value=[])
+        modules = self.gates(current, current)
+        if actor:
+            approval_actor = types.ModuleType("gateway.approval_actor")
+            approval_actor.may_answer = Mock(return_value=True)
+            approval_actor.approval_commands = lambda choice=None: ("deny",) if choice == "deny" else ("approve",)
+            modules["gateway.approval_actor"] = approval_actor
+        return current, modules
+
+    def test_where_hermes_keeps_who_may_answer_its_check_must_be_reachable_or_nothing_binds(self):
+        def with_actor(session_key, choice, request_id, *, actor_id=None, admin_ids=(), extra=None, admitted=True):
+            return 1
+
+        def without_actor(session_key, choice, request_id):
+            return 1
+        # Hermes checks who answers, under its lock: the channel binds.
+        current, modules = self.authority_modules(with_actor)
+        with patch.dict(sys.modules, modules):
+            self.assertIs(runtime_approvals.native_api(), current)
+        # A Hermes before per-request authority: nothing to check, the channel binds.
+        current, modules = self.authority_modules(without_actor, listed=False, actor=False)
+        with patch.dict(sys.modules, modules):
+            self.assertIs(runtime_approvals.native_api(), current)
+        # Hermes keeps who may answer, but the channel cannot have it checked: nothing
+        # binds, and the approval goes as text, which nothing in the app decides.
+        broken = types.ModuleType("gateway.approval_actor")
+        for name, (resolver, listed, actor) in {
+                "the resolver takes no actor": (without_actor, True, True),
+                "no per-request authority to read": (with_actor, False, True),
+                "no check of who answers": (with_actor, True, False),
+                "a check without may_answer": (with_actor, True, broken)}.items():
+            current, modules = self.authority_modules(resolver, listed, actor is True)
+            if actor is broken:
+                modules["gateway.approval_actor"] = broken
+            with self.subTest(name), patch.dict(sys.modules, modules), \
+                    patch.object(runtime_approvals, "_warned_authority", False), \
+                    self.assertLogs(runtime_approvals.logger, "WARNING"):
+                self.assertIsNone(runtime_approvals.native_api())
+
+    def test_a_check_of_who_answers_that_does_not_load_binds_nothing(self):
+        class Broken:
+            def find_spec(self, name, path=None, target=None):
+                if name == "gateway.approval_actor":
+                    raise RuntimeError("a check that does not load here")
+                return None
+
+        def with_actor(session_key, choice, request_id, *, actor_id=None, admin_ids=(), extra=None, admitted=True):
+            return 1
+        current, modules = self.authority_modules(with_actor, actor=False)
+        modules["gateway"].__path__ = []  # a package, whose submodules the finders are asked for
+        with patch.dict(sys.modules, modules), patch.object(sys, "meta_path", [Broken(), *sys.meta_path]), \
+                patch.object(runtime_approvals, "_warned_authority", False), \
+                self.assertLogs(runtime_approvals.logger, "WARNING"):
+            self.assertIsNone(runtime_approvals.native_api())
+
+
+AUTHORITY = {"request_id": "request-1", "requester_id": "synthetic-owner", "requester_name": "synthetic-owner",
+             "chat_type": "dm", "approvers": ["synthetic-other"], "approvers_only": True}
+
+
+class AppDecisionAuthority(unittest.IsolatedAsyncioTestCase):
+    """Where Hermes keeps who may answer each request, an app decision that grants
+    answers as `APP_ACTOR`, an admitted member who is no listed approver or admin:
+    Hermes's own check (`gateway.approval_actor.may_answer`) decides, and the channel
+    offers and resolves only what it allows. Deny grants nothing and stays."""
+
+    async def asyncSetUp(self):
+        self.allowed = {"value": True}
+        self.may_answer = Mock(side_effect=lambda *args, **kwargs: self.allowed["value"])
+        approval_actor = types.ModuleType("gateway.approval_actor")
+        approval_actor.may_answer = self.may_answer
+        approval_actor.approval_commands = lambda choice=None: ("deny",) if choice == "deny" else ("approve",)
+        modules = patch.dict(sys.modules, {"gateway": types.ModuleType("gateway"),
+                                           "gateway.approval_actor": approval_actor})
+        modules.start()
+        self.addCleanup(modules.stop)
+        self.rows = [dict(SNAPSHOT)]
+        self.authority = [dict(AUTHORITY)]
+
+        def resolve(session_key, choice, request_id, *, actor_id=None, admin_ids=(), extra=None, admitted=True):
+            # Hermes's own: the check of who answers and the settle, one critical section.
+            if actor_id is not None and not self.allowed["value"]:
+                return 0
+            self.rows = [row for row in self.rows if row["request_id"] != request_id]
+            return 1
+        self.native = types.SimpleNamespace(
+            list_gateway_approvals=Mock(side_effect=lambda session: [r for r in self.rows]),
+            list_gateway_approval_authority=Mock(side_effect=lambda session: [dict(a) for a in self.authority]),
+            observe_gateway_settle=Mock(return_value=True), resolve_gateway_approval_card=Mock(side_effect=resolve))
+        self.adapter = types.SimpleNamespace(send=AsyncMock(return_value=types.SimpleNamespace(success=True)),
+                                             _outbox=Outbox(tempfile.mkdtemp()), _write=AsyncMock(return_value=True))
+        self.extra = {"allow_admin_from": ["synthetic-admin"]}
+        self.manager = questions.Manager(self.adapter._outbox, self.adapter._write, self.adapter.send,
+                                         approvals_native=lambda: self.native, decisions=ACCEPT,
+                                         approval_extra=self.extra)
+        self.manager.bridge_runtime_supports = True
+        self.addAsyncCleanup(self.manager.close)
+
+    async def card(self, request_id="request-1"):
+        asked = prompt()
+        asked.request_id = request_id
+        saved, question = await self.manager.ask_approval(asked)
+        self.assertTrue(saved)
+        return self.manager.cards[question]
+
+    def answer(self, card, action):
+        return protocol._message("question.answer", question=card.definition["id"], conversation="c",
+                                 answer={"kind": "approval", "action": action})
+
+    def written(self, kind):
+        return [call.args[0] for call in self.adapter._write.call_args_list if call.args[0]["type"] == kind]
+
+    async def test_a_grant_is_checked_by_hermes_as_the_app_actor_with_the_platforms_admins(self):
+        card = await self.card()
+        self.assertEqual(card.definition["approval"]["actions"], list(runtime_approvals.ACTIONS))
+        # Hermes's check, on the request's own pinned authority, the answer's own command.
+        self.may_answer.assert_called_with(AUTHORITY, runtime_approvals.APP_ACTOR, (), self.extra, ("approve",),
+                                           admitted=True)
+        message = self.answer(card, "always")
+        await self.manager.answer(message)
+        self.native.resolve_gateway_approval_card.assert_called_once_with(
+            "session", "always", "request-1", actor_id=runtime_approvals.APP_ACTOR, extra=self.extra, admitted=True)
+        update = self.written("question.update")[-1]
+        self.assertEqual((update["of"], update["answer"]["action"]), (message["id"], "always"))
+
+    async def test_where_hermes_reserves_approving_the_card_offers_deny_alone(self):
+        self.allowed["value"] = False
+        card = await self.card()
+        approval = card.definition["approval"]
+        self.assertEqual(approval["actions"], ["deny"])
+        self.assertNotIn("patterns", approval)
+        self.assertEqual(card.definition["text"], runtime_approvals.RESTRICTED_TEXT)
+        questions.validate_definition(card.definition)
+        # An approval the card does not offer is not an answer to it.
+        for action in ("once", "session", "always"):
+            message = self.answer(card, action)
+            await self.manager.answer(message)
+            self.assertEqual((self.written("error")[-1]["code"], self.written("error")[-1]["of"]),
+                             ("bad_message", message["id"]))
+        self.native.resolve_gateway_approval_card.assert_not_called()
+        # Deny stays: it grants nothing, and goes as the channel's own denials do.
+        message = self.answer(card, "deny")
+        await self.manager.answer(message)
+        self.native.resolve_gateway_approval_card.assert_called_once_with("session", "deny", "request-1")
+        update = self.written("question.update")[-1]
+        self.assertEqual((update["of"], update["answer"]), (message["id"], {"kind": "approval", "action": "deny"}))
+
+    async def test_a_grant_hermes_refuses_when_answered_is_not_allowed_and_the_request_waits(self):
+        card = await self.card()
+        self.allowed["value"] = False  # the request's authority, as Hermes reads it now
+        message = self.answer(card, "once")
+        with self.assertLogs(questions.logger, "WARNING"):
+            await self.manager.answer(message)
+        error = self.written("error")[-1]
+        self.assertEqual((error["code"], error["of"], error["message"]),
+                         ("not_allowed", message["id"], runtime_approvals.NOT_APPROVER))
+        self.native.resolve_gateway_approval_card.assert_not_called()
+        self.assertEqual(card.state, "pending")
+        self.assertFalse(self.written("question.update"))
+        # The same decision again is refused again; the app's Deny still answers it.
+        await self.manager.answer(message)
+        self.assertEqual(self.written("error")[-1]["code"], "not_allowed")
+        await self.manager.answer(self.answer(card, "deny"))
+        self.assertEqual(card.state, "answered")
+
+    async def test_hermess_own_check_as_it_settles_refuses_what_changed_after_the_channels(self):
+        card = await self.card()
+
+        def changed_then_checked(*args, actor_id=None, **kwargs):
+            # The authority changes after the channel's check, before Hermes's lock:
+            # Hermes's check in that critical section refuses.
+            self.allowed["value"] = False
+            return 0
+        self.native.resolve_gateway_approval_card.side_effect = changed_then_checked
+        message = self.answer(card, "session")
+        await self.manager.answer(message)
+        error = self.written("error")[-1]
+        self.assertEqual((error["code"], error["message"]), ("not_allowed", runtime_approvals.NOT_APPROVER))
+        self.assertEqual(card.state, "pending")
+
+    async def test_who_may_answer_unread_refuses_grants_only(self):
+        binding = runtime_approvals.Binding(self.native, prompt(), "request-1", "session", dict(SNAPSHOT))
+        for failure in ({"may_answer": RuntimeError("check")}, {"authority": RuntimeError("list")}):
+            with self.subTest(failure=failure):
+                self.may_answer.side_effect = failure.get("may_answer", lambda *a, **k: True)
+                self.native.list_gateway_approval_authority.side_effect = failure.get(
+                    "authority", lambda session: [dict(a) for a in self.authority])
+                with self.assertLogs(runtime_approvals.logger, "WARNING"):
+                    self.assertEqual(binding.refusal("once"), runtime_approvals.NOT_APPROVER)
+                self.assertIsNone(binding.refusal("deny"))
+        # Two entries claiming one request cannot be told apart: refused.
+        self.may_answer.side_effect = lambda *a, **k: True
+        self.native.list_gateway_approval_authority.side_effect = lambda session: [dict(AUTHORITY)] * 2
+        self.assertEqual(binding.refusal("once"), runtime_approvals.NOT_APPROVER)
+        # A request gone: nothing to refuse, and the resolver finds nothing either.
+        self.native.list_gateway_approval_authority.side_effect = lambda session: []
+        self.assertIsNone(binding.refusal("once"))
+
+    async def test_each_request_is_answered_under_its_own_authority(self):
+        # Two requests in one session, raised under different settings: each card
+        # offers what its own allows, and a decision reaches its own request only.
+        self.rows.append({**SNAPSHOT, "request_id": "request-2"})
+        self.authority = [{**AUTHORITY, "approvers": ["*"], "approvers_only": False},
+                          {**AUTHORITY, "request_id": "request-2"}]
+        self.may_answer.side_effect = lambda authority, *a, **k: not authority.get("approvers_only")
+        free, reserved = await self.card("request-1"), await self.card("request-2")
+        self.assertEqual(free.definition["approval"]["actions"], list(runtime_approvals.ACTIONS))
+        self.assertEqual(reserved.definition["approval"]["actions"], ["deny"])
+        await self.manager.answer(self.answer(free, "once"))
+        self.native.resolve_gateway_approval_card.assert_called_once_with(
+            "session", "once", "request-1", actor_id=runtime_approvals.APP_ACTOR, extra=self.extra, admitted=True)
+        self.assertEqual([row["request_id"] for row in self.rows], ["request-2"])
+        self.assertEqual(reserved.state, "pending")
+
 
 class BareApprovalWords(unittest.TestCase):
     """While a runtime approval blocks a session, Hermes reads a bare word as a decision
@@ -437,54 +689,69 @@ class BareApprovalWords(unittest.TestCase):
             self.assertFalse(runtime_approvals.is_approval_word(self.event("tak")))
 
 
+def adapter_modules():
+    """Hermes's gateway modules the adapter imports, as stand-ins: its `MessageEvent`
+    reads a command as Hermes's `get_command` does."""
+    config = types.ModuleType("gateway.config")
+    config.Platform = config.PlatformConfig = Mock
+    shared = types.ModuleType("gateway.platforms._shared")
+    shared.get_scoped_secret = Mock(return_value="")
+    base = types.ModuleType("gateway.platforms.base")
+
+    class BasePlatformAdapter:
+        async def send_exec_approval(self, *args, **kwargs):
+            return "sent"
+    base.BasePlatformAdapter = BasePlatformAdapter
+    base.SendResult = Mock
+    event = types.ModuleType("gateway.platforms.event")
+
+    class MessageEvent:
+        # Hermes's own reading, as `MessageEvent.get_command` does it.
+        def __init__(self, text, **_):
+            self.text = text
+
+        def get_command(self):
+            text = self.text.lstrip()
+            return text.split(maxsplit=1)[0][1:].lower().split("@", 1)[0] if text.startswith("/") else None
+
+    event.MessageEvent, event.MessageType = MessageEvent, Mock()
+    return {"gateway": types.ModuleType("gateway"), "gateway.config": config,
+            "gateway.platforms": types.ModuleType("gateway.platforms"),
+            "gateway.platforms._shared": shared, "gateway.platforms.base": base,
+            "gateway.platforms.event": event}
+
+
+def stub_adapter(adapter_module):
+    """An adapter built as enclos's tests build it, with stand-ins for what a message
+    meets on its way to Hermes, and Hermes's pending command confirmations in
+    `adapter._confirms.pending`, by session key."""
+    adapter = adapter_module.EnclosAdapter.__new__(adapter_module.EnclosAdapter)
+    adapter._last_in = {}
+    adapter._seen = collections.OrderedDict()
+    adapter.build_source = Mock()
+    adapter.handle_message = AsyncMock()
+    adapter.send = AsyncMock()
+    adapter._write = AsyncMock(return_value=True)
+    confirms = types.SimpleNamespace(pending={})
+    confirms.get_pending = lambda key: confirms.pending.get(key)
+    adapter._confirms = confirms
+    adapter._questions = types.SimpleNamespace(refused=AsyncMock(), confirms_native=lambda: confirms,
+                                               answer_typed_confirm=AsyncMock(return_value=False))
+    adapter._answers = {}
+    adapter._interrupts = types.SimpleNamespace(admit=lambda event: None, complete=lambda event: None)
+    adapter._held = Mock()
+    adapter._reporter = types.SimpleNamespace(refused=Mock())
+    adapter.name = "enclos"
+    return adapter
+
+
 class AdapterApprovalCommands(unittest.IsolatedAsyncioTestCase):
     async def test_an_approval_command_from_anyone_never_reaches_hermes(self):
-        config = types.ModuleType("gateway.config")
-        config.Platform = config.PlatformConfig = Mock
-        shared = types.ModuleType("gateway.platforms._shared")
-        shared.get_scoped_secret = Mock(return_value="")
-        base = types.ModuleType("gateway.platforms.base")
-
-        class BasePlatformAdapter:
-            async def send_exec_approval(self, *args, **kwargs):
-                return "sent"
-        base.BasePlatformAdapter = BasePlatformAdapter
-        base.SendResult = Mock
-        event = types.ModuleType("gateway.platforms.event")
-
-        class MessageEvent:
-            # Hermes's own reading, as `MessageEvent.get_command` does it.
-            def __init__(self, text, **_):
-                self.text = text
-
-            def get_command(self):
-                text = self.text.lstrip()
-                return text.split(maxsplit=1)[0][1:].lower().split("@", 1)[0] if text.startswith("/") else None
-
-        event.MessageEvent, event.MessageType = MessageEvent, Mock()
-        modules = {"gateway": types.ModuleType("gateway"), "gateway.config": config,
-                   "gateway.platforms": types.ModuleType("gateway.platforms"),
-                   "gateway.platforms._shared": shared, "gateway.platforms.base": base,
-                   "gateway.platforms.event": event}
-        with patch.dict(sys.modules, modules):
+        with patch.dict(sys.modules, adapter_modules()):
             sys.modules.pop("enclos.adapter", None)
             adapter_module = importlib.import_module("enclos.adapter")
-            adapter = adapter_module.EnclosAdapter.__new__(adapter_module.EnclosAdapter)
-            adapter._last_in = {}
-            adapter._seen = collections.OrderedDict()
-            adapter.build_source = Mock()
-            adapter.handle_message = AsyncMock()
-            adapter.send = AsyncMock()
-            adapter._write = AsyncMock(return_value=True)
-            confirms = types.SimpleNamespace(pending={})
-            confirms.get_pending = lambda key: confirms.pending.get(key)
-            adapter._questions = types.SimpleNamespace(refused=AsyncMock(), confirms_native=lambda: confirms,
-                                                       answer_typed_confirm=AsyncMock(return_value=False))
-            adapter._answers = {}
-            adapter._interrupts = types.SimpleNamespace(admit=lambda event: None, complete=lambda event: None)
-            adapter._held = Mock()
-            adapter._reporter = types.SimpleNamespace(refused=Mock())
-            adapter.name = "enclos"
+            adapter = stub_adapter(adapter_module)
+            confirms = adapter._confirms
             # Python's split takes U+001F for whitespace, as Hermes does. The bridge's
             # `host` is no proof (any program with the token sends it): the host's
             # person's typed approval goes no further than anyone's (ADR 0060).
@@ -553,6 +820,127 @@ class AdapterApprovalCommands(unittest.IsolatedAsyncioTestCase):
             await adapter._on_line(protocol.encode_line(error))
             adapter._questions.refused.assert_awaited_once_with("ask-1", "not_allowed")
         sys.modules.pop("enclos.adapter", None)
+
+
+class AdapterIndeterminateGate(unittest.IsolatedAsyncioTestCase):
+    """A gate check that raises says nothing of whether an approval waits: the word or
+    command is refused and acknowledged, never handed to Hermes, and the connection
+    goes on (ADR 0060)."""
+
+    async def asyncSetUp(self):
+        self.modules = patch.dict(sys.modules, adapter_modules())
+        self.modules.start()
+        self.addCleanup(self.modules.stop)
+        sys.modules.pop("enclos.adapter", None)
+        self.addCleanup(sys.modules.pop, "enclos.adapter", None)
+        self.adapter = stub_adapter(importlib.import_module("enclos.adapter"))
+        self.adapter._approval_seen("c", "s-1")
+
+    def gates(self, current, legacy):
+        """Hermes's words, with `current` and `legacy` as its two names for the gate."""
+        package, tools = types.ModuleType("approval"), types.ModuleType("tools")
+        package.gate, tools.approval = current, legacy
+        return {**hermes_words(), "approval": package, "approval.gate": current, "tools": tools,
+                "tools.approval": legacy}
+
+    async def deliver(self, text, message_id=None):
+        message = protocol._message("message.in", conversation="c", person="p", text=text)
+        if message_id is not None:
+            message["id"] = message_id
+        await self.adapter._on_message(message)
+        return message
+
+    def assert_refused_and_acked(self, message, refusal):
+        self.adapter.handle_message.assert_not_awaited()
+        self.assertEqual(self.adapter.send.await_args.args[1], refusal)
+        acked = self.adapter._write.call_args.args[0]
+        self.assertEqual((acked["type"], acked["of"]), ("ack", message["id"]))
+
+    async def test_a_bare_word_is_refused_whichever_gate_raises_and_whatever_the_other_says(self):
+        for name, current, legacy in (
+                ("first raises, second blocks", raising_gate("approval.gate"), gate_stub("tools.approval", {"s-1"})),
+                ("first raises, second free", raising_gate("approval.gate"), gate_stub("tools.approval")),
+                ("first free, second raises", gate_stub("approval.gate"), raising_gate("tools.approval")),
+                ("one gate, raising", raising_gate("approval.gate"), None)):
+            with self.subTest(name), patch.dict(sys.modules, self.gates(current, legacy)), \
+                    self.assertLogs(runtime_approvals.logger, "WARNING"):
+                self.adapter.send.reset_mock()
+                self.adapter._write.reset_mock()
+                message = await self.deliver("yes")
+                self.assert_refused_and_acked(message, runtime_approvals.TYPED_WORD)
+                # Sent again (its ack was lost, or after a reconnect), it is acknowledged
+                # again and goes no further: the channel already answered it.
+                again = await self.deliver("yes", message_id=message["id"])
+                self.assert_refused_and_acked(again, runtime_approvals.TYPED_WORD)
+                self.adapter.send.assert_awaited_once()
+                self.assertIn(message["id"], self.adapter._seen)
+        # The first blocks: refused on its word, whatever the second would do.
+        with patch.dict(sys.modules, self.gates(gate_stub("approval.gate", {"s-1"}), raising_gate("tools.approval"))):
+            self.assert_refused_and_acked(await self.deliver("yes"), runtime_approvals.TYPED_WORD)
+
+    async def test_a_refused_word_sent_again_after_the_gate_recovers_stays_refused(self):
+        # Refused while the gate check raised; its ack is lost on the way, and the bridge
+        # sends the same message again once the gate reads, idle: the second reading
+        # would pass it on, so the first answer stands and it is only acknowledged.
+        for name, refusing, logs in (
+                ("the blocking check raises", raising_gate("approval.gate"),
+                 lambda: self.assertLogs(runtime_approvals.logger, "WARNING")),
+                ("an approval blocks", gate_stub("approval.gate", {"s-1"}), contextlib.nullcontext)):
+            with self.subTest(name):
+                self.adapter.handle_message.reset_mock()
+                self.adapter.send.reset_mock()
+                self.adapter._write.reset_mock()
+                self.adapter._write.return_value = False  # the ack is lost
+                with patch.dict(sys.modules, self.gates(refusing, None)), logs():
+                    message = await self.deliver("yes")
+                self.assert_refused_and_acked(message, runtime_approvals.TYPED_WORD)
+                self.adapter._write.return_value = True
+                with patch.dict(sys.modules, self.gates(gate_stub("approval.gate"), None)):
+                    again = await self.deliver("yes", message_id=message["id"])
+                self.adapter.handle_message.assert_not_awaited()
+                self.adapter.send.assert_awaited_once()
+                acked = self.adapter._write.call_args.args[0]
+                self.assertEqual((acked["type"], acked["of"]), ("ack", again["id"]))
+                # A new message with the same word, the gate idle, goes on as before.
+                await self.deliver("yes")
+                self.adapter.handle_message.assert_awaited_once()
+
+    async def test_a_typed_confirm_answer_sent_again_goes_no_further(self):
+        # A word the channel took as the answer to a command confirmation while a turn
+        # ran: sent again after its ack was lost, once the turn ended, it is not
+        # handed to Hermes as a fresh reply.
+        self.adapter._active_sessions = {"s-1": asyncio.Event()}
+        self.adapter._questions.answer_typed_confirm.return_value = True
+        with patch.dict(sys.modules, self.gates(gate_stub("approval.gate"), None)):
+            message = await self.deliver("yes")
+            self.adapter._active_sessions = {}
+            self.adapter._questions.answer_typed_confirm.return_value = False
+            again = await self.deliver("yes", message_id=message["id"])
+        self.adapter.handle_message.assert_not_awaited()
+        self.adapter._questions.answer_typed_confirm.assert_awaited_once()
+        acked = self.adapter._write.call_args.args[0]
+        self.assertEqual((acked["type"], acked["of"]), ("ack", again["id"]))
+
+    async def test_a_typed_approval_command_is_refused_and_acked_when_the_gate_raises(self):
+        # A confirmation waits, so `/approve` would get the way to answer it, were no
+        # approval to block; a check that raises cannot say so.
+        self.adapter._confirms.pending["s-1"] = {"confirm_id": "1", "command": "new"}
+        for current, legacy in ((raising_gate("approval.gate"), gate_stub("tools.approval")),
+                                (gate_stub("approval.gate"), raising_gate("tools.approval"))):
+            with self.subTest(current=current, legacy=legacy), \
+                    patch.dict(sys.modules, self.gates(current, legacy)), \
+                    self.assertLogs(runtime_approvals.logger, "WARNING"):
+                for text in ("/approve", "/deny", "/approve always"):
+                    message = await self.deliver(text)
+                    self.assert_refused_and_acked(message, runtime_approvals.TYPED_ANSWER)
+                    again = await self.deliver(text, message_id=message["id"])
+                    self.assert_refused_and_acked(again, runtime_approvals.TYPED_ANSWER)
+
+    async def test_a_typed_approval_command_is_refused_and_acked_when_its_confirmation_cannot_be_read(self):
+        self.adapter._confirms.get_pending = Mock(side_effect=RuntimeError("an entry this channel cannot read"))
+        with patch.dict(sys.modules, self.gates(gate_stub("approval.gate"), None)):
+            message = await self.deliver("/approve")
+        self.assert_refused_and_acked(message, runtime_approvals.TYPED_ANSWER)
 
 
 class RuntimeApprovalProtocol(unittest.TestCase):
@@ -1138,9 +1526,9 @@ class NativeHermesRuntimeApprovals(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(runtime_approvals.blocking({self.scope}))
 
     async def test_a_decision_the_bridge_did_not_sign_denies_and_grants_nothing(self):
-        # The channel resolves Hermes's card with no actor of Hermes's: the bridge's
-        # signature (ADR 0060) is the decision's authority. One signed with another
-        # key is refused, and the waiting request is denied, not granted.
+        # A decision is acted on only with the bridge's signature (ADR 0060), and a
+        # grant then only as far as Hermes's own authority allows. One signed with
+        # another key is refused, and the waiting request is denied, not granted.
         card, result, worker = await self.start()
         _, forge = signer()
         request = forge(protocol._message("question.answer", question=card.definition["id"], conversation="c",
@@ -1157,6 +1545,134 @@ class NativeHermesRuntimeApprovals(unittest.IsolatedAsyncioTestCase):
         # The same request signed by the bridge now finds the card closed: nothing to grant.
         await self.manager.answer(self.answer(card, "always"))
         self.assertNotEqual(self.updates()[-1].get("answer"), {"kind": "approval", "action": "always"})
+
+    def settings(self, approvals=""):
+        """Hermes's `approvals` settings for the requests raised from now on, which it
+        pins to each, with `synthetic-owner` the turn's requester in a direct chat."""
+        (self.home / "config.yaml").write_text("approvals:\n  timeout: 5\n" + approvals)
+        os.environ.update(HERMES_SESSION_ACTOR_ID="synthetic-owner", HERMES_SESSION_ACTOR_NAME="synthetic-owner",
+                          HERMES_SESSION_CHAT_TYPE="dm")
+
+    def pinned(self, card):
+        """The authority Hermes pinned to `card`'s request."""
+        return next(a for a in self.native.list_gateway_approval_authority(self.scope)
+                    if a["request_id"] == card.native_id)
+
+    async def deny(self, card, result, worker):
+        await self.manager.answer(self.answer(card, "deny"))
+        await asyncio.to_thread(worker.join, 3)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(result["decision"]["choice"], "deny")
+
+    async def test_the_app_approves_only_where_hermes_lets_any_admitted_member_approve(self):
+        # The host's person is no id of Hermes's: the app answers as a member who is
+        # neither the requester, a listed approver nor an admin, and Hermes's own
+        # check decides. Where it reserves approving, the card offers Deny alone.
+        from gateway.approval_actor import approval_commands, may_answer
+        cases = {
+            "default: any admitted member": ("", None, True),
+            "approvers_only, the requester unlisted": ("  approvers_only: true\n  approvers: [synthetic-other]\n",
+                                                       None, False),
+            "approvers_only with a wildcard, which is no list": ("  approvers_only: true\n  approvers: ['*']\n",
+                                                                 None, False),
+            "approvers narrowed": ("  approvers: [synthetic-other]\n", None, False),
+            "default, with admins for the platform's chats": ("", {"allow_admin_from": ["synthetic-admin"]}, False),
+            "admins, and approving allowed every member": (
+                "", {"allow_admin_from": ["synthetic-admin"], "user_allowed_commands": ["approve"]}, True)}
+        for name, (approvals, extra, approves) in cases.items():
+            with self.subTest(name):
+                self.settings(approvals)
+                self.manager.approval_extra = extra
+                card, result, worker = await self.start(f"echo not-executed {len(name)}")
+                authority = self.pinned(card)
+                self.assertIs(may_answer(authority, runtime_approvals.APP_ACTOR, (), extra, approval_commands("once")),
+                              approves)
+                actions = card.definition["approval"]["actions"]
+                if approves:
+                    self.assertIn("once", actions)
+                    await self.manager.answer(self.answer(card, "once"))
+                    await asyncio.to_thread(worker.join, 3)
+                    self.assertEqual(result["decision"]["choice"], "once")
+                    continue
+                self.assertEqual(actions, ["deny"])
+                self.assertEqual(card.definition["text"], runtime_approvals.RESTRICTED_TEXT)
+                for action in ("once", "session", "always"):
+                    message = self.answer(card, action)
+                    await self.manager.answer(message)
+                    error = [c.args[0] for c in self.adapter._write.call_args_list if c.args[0]["type"] == "error"][-1]
+                    self.assertEqual((error["code"], error["of"]), ("bad_message", message["id"]))
+                # Hermes's own check refuses the app's grant as it settles, too.
+                self.assertFalse(card.entry.resolve("once"))
+                self.assertTrue(worker.is_alive())
+                self.assertEqual(card.state, "pending")
+                await self.deny(card, result, worker)
+
+    async def test_an_authority_pinned_after_the_card_is_shown_refuses_the_apps_grant(self):
+        # The security review's probe: a card offering Once, then the request's
+        # authority set to approvers only, with the requester unlisted. Hermes says
+        # the requester may not approve; the app's signed Once is refused, nothing runs.
+        from gateway.approval_actor import approval_commands, may_answer
+        self.settings()
+        card, result, worker = await self.start()
+        self.assertIn("once", card.definition["approval"]["actions"])
+        authority = {"approvers_only": True, "requester_id": "synthetic-owner", "approvers": ["synthetic-other"]}
+        with self.native._lock:
+            self.native._entry_for_request(self.scope, card.native_id).authority = authority
+        self.assertFalse(may_answer(authority, "synthetic-owner", (), None, approval_commands("once")))
+        message = self.answer(card, "once")
+        await self.manager.answer(message)
+        error = [c.args[0] for c in self.adapter._write.call_args_list if c.args[0]["type"] == "error"][-1]
+        self.assertEqual((error["code"], error["of"], error["message"]),
+                         ("not_allowed", message["id"], runtime_approvals.NOT_APPROVER))
+        await asyncio.sleep(0.15)
+        self.assertTrue(worker.is_alive())
+        self.assertNotIn("decision", result)
+        self.assertEqual(card.state, "pending")
+        # The same decision again changes nothing; the app's Deny, admitted, answers it.
+        await self.manager.answer(message)
+        self.assertTrue(worker.is_alive())
+        await self.deny(card, result, worker)
+
+    async def test_a_listed_approver_or_admin_answers_where_hermes_knows_them_and_the_card_closes_resolved(self):
+        self.settings("  approvers_only: true\n  approvers: [synthetic-other]\n")
+        extra = {"allow_admin_from": ["synthetic-admin"]}
+        self.manager.approval_extra = extra
+        for actor in ("synthetic-other", "synthetic-admin"):
+            with self.subTest(actor=actor):
+                card, result, worker = await self.start(f"echo not-executed by {actor}")
+                self.assertEqual(card.definition["approval"]["actions"], ["deny"])
+                # Hermes's own surface, its button adapters' call: the requester is refused,
+                # the listed approver and the admin are not.
+                self.assertEqual(self.native.resolve_gateway_approval_card(
+                    self.scope, "once", card.native_id, actor_id="synthetic-owner", extra=extra), 0)
+                self.assertEqual(self.native.resolve_gateway_approval_card(
+                    self.scope, "once", card.native_id, actor_id=actor, extra=extra), 1)
+                await asyncio.to_thread(worker.join, 3)
+                self.assertEqual(result["decision"]["choice"], "once")
+                await asyncio.sleep(0.15)
+                self.assertEqual(card.state, "resolved")
+                self.assertNotIn("answer", self.updates()[-1])
+                # The app's decision after it finds the card closed: no grant, no action named.
+                request = self.answer(card, "deny")
+                await self.manager.answer(request)
+                self.assertEqual((self.updates()[-1]["of"], self.updates()[-1]["state"]), (request["id"], "resolved"))
+
+    async def test_requests_raised_under_different_settings_are_each_answered_under_their_own(self):
+        self.settings()
+        free, free_result, free_worker = await self.start("echo not-executed first")
+        self.settings("  approvers_only: true\n  approvers: [synthetic-other]\n")
+        reserved, reserved_result, reserved_worker = await self.start("echo not-executed second")
+        self.assertIn("once", free.definition["approval"]["actions"])
+        self.assertEqual(reserved.definition["approval"]["actions"], ["deny"])
+        self.assertIsNot(self.pinned(free).get("approvers_only"), True)
+        self.assertIs(self.pinned(reserved).get("approvers_only"), True)
+        # Concurrently: each decision reaches its own exact request only.
+        await asyncio.gather(self.manager.answer(self.answer(free, "once")),
+                             self.manager.answer(self.answer(reserved, "deny")))
+        await asyncio.to_thread(free_worker.join, 3)
+        await asyncio.to_thread(reserved_worker.join, 3)
+        self.assertEqual((free_result["decision"]["choice"], reserved_result["decision"]["choice"]), ("once", "deny"))
+        self.assertEqual(self.native.list_gateway_approvals(self.scope), [])
 
     async def test_stale_request_does_not_resolve_the_next_native_request(self):
         old, first, worker = await self.start("first-never-executed")

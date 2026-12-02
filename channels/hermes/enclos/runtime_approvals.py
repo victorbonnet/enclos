@@ -43,19 +43,79 @@ def gate():
     return found[0] if len(found) == 1 else None
 
 
+# Who may answer a request is Hermes's to say, and it pins that to each request when it
+# is made (`approvals.approvers`, `approvals.approvers_only`, the platform's admins:
+# `gateway.approval_actor`). A decision the bridge signs is the host's person's, but
+# nothing ties that person to one of Hermes's own user ids. So an app decision answers
+# as `APP_ACTOR`, an admitted member of the chat who is neither the request's requester,
+# a listed approver nor an admin, and Hermes decides, under its own lock, whether such a
+# member may answer: where it lets any admitted member approve (its default,
+# `approvers: ["*"]`), the app approves; where it reserves approving for named people,
+# the app does not. No id Hermes gives a person starts with NUL.
+APP_ACTOR = "\0enclos-app"
+NOT_APPROVER = ("Hermes's approval settings reserve approving this command for people it names, and the "
+                "enclos app does not answer as one of them, so it was not approved. It can still be denied "
+                "here, or approved where Hermes knows its approvers.")
+RESTRICTED_TEXT = ("Hermes requests runtime approval. Its approval settings reserve approving it for people "
+                   "it names, so it can only be denied here.")
+
+
+def checks_authority(native):
+    """Whether `native` keeps who may answer each request (Hermes's per-request
+    authority, `list_gateway_approval_authority`): an app decision must then pass it."""
+    return callable(getattr(native, "list_gateway_approval_authority", None))
+
+
+def _approval_actor():
+    """Hermes's check of who may answer a request (`gateway.approval_actor`), or None
+    on a Hermes without one, which keeps no per-request authority. Raises when it is
+    there but does not load: whether an app decision may answer cannot then be told."""
+    try:
+        return importlib.import_module("gateway.approval_actor")
+    except ModuleNotFoundError as error:
+        if error.name == "gateway.approval_actor":
+            return None
+        raise
+
+
+_warned_authority = False
+
+
 def native_api():
+    """Hermes's approval gate when the channel can bind a card to its exact request
+    and, where Hermes keeps who may answer each request, have Hermes check that for
+    every app decision that grants something (`APP_ACTOR`). None otherwise: the
+    approval then goes as text, and nothing in the app decides it."""
+    global _warned_authority
     approval = gate()
     if approval is None:
         return None
     try:
         from gateway.platforms.base import BasePlatformAdapter, ExecApprovalPrompt
         fields = getattr(ExecApprovalPrompt, "__dataclass_fields__", {})
-        if ("request_id" in fields and "request_id" in inspect.signature(BasePlatformAdapter.send_exec_approval).parameters
+        if not ("request_id" in fields and "request_id" in inspect.signature(BasePlatformAdapter.send_exec_approval).parameters
                 and all(callable(getattr(approval, name, None)) for name in
                         ("resolve_gateway_approval_card", "list_gateway_approvals", "observe_gateway_settle"))):
-            return approval
+            return None
     except (ImportError, TypeError, ValueError):
-        pass
+        return None
+    try:
+        actor = _approval_actor()
+        if actor is None and not checks_authority(approval):
+            # A Hermes before per-request authority: any admitted member answers.
+            return approval
+        parameters = inspect.signature(approval.resolve_gateway_approval_card).parameters
+        if (actor is not None and checks_authority(approval)
+                and all(name in parameters for name in ("actor_id", "extra", "admitted"))
+                and all(callable(getattr(actor, name, None)) for name in ("may_answer", "approval_commands"))):
+            return approval
+        reason = "its resolver cannot check who answers"
+    except Exception as error:
+        reason = f"{type(error).__name__} reading who may answer"
+    if not _warned_authority:
+        _warned_authority = True
+        logger.warning("Hermes keeps who may answer each runtime approval, but the channel cannot have it "
+                       "checked (%s): runtime approvals are sent as text", reason)
     return None
 
 
@@ -172,10 +232,26 @@ def blocking(session_keys):
     """Whether a runtime approval blocks one of `session_keys`: Hermes's
     `has_blocking_approval` on its approval gate (`gate`), the test its busy path
     makes. Where Hermes's names for the gate import as different modules, a block in
-    either counts: the word is refused rather than risked. A Hermes without it has no
-    bare-word decisions either."""
-    checks = [getattr(module, "has_blocking_approval", None) for module in _gates()]
-    return any(check(key) for check in checks if callable(check) for key in session_keys if key)
+    either counts: the word is refused rather than risked. A check that raises cannot
+    say that nothing blocks, so it counts as a block too, whichever gate it is and
+    whatever the others say. A Hermes without it has no bare-word decisions either.
+    (A name that does not import is passed over: Hermes, in this same process, would
+    have it in `sys.modules`, where `importlib` finds it, if it held an approval there.)"""
+    keys = [key for key in session_keys if key]
+    for module in _gates():
+        check = getattr(module, "has_blocking_approval", None)
+        if not callable(check):
+            continue
+        for key in keys:
+            try:
+                if check(key):
+                    return True
+            except Exception:
+                logger.warning("Whether a runtime approval blocks a session could not be read (%s); "
+                               "counted as blocking", getattr(module, "__name__", "the approval gate"),
+                               exc_info=True)
+                return True
+    return False
 
 
 MAX_PATTERNS = 16
@@ -192,17 +268,24 @@ def patterns(snapshot):
     return list(dict.fromkeys(key for key in keys if isinstance(key, str) and key.strip()))
 
 
-def definition(prompt, question_id, snapshot=None):
+def definition(prompt, question_id, snapshot=None, answerable=None):
+    """The card of `prompt`, offering its actions that `answerable` (an action's test,
+    `Binding.answerable`) allows the app; Deny stays."""
     named = patterns(snapshot)
     actions = [row[1] for row in prompt.actions]
     if not named:
         # A grant whose reach cannot be shown is not offered; Once and Deny stay.
         actions = [action for action in actions if action not in PATTERN_GRANTS]
+    text = "Hermes requests runtime approval"
+    if answerable is not None and any(action != "deny" and not answerable(action) for action in actions):
+        # Hermes reserves approving it for people it names: the app offers Deny alone.
+        actions = [action for action in actions if action == "deny"]
+        text = RESTRICTED_TEXT
     approval = {"command": prompt.command, "reason": prompt.description,
                 "actions": actions, "smart_denied": bool(prompt.smart_denied)}
     if named and any(action in PATTERN_GRANTS for action in actions):
         approval["patterns"] = named
-    return {"id": question_id, "text": "Hermes requests runtime approval", "choices": [], "multiple": False,
+    return {"id": question_id, "text": text, "choices": [], "multiple": False,
             "approval": approval}
 
 
@@ -270,6 +353,9 @@ class Binding:
     snapshot: dict
     reason: str | None = None
     missing_since: float | None = None
+    # The platform's settings (`config.extra`), where Hermes reads the admins and the
+    # command policy of the chat an approval belongs to, as its button adapters pass them.
+    extra: object = None
 
     def _matching(self):
         return [row for row in self.native.list_gateway_approvals(self.session_key)
@@ -305,5 +391,41 @@ class Binding:
             loop.call_soon_threadsafe(setattr, self, "reason", reason)
         return self.native.observe_gateway_settle(self.session_key, self.request_id, settled)
 
+    def refusal(self, action):
+        """Why the app's decision `action` cannot answer this request under the
+        authority Hermes pinned to it, or None. Deny is never refused: it grants
+        nothing, and the channel denies a waiting request on its own wherever the app
+        cannot decide it (ADR 0060). A grant is asked of Hermes's own check
+        (`gateway.approval_actor.may_answer`) as `APP_ACTOR`; one that cannot be read,
+        or raises, refuses. `resolve` has Hermes check it again as it settles."""
+        if action == "deny" or not checks_authority(self.native):
+            return None
+        try:
+            from gateway.approval_actor import approval_commands, may_answer
+            rows = [row for row in self.native.list_gateway_approval_authority(self.session_key)
+                    if row.get("request_id") == self.request_id]
+            if not rows:
+                # Settled meanwhile: `resolve` finds nothing to answer either.
+                return None
+            if len(rows) == 1 and may_answer(rows[0], APP_ACTOR, (), self.extra, approval_commands(action),
+                                             admitted=True):
+                return None
+        except Exception:
+            logger.warning("Who may answer runtime approval %s could not be read; the app does not approve it",
+                           self.request_id, exc_info=True)
+        return NOT_APPROVER
+
+    def answerable(self, action):
+        """Whether the app may decide `action` on this request (`refusal`)."""
+        return self.refusal(action) is None
+
     def resolve(self, action):
+        """Settles Hermes's exact request with the app's `action`. A grant goes with
+        `APP_ACTOR`, so Hermes checks it against the request's own authority in the
+        same hold of its lock that settles it; Deny, which grants nothing, goes as the
+        channel's own denials do."""
+        if action != "deny" and checks_authority(self.native):
+            return self.native.resolve_gateway_approval_card(
+                self.session_key, action, self.request_id, actor_id=APP_ACTOR, extra=self.extra,
+                admitted=True) == 1
         return self.native.resolve_gateway_approval_card(self.session_key, action, self.request_id) == 1

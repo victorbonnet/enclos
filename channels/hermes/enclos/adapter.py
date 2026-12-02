@@ -132,7 +132,10 @@ class EnclosAdapter(BasePlatformAdapter):
         self._questions = questions.Manager(
             self._outbox, self._write, self.send,
             decisions=decisions.load(_setting(config, "bridge_key", "MOBILE_APP_BRIDGE_KEY"),
-                                     os.environ.get("ENCLOS_SANDBOX", ""), self._agent))
+                                     os.environ.get("ENCLOS_SANDBOX", ""), self._agent),
+            # Where Hermes reads who administers this platform's chats, as its own
+            # button adapters pass it when they resolve a runtime approval.
+            approval_extra=getattr(config, "extra", None))
         # By message id: a policy request's tool call waiting for the bridge.
         self._answers: dict[str, asyncio.Future] = {}
         self._interrupts = interrupts.Manager(self, self._interrupt_session_key,
@@ -579,12 +582,14 @@ class EnclosAdapter(BasePlatformAdapter):
                 refusal = runtime_approvals.TYPED_WORD
             elif self._session_busy(keys):
                 if await self._questions.answer_typed_confirm(conversation, keys, event.text):
-                    await self._write(protocol.ack(message["id"]))
+                    await _settled(self, message["id"])
                     return
                 event.allow_gateway_control = False
         if refusal is not None:
             await self.send(conversation, refusal, reply_to=message["id"])
-            await self._write(protocol.ack(message["id"]))
+            # Settled here, as one the runtime has: sent again once its ack is lost,
+            # it is acknowledged, never read afresh, when the gate may have changed.
+            await _settled(self, message["id"])
             return
         try:
             self._interrupts.admit(event)
@@ -611,10 +616,7 @@ class EnclosAdapter(BasePlatformAdapter):
                 self._incoming.release(event.media_urls)
         # Only once the runtime has it: if handle_message raised, the bridge
         # sends it again and it must not read as a duplicate
-        self._seen[message["id"]] = None
-        while len(self._seen) > SEEN_MESSAGES:
-            self._seen.popitem(last=False)
-        await self._write(protocol.ack(message["id"]))
+        await _settled(self, message["id"])
 
     def _files_available(self):
         try:
@@ -742,15 +744,22 @@ class EnclosAdapter(BasePlatformAdapter):
     def _approval_command_answer(self, event, conversation: str, command: str) -> str:
         """Why a typed approval command was not passed on: `/approve` or `/deny` sent
         to answer a command confirmation, while no runtime approval blocks, gets the
-        way to answer that instead."""
+        way to answer that instead. It is never passed on, whichever answer it gets: one
+        that cannot be read (a check that raises) gets the plain one, so that the
+        command is still refused and acknowledged."""
         if command in ("approve", "deny"):
-            keys = self._approval_session_keys(event, conversation)
-            native = self._questions.confirms_native()
-            entry = next((slash_confirms.pending(native, key) for key in keys
-                          if native is not None and slash_confirms.pending(native, key)), None)
-            if entry is not None and not runtime_approvals.blocking(keys):
-                choices = slash_confirms.offered(str(entry.get("command") or ""))
-                return runtime_approvals.TYPED_CONFIRM.format(words=slash_confirms.reply_words(choices))
+            try:
+                keys = self._approval_session_keys(event, conversation)
+                native = self._questions.confirms_native()
+                entry = next((slash_confirms.pending(native, key) for key in keys
+                              if native is not None and slash_confirms.pending(native, key)), None)
+                # `blocking` counts a check it cannot read as a block.
+                if entry is not None and not runtime_approvals.blocking(keys):
+                    choices = slash_confirms.offered(str(entry.get("command") or ""))
+                    return runtime_approvals.TYPED_CONFIRM.format(words=slash_confirms.reply_words(choices))
+            except Exception:
+                _warn_once("typed-approval-command", "[%s] A typed approval command's pending confirmation "
+                           "could not be read; it is refused as an approval command", self.name, exc_info=True)
         return runtime_approvals.TYPED_ANSWER
 
     def _approval_seen(self, chat_id, session_key) -> None:
@@ -1285,6 +1294,16 @@ def _current_agent() -> Optional[str]:
     home Hermes has for it, which a gateway serving several sets per turn."""
     from hermes_constants import get_hermes_home, profile_name_for_home
     return profile_name_for_home(get_hermes_home())
+
+
+async def _settled(adapter, message_id: str) -> None:
+    """Acknowledges a person's message the channel is done with (the runtime has
+    it, or the channel answered it), remembered so that one sent again after a
+    lost ack is acknowledged and goes no further."""
+    adapter._seen[message_id] = None
+    while len(adapter._seen) > SEEN_MESSAGES:
+        adapter._seen.popitem(last=False)
+    await adapter._write(protocol.ack(message_id))
 
 
 _WARNED: set = set()

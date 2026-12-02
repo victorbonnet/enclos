@@ -197,11 +197,13 @@ class Manager:
     """Questions of one channel. `outbox` keeps what the bridge has not acknowledged,
     `write` sends a message to the connected bridge, `send` delivers chat text, and
     `decisions` checks the bridge's signature of each runtime-approval decision
-    (`decisions.Verifier`, ADR 0060): without it, runtime approvals have no buttons."""
+    (`decisions.Verifier`, ADR 0060): without it, runtime approvals have no buttons.
+    `approval_extra` is the platform's settings, where Hermes reads who administers the
+    chat a runtime approval belongs to."""
 
     def __init__(self, outbox, write, send, native=_native,
                  approvals_native=runtime_approvals.native_api, decisions=None,
-                 confirms_native=slash_confirms.native):
+                 confirms_native=slash_confirms.native, approval_extra=None):
         self.outbox = outbox
         self.write = write
         self.send = send
@@ -210,6 +212,7 @@ class Manager:
         self.bridge_runtime_supports = False
         self.approvals_native = approvals_native
         self.decisions = decisions
+        self.approval_extra = approval_extra
         self.confirms_native = confirms_native
         self.approval_ids: set[str] = set()
         self.cards: dict[str, Card] = {}
@@ -303,13 +306,16 @@ class Manager:
             logger.warning("Runtime approval %s shows a command other than the one it runs; it is denied",
                            prompt.request_id)
             return await self._unshown(prompt), None
-        definition = runtime_approvals.definition(prompt, protocol.new_id(), matching[0])
+        binding = runtime_approvals.Binding(native, prompt, prompt.request_id, prompt.session_key, matching[0],
+                                            extra=self.approval_extra)
+        # Only what Hermes lets the app answer is offered: where it reserves approving
+        # for people it names, the card offers Deny alone.
+        definition = runtime_approvals.definition(prompt, protocol.new_id(), matching[0], binding.answerable)
         try:
             validate_definition(definition)
         except ValueError as error:
             logger.warning("Runtime approval %s cannot be a card (%s); it is denied", prompt.request_id, error)
             return await self._unshown(prompt), None
-        binding = runtime_approvals.Binding(native, prompt, prompt.request_id, prompt.session_key, matching[0])
         if not binding.observe(asyncio.get_running_loop()):
             logger.warning("Runtime approval %s settled before it could be observed; sending it as text",
                            prompt.request_id)
@@ -666,10 +672,24 @@ class Manager:
             # the device with the card's state instead of leaving it uncertain.
             await self._settle(card, card.state, card.answer, of=request_id)
             return
-        if self._live(card) and card.entry.resolve(answer["action"]):
-            # No await separates the exact resolver from durable correlated settlement.
-            await self._settle(card, "answered", answer, of=request_id)
-            return
+        if self._live(card):
+            why = card.entry.refusal(answer["action"])
+            if why is not None:
+                # Hermes reserves this answer for people it names, and nothing ties the
+                # host's person to one: refused, and the request goes on waiting for
+                # them (or the app's Deny), as Hermes leaves it after a refused tap.
+                logger.warning("A decision on runtime approval %s was refused: Hermes's approval settings "
+                               "reserve it for people it names", card.definition["id"])
+                await self.write(protocol.error("not_allowed", why, request_id))
+                return
+            if card.entry.resolve(answer["action"]):
+                # No await separates the exact resolver from durable correlated settlement.
+                await self._settle(card, "answered", answer, of=request_id)
+                return
+            if card.entry.refusal(answer["action"]) is not None:
+                # Hermes's own check, as it settled, refused it: the request still waits.
+                await self.write(protocol.error("not_allowed", runtime_approvals.NOT_APPROVER, request_id))
+                return
         observed = self._observed(card)
         if observed is not None:
             await self._settle(card, *observed, of=request_id)
