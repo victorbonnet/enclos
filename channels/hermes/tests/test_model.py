@@ -57,7 +57,8 @@ def in_hermes_process(test):
             result = subprocess.run(
                 [sys.executable, *flags, "-c", HERMES_WORKER, __file__,
                  json.dumps(sys.path), type(self).__name__, test.__name__],
-                env={"HOME": home, "HERMES_HOME": home},
+                env={"HOME": home, "HERMES_HOME": home,
+                     "XDG_CONFIG_HOME": home, "XDG_CACHE_HOME": home},
                 capture_output=True, text=True, errors="replace", timeout=HERMES_WORKER_TIMEOUT,
             )
         if result.returncode == 77:
