@@ -3,10 +3,12 @@ import asyncio
 import importlib
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -40,7 +42,10 @@ def delayed_read(started):
 
 
 def persist_model_selection(result, config):
-    (root / "worker-home").write_text(os.environ["HERMES_HOME"])
+    home_marker = root / "worker-home"
+    pending_marker = home_marker.with_suffix(".tmp")
+    pending_marker.write_text(os.environ["HERMES_HOME"])
+    pending_marker.replace(home_marker)
     mode = (root / "mode").read_text()
     if mode == "assert":
         raise AssertionError("synthetic model assertion")
@@ -127,8 +132,27 @@ class ModelWorker(unittest.TestCase):
             self.run_installed_case("skip")
 
     def test_worker_times_out_and_its_temporary_home_is_removed(self):
-        with patch.object(test_model, "HERMES_WORKER_TIMEOUT", 3):
+        home_marker = self.root / "worker-home"
+        communicate = subprocess.Popen.communicate
+
+        def communicate_after_startup(process, *args, **kwargs):
+            # Bound startup separately from the timeout exercised below.
+            deadline = time.monotonic() + 60
+            while not home_marker.exists():
+                self.assertIsNone(process.poll(), "worker exited before writing its home")
+                if time.monotonic() >= deadline:
+                    self.fail("worker did not write its home before the startup deadline")
+                time.sleep(0.01)
+            self.assertTrue(Path(home_marker.read_text()).is_dir())
+            return communicate(process, *args, **kwargs)
+
+        with (
+            patch.object(test_model, "HERMES_WORKER_TIMEOUT", 0.1),
+            patch.object(subprocess.Popen, "communicate", autospec=True,
+                         side_effect=communicate_after_startup) as worker_communicate,
+        ):
             with self.assertRaises(subprocess.TimeoutExpired):
                 self.run_installed_case("timeout")
-        home = Path((self.root / "worker-home").read_text())
-        self.assertFalse(home.exists())
+        process = worker_communicate.call_args.args[0]
+        self.assertEqual(process.returncode, -signal.SIGKILL)
+        self.assertFalse(Path(home_marker.read_text()).exists())
