@@ -500,6 +500,8 @@ class Reporter:
         self._lock = asyncio.Lock()
         self._cue = asyncio.Event()
         self._watching: Optional[asyncio.Task] = None
+        # Watches cancelled by a stop and not yet ended.
+        self._ending: set[asyncio.Future] = set()
         self._failure_told = False
 
     @property
@@ -535,11 +537,24 @@ class Reporter:
             self._watching = asyncio.ensure_future(self._watch())
 
     async def stop(self) -> None:
+        """Cancels the watch and waits for it to end. A caller cancelled meanwhile is
+        cancelled, not stopped: its `CancelledError` is raised, never taken for the
+        watch's own, and `start` may begin a new watch at once while the cancelled one
+        ends. Two stops wait for the same watch. A watch that had ended on an error is
+        logged, and the stop goes on."""
         if self._watching is not None:
             self._watching.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._watching
+            self._ending.add(self._watching)
             self._watching = None
+        if not self._ending:
+            return
+        # `asyncio.wait` raises nothing of what the watch ends with, only the caller's
+        # own cancellation, and cancels nothing it waits on.
+        done, _ = await asyncio.wait(set(self._ending))
+        for task in done:
+            self._ending.discard(task)
+            if not task.cancelled() and task.exception() is not None:
+                logger.error("The kanban board watch had stopped on an error", exc_info=task.exception())
 
     def cue(self) -> None:
         """A board changed, by a hook's word: look now rather than at the next poll."""
