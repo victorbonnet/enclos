@@ -55,6 +55,21 @@ const MAX_SANDBOX_CHARS: usize = 128;
 /// Uniform refusal message for missing, unserved or ineligible artefacts.
 const NO_SUCH_ARTEFACT: &str = "no such artefact";
 
+/// One remembered refusal: the sandbox, the entry's name exactly as the
+/// folder holds it (its bytes, which need not be UTF-8; empty for the folder
+/// itself, which no entry's name can be) and the reason. Never the name as a
+/// log line shows it, so two names that read alike stay two refusals.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct RefusalKey {
+    sandbox: String,
+    file: Vec<u8>,
+    reason: String,
+}
+
+/// The refusals already written during this bridge run, at most
+/// `MAX_REFUSALS_REMEMBERED` of them.
+pub(super) type Refusals = Mutex<HashSet<RefusalKey>>;
+
 /// Identity of an opened file in the sandbox's artefacts folder, checked
 /// before every part is served from a fetch copy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -216,14 +231,33 @@ pub(super) fn apply_limits(mut candidates: Vec<Candidate>) -> (Vec<Candidate>, V
     (kept, excluded)
 }
 
-/// `text` as shown in a log line: escape control characters in log lines.
-fn log_name(text: &str) -> String {
-    enclos_protocol::visible::revealed(text).replace('\n', "⟨U+000A⟩")
+/// A file name's bytes as shown in a log line: on one line, and naming
+/// exactly one name. Valid UTF-8 shows as itself, with each hidden character
+/// and each line break written `⟨U+XXXX⟩` and a tab `⟨tab⟩` (as
+/// `visible::revealed` does), and a literal `⟨` written `⟨U+27E8⟩`; each byte
+/// that is not part of valid UTF-8 is written `⟨0xHH⟩`. Every `⟨` shown thus
+/// opens one of these marks, so the name's bytes can be read back and two
+/// names never show alike.
+pub(super) fn log_name(name: &[u8]) -> String {
+    let mut out = String::with_capacity(name.len());
+    for chunk in name.utf8_chunks() {
+        let valid = chunk.valid();
+        if !valid.is_empty() {
+            // `⟨` and `⟩` are both visible non-ASCII characters, so a joiner
+            // beside a `⟨` keeps the same reading after this replacement.
+            let marked = valid.replace('⟨', "⟨U+27E8⟩");
+            out.push_str(&enclos_protocol::visible::revealed(&marked).replace('\n', "⟨U+000A⟩"));
+        }
+        for byte in chunk.invalid() {
+            out.push_str(&format!("⟨0x{byte:02X}⟩"));
+        }
+    }
+    out
 }
 
 /// Formats one limit-exclusion log line.
 pub(super) fn exclusion_line(sandbox: &str, excluded: &Excluded) -> String {
-    let shown = log_name(&excluded.name);
+    let shown = log_name(excluded.name.as_bytes());
     let path = format!("~/{}/{shown}", ARTEFACTS.join("/"));
     match excluded.reason {
         ExcludedReason::CountLimit { limit } => {
@@ -348,15 +382,21 @@ fn open_artefacts(home: &Path) -> Result<Option<OwnedFd>, String> {
 }
 
 /// Records a refusal once per `(sandbox, file, reason)` per bridge run and
-/// writes it to stderr. Returns the logged line when it is new.
+/// writes it to stderr. `file` is the entry's name as the folder holds it
+/// (empty for the folder itself), never as `line` shows it. Returns the
+/// logged line when it is new.
 pub(super) fn log_once(
-    seen: &Mutex<HashSet<String>>,
+    seen: &Refusals,
     sandbox: &str,
-    file: &str,
+    file: &[u8],
     reason: &str,
     line: String,
 ) -> Option<String> {
-    let key = format!("{sandbox}\0{file}\0{reason}");
+    let key = RefusalKey {
+        sandbox: sandbox.to_owned(),
+        file: file.to_owned(),
+        reason: reason.to_owned(),
+    };
     let mut set = seen.lock().expect("not poisoned");
     if set.contains(&key) {
         return None;
@@ -409,7 +449,7 @@ fn open_eligible_file(dir: &OwnedFd, name: &str) -> Result<(OwnedFd, Stat), &'st
 pub(super) fn walk_sandbox(
     sandbox: &str,
     home: &Path,
-    seen: &Mutex<HashSet<String>>,
+    seen: &Refusals,
 ) -> (Vec<Artefact>, Vec<String>) {
     let (kept, logged) = walk_kept(sandbox, home, seen);
     let artefacts = kept
@@ -430,18 +470,14 @@ pub(super) fn walk_sandbox(
 /// lines written to stderr. A fetch resolves its id in this same set, so
 /// what the bridge serves is exactly what it lists, and the size limits
 /// cannot be worked around by asking for an id directly.
-fn walk_kept(
-    sandbox: &str,
-    home: &Path,
-    seen: &Mutex<HashSet<String>>,
-) -> (Vec<Candidate>, Vec<String>) {
+fn walk_kept(sandbox: &str, home: &Path, seen: &Refusals) -> (Vec<Candidate>, Vec<String>) {
     let mut logged = Vec::new();
     let dir = match open_artefacts(home) {
         Ok(Some(dir)) => dir,
         Ok(None) => return (Vec::new(), logged),
         Err(why) => {
             let line = format!("enclos app: {sandbox}: ~/{}: {why}", ARTEFACTS.join("/"));
-            if let Some(l) = log_once(seen, sandbox, "", &why, line) {
+            if let Some(l) = log_once(seen, sandbox, b"", &why, line) {
                 logged.push(l);
             }
             return (Vec::new(), logged);
@@ -452,7 +488,7 @@ fn walk_kept(
         Err(e) => {
             let why = e.to_string();
             let line = format!("enclos app: {sandbox}: ~/{}: {why}", ARTEFACTS.join("/"));
-            if let Some(l) = log_once(seen, sandbox, "", &why, line) {
+            if let Some(l) = log_once(seen, sandbox, b"", &why, line) {
                 logged.push(l);
             }
             return (Vec::new(), logged);
@@ -468,7 +504,7 @@ fn walk_kept(
             Err(e) => {
                 let why = e.to_string();
                 let line = format!("enclos app: {sandbox}: ~/{prefix}: {why}");
-                if let Some(l) = log_once(seen, sandbox, "", &why, line) {
+                if let Some(l) = log_once(seen, sandbox, b"", &why, line) {
                     logged.push(l);
                 }
                 break;
@@ -482,30 +518,21 @@ fn walk_kept(
         if read_count > MAX_ARTEFACT_ENTRIES {
             let reason = format!("has more than {MAX_ARTEFACT_ENTRIES} entries");
             let line = format!("enclos app: {sandbox}: ~/{prefix} {reason}; stopping");
-            if let Some(l) = log_once(seen, sandbox, "", &reason, line) {
+            if let Some(l) = log_once(seen, sandbox, b"", &reason, line) {
                 logged.push(l);
             }
             break;
         }
-        let Ok(name) = raw_name.to_str() else {
-            let lossy = String::from_utf8_lossy(raw_name.to_bytes());
-            let shown = log_name(&lossy);
+        let raw = raw_name.to_bytes();
+        let Some(name) = raw_name.to_str().ok().filter(|name| eligible_name(name)) else {
+            let shown = log_name(raw);
             let reason = "is not a name of the folder";
             let line = format!("enclos app: {sandbox}: ~/{prefix}/{shown} {reason}");
-            if let Some(l) = log_once(seen, sandbox, &shown, reason, line) {
+            if let Some(l) = log_once(seen, sandbox, raw, reason, line) {
                 logged.push(l);
             }
             continue;
         };
-        if !eligible_name(name) {
-            let shown = log_name(name);
-            let reason = "is not a name of the folder";
-            let line = format!("enclos app: {sandbox}: ~/{prefix}/{shown} {reason}");
-            if let Some(l) = log_once(seen, sandbox, &shown, reason, line) {
-                logged.push(l);
-            }
-            continue;
-        }
         match open_eligible_file(&dir, name) {
             Ok((_fd, stat)) => {
                 candidates.push(Candidate {
@@ -515,9 +542,9 @@ fn walk_kept(
                 });
             }
             Err(reason) => {
-                let shown = log_name(name);
+                let shown = log_name(raw);
                 let line = format!("enclos app: {sandbox}: ~/{prefix}/{shown} {reason}");
-                if let Some(l) = log_once(seen, sandbox, name, reason, line) {
+                if let Some(l) = log_once(seen, sandbox, raw, reason, line) {
                     logged.push(l);
                 }
             }
@@ -531,7 +558,7 @@ fn walk_kept(
             ExcludedReason::TotalLimit { .. } => "total_limit",
         };
         let line = exclusion_line(sandbox, ex);
-        if let Some(l) = log_once(seen, sandbox, &ex.name, reason_key, line) {
+        if let Some(l) = log_once(seen, sandbox, ex.name.as_bytes(), reason_key, line) {
             logged.push(l);
         }
     }
@@ -547,7 +574,7 @@ fn walk_kept(
 fn resolve_id(
     sandbox: &str,
     home: &Path,
-    seen: &Mutex<HashSet<String>>,
+    seen: &Refusals,
     target_id: &str,
 ) -> Option<(String, OwnedFd, Stat)> {
     let (kept, _) = walk_kept(sandbox, home, seen);

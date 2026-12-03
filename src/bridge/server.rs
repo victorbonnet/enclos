@@ -355,8 +355,9 @@ struct Hub {
     /// Refusals logged per caller address in the current minute.
     refusals: Mutex<HashMap<String, (i64, u32)>>,
     /// Artefact walk refusals already written to stderr during this bridge
-    /// run, keyed by `(sandbox, file, reason)` so repeated walks stay quiet.
-    artefact_refusals: Mutex<HashSet<String>>,
+    /// run, keyed by `(sandbox, file, reason)` with the file's name as the
+    /// folder holds it, so repeated walks stay quiet.
+    artefact_refusals: artefacts::Refusals,
     /// Test-only stand-in for the sharing rule ADR 0043 (proposed) will
     /// bring: a person here is shown exactly the agents recorded for them,
     /// whatever the bridge serves. `None` in a run.
