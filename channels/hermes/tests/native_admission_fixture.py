@@ -79,6 +79,20 @@ async def main(scenario):
                 assert releases == [event.media_urls]
             verify()
             return
+        if scenario == 'pre-muted-idle':
+            # A Hermes before /mute (no `_mute_drops`) never asks whether a chat is muted:
+            # the same idle delivery takes the ordinary native write, keeping its uncertainty.
+            # A source that does ask fails here, so this never stands in for 'muted-idle'.
+            adapter._incoming.captured = Mock()
+            with patch.object(runner._mute_drops, 'return_value', True):
+                assert await classify('idle delivery, Hermes before mute') == 'OSError', \
+                    'a Hermes before mute must take the ordinary native write'
+                runner._mute_drops.assert_not_called()
+                runner._hm_pending_reply_intercepts.assert_not_awaited()
+                adapter._incoming.captured.assert_not_called()
+                assert not releases
+            verify()
+            return
 
         assert await classify('ordinary path after write-start') == 'OSError'
         with patch.object(live,'may_answer_live_turn',return_value=True), patch.object(ingress,'_admit_once',after_write):
@@ -124,7 +138,7 @@ async def main(scenario):
     verify()
 
 scenario, = sys.argv[1:]
-if scenario not in ('classification', 'muted-idle'):
+if scenario not in ('classification', 'muted-idle', 'pre-muted-idle'):
     raise SystemExit(f'Unknown native admission fixture scenario: {scenario}')
 
 with tempfile.TemporaryDirectory() as temporary:

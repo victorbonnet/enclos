@@ -551,6 +551,59 @@ class ReporterTest(unittest.IsolatedAsyncioTestCase):
             await self.reporter.stop()
         self.assertEqual([k for k, _ in self.sent.take()], ["task.update", "agent.activity"])
 
+    async def test_a_stop_cancelled_while_the_watch_ends_is_cancelled_and_a_watch_starts_again(self):
+        # Private review 2101, finding 3: the stop took a cancellation of its caller,
+        # arriving while the cancelled watch still ended, for the watch's own, and returned
+        # as if it had stopped. Now the caller's cancellation is raised; another stop still
+        # waits for that watch, and `start` begins a new one at once.
+        unwinding, release = asyncio.Event(), asyncio.Event()
+        self.addCleanup(release.set)
+        watches = []
+
+        async def watch():
+            watches.append(asyncio.current_task())
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                if len(watches) == 1:
+                    unwinding.set()
+                    await release.wait()
+                raise
+        with patch.object(self.reporter, "_watch", watch):
+            self.reporter.start()
+            await asyncio.sleep(0)
+            first = asyncio.create_task(self.reporter.stop())
+            second = asyncio.create_task(self.reporter.stop())
+            await asyncio.wait_for(unwinding.wait(), 3)
+            first.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await first
+            self.assertFalse(second.done())
+            self.assertFalse(watches[0].done())
+            self.reporter.start()
+            await asyncio.sleep(0)
+            self.assertEqual(len(watches), 2)
+            release.set()
+            await asyncio.wait_for(second, 3)
+            self.assertTrue(watches[0].cancelled())
+            self.assertFalse(watches[1].done())
+            await asyncio.wait_for(self.reporter.stop(), 3)
+        self.assertTrue(watches[1].cancelled())
+        self.assertIsNone(self.reporter._watching)
+        self.assertEqual(self.reporter._ending, set())
+
+    async def test_a_watch_ended_on_an_error_is_logged_and_holds_no_stop(self):
+        # Raised from the stop, as it was, the watch's error ended every later stop early.
+        async def watch():
+            raise RuntimeError("synthetic: the watch failed")
+        with patch.object(self.reporter, "_watch", watch):
+            self.reporter.start()
+            await asyncio.sleep(0)
+        with self.assertLogs("enclos.tasks", "ERROR"):
+            await asyncio.wait_for(self.reporter.stop(), 3)
+        self.assertIsNone(self.reporter._watching)
+        await asyncio.wait_for(self.reporter.stop(), 3)
+
 
 class HermesBoardTest(unittest.TestCase):
     def test_a_hermes_without_a_board_has_no_tasks(self):
