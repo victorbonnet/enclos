@@ -3,7 +3,10 @@
 Shared checks use the optional installed Hermes when no source is named.
 ENCLOS_HERMES_SOURCE also selects the muted-idle regression, as in latest CI.
 Set ENCLOS_HERMES_CAPTURE_CONTRACT=pre-muted-idle for a named source known to
-predate that routing. Shared capture and admission checks still run in that mode.
+predate that routing (Hermes before /mute, e.g. v0.23.3): the regression then checks
+that the source never asks whether a chat is muted and takes the ordinary native
+write, and fails on a source that routes muted chats. Shared capture and admission
+checks still run in that mode.
 """
 import os
 from pathlib import Path
@@ -75,9 +78,10 @@ with tempfile.TemporaryDirectory() as temporary:
         if "ENCLOS_HERMES_SOURCE" not in os.environ:
             self.skipTest("Muted-idle regression requires a named Hermes source")
         source = self._require_source("gateway/session_authority.py")
-        if contract == "pre-muted-idle":
-            self.skipTest("Explicit pre-muted-idle Hermes capture contract")
-        self._run_admission_fixture(source, "muted-idle")
+        # A source named as before mute is checked to be so, not skipped: its idle
+        # delivery must take the ordinary native write, and one that routes muted chats
+        # fails there. The default still requires the muted-idle routing.
+        self._run_admission_fixture(source, contract)
 
     def _require_source(self, module):
         named = os.environ.get("ENCLOS_HERMES_SOURCE")
