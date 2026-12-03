@@ -200,6 +200,8 @@ mod tests {
             "message.begin",
             "artefacts",
             "audit",
+            "held_task_decisions",
+            "feature_progress.get",
             "held_task.board",
             "held_task.answer",
             "approval.close",
@@ -207,7 +209,7 @@ mod tests {
         ] {
             assert!(host.iter().any(|c| c == capability), "{host:?}");
         }
-        assert_eq!(host.len(), 15, "{host:?}");
+        assert_eq!(host.len(), 17, "{host:?}");
         // Every person reads the usage of their own conversations.
         assert_eq!(
             hub.capabilities("guest"),

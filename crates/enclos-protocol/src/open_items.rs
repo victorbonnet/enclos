@@ -14,6 +14,14 @@ pub enum OpenItemKind {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenItem {
+    /// Present on held decisions from a negotiated snapshot source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub availability: Option<crate::feature_progress::Availability>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_at: Option<i64>,
+    /// Absence leaves the source episode and start unverified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub episode: Option<crate::held_task::HoldEpisode>,
     /// Opaque source generation, used only to dismiss this exact reminder.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub version: String,

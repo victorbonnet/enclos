@@ -406,6 +406,10 @@ impl Hub {
         // `plugins`. A shutdown does not wait, so it is done locked.
         {
             let plugins = self.plugins.lock().expect("not poisoned");
+            self.decision_projection
+                .lock()
+                .expect("not poisoned")
+                .remove_sources(&changed);
             for plugin in changed.iter().filter_map(|agent| plugins.get(agent)) {
                 plugin.closer.shutdown();
             }

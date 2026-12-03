@@ -36,6 +36,8 @@ mod authority;
 #[path = "avatars.rs"]
 mod avatars;
 pub(crate) use avatars::normalize as normalize_photo;
+#[path = "decision_projection.rs"]
+mod decision_projection;
 #[path = "deletions.rs"]
 mod deletions;
 #[path = "forget.rs"]
@@ -303,6 +305,7 @@ struct Hub {
     open_item_devices: Mutex<HashSet<String>>,
     /// Resumes of held tasks sent to plugins, and each agent's connection.
     held_tasks: Mutex<held_tasks::HeldTaskRequests>,
+    decision_projection: Mutex<decision_projection::Projection>,
     task_boards: task_boards::TaskBoards,
     /// The last read of what the agents' runtimes recorded of their usage
     /// (issue #366).
@@ -831,6 +834,7 @@ impl Hub {
             open_items: Mutex::new(HashMap::new()),
             open_item_devices: Mutex::new(HashSet::new()),
             held_tasks: Mutex::new(Default::default()),
+            decision_projection: Mutex::new(Default::default()),
             task_boards: task_boards::TaskBoards::default(),
             runtime_usage: Default::default(),
             task_details: Mutex::new(Default::default()),
@@ -925,6 +929,19 @@ impl Hub {
         seq: i64,
         text: &str,
     ) {
+        self.push_conversation_if_away(store, person, agent, conversation, (seq, text), false);
+    }
+
+    fn push_conversation_if_away(
+        &self,
+        store: &Store,
+        person: &str,
+        agent: &str,
+        conversation: &str,
+        message: (i64, &str),
+        legacy_decisions_only: bool,
+    ) {
+        let (seq, text) = message;
         let Some((pusher, _)) = &self.push else {
             return;
         };
@@ -955,6 +972,10 @@ impl Hub {
             if device.person != person {
                 continue;
             }
+            if legacy_decisions_only && !store.quiet_decisions(&device.id).is_ok_and(|quiet| !quiet)
+            {
+                continue;
+            }
             let Some(token) = device.push_token else {
                 continue;
             };
@@ -965,6 +986,7 @@ impl Hub {
                 push_key: device.push_key,
                 seq,
                 preview: preview.clone(),
+                decision_is_current: None,
             });
         }
     }
@@ -1445,6 +1467,30 @@ impl Hub {
                     }
                     FromPlugin::HeldTaskResumed { of } => {
                         hub.held_task_resumed(&store, &agent, &routine_connection, &of);
+                    }
+                    FromPlugin::HeldTaskAnswered { .. } => {}
+                    FromPlugin::HeldTaskSnapshot(snapshot) => {
+                        if !hub.agents().contains(&endpoint) {
+                            break;
+                        }
+                        let result = hub.held_task_snapshot(
+                            &store,
+                            &agent,
+                            &routine_connection,
+                            generation,
+                            snapshot,
+                        );
+                        if result.is_ok() && hub.remind_held(&store, &agent).is_err() {
+                            eprintln!("enclos app: could not evaluate delayed decision reminders");
+                        }
+                        held_tasks::acknowledge_report(&mut acks, &message.id, result);
+                    }
+                    FromPlugin::FeatureProgress(snapshot) => {
+                        if !hub.agents().contains(&endpoint) {
+                            break;
+                        }
+                        let result = hub.report_feature_progress(&agent, generation, snapshot);
+                        held_tasks::acknowledge_report(&mut acks, &message.id, result);
                     }
                     FromPlugin::QuestionAsk {
                         conversation,
@@ -3232,6 +3278,12 @@ fn connection(
         .lock()
         .expect("not poisoned")
         .remove(&device.id);
+    store
+        .set_quiet_decisions(
+            &device.id,
+            device_capabilities.contains(&Capability::HeldTaskDecisions),
+        )
+        .map_err(|error| error.to_string())?;
     link.send(ToDevice::Authenticated {
         person: person.clone(),
         capabilities: hub.capabilities(&person),
@@ -3761,6 +3813,12 @@ fn run_session(
                 ) {
                     link.send(ToDevice::Error(error))?;
                 }
+            }
+            FromDevice::FeatureProgressGet { agent } => {
+                link.send(hub.feature_progress(store, device, person, message.id, agent))?;
+            }
+            FromDevice::HeldTaskStatusGet { agent } => {
+                link.send(hub.held_task_status(store, device, person, message.id, agent))?;
             }
             FromDevice::HeldTaskResume {
                 agent,

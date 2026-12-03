@@ -13,6 +13,10 @@ use crate::plugin::{Capability, Command, ErrorBody, ToolStep};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum FromDevice {
+    #[serde(rename = "held_tasks.status")]
+    HeldTaskStatusGet { agent: String },
+    #[serde(rename = "feature_progress.get")]
+    FeatureProgressGet { agent: String },
     #[serde(rename = "held_task.get")]
     HeldTaskGet { agent: String, task: HeldTaskId },
     /// Open the native board of the exact held task and revision shown to
@@ -360,6 +364,8 @@ pub const PAUSE_SUBSET: &str = "pause.subset";
 pub const ARTEFACTS: &str = "artefacts";
 
 pub const FROM_DEVICE_TYPES: &[&str] = &[
+    "held_tasks.status",
+    "feature_progress.get",
     "question.close",
     "open_item.dismiss",
     "question.answer",
@@ -416,6 +422,32 @@ pub const FROM_DEVICE_TYPES: &[&str] = &[
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum ToDevice {
+    #[serde(rename = "held_tasks.status")]
+    HeldTaskStatus {
+        of: MessageId,
+        agent: String,
+        availability: crate::feature_progress::Availability,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        observed_at: Option<i64>,
+        /// The last complete read exceeded the projection limit.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        truncated: bool,
+        /// Independently negotiated with the source.
+        episodes: bool,
+        reminders: bool,
+        answer_forms: Vec<crate::held_task::HoldAnswerForm>,
+        /// Resume for snapshot cards. Absent on older bridges and defaults to unavailable.
+        #[serde(default)]
+        resume: bool,
+    },
+    #[serde(rename = "feature_progress")]
+    FeatureProgress {
+        of: MessageId,
+        agent: String,
+        availability: crate::feature_progress::Availability,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        snapshot: Option<crate::feature_progress::Snapshot>,
+    },
     #[serde(rename = "open_item.dismissed")]
     OpenItemDismissed {
         of: MessageId,
@@ -720,6 +752,8 @@ fn board_link_path<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<
 }
 
 pub const TO_DEVICE_TYPES: &[&str] = &[
+    "held_tasks.status",
+    "feature_progress",
     "question.closed",
     "open_item.dismissed",
     "open_items",

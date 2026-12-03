@@ -27,11 +27,19 @@ async def main(root):
     store = SessionStore(config=GatewayConfig(), sessions_dir=root / 'sessions')
     store._db = db
     adapter = SimpleNamespace(platform=Platform.TELEGRAM, name='fixture')
+    authorization_homes = []
+    def authorization_home(source):
+        # Newer Hermes reads whose allowlist admits the source before native
+        # admission; None is its ambient scope, as with multiplexing off.
+        authorization_homes.append(source)
+        return None
     runner = SimpleNamespace(_draining=False, _peek_session_state=lambda key: None, session_store=store,
         config=SimpleNamespace(multiplex_profiles=False),
         _adapter_flag=lambda *a: False, _adapter_profile_for_source=lambda s: None,
+        _authorization_home_for_source=authorization_home,
         _is_user_authorized_for_source=lambda *a, **kw: True,
-        _session_key_for_source=store._generate_session_key, _adapter_for_source=lambda s: adapter, _is_session_running=lambda k: False)
+        _session_key_for_source=store._generate_session_key, _adapter_for_source=lambda s: adapter,
+        _is_session_running=lambda k: False, _mute_drops=lambda event: False)
     authority = SessionAuthority(runner, profile_id='fixture', instance_id='test', **({'persistence': db} if CURRENT else {'db': db}),
         epoch=begin_runtime_epoch(db, instance_id='test'))
     runner.session_authority = authority
@@ -80,6 +88,11 @@ async def main(root):
     with patch.object(webhook_ingress, 'producer_scope', scope), patch('enclos.adapter.datetime', ReceivedTime):
         path = await deliver('first', b'actual producer bytes')
         receipt = receipts[0]
+        # Where admission asks for the authorization home, it asked for this source.
+        from importlib.util import find_spec
+        envelope = find_spec('gateway.session_envelope')
+        if envelope is not None and '_authorization_home_for_source' in Path(envelope.origin).read_text():
+            assert authorization_homes and all(s.chat_id == 'c' for s in authorization_homes), authorization_homes
         path.unlink()
         ReceivedTime.current = datetime(2026, 1, 2, tzinfo=UTC)
         path = await deliver('retry', b'actual producer bytes')
