@@ -4,7 +4,7 @@ status: accepted
 
 # Quiet held decisions and reported progress
 
-Victor approved the architecture and a 15-minute grace on 2026-11-30 for #392. This decision amends the hold classification, action and notification design in proposed ADRs [0066](0066-held-tasks-stay-with-the-runtime.md), [0072](0072-a-held-task-asks-the-person-only-when-its-agent-says-so.md) and [0073](0073-the-person-answers-a-held-task-from-its-card.md). Those ADRs retain their proposal status.
+The architecture and a 15-minute grace were approved for #392 on 2026-11-30. This decision amends the hold classification, action and notification design in proposed ADRs [0066](0066-held-tasks-stay-with-the-runtime.md), [0072](0072-a-held-task-asks-the-person-only-when-its-agent-says-so.md) and [0073](0073-the-person-answers-a-held-task-from-its-card.md). Those ADRs retain their proposal status.
 
 The runtime remains authoritative. Its channel negotiates independently whether it reports current holds, durable episodes, reminder eligibility and feature progress. The bridge projects bounded reports to the host's person on still-paired devices. A current person-directed hold appears immediately. Explicit team waits stay out of Needs you. Unknown ownership stays visible, without a reminder. A missing or unreadable source leaves last-known cards stale. A complete source read over the negotiated projection limit may expire omitted cards, whose current state is then unknown. A later snapshot can restore them. Ordinary questions, runtime approvals and policy requests retain their own paths.
 
@@ -16,7 +16,7 @@ Claim admission is limited to 8,192 records on a host and 16 devices per claim. 
 
 [ADR 0081](0081-held-task-answers-stay-in-conversations.md) supersedes this ADR's decision on conditional answers and reconciliation. Resume is unavailable on quiet decision snapshots until a source supports a conditional resume contract. Legacy cards keep their existing Resume path. Each device opts into quiet decisions explicitly and needs support for the generic reminder preview, whose sequence is independent of message notification ordering.
 
-Victor decided that holds with unknown ownership stay visible without a speculative push on any device, including older phones. This applies when the bridge and Hermes adapter upgrade before any phone opts in. A person may miss a needed push if the source cannot identify who needs to act. Phones that have yet to opt in retain the existing immediate push path for explicit person decisions. Existing adapters that report only legacy holds keep their legacy push path.
+Holds with unknown ownership stay visible without a speculative push on any device, including older phones. This applies when the bridge and Hermes adapter upgrade before any phone opts in. A person may miss a needed push if the source cannot identify who needs to act. Phones that have yet to opt in retain the existing immediate push path for explicit person decisions. Existing adapters that report only legacy holds keep their legacy push path.
 
 Feature progress is an optional runtime report of explicit associations and stage observations. The bridge bounds and scopes the report. It preserves parallel stages and arbitrary reported labels, and distinguishes unknown, stale and unsupported data. It derives no association, order, gate completion or merge status from surrounding work.
 

@@ -4,7 +4,7 @@ status: accepted
 
 # Held-task answers stay in conversations
 
-Victor approved Option A on 2026-12-02 for #392. This amends
+Option A was approved for #392 on 2026-12-02. This amends
 [ADR 0080](0080-quiet-held-decisions-and-reported-progress.md) on answer
 dispatch and reconciliation. The bridge sends held-task answers as the
 person's messages to the agent, following
