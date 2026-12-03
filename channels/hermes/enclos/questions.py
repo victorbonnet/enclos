@@ -360,7 +360,10 @@ class Manager:
     @staticmethod
     def _held_from(value):
         """The held approvals `value`, read from disk (`_store_held`); ValueError where it
-        is not what this channel keeps."""
+        is not what this channel keeps. Each part fits one approval frame
+        (`MAX_APPROVAL_FRAME_BYTES`), as each it holds does (`approval_text_fallback`): one
+        past it, which the adapter's `send` refuses every time, would hold every approval
+        behind it."""
         if (not isinstance(value, dict) or value.get("version") != HELD_VERSION
                 or not isinstance(value.get("notices"), list) or len(value["notices"]) > MAX_HELD_NOTICES):
             raise ValueError("not the held approvals this channel keeps")
@@ -375,8 +378,9 @@ class Manager:
             for part in parts:
                 if (not isinstance(part, list) or len(part) != 2 or not isinstance(part[0], str)
                         or not _MESSAGE_ID.match(part[0]) or not isinstance(part[1], str)
-                        or protocol.unsendable(protocol.message_out(chat_id, part[1]))):
-                    raise ValueError("a held approval's part is not one the bridge takes")
+                        or protocol.unsendable(message := protocol.message_out(chat_id, part[1]))
+                        or len(protocol.encode_line(message)) > MAX_APPROVAL_FRAME_BYTES):
+                    raise ValueError("a held approval's part is not one the bridge takes in one approval frame")
             notices.append(HeldNotice(request_id, chat_id, {"is_approval_prompt": True},
                                       collections.deque(tuple(part) for part in parts), record["lost"],
                                       stored=True))
@@ -1796,8 +1800,13 @@ class Manager:
         while under_way := {task for task in self.notices if not task.done()}:
             await _join(under_way)
         # The approvals held as text, after the sends of them under way, which this waits
-        # for (`held_lock`): what the outbox still cannot take stays held.
+        # for (`held_lock`): what the outbox still cannot take stays held. A send started
+        # beside the connection (`_start_held`), before this or while it sends, is awaited
+        # too, not cut off, so none runs on after the close: the adapter bounds its writes
+        # once it stops (`_drain`), as it does the notices'.
         await self._send_held()
+        while under_way := {task for task in self.held_sends if not task.done()}:
+            await _join(under_way)
         if self.held_notices:
             unstored = sum(1 for notice in self.held_notices if not notice.stored)
             (logger.error if unstored else logger.warning)(

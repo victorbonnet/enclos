@@ -3882,6 +3882,24 @@ class ApprovalTextThroughABoundedOutbox(BoundedOutboxFixture):
         await self.ack(adapter, filled[0]["id"])
         self.assertEqual(len(self.approval_texts(adapter)), 1)
 
+    async def test_a_stop_awaits_the_held_sends_started_before_it(self):
+        # Review 20261203, L1: `close` took the held sends' lock but did not await them. A
+        # send started just before it (`resend_owed`), not yet waiting for that lock, ran
+        # only after the close had returned, and could be left pending as the loop stopped.
+        adapter, _, _ = self.adapter_with(limit=1, fillers=1)
+        self.no_card()
+        with self.assertLogs(questions.logger, "WARNING"):
+            await self.manager.ask_approval(prompt())
+        self.manager.resend_owed()
+        (started,) = self.manager.held_sends
+        with self.assertLogs(questions.logger, "WARNING"):
+            await self.manager.close()
+        self.assertTrue(started.done())
+        self.assertEqual(self.manager.held_sends, set())
+        # The outbox is still full: the approval stays held, not lost.
+        self.assertEqual(len(self.manager.held_notices), 1)
+        self.assertEqual(self.approval_texts(adapter), [])
+
     async def test_a_part_whose_send_raises_is_not_sent_again(self):
         adapter, _, filled = self.adapter_with(limit=1, fillers=1)
         self.no_card()
@@ -4050,6 +4068,29 @@ class HeldApprovalTextSurvivesARestart(BoundedOutboxFixture):
         self.assertEqual(self.manager.held_notices, collections.deque())
         self.assertFalse(os.path.exists(self.held_file()))
         self.assertTrue(os.path.exists(self.held_file() + ".set-aside"))
+
+    async def test_held_text_with_a_part_past_one_approval_frame_is_set_aside_and_said(self):
+        # Review 20261203, L3: a part the bridge would take, but past the approval frame the
+        # adapter's `send` keeps to, was held again, refused by every send and so held every
+        # approval behind it. The channel never holds such a part: a file with one is not
+        # what it kept, and is set aside and said, as any other it cannot read.
+        self.adapter_with(limit=1)
+        past = "x" * (questions.MAX_APPROVAL_FRAME_BYTES + 1)
+        self.assertIsNone(protocol.unsendable(protocol.message_out("c", past)))
+        held = {"version": questions.HELD_VERSION, "notices": [
+            {"request_id": "request-1", "chat_id": "c", "lost": False, "parts": [[protocol.new_id(), past]]},
+            {"request_id": "request-2", "chat_id": "c", "lost": False,
+             "parts": [[protocol.new_id(), runtime_approvals.DENIED]]}]}
+        with open(self.held_file(), "w") as f:
+            json.dump(held, f)
+        with self.assertLogs(questions.logger, "ERROR") as logs:
+            self.restart(limit=1)
+        self.assertTrue(any("could not be read" in r.getMessage() for r in logs.records))
+        self.assertEqual(self.manager.held_notices, collections.deque())
+        self.assertFalse(os.path.exists(self.held_file()))
+        # Kept whole for whoever looks into it.
+        with open(self.held_file() + ".set-aside") as f:
+            self.assertEqual(json.load(f), held)
 
 
 class PublishedCardsAreWatchedFromTheirSave(StoppingAdapterFixture):
