@@ -865,6 +865,9 @@ impl Hub {
     ) -> bool {
         use enclos_protocol::held_task::DecisionOwner;
         let agent = &expected.info.agent;
+        let Ok(store) = self.store() else {
+            return false;
+        };
         let requests = self.held_tasks.lock().expect("not poisoned");
         let plugins = self.plugins.lock().expect("not poisoned");
         let agents = self.agents.read().expect("not poisoned");
@@ -883,9 +886,6 @@ impl Hub {
         {
             return false;
         }
-        let Ok(store) = self.store() else {
-            return false;
-        };
         let Ok(_read) = store.db.unchecked_transaction() else {
             return false;
         };
@@ -2502,6 +2502,237 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn queued_fallback_rearms_only_after_release_in_the_same_observation() {
+        use enclos_protocol::held_task::{DecisionOwner, HeldTaskAsk, HoldSnapshot};
+        let (_dir, mut hub, store, phone, _) = fixture();
+        let (pusher, jobs) = crate::bridge::push::Pusher::queued();
+        Arc::get_mut(&mut hub).unwrap().push = Some((pusher, "synthetic-host".into()));
+        hub.devices.lock().unwrap().clear();
+        store.set_quiet_decisions(&phone.id, true).unwrap();
+        store.set_push_token(&phone.id, "synthetic-token").unwrap();
+        let capabilities = vec![Capability::HeldTasks, Capability::HeldTaskDecisions];
+        let (mut plugin, replies) = fake_plugin(&hub, capabilities.clone());
+        let report = |plugin: &mut UnixStream, replies: &_, revision, task: Option<HeldTask>| {
+            say(
+                plugin,
+                "fallback",
+                FromPlugin::HeldTaskSnapshot(HoldSnapshot {
+                    revision,
+                    observed_at: now(),
+                    truncated: false,
+                    tasks: task.into_iter().collect(),
+                }),
+            );
+            assert!(matches!(plugin_frame(replies).body, FromBridge::Ack { .. }));
+        };
+        let mut held = task("fallback");
+        held.decision_owner = Some(DecisionOwner::Person);
+        held.ask = Some(HeldTaskAsk {
+            decision: "Approve the draft?".into(),
+            blocked: String::new(),
+            choices: vec![],
+            recommended: None,
+            settled: false,
+            asked: Some(1),
+        });
+        report(&mut plugin, &replies, 1, Some(held.clone()));
+        let initial = jobs.try_recv().unwrap().decision_is_current.unwrap();
+        assert!(initial());
+        let first = hub.held_tasks.lock().unwrap().alert_observations[AGENT].clone();
+        held.ask.as_mut().unwrap().settled = true;
+        report(&mut plugin, &replies, 2, Some(held.clone()));
+        assert!(!initial());
+        held.ask.as_mut().unwrap().settled = false;
+        held.ask.as_mut().unwrap().asked = Some(2);
+        report(&mut plugin, &replies, 3, Some(held.clone()));
+        assert_eq!(
+            store
+                .held_task(AGENT, "fallback")
+                .unwrap()
+                .unwrap()
+                .info
+                .state,
+            HeldTaskState::Held
+        );
+        assert!(jobs.try_recv().is_err());
+        held.ask.as_mut().unwrap().decision = "Approve the revised draft?".into();
+        report(&mut plugin, &replies, 4, Some(held.clone()));
+        let changed = jobs.try_recv().unwrap().decision_is_current.unwrap();
+        assert!(changed());
+        report(&mut plugin, &replies, 5, None);
+        assert!(!changed());
+        report(&mut plugin, &replies, 6, Some(held.clone()));
+        assert_eq!(
+            hub.held_tasks.lock().unwrap().alert_observations[AGENT],
+            first
+        );
+        let rearmed = jobs.try_recv().unwrap().decision_is_current.unwrap();
+        assert!(rearmed());
+
+        plugin.shutdown(std::net::Shutdown::Both).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while hub.plugins.lock().unwrap().contains_key(AGENT) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "plugin did not disconnect"
+            );
+            std::thread::yield_now();
+        }
+        assert!(!rearmed());
+        assert!(
+            !hub.held_tasks
+                .lock()
+                .unwrap()
+                .alert_observations
+                .contains_key(AGENT)
+        );
+        std::fs::remove_file(&hub.agents()[0].socket).unwrap();
+        let (mut plugin, replies) = fake_plugin(&hub, capabilities);
+        report(&mut plugin, &replies, 1, None);
+        report(&mut plugin, &replies, 2, Some(held.clone()));
+        assert_ne!(
+            hub.held_tasks.lock().unwrap().alert_observations[AGENT],
+            first
+        );
+        assert!(!rearmed());
+        assert!(jobs.try_recv().is_err());
+
+        report(&mut plugin, &replies, 3, None);
+        report(&mut plugin, &replies, 4, Some(held));
+        let current = jobs.try_recv().unwrap().decision_is_current.unwrap();
+        assert!(current());
+        let (connected, _messages) = channel();
+        hub.devices
+            .lock()
+            .unwrap()
+            .insert(phone.id.clone(), (OWNER.into(), connected, 1));
+        assert!(!current());
+        let mut another = task("present");
+        another.decision_owner = Some(DecisionOwner::Person);
+        report(&mut plugin, &replies, 5, Some(another));
+        assert!(jobs.try_recv().is_err());
+        hub.devices.lock().unwrap().clear();
+        let mut another = task("revoked");
+        another.decision_owner = Some(DecisionOwner::Person);
+        report(&mut plugin, &replies, 6, Some(another));
+        let current = jobs.try_recv().unwrap().decision_is_current.unwrap();
+        assert!(current());
+        store.remove_device(&phone.id).unwrap();
+        assert!(!current());
+        assert!(jobs.try_recv().is_err());
+    }
+
+    #[test]
+    fn supported_episode_changes_require_continuous_known_history() {
+        use enclos_protocol::held_task::{DecisionOwner, HoldEpisode, HoldSnapshot};
+        for scenario in [
+            "continuous",
+            "gap",
+            "truncated",
+            "no episode",
+            "changed start",
+        ] {
+            let (_dir, mut hub, store, phone, _) = fixture();
+            let (pusher, jobs) = crate::bridge::push::Pusher::queued();
+            Arc::get_mut(&mut hub).unwrap().push = Some((pusher, "synthetic-host".into()));
+            hub.devices.lock().unwrap().clear();
+            store.set_quiet_decisions(&phone.id, true).unwrap();
+            store.set_push_token(&phone.id, "synthetic-token").unwrap();
+            let (mut plugin, replies) = fake_plugin(
+                &hub,
+                vec![
+                    Capability::HeldTasks,
+                    Capability::HeldTaskDecisions,
+                    Capability::HoldEpisodes,
+                    Capability::HoldReminders,
+                    Capability::HoldSnapshotLimits,
+                ],
+            );
+            let observed_at = now();
+            let report = |plugin: &mut UnixStream, revision, truncated, task: HeldTask| {
+                say(
+                    plugin,
+                    "supported",
+                    FromPlugin::HeldTaskSnapshot(HoldSnapshot {
+                        revision,
+                        observed_at,
+                        truncated,
+                        tasks: vec![task],
+                    }),
+                );
+                assert!(matches!(
+                    plugin_frame(&replies).body,
+                    FromBridge::Ack { .. }
+                ));
+            };
+            let mut held = task("remind");
+            held.decision_owner = Some(DecisionOwner::Person);
+            let mut episode = HoldEpisode {
+                id: HeldTaskRevision::new("source-episode-1").unwrap(),
+                started_at: observed_at - 910,
+                reminder_eligible: true,
+            };
+            held.episode = (scenario != "no episode").then(|| episode.clone());
+            report(&mut plugin, 1, scenario == "truncated", held.clone());
+            let first_token = hub.held_tasks.lock().unwrap().alert_observations[AGENT].clone();
+            let establish_grace = || {
+                let mut requests = hub.held_tasks.lock().unwrap();
+                let received_at = requests.observations[AGENT].received_at;
+                requests
+                    .reminder_candidates
+                    .get_mut(AGENT)
+                    .unwrap()
+                    .get_mut("remind")
+                    .unwrap()
+                    .first_seen = received_at - REMINDER_GRACE;
+            };
+            let first_job = (scenario == "continuous").then(|| {
+                establish_grace();
+                hub.remind_held(&store, AGENT).unwrap();
+                let check = jobs.try_recv().unwrap().decision_is_current.unwrap();
+                assert!(check());
+                check
+            });
+            if scenario == "gap" {
+                hub.held_tasks
+                    .lock()
+                    .unwrap()
+                    .observations
+                    .get_mut(AGENT)
+                    .unwrap()
+                    .received_at -= REMINDER_GRACE;
+            }
+            if scenario != "changed start" {
+                episode.id = HeldTaskRevision::new("source-episode-2").unwrap();
+            }
+            episode.started_at += 1;
+            held.episode = Some(episode);
+            report(&mut plugin, 2, false, held.clone());
+            if let Some(check) = first_job {
+                assert!(!check());
+            }
+            // A second report of E2 cannot turn a rejected transition into a match.
+            report(&mut plugin, 3, false, held);
+            assert!(jobs.try_recv().is_err());
+            hub.remind_held(&store, AGENT).unwrap();
+            assert!(jobs.try_recv().is_err(), "{scenario}");
+            assert_eq!(
+                hub.held_tasks.lock().unwrap().alert_observations[AGENT] == first_token,
+                !matches!(scenario, "gap" | "truncated"),
+                "{scenario}"
+            );
+            establish_grace();
+            hub.remind_held(&store, AGENT).unwrap();
+            if scenario == "continuous" {
+                let job = jobs.try_recv().expect("new source episode reminder");
+                assert_eq!(job.device, phone.id);
+                assert!((job.decision_is_current.unwrap())());
+            }
+            assert!(jobs.try_recv().is_err(), "{scenario}");
+        }
     }
 
     #[test]

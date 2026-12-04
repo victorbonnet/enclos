@@ -30,7 +30,8 @@ pub struct StoredHeldTask {
 }
 
 /// Only source-owned episode identity is eligible for a reminder. The
-/// observation token proves continuity for a release, never episode identity.
+/// observation token proves continuity between reports. Episode identity
+/// comes from the source.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct AlertFence {
     person: String,
@@ -618,18 +619,31 @@ impl Store {
                     let is_new_episode = episode
                         .as_ref()
                         .is_some_and(|(id, _)| established.is_none_or(|(before, _)| before != id));
-                    (episode, !settled && is_new_episode)
+                    // A settled card cannot claim a reminder, but it can
+                    // establish a known source episode for later reports.
+                    (episode, is_new_episode)
                 } else {
-                    // A change of question does not establish or erase an
-                    // episode. A capability or identity mismatch makes the
-                    // lineage ineligible until a proven release.
-                    let compatible = prior_fence.is_some_and(|fence| {
-                        fence.reminder_compatible
-                            && !fence.released
-                            && established.is_some()
-                            && established == episode.as_ref()
-                    });
-                    (established.cloned(), compatible)
+                    // Only comparable source evidence can advance a known
+                    // lineage. A changed ask alone supplies no such evidence.
+                    let compatible = previous
+                        .zip(prior_fence)
+                        .zip(established.zip(episode.as_ref()))
+                        .is_some_and(|((card, fence), (before, next))| {
+                            fence.reminder_compatible
+                                && !fence.released
+                                && card.episode.as_ref().is_some_and(|episode| {
+                                    episode.id == before.0 && episode.started_at == before.1
+                                })
+                                && (before == next
+                                    || (before.0 != next.0
+                                        && fence.observation == alert.observation
+                                        && !truncated))
+                        });
+                    if compatible {
+                        (episode, true)
+                    } else {
+                        (established.cloned(), false)
+                    }
                 };
                 AlertFence {
                     person: person.to_owned(),
@@ -1208,8 +1222,12 @@ mod tests {
         for sql in [
             "UPDATE held_tasks SET alert_fence='invalid json'",
             "UPDATE held_tasks SET body='invalid json'",
+            r#"UPDATE held_tasks SET body=replace(body, '"task":"held"', '"task":"other"')"#,
         ] {
             store.db.execute(sql, []).unwrap();
+            if sql.contains(" SET body=") {
+                assert!(store.held_task(AGENT, "held").unwrap().is_none());
+            }
             let changes = project(held.clone(), false);
             assert!(changes.iter().all(|change| !change.quiet_fallback));
             assert!(store.held_task(AGENT, "held").unwrap().is_some());
@@ -1336,6 +1354,95 @@ mod tests {
                 .claim_hold_reminder(OWNER, AGENT, "held", episode, card.info.revision, 2_000)
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn release_projection_and_reminder_claim_share_the_card_transaction() {
+        let (dir, store, home) = store();
+        store.claim_host(OWNER).unwrap();
+        let held = decision("held", true);
+        let admit = || Some(admission(true, "continuous", "source"));
+        let changes = store
+            .project_held_report(AGENT, &home, std::slice::from_ref(&held), false, admit())
+            .unwrap();
+        let revision = changes[0].card.info.revision;
+        let episode = held.episode.as_ref().unwrap();
+        let other = Store::open(&dir.path().join("app.db")).unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        let claimed = std::thread::scope(|scope| {
+            let barrier = &barrier;
+            let claim = scope.spawn(move || {
+                barrier.wait();
+                other
+                    .claim_hold_reminder(OWNER, AGENT, "held", episode, revision, 2_000)
+                    .unwrap()
+            });
+            barrier.wait();
+            let released = store
+                .project_held_report(AGENT, &home, &[], false, admit())
+                .unwrap();
+            assert_eq!(released[0].card.info.state, HeldTaskState::Released);
+            claim.join().unwrap()
+        });
+        let card = store.held_task(AGENT, "held").unwrap().unwrap();
+        assert!(!card.matches_alert_episode(OWNER, episode));
+        assert!(
+            !store
+                .claim_hold_reminder(OWNER, AGENT, "held", episode, card.info.revision, 2_000)
+                .unwrap()
+        );
+        let claims: i64 = store
+            .db
+            .query_row("SELECT COUNT(*) FROM hold_reminder_claims", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(claims, i64::from(claimed));
+    }
+
+    #[test]
+    fn a_settled_report_can_preserve_a_known_episode_for_a_later_ask() {
+        for known in [true, false] {
+            let (_dir, store, home) = store();
+            store.claim_host(OWNER).unwrap();
+            let mut held = decision("held", true);
+            let episode = held.episode.take().unwrap();
+            held.episode = known.then(|| episode.clone());
+            held.ask.as_mut().unwrap().settled = true;
+            let admit = || Some(admission(true, "continuous", "source"));
+            let changes = store
+                .project_held_report(AGENT, &home, std::slice::from_ref(&held), false, admit())
+                .unwrap();
+            assert_eq!(changes[0].card.info.state, HeldTaskState::Answered);
+            assert!(
+                !store
+                    .claim_hold_reminder(
+                        OWNER,
+                        AGENT,
+                        "held",
+                        &episode,
+                        changes[0].card.info.revision,
+                        2_000
+                    )
+                    .unwrap()
+            );
+            let ask = held.ask.as_mut().unwrap();
+            ask.settled = false;
+            ask.asked = Some(2);
+            held.episode = Some(episode.clone());
+            let changes = store
+                .project_held_report(AGENT, &home, &[held], false, admit())
+                .unwrap();
+            let card = &changes[0].card;
+            assert_eq!(card.info.state, HeldTaskState::Held);
+            assert!(!changes[0].quiet_fallback);
+            assert_eq!(
+                store
+                    .claim_hold_reminder(OWNER, AGENT, "held", &episode, card.info.revision, 2_000)
+                    .unwrap(),
+                known
+            );
+        }
     }
 
     #[test]
