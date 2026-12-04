@@ -10,8 +10,10 @@
 //! rejected stays held while the next is asked for, so the system gives
 //! another; it is let go at the end.
 
+use std::io::{BufRead, BufReader};
 use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::os::fd::OwnedFd;
+use std::process::{Child, Command, Stdio};
 
 use crate::model::sandbox::{PORT_FIRST, PORT_LAST};
 
@@ -96,33 +98,45 @@ fn at_kept_port(address: IpAddr, mut next: impl FnMut() -> Kept) -> (TcpListener
 /// Nothing binds beside it, the engine's probe included, so a test lets it
 /// go just before such a bind.
 ///
-/// A child another test starts meanwhile has a copy of each of this
-/// process's sockets until it runs its program, `FD_CLOEXEC` or not, so a
-/// socket closed here can stay held a moment longer. On Linux, a listener
-/// whose port the system chose gives the port back when shut down for
-/// reading, in every copy at once; elsewhere, and for a port asked for by
-/// number, it is let go when the last copy is closed. Having never
-/// connected, it leaves no `TIME-WAIT`.
+/// The listener is held by a process of its own, the holder, never by this
+/// one. A child another test starts has a copy of each of this process's
+/// descriptors until it runs its program, `FD_CLOEXEC` or not, and on macOS
+/// one may keep a descriptor for as long as it runs, if it starts between a
+/// socket's creation and the `FD_CLOEXEC` set after it. Where a listener
+/// cannot be shut down (macOS), any such copy would hold the port after the
+/// test let it go. The holder starts nothing, so its listener has no copy:
+/// let go, the holder is ended and reaped, and its port goes with it. Having
+/// never connected, the listener leaves no `TIME-WAIT`.
 #[must_use = "a port not kept may be taken by another test"]
-pub(crate) struct Kept(TcpListener);
+pub(crate) struct Kept {
+    holder: Child,
+    at: SocketAddr,
+}
 
 impl Kept {
     /// The port kept.
     pub(crate) fn port(&self) -> u16 {
-        self.0.local_addr().unwrap().port()
+        self.at.port()
     }
 
-    /// Let go of the port, now free to bind, and say at which address.
-    pub(crate) fn release(self) -> SocketAddr {
-        self.0.local_addr().unwrap()
+    /// Let go of the port, free to bind once this returns, and say at which
+    /// address. Panics if the holder ended before: the port was not kept.
+    pub(crate) fn release(mut self) -> SocketAddr {
+        let at = self.at;
+        if let Some(status) = self.holder.try_wait().unwrap() {
+            panic!("the holder of {at} ended before it was let go: {status}");
+        }
+        drop(self);
+        at
     }
 }
 
 impl Drop for Kept {
+    /// Ends the holder and waits for it: a process's descriptors are closed
+    /// before it can be waited for, so its listener is closed on return.
     fn drop(&mut self) {
-        // Refused where a listener cannot be shut down (macOS): there, the
-        // close that follows lets the port go.
-        let _ = rustix::net::shutdown(&self.0, rustix::net::Shutdown::Read);
+        let _ = self.holder.kill();
+        let _ = self.holder.wait();
     }
 }
 
@@ -133,34 +147,64 @@ impl Drop for Kept {
 /// it; should the system keep to the proxy range, one is asked for by number
 /// from just above it, as [`tcp_listener`] does.
 pub(crate) fn keep(address: impl Into<IpAddr>) -> Kept {
-    let address = address.into();
-    kept_as_the_system_chooses(address)
-        .or_else(|| kept_by_number(address))
-        .unwrap_or_else(|| panic!("no port outside {PORT_FIRST} to {PORT_LAST} to keep"))
+    kept(address.into(), false)
 }
 
-/// A port at `address` [kept](Kept), bound on port 0 so the system chooses
-/// it, outside the proxy range; `None` after [`TRIES`] inside it.
-fn kept_as_the_system_chooses(address: IpAddr) -> Option<Kept> {
-    try_clear_of_proxies(|| {
-        let kept = Kept(listening((address, 0).into()).unwrap());
-        let port = kept.port();
-        (kept, port)
-    })
+/// A port at `address` [kept](Kept) by a holder started here, which binds
+/// as [`keep`] says, asking for one by number from the start if `by_number`.
+fn kept(address: IpAddr, by_number: bool) -> Kept {
+    let family = if address.is_ipv6() { "6" } else { "4" };
+    let mut holder = Command::new("/usr/bin/perl")
+        .args(["-e", &holder(), family, &address.to_string()])
+        .arg(if by_number { "1" } else { "0" })
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut said = String::new();
+    BufReader::new(holder.stdout.take().unwrap())
+        .read_line(&mut said)
+        .unwrap();
+    match said.trim().parse() {
+        Ok(port) => Kept {
+            holder,
+            at: (address, port).into(),
+        },
+        Err(_) => {
+            let out = holder.wait_with_output().unwrap();
+            panic!(
+                "no port kept at {address}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            )
+        }
+    }
 }
 
-/// The first port above the proxy range free at `address`, asked for by
-/// number and [kept](Kept); `None` if none is free.
-fn kept_by_number(address: IpAddr) -> Option<Kept> {
-    (PORT_LAST + 1..=u16::MAX).find_map(|port| listening((address, port).into()).ok().map(Kept))
-}
-
-/// A listener at `addr` without `SO_REUSEADDR`.
-fn listening(addr: SocketAddr) -> std::io::Result<TcpListener> {
-    let socket = unshared_socket(addr);
-    rustix::net::bind(&socket, &addr)?;
-    rustix::net::listen(&socket, 1)?;
-    Ok(TcpListener::from(socket))
+/// Perl for the holder of a [kept](Kept) port, given the address family
+/// (`4` or `6`), the address and whether to ask by number. It listens
+/// without `SO_REUSEADDR` on a port outside the proxy range, as [`keep`]
+/// says, prints it, and holds it until ended, or until its input closes,
+/// should the test process end first.
+fn holder() -> String {
+    let above = u16::MAX - PORT_LAST;
+    format!(
+        r#"use Socket qw(:all);
+my ($six, $host, $by_number) = @ARGV;
+my $family = $six == 6 ? AF_INET6 : AF_INET;
+my $ip = inet_pton($family, $host) // die "not an address: $host\n";
+sub at {{ my ($port) = @_; socket(my $s, $family, SOCK_STREAM, 0) or die "socket: $!\n"; bind($s, $six == 6 ? pack_sockaddr_in6($port, $ip) : pack_sockaddr_in($port, $ip)) or return; listen($s, 1) or die "listen: $!\n"; $s }}
+sub port {{ my ($s) = @_; my $name = getsockname($s); ($six == 6 ? unpack_sockaddr_in6($name) : unpack_sockaddr_in($name))[0] }}
+my ($kept, @rejected);
+unless ($by_number) {{ for (1..{TRIES}) {{ my $s = at(0) or die "bind: $!\n"; my $p = port($s); if ($p < {PORT_FIRST} || $p > {PORT_LAST}) {{ $kept = $s; last }} push @rejected, $s; }} }}
+unless ($kept) {{ for my $p ({PORT_LAST} + 1 .. {PORT_LAST} + {above}) {{ $kept = at($p) and last; }} }}
+$kept or die "no port outside {PORT_FIRST} to {PORT_LAST} to keep\n";
+@rejected = ();
+$| = 1;
+print port($kept), "\n";
+sysread(STDIN, my $nothing, 1);
+"#
+    )
 }
 
 /// The address family of `addr`.
@@ -237,7 +281,6 @@ def listener():
 mod tests {
     use std::cell::RefCell;
     use std::net::{Ipv4Addr, Ipv6Addr};
-    use std::process::Command;
     #[cfg(target_os = "linux")]
     use std::process::Output;
 
@@ -333,49 +376,113 @@ mod tests {
         assert!(binds_as_the_probe(at));
     }
 
-    /// A child another test starts has a copy of each of this process's
-    /// sockets until it runs its program. The control: a listener closed
-    /// here while such a copy is open still holds its port, as the socket
-    /// that found a port free used to. A port the system chose, kept and let
-    /// go, does not. Where the system gives only ports inside the proxy
-    /// range, [`keep`] never keeps such a port, and that half is skipped;
-    /// the next test covers the port it keeps instead.
-    #[cfg(target_os = "linux")]
+    /// Why a [kept](Kept) port is not held here: a listener closed here while
+    /// a copy of it is open, as a child another test starts has one, still
+    /// holds its port until that copy is closed.
     #[test]
-    fn a_port_the_system_chose_kept_and_let_go_is_free_while_a_copy_is_open() {
+    fn a_listener_closed_here_while_a_copy_is_open_still_holds_its_port() {
         let closed = tcp_listener(Ipv4Addr::LOCALHOST);
         let at = closed.local_addr().unwrap();
         let copy = closed.try_clone().unwrap();
         drop(closed);
-        assert!(!binds_as_the_probe(at), "the control");
-        drop(copy);
-
-        let Some(kept) = kept_as_the_system_chooses(Ipv4Addr::LOCALHOST.into()) else {
-            eprintln!(
-                "skipped: the system gave no port outside {PORT_FIRST} to {PORT_LAST} in {TRIES} tries"
-            );
-            return;
-        };
-        let copy = kept.0.try_clone().unwrap();
-        let at = kept.release();
-        assert!(binds_as_the_probe(at));
+        assert!(!binds_as_the_probe(at), "held by the copy");
         drop(copy);
     }
 
     /// A port kept by number, as [`keep`] does where the system gives only
-    /// ports inside the proxy range, is not given back on shutdown: let go
-    /// while a copy is open, it stays held until that last copy is closed.
+    /// ports inside the proxy range, is above the range, refused to the
+    /// probe's bind while kept, and binds once let go.
+    #[test]
+    fn a_port_kept_by_number_is_above_the_range_and_held_until_let_go() {
+        let kept = kept(Ipv4Addr::LOCALHOST.into(), true);
+        let at = SocketAddr::from((Ipv4Addr::LOCALHOST, kept.port()));
+        assert!(at.port() > PORT_LAST, "{at}");
+        assert!(!binds_as_the_probe(at), "held while kept");
+        assert_eq!(kept.release(), at);
+        assert!(binds_as_the_probe(at), "let go");
+    }
+
+    /// A holder that ended before the test let its port go did not keep it
+    /// all along: letting go says so rather than pass for a kept port.
+    #[test]
+    #[should_panic(expected = "ended before it was let go")]
+    fn letting_go_of_a_port_whose_holder_ended_fails_loudly() {
+        let mut kept = keep(Ipv4Addr::LOCALHOST);
+        kept.holder.kill().unwrap();
+        kept.holder.wait().unwrap();
+        kept.release();
+    }
+
+    /// A port kept at `[::1]` is refused there while kept and binds once
+    /// let go.
+    #[test]
+    fn a_port_kept_at_ipv6_loopback_is_held_until_let_go() {
+        if !binds_as_the_probe(SocketAddr::from((Ipv6Addr::LOCALHOST, 0))) {
+            eprintln!("skipped: no IPv6 loopback");
+            return;
+        }
+        let kept = keep(Ipv6Addr::LOCALHOST);
+        let at = SocketAddr::from((Ipv6Addr::LOCALHOST, kept.port()));
+        assert!(!(PORT_FIRST..=PORT_LAST).contains(&at.port()), "{at}");
+        assert!(!binds_as_the_probe(at), "held while kept");
+        assert_eq!(kept.release(), at);
+        assert!(binds_as_the_probe(at), "let go");
+    }
+
+    /// The inode of the socket listening at `at`, an IPv4 address, as
+    /// `/proc/net/tcp` lists it.
+    #[cfg(target_os = "linux")]
+    fn listening_inode(at: SocketAddr) -> u64 {
+        let IpAddr::V4(ip) = at.ip() else {
+            panic!("{at} is not IPv4")
+        };
+        let local = format!("{:08X}:{:04X}", u32::from_ne_bytes(ip.octets()), at.port());
+        let table = std::fs::read_to_string("/proc/net/tcp").unwrap();
+        table
+            .lines()
+            .skip(1)
+            .find_map(|line| {
+                let fields: Vec<&str> = line.split_whitespace().collect();
+                // `0A` is LISTEN; the tenth field is the socket's inode.
+                (fields[1] == local && fields[3] == "0A").then(|| fields[9].parse().unwrap())
+            })
+            .unwrap_or_else(|| panic!("nothing listens at {at}"))
+    }
+
+    /// The inodes of the sockets this process has a descriptor for.
+    #[cfg(target_os = "linux")]
+    fn sockets_held_here() -> std::collections::HashSet<u64> {
+        std::fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
+            .filter_map(|link| {
+                link.to_str()?
+                    .strip_prefix("socket:[")?
+                    .strip_suffix(']')?
+                    .parse()
+                    .ok()
+            })
+            .collect()
+    }
+
+    /// A child another test starts has a copy of each of this process's
+    /// descriptors until it runs its program, and where a listener cannot be
+    /// shut down (macOS) a copy holds its port until it is closed: a port
+    /// held here could stay held after it is let go. The port kept is held
+    /// by no descriptor of this process, so no such copy holds it. The
+    /// control: a listener of this process is seen among its descriptors.
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_port_kept_by_number_and_let_go_is_held_until_its_last_copy_is_closed() {
-        let kept = kept_by_number(Ipv4Addr::LOCALHOST.into())
-            .unwrap_or_else(|| panic!("no port above {PORT_LAST} free to keep"));
-        let copy = kept.0.try_clone().unwrap();
-        let at = kept.release();
-        assert!(at.port() > PORT_LAST, "{at}");
-        assert!(!binds_as_the_probe(at), "held by the copy");
-        drop(copy);
-        assert!(binds_as_the_probe(at), "let go with the last copy");
+    fn a_port_kept_is_held_by_no_descriptor_of_this_process() {
+        let control = tcp_listener(Ipv4Addr::LOCALHOST);
+        let here = listening_inode(control.local_addr().unwrap());
+        assert!(sockets_held_here().contains(&here), "the control");
+
+        let kept = keep(Ipv4Addr::LOCALHOST);
+        let at = SocketAddr::from((Ipv4Addr::LOCALHOST, kept.port()));
+        let holder = listening_inode(at);
+        assert!(!sockets_held_here().contains(&holder), "{at} is held here");
+        assert_eq!(kept.release(), at);
     }
 
     #[cfg(target_os = "linux")]
