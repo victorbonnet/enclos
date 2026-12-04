@@ -179,6 +179,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn noise_cipher_has_zeroize_on_drop_marker() {
+        fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+
+        // Check the feature-gated marker for the cipher used by the Noise resolver.
+        // This checks the trait implementation only. It does not inspect memory.
+        assert_zeroize_on_drop::<chacha20poly1305::ChaCha20Poly1305>();
+    }
+
+    #[test]
     fn a_device_and_the_bridge_agree_and_talk() {
         let bridge = generate_keypair().unwrap();
         let device = generate_keypair().unwrap();
