@@ -95,8 +95,8 @@ workspace, dependency policy, Hermes plugin, OpenClaw launchers, emitted entry
 point and channel tests. The channel uses only Node's standard library and public
 OpenClaw SDK entry points; generated JavaScript ships with the Rust binary.
 
-Native SDK tests additionally require an OpenClaw package that matches the
-expected version:
+Native SDK tests additionally require the absolute path to an OpenClaw
+package that matches the expected version:
 
 ```sh
 ENCLOS_OPENCLAW_PACKAGE=/path/to/openclaw \
@@ -105,27 +105,70 @@ ENCLOS_OPENCLAW_PACKAGE=/path/to/openclaw \
 
 Without this variable, native-package tests explicitly skip. Standard transport,
 protocol, routing, files and authority tests still run. CI installs only the
-tested SDK release, 2026.12.1, in a disposable prefix. The retained minimum
+tested SDK release, 2026.12.2, in a disposable prefix. The retained minimum
 requires a separate run. SDK tests exercise selected interfaces. Source
 contracts cited for 2026.11.5 remain unverified for later releases. See the
 loader fixture results below. Live Gateway loading requires separate evidence.
 
-To check OpenClaw 2026.12.1 with an explicit exact-version expectation:
+To check OpenClaw 2026.12.2 with an explicit exact-version expectation:
 
 ```sh
 ENCLOS_OPENCLAW_PACKAGE=/path/to/openclaw \
-ENCLOS_OPENCLAW_EXPECTED_VERSION=2026.12.1 \
+ENCLOS_OPENCLAW_EXPECTED_VERSION=2026.12.2 \
   node --test channels/openclaw/tests/*.test.js
 ```
 
 The override must be a nonempty release version and must exactly match the
-installed package. Without it, the expectation is `TESTED_OPENCLAW` (2026.12.1).
+installed package. Without it, the expectation is `TESTED_OPENCLAW` (2026.12.2).
 The exact match catches cases where the package under test differs from the
 requested release. For a manual SDK run against the retained minimum, set
 `ENCLOS_OPENCLAW_EXPECTED_VERSION=2026.11.5` and point
 `ENCLOS_OPENCLAW_PACKAGE` at that release. The override applies only to tests.
 
-### OpenClaw 2026.12.1 compatibility check
+### OpenClaw 2026.12.2 compatibility check
+
+On 2026-12-04, npm's `latest` tag resolved to 2026.12.2. The source check
+covered the installer refresh and channel reload changes between upstream
+`v2026.12.1` (`6a27c358fd6c`) and `v2026.12.2` (`8c9b2cb02e83`).
+[npm package](https://www.npmjs.com/package/openclaw/v/2026.12.2),
+[release notes](https://github.com/openclaw/openclaw/releases/tag/v2026.12.2),
+[tag comparison](https://github.com/openclaw/openclaw/compare/v2026.12.1...v2026.12.2).
+
+- In the tagged `scripts/install-cli.sh`, the installer forwards the recorded
+  port to `gateway install --force` when refreshing a loaded Gateway service
+  it owns and the status reports the port source as `service args`. enclos
+  fetches the installer as served and passes its own port to `gateway run`.
+  The tagged change establishes the upstream service-refresh behavior.
+  [Installer change](https://github.com/openclaw/openclaw/commit/c62ebea79321b5328e64c1eae791722564e07b75).
+- After publishing the replacement plugin registry, the Gateway starts
+  affected channels concurrently and waits for their starts to settle.
+  `server-channel-start-fence.ts` reserves each affected channel before
+  account enumeration, then tracks pending starts by account.
+  `server-channels.ts` defers health-monitor and crash-loop recovery for
+  accounts still owned by the reload, so a disconnected account can recover
+  once its own start settles while another account is still starting.
+  [Reload change](https://github.com/openclaw/openclaw/commit/b736db4b48920570b369b340890a70939b465a55).
+
+The source check covers those upstream paths. Live installer behavior,
+Gateway loading and replacement, and reconnect with the shipped channel
+remain to be verified for this release.
+
+On Linux x86_64 with Node 24.22.3, the worktree based on enclos merge
+`01d7b08f` ran `node --test channels/openclaw/tests/*.test.js` against both
+SDK packages. The 2026.12.2 run used the default version expectation. The
+2026.11.5 run used the explicit minimum override.
+
+| OpenClaw target | Passed | Failed | Skipped |
+| --- | ---: | ---: | ---: |
+| 2026.12.2 | 122 | 0 | 0 |
+| 2026.11.5 | 122 | 0 | 0 |
+
+These runs exercise selected native SDK interfaces and check both shipped
+build metadata fields. The launcher and helper fixture suite passed 30
+tests with one Darwin-only skip. The loader fixture below applies to the
+earlier build metadata.
+
+### Historical OpenClaw 2026.12.1 compatibility check
 
 On 2026-12-02, npm's `latest` tag resolved to 2026.12.1. The source check
 compared selected files at upstream tags `v2026.11.13` (`4325eea797d9`) and
@@ -194,8 +237,8 @@ disabled. Both runs reported `status: "loaded"` and `origin: "config"`,
 registered the `enclos` channel, emitted no diagnostics, and exited zero.
 Live Gateway startup and plugin loading, installer behavior, reconnect and
 restart, live approvals, restore, paired-phone checks, Seatbelt socket
-reachability, and real model or scheduled output remain unverified for this
-candidate.
+reachability, and real model or scheduled output remained unverified for
+that candidate.
 
 ## Historical combined-stack checks (superseded)
 

@@ -7,7 +7,7 @@ route to the host. Text and unsolicited output are baseline. Typing, native
 command discovery, files, exact tool events and sandbox policy requests are negotiated
 only when their native adapters/hooks have been registered.
 
-CI runs the native SDK tests with **OpenClaw 2026.12.1**. The channel requires
+CI runs the native SDK tests with **OpenClaw 2026.12.2**. The channel requires
 OpenClaw 2026.11.5 or newer and checks the native interfaces at account startup.
 CI covers only the tested release. Source observations cited for 2026.11.5
 remain unverified for later releases. The SDK is experimental.
