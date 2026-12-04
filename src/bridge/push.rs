@@ -558,7 +558,7 @@ pub struct Job {
     pub push_key: Vec<u8>,
     pub seq: i64,
     pub preview: Vec<u8>,
-    /// Optional final check specific to a delayed decision reminder.
+    /// Optional final check for a quiet decision alert.
     pub decision_is_current: Option<Box<dyn Fn() -> bool + Send>>,
 }
 
@@ -618,14 +618,14 @@ impl Pusher {
     }
 }
 
-/// Chat previews share a per-device message cursor. Decision reminders
-/// have independent claims and can refer to an older message sequence.
+/// Chat previews share a per-device message cursor. Keep every quiet
+/// decision alert for its own currentness check, independent of chat.
 fn batch(jobs: impl IntoIterator<Item = Job>) -> Vec<Job> {
     let mut newest: HashMap<String, Job> = HashMap::new();
-    let mut reminders = Vec::new();
+    let mut decisions = Vec::new();
     for job in jobs {
         if job.decision_is_current.is_some() {
-            reminders.push(job);
+            decisions.push(job);
             continue;
         }
         match newest.get(&job.device) {
@@ -635,8 +635,8 @@ fn batch(jobs: impl IntoIterator<Item = Job>) -> Vec<Job> {
             }
         }
     }
-    reminders.extend(newest.into_values());
-    reminders
+    decisions.extend(newest.into_values());
+    decisions
 }
 
 fn work(waiting: Receiver<Job>, mut service: Box<dyn PushService>, host: &str, store: &Path) {

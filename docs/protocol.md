@@ -645,7 +645,10 @@ vocabulary and an optional `episode`. Legacy clients keep their existing
 immediate pushes for explicit person decisions even with a newer adapter.
 An opted-in client needs support for the sealed `held_decision_reminder`
 preview with generic `text` and no conversation routing fields. Open it into
-a fresh, authenticated projection. The outer `seq` is the associated
+a fresh, authenticated projection. The same preview carries an immediate
+alert for an eligible explicit person decision when the authenticated
+source lacks the full episode and reminder capabilities. An ambiguous
+hold history may suppress an alert. The outer `seq` is the associated
 history message sequence used for authentication and may precede the
 client's latest message push. Do not compare it to the message push cursor
 or advance that cursor. Clients that only handle conversation previews

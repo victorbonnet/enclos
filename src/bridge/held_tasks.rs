@@ -6,7 +6,7 @@ use super::*;
 use std::collections::{HashSet, VecDeque};
 use std::time::Instant;
 
-use super::super::store::{HeldTaskChange, StoredHeldTask};
+use super::super::store::{HeldAlertAdmission, HeldTaskChange, StoredHeldTask};
 use enclos_protocol::held_task::{
     AnswerMessage, HeldTask, HeldTaskAnswer, HeldTaskInfo, HeldTaskState, accept,
 };
@@ -87,6 +87,7 @@ pub(super) struct HeldTaskRequests {
     /// Each agent's current plugin connection, as `held_task_connected` saw it.
     connections: HashMap<String, String>,
     observations: HashMap<String, HoldObservation>,
+    alert_observations: HashMap<String, (Option<String>, String)>,
     reminder_candidates: HashMap<String, HashMap<String, ReminderCandidate>>,
     pending: HashMap<String, Pending>,
     /// Answered resumes, unconfirmed ones included: a device that sends the
@@ -123,6 +124,14 @@ pub(super) struct HoldObservation {
     received_at: std::time::Instant,
     invalidated: bool,
     truncated: bool,
+}
+
+#[derive(Clone, Copy)]
+struct SnapshotReport<'a> {
+    hub: &'a Arc<Hub>,
+    connection: &'a str,
+    generation: u64,
+    observation: HoldObservation,
 }
 
 impl HoldObservation {
@@ -349,58 +358,20 @@ impl Hub {
     }
 
     pub(super) fn held_task_snapshot(
-        &self,
+        self: &Arc<Self>,
         store: &Store,
         agent: &str,
         connection: &str,
         generation: u64,
         snapshot: enclos_protocol::held_task::HoldSnapshot,
     ) -> Result<(), (ErrorCode, String)> {
-        use enclos_protocol::held_task::{DecisionOwner, HoldSnapshot, WaitsOn};
+        use enclos_protocol::held_task::HoldSnapshot;
         let HoldSnapshot {
             revision,
             observed_at,
             truncated,
-            mut tasks,
+            tasks,
         } = snapshot;
-        let (episodes, reminders) = {
-            let plugins = self.plugins.lock().expect("not poisoned");
-            let plugin = plugins
-                .get(agent)
-                .filter(|plugin| {
-                    plugin.generation == generation
-                        && plugin.capabilities.contains(&Capability::HeldTaskDecisions)
-                        && (!truncated
-                            || plugin
-                                .capabilities
-                                .contains(&Capability::HoldSnapshotLimits))
-                })
-                .ok_or((
-                    ErrorCode::Unsupported,
-                    "Decision snapshots are unavailable.".into(),
-                ))?;
-            (
-                plugin.capabilities.contains(&Capability::HoldEpisodes),
-                plugin.capabilities.contains(&Capability::HoldReminders),
-            )
-        };
-        for task in &mut tasks {
-            let owner = task.decision_owner.unwrap_or(DecisionOwner::Unknown);
-            task.decision_owner = Some(owner);
-            task.waits_on = match owner {
-                DecisionOwner::Person => WaitsOn::Person,
-                DecisionOwner::Team => WaitsOn::Team,
-                DecisionOwner::Unknown => WaitsOn::Unknown,
-            };
-            task.episode = task
-                .episode
-                .take()
-                .filter(|episode| episodes && (1..=observed_at).contains(&episode.started_at))
-                .map(|mut episode| {
-                    episode.reminder_eligible &= reminders && owner == DecisionOwner::Person;
-                    episode
-                });
-        }
         let observation = HoldObservation {
             revision,
             observed_at,
@@ -414,7 +385,17 @@ impl Hub {
                 "Decision snapshot is out of date.".into(),
             ));
         }
-        self.store_held_report(store, agent, tasks, Some((connection, observation)))
+        self.store_held_report(
+            store,
+            agent,
+            tasks,
+            Some(SnapshotReport {
+                hub: self,
+                connection,
+                generation,
+                observation,
+            }),
+        )
     }
 
     fn store_held_report(
@@ -422,7 +403,7 @@ impl Hub {
         store: &Store,
         agent: &str,
         mut tasks: Vec<HeldTask>,
-        source: Option<(&str, HoldObservation)>,
+        source: Option<SnapshotReport<'_>>,
     ) -> Result<(), (ErrorCode, String)> {
         let announced = self
             .plugins
@@ -446,7 +427,8 @@ impl Hub {
                 task.episode = None;
             }
         }
-        let tasks = accept(tasks).map_err(|why| (ErrorCode::BadMessage, why))?;
+
+        let mut tasks = accept(tasks).map_err(|why| (ErrorCode::BadMessage, why))?;
         let internal = |e: rusqlite::Error| {
             eprintln!("enclos app: {agent}'s held tasks could not be stored: {e}");
             (
@@ -469,7 +451,11 @@ impl Hub {
         self.record_unrecorded(store, Some(agent));
         // The same lock linearizes capability updates with resume admission and dispatch.
         let mut admission = self.held_tasks.lock().expect("not poisoned");
-        if let Some((connection, observation)) = source
+        if let Some(SnapshotReport {
+            connection,
+            observation,
+            ..
+        }) = source
             && (!observation.current()
                 || admission
                     .connections
@@ -485,16 +471,127 @@ impl Hub {
                 "Decision snapshot was superseded.".into(),
             ));
         }
+        // Keep the authenticated generation pinned until the projection
+        // commits. Publication uses this admission, even after a new hello.
+        let plugins = source.map(|_| self.plugins.lock().expect("not poisoned"));
+        let agents = source.map(|_| self.agents.read().expect("not poisoned"));
+        let mut invalid_episodes = HashSet::new();
+        let mut alert_observation = None;
+        let source_key;
+        let mut alert = None;
+        if let Some(SnapshotReport {
+            generation,
+            observation,
+            ..
+        }) = source
+        {
+            let plugin = plugins
+                .as_ref()
+                .and_then(|plugins| plugins.get(agent))
+                .filter(|plugin| {
+                    plugin.generation == generation
+                        && plugin.capabilities.contains(&Capability::HeldTasks)
+                        && plugin.capabilities.contains(&Capability::HeldTaskDecisions)
+                        && (!observation.truncated
+                            || plugin
+                                .capabilities
+                                .contains(&Capability::HoldSnapshotLimits))
+                })
+                .filter(|plugin| {
+                    plugin.endpoint.as_ref().is_some_and(|endpoint| {
+                        agents
+                            .as_ref()
+                            .is_some_and(|agents| agents.contains(endpoint))
+                    })
+                })
+                .ok_or((
+                    ErrorCode::Unsupported,
+                    "Decision snapshots are unavailable.".into(),
+                ))?;
+            let endpoint = plugin.endpoint.as_ref().expect("checked above");
+            let mut identity = Sha256::new();
+            for component in [
+                endpoint.socket.as_os_str().as_encoded_bytes(),
+                endpoint.runtime.as_bytes(),
+                endpoint.token.as_bytes(),
+            ] {
+                identity.update((component.len() as u64).to_le_bytes());
+                identity.update(component);
+            }
+            source_key = identity
+                .finalize()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>();
+            let episodes = plugin.capabilities.contains(&Capability::HoldEpisodes);
+            let reminders = episodes && plugin.capabilities.contains(&Capability::HoldReminders);
+            for task in &mut tasks {
+                use enclos_protocol::held_task::{DecisionOwner, WaitsOn};
+                let owner = task.decision_owner.unwrap_or(DecisionOwner::Unknown);
+                task.decision_owner = Some(owner);
+                task.waits_on = match owner {
+                    DecisionOwner::Person => WaitsOn::Person,
+                    DecisionOwner::Team => WaitsOn::Team,
+                    DecisionOwner::Unknown => WaitsOn::Unknown,
+                };
+                task.episode = task
+                    .episode
+                    .take()
+                    .filter(|episode| {
+                        let valid = (1..=observation.observed_at).contains(&episode.started_at)
+                            && !enclos_protocol::visible::has_hidden(episode.id.as_str(), false);
+                        if !valid {
+                            invalid_episodes.insert(task.task.clone());
+                        }
+                        episodes && valid
+                    })
+                    .map(|mut episode| {
+                        episode.reminder_eligible &= reminders && owner == DecisionOwner::Person;
+                        episode
+                    });
+            }
+            let continuing = admission.observations.get(agent).is_some_and(|prior| {
+                !prior.truncated && !observation.truncated && continuous(*prior, observation)
+            });
+            let observation_token = admission
+                .alert_observations
+                .get(agent)
+                .filter(|(person, _)| continuing && person == &host)
+                .map(|(_, token)| token.clone())
+                .map_or_else(crate::bridge::ids::new_id, Ok)
+                .map_err(|_| {
+                    (
+                        ErrorCode::Internal,
+                        "Could not track the hold observation.".into(),
+                    )
+                })?;
+            let token = alert_observation.insert(observation_token);
+            alert = Some(HeldAlertAdmission {
+                reminders,
+                observation: token,
+                source: &source_key,
+                person: host.as_deref(),
+                invalid_episodes: Some(&invalid_episodes),
+            });
+        }
         let changes = store
-            .project_held_tasks(
+            .project_held_report(
                 agent,
                 &home,
                 &tasks,
-                source.is_some_and(|(_, observation)| observation.truncated),
+                source.is_some_and(|source| source.observation.truncated),
+                alert,
             )
             .map_err(internal)?;
+        drop(agents);
+        drop(plugins);
         let mut refreshed = false;
-        if let Some((_, observation)) = source {
+        if let Some(SnapshotReport { observation, .. }) = source {
+            if let Some(token) = alert_observation {
+                admission
+                    .alert_observations
+                    .insert(agent.to_owned(), (host.clone(), token));
+            }
             let previous = admission.observations.get(agent).copied();
             refreshed = !previous
                 .is_some_and(|prior| prior.current() && prior.truncated == observation.truncated);
@@ -549,7 +646,7 @@ impl Hub {
         {
             self.publish_open_items(store, &person);
         }
-        self.publish_held(store, changes);
+        self.publish_held_report(store, changes, source);
         Ok(())
     }
 
@@ -588,6 +685,7 @@ impl Hub {
 
     fn stale_hold_snapshot(&self, requests: &mut HeldTaskRequests, agent: &str) {
         requests.observations.remove(agent);
+        requests.alert_observations.remove(agent);
         requests.reminder_candidates.remove(agent);
         if let Some((_, observation)) = self
             .decision_projection
@@ -632,6 +730,15 @@ impl Hub {
             return Ok(());
         }
         let requests = self.held_tasks.lock().expect("not poisoned");
+        let plugins = self.plugins.lock().expect("not poisoned");
+        let agents = self.agents.read().expect("not poisoned");
+        if !plugins
+            .get(agent)
+            .and_then(|plugin| plugin.endpoint.as_ref())
+            .is_some_and(|endpoint| agents.contains(endpoint))
+        {
+            return Ok(());
+        }
         let host_now = now();
         let Some(observation) = requests
             .observations
@@ -704,6 +811,119 @@ impl Hub {
         Ok(())
     }
 
+    fn push_held_fallback(
+        &self,
+        store: &Store,
+        paired: &[Device],
+        card: &StoredHeldTask,
+        seq: i64,
+        source: SnapshotReport<'_>,
+    ) {
+        let Some((pusher, _)) = &self.push else {
+            return;
+        };
+        if self.person_connected(&card.owner) {
+            return;
+        }
+        for device in paired.iter().filter(|device| device.person == card.owner) {
+            let Some(token) = device.push_token.clone() else {
+                continue;
+            };
+            if !store.quiet_decisions(&device.id).is_ok_and(|quiet| quiet) {
+                continue;
+            }
+            let (hub, connection, card, expected_device) = (
+                Arc::downgrade(source.hub),
+                source.connection.to_owned(),
+                card.clone(),
+                device.clone(),
+            );
+            let generation = source.generation;
+            let check = move || {
+                hub.upgrade().is_some_and(|hub| {
+                    hub.fallback_still_current(&card, &expected_device, &connection, generation)
+                })
+            };
+            pusher.push(crate::bridge::push::Job {
+                device: device.id.clone(),
+                person: device.person.clone(),
+                token,
+                push_key: device.push_key.clone(),
+                seq,
+                preview: DECISION_PREVIEW.to_vec(),
+                decision_is_current: Some(Box::new(check)),
+            });
+        }
+    }
+
+    fn fallback_still_current(
+        &self,
+        expected: &StoredHeldTask,
+        device: &Device,
+        connection: &str,
+        generation: u64,
+    ) -> bool {
+        use enclos_protocol::held_task::DecisionOwner;
+        let agent = &expected.info.agent;
+        let requests = self.held_tasks.lock().expect("not poisoned");
+        let plugins = self.plugins.lock().expect("not poisoned");
+        let agents = self.agents.read().expect("not poisoned");
+        if !plugins.get(agent).is_some_and(|plugin| {
+            plugin.generation == generation
+                && plugin
+                    .endpoint
+                    .as_ref()
+                    .is_some_and(|endpoint| agents.contains(endpoint))
+        }) || requests.connections.get(agent).map(String::as_str) != Some(connection)
+            || !requests
+                .observations
+                .get(agent)
+                .is_some_and(|observation| observation.current())
+            || self.person_connected(&device.person)
+        {
+            return false;
+        }
+        let Ok(store) = self.store() else {
+            return false;
+        };
+        let Ok(_read) = store.db.unchecked_transaction() else {
+            return false;
+        };
+        Self::quiet_device_current(&store, device)
+            && store
+                .home_of(agent)
+                .is_ok_and(|home| home.as_deref() == Some(expected.info.conversation.as_str()))
+            && store
+                .held_task(agent, expected.info.task.as_str())
+                .is_ok_and(|card| {
+                    card.is_some_and(|card| {
+                        card.info.conversation == expected.info.conversation
+                            && card.same_alert_fence(expected)
+                            && card.info.revision == expected.info.revision
+                            && card.info.state == HeldTaskState::Held
+                            && card.decision_owner == Some(DecisionOwner::Person)
+                            && !card.prior_answer_unresolved
+                            && card.visible_to(&device.person)
+                    })
+                })
+    }
+
+    fn quiet_device_current(store: &Store, device: &Device) -> bool {
+        store
+            .host_person()
+            .is_ok_and(|owner| owner.as_deref() == Some(&device.person))
+            && store.quiet_decisions(&device.id).is_ok_and(|quiet| quiet)
+            && store.device(&device.id).is_ok_and(|current| {
+                current.is_some_and(|current| {
+                    current.person == device.person
+                        && current.noise_key == device.noise_key
+                        && current.device_key == device.device_key
+                        && current.push_key == device.push_key
+                        && current.push_token == device.push_token
+                })
+            })
+    }
+
     fn person_connected(&self, person: &str) -> bool {
         self.devices
             .lock()
@@ -728,6 +948,18 @@ impl Hub {
             return false;
         };
         let requests = self.held_tasks.lock().expect("not poisoned");
+        let plugins = self.plugins.lock().expect("not poisoned");
+        let agents = self.agents.read().expect("not poisoned");
+        if !plugins
+            .get(agent)
+            .and_then(|plugin| plugin.endpoint.as_ref())
+            .is_some_and(|endpoint| agents.contains(endpoint))
+        {
+            return false;
+        }
+        let Ok(_read) = store.db.unchecked_transaction() else {
+            return false;
+        };
         let Some(observation) = requests
             .observations
             .get(agent)
@@ -745,22 +977,15 @@ impl Hub {
                     && now.first_seen == candidate.first_seen
                     && reminder_due(now, observation)
             })
-            && store
-                .host_person()
-                .is_ok_and(|owner| owner.as_deref() == Some(person))
-            && store.quiet_decisions(&device.id).is_ok_and(|quiet| quiet)
-            && store.device(&device.id).is_ok_and(|current| {
-                current.is_some_and(|current| {
-                    current.person == person
-                        && current.noise_key == device.noise_key
-                        && current.device_key == device.device_key
-                        && current.push_key == device.push_key
-                        && current.push_token == device.push_token
-                })
-            })
+            && Self::quiet_device_current(&store, device)
             && store.held_task(agent, task).is_ok_and(|card| {
                 card.is_some_and(|card| {
-                    card.info.revision == revision && reminder_matches(&card, person, candidate)
+                    card.info.revision == revision
+                        && reminder_matches(&card, person, candidate)
+                        && store.home_of(agent).is_ok_and(|home| {
+                            home.as_deref() == Some(card.info.conversation.as_str())
+                        })
+                        && card.matches_alert_episode(person, &candidate.episode)
                 })
             })
     }
@@ -798,6 +1023,15 @@ impl Hub {
     /// Sends each changed card, then its history message, to the paired
     /// devices of the person whose Home it is in.
     fn publish_held(&self, store: &Store, changes: Vec<HeldTaskChange>) {
+        self.publish_held_report(store, changes, None);
+    }
+
+    fn publish_held_report(
+        &self,
+        store: &Store,
+        changes: Vec<HeldTaskChange>,
+        source: Option<SnapshotReport<'_>>,
+    ) {
         if changes.is_empty() {
             return;
         }
@@ -845,6 +1079,11 @@ impl Hub {
                     ),
                     change.card.decision_owner.is_some(),
                 );
+                if change.quiet_fallback
+                    && let Some(source) = source
+                {
+                    self.push_held_fallback(store, &paired, &change.card, message.seq, source);
+                }
             }
             let mut frames = vec![ToDevice::HeldTask {
                 held_task: change.card.info,
@@ -1740,12 +1979,19 @@ mod tests {
     }
 
     #[test]
-    fn quiet_decisions_split_legacy_pushes_and_refuse_resume() {
+    fn unsupported_source_pushes_to_both_devices_and_quiet_resume_stays_unavailable() {
         use enclos_protocol::held_task::{DecisionOwner, HoldSnapshot};
         let (_dir, mut hub, store, legacy, _) = fixture();
-        let quiet = device("quiet", OWNER);
+        use base64::Engine as _;
+        use enclos_protocol::preview::{PushFields, open};
+        let mut quiet = device("quiet", OWNER);
+        quiet.push_key = vec![3; 32];
+        let mut guest = device("guest", GUEST);
+        guest.push_key = vec![4; 32];
+        store.add_device(&guest).unwrap();
+        store.set_quiet_decisions(&guest.id, true).unwrap();
         store.add_device(&quiet).unwrap();
-        for device in [&legacy, &quiet] {
+        for device in [&legacy, &quiet, &guest] {
             store.set_push_token(&device.id, "synthetic-token").unwrap();
         }
         let (pusher, jobs) = crate::bridge::push::Pusher::queued();
@@ -1788,8 +2034,38 @@ mod tests {
             plugin_frame(&replies).body,
             FromBridge::Ack { .. }
         ));
-        assert_eq!(jobs.try_recv().unwrap().device, legacy.id);
+        let legacy_job = jobs.try_recv().unwrap();
+        assert_eq!(legacy_job.device, legacy.id);
+        let legacy_preview: serde_json::Value =
+            serde_json::from_slice(&legacy_job.preview).unwrap();
+        assert_eq!(legacy_preview["text"], "Needs you: Task person");
+        let fallback = jobs.try_recv().expect("quiet device fallback");
+        assert_eq!(fallback.device, quiet.id);
+        let payload = crate::bridge::push::payload("synthetic-host", &fallback).unwrap();
+        let fields = PushFields {
+            host: "synthetic-host",
+            seq: fallback.seq,
+        };
+        let sealed = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(&payload.preview)
+            .unwrap();
+        assert_eq!(
+            open(&quiet.push_key, &fields, &sealed).unwrap(),
+            DECISION_PREVIEW
+        );
+        assert!(open(&guest.push_key, &fields, &sealed).is_err());
         assert!(jobs.try_recv().is_err());
+        let check = fallback.decision_is_current.unwrap();
+        assert!(check());
+        store.set_quiet_decisions(&quiet.id, false).unwrap();
+        assert!(!check());
+        store.set_quiet_decisions(&quiet.id, true).unwrap();
+        store
+            .set_push_token(&quiet.id, "replacement-token")
+            .unwrap();
+        assert!(!check());
+        store.set_push_token(&quiet.id, "synthetic-token").unwrap();
+        assert!(check());
         let id = MessageId::new("request").unwrap();
         assert!(matches!(
             hub.held_task_status(&store, &quiet, OWNER, id.clone(), AGENT.into()),
@@ -1808,6 +2084,123 @@ mod tests {
             plugin_frame(&replies).body,
             FromBridge::HeldTaskResume { .. }
         ));
+        say(
+            &mut plugin,
+            "released",
+            FromPlugin::HeldTaskSnapshot(HoldSnapshot {
+                revision: 3,
+                observed_at: now(),
+                truncated: false,
+                tasks: vec![],
+            }),
+        );
+        assert!(matches!(
+            plugin_frame(&replies).body,
+            FromBridge::Ack { .. }
+        ));
+        assert!(!check());
+    }
+
+    #[test]
+    fn fallback_requires_valid_explicit_person_and_current_authenticated_generation() {
+        use enclos_protocol::held_task::{DecisionOwner, HoldEpisode, HoldSnapshot};
+        for optional in [
+            Capability::HoldEpisodes,
+            Capability::HoldReminders,
+            Capability::Unknown,
+        ] {
+            let (_dir, mut hub, store, phone, _) = fixture();
+            let (pusher, jobs) = crate::bridge::push::Pusher::queued();
+            Arc::get_mut(&mut hub).unwrap().push = Some((pusher, "synthetic-host".into()));
+            hub.devices.lock().unwrap().clear();
+            store.set_quiet_decisions(&phone.id, true).unwrap();
+            store.set_push_token(&phone.id, "token").unwrap();
+            let (_plugin, _replies) = fake_plugin(
+                &hub,
+                vec![
+                    Capability::HeldTasks,
+                    Capability::HeldTaskDecisions,
+                    optional,
+                ],
+            );
+            let generation = hub.plugins.lock().unwrap()[AGENT].generation;
+            let connection = hub.held_tasks.lock().unwrap().connections[AGENT].clone();
+            let report = |revision, tasks| HoldSnapshot {
+                revision,
+                observed_at: now(),
+                truncated: false,
+                tasks,
+            };
+            let mut person = task("current");
+            person.decision_owner = Some(DecisionOwner::Person);
+            let mut team = task("team");
+            team.decision_owner = Some(DecisionOwner::Team);
+            let mut invalid = task("invalid");
+            invalid.decision_owner = Some(DecisionOwner::Person);
+            invalid.episode = Some(HoldEpisode {
+                id: HeldTaskRevision::new("invalid-episode").unwrap(),
+                started_at: 0,
+                reminder_eligible: true,
+            });
+            assert!(
+                hub.held_task_snapshot(
+                    &store,
+                    AGENT,
+                    &connection,
+                    generation + 1,
+                    report(1, vec![person.clone()])
+                )
+                .is_err()
+            );
+            assert!(
+                hub.held_task_snapshot(
+                    &store,
+                    AGENT,
+                    &connection,
+                    generation,
+                    report(1, vec![person.clone(), person.clone()])
+                )
+                .is_err()
+            );
+            assert!(jobs.try_recv().is_err());
+            assert!(store.held_task(AGENT, "current").unwrap().is_none());
+
+            hub.held_task_snapshot(
+                &store,
+                AGENT,
+                &connection,
+                generation,
+                report(2, vec![person.clone(), invalid, team]),
+            )
+            .unwrap();
+            let fallback = jobs.try_recv().unwrap();
+            assert_eq!(fallback.device, phone.id);
+            assert!(jobs.try_recv().is_err());
+            let check = fallback.decision_is_current.unwrap();
+            assert!(check());
+            assert!(
+                hub.held_task_snapshot(&store, AGENT, &connection, generation, report(1, vec![]))
+                    .is_err()
+            );
+
+            // Exercise the window after the endpoint list has been replaced
+            // and before the old reader has processed its shutdown.
+            let mut replaced = hub.agents().as_ref().clone();
+            replaced[0].socket.set_extension("replacement");
+            *hub.agents.write().unwrap() = Arc::new(replaced);
+            assert!(!check());
+            assert!(
+                hub.held_task_snapshot(
+                    &store,
+                    AGENT,
+                    &connection,
+                    generation,
+                    report(3, vec![person])
+                )
+                .is_err()
+            );
+            assert!(jobs.try_recv().is_err());
+        }
     }
 
     #[test]
@@ -2113,7 +2506,7 @@ mod tests {
 
     #[test]
     fn quiet_decision_claim_survives_restart_and_final_check_cancels_revoked_push() {
-        use enclos_protocol::held_task::{DecisionOwner, HoldEpisode};
+        use enclos_protocol::held_task::{DecisionOwner, HoldEpisode, HoldSnapshot};
         let (dir, mut hub, store, phone, _) = fixture();
         let (pusher, jobs) = crate::bridge::push::Pusher::queued();
         Arc::get_mut(&mut hub).unwrap().push = Some((pusher, "synthetic-host".into()));
@@ -2129,33 +2522,43 @@ mod tests {
         held.decision_owner = Some(DecisionOwner::Person);
         held.episode = Some(episode.clone());
         let home = store.home_of(AGENT).unwrap().unwrap();
-        store
-            .report_held_tasks(AGENT, &home, std::slice::from_ref(&held))
-            .unwrap();
-        let establish_grace = |hub: &Hub| {
-            let received_at = Instant::now();
-            let mut requests = hub.held_tasks.lock().unwrap();
-            requests.observations.insert(
-                AGENT.into(),
-                HoldObservation {
+        let report = |hub: &Arc<Hub>| {
+            let (mut plugin, replies) = fake_plugin(
+                hub,
+                vec![
+                    Capability::HeldTasks,
+                    Capability::HeldTaskDecisions,
+                    Capability::HoldEpisodes,
+                    Capability::HoldReminders,
+                ],
+            );
+            say(
+                &mut plugin,
+                "supported",
+                FromPlugin::HeldTaskSnapshot(HoldSnapshot {
                     revision: 1,
                     observed_at: now(),
-                    received_at,
-                    invalidated: false,
                     truncated: false,
-                },
+                    tasks: vec![held.clone()],
+                }),
             );
-            requests.reminder_candidates.insert(
-                AGENT.into(),
-                HashMap::from([(
-                    "remind".into(),
-                    ReminderCandidate {
-                        episode: episode.clone(),
-                        first_seen: received_at - REMINDER_GRACE,
-                        recipient: OWNER.into(),
-                    },
-                )]),
-            );
+            assert!(matches!(
+                plugin_frame(&replies).body,
+                FromBridge::Ack { .. }
+            ));
+            plugin
+        };
+        let _plugin = report(&hub);
+        let establish_grace = |hub: &Hub| {
+            let mut requests = hub.held_tasks.lock().unwrap();
+            let received_at = requests.observations[AGENT].received_at;
+            requests
+                .reminder_candidates
+                .get_mut(AGENT)
+                .unwrap()
+                .get_mut("remind")
+                .unwrap()
+                .first_seen = received_at - REMINDER_GRACE;
         };
         establish_grace(&hub);
         hub.remind_held(&store, AGENT).unwrap();
@@ -2172,6 +2575,8 @@ mod tests {
         assert!(after_restart.try_recv().is_err());
         // A newly established grace on the restarted hub still cannot claim
         // the same episode a second time.
+        std::fs::remove_file(&restarted.agents()[0].socket).unwrap();
+        let _restarted_plugin = report(&restarted);
         establish_grace(&restarted);
         restarted.remind_held(&reopened, AGENT).unwrap();
         assert!(after_restart.try_recv().is_err());
@@ -5015,6 +5420,7 @@ mod tests {
             Plugin {
                 capabilities: vec![Capability::HeldTasks],
                 generation: 1,
+                endpoint: None,
                 out: Arc::new(Mutex::new(PluginOut {
                     writer,
                     sent: HashSet::new(),

@@ -19,7 +19,7 @@ mod forget_store;
 pub use forget_store::{Forget, setup_home};
 #[path = "held_task_store.rs"]
 mod held_task_store;
-pub use held_task_store::{HeldTaskChange, StoredHeldTask, held_text};
+pub use held_task_store::{HeldAlertAdmission, HeldTaskChange, StoredHeldTask, held_text};
 #[path = "question_store.rs"]
 mod question_store;
 #[path = "task_store.rs"]
@@ -583,6 +583,7 @@ fn upgrade(db: &Connection) -> rusqlite::Result<()> {
     // What the person answered a held card with (ADR 0073, proposed).
     add_column(db, "held_tasks", "answer", "TEXT")?;
     // Preserve unresolved answer records from earlier development builds.
+    add_column(db, "held_tasks", "alert_fence", "TEXT")?;
     add_column(db, "held_tasks", "conditional_answer_revision", "TEXT")?;
     add_column(db, "held_tasks", "conditional_answer_episode", "TEXT")?;
     // Home is never archived (ADR 0049): a Home archived by a development
@@ -2771,6 +2772,12 @@ impl Store {
     /// gives them every agent's Home, with what it holds.
     pub fn set_host(&self, person: &str) -> rusqlite::Result<()> {
         let transaction = self.db.unchecked_transaction()?;
+        transaction.execute(
+            "UPDATE held_tasks SET alert_fence=NULL, revision=revision+1
+             WHERE alert_fence IS NOT NULL AND
+             EXISTS (SELECT 1 FROM settings WHERE name=?1 AND value<>?2)",
+            params![HOST_PERSON, person],
+        )?;
         transaction.execute(
             "INSERT INTO settings (name, value) VALUES (?1, ?2)
              ON CONFLICT(name) DO UPDATE SET value = excluded.value",
