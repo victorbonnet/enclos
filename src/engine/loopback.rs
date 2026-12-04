@@ -216,40 +216,27 @@ mod tests {
     }
 
     /// A socket bound to a port on `[::1]` outside the proxy range that never
-    /// listens, whose port is free on `127.0.0.1`, returning the socket and
-    /// the corresponding `127.0.0.1:port`.
-    fn bound_never_listening_v6(reuse: bool) -> (OwnedFd, SocketAddr) {
-        use rustix::net::{AddressFamily, SocketType};
-
+    /// listens, on a port kept on `127.0.0.1`: the socket, and the port on
+    /// `127.0.0.1` kept from other tests' binds.
+    fn bound_never_listening_v6(reuse: bool) -> (OwnedFd, crate::test_ports::Kept) {
         let mut rejected = Vec::new();
         for _ in 0..64 {
-            let socket = crate::test_ports::clear_of_proxies(|| {
-                let socket =
-                    rustix::net::socket(AddressFamily::INET6, SocketType::STREAM, None).unwrap();
-                rustix::net::sockopt::set_socket_reuseaddr(&socket, reuse).unwrap();
-                rustix::net::bind(&socket, &SocketAddr::from((Ipv6Addr::LOCALHOST, 0))).unwrap();
-                let port = TcpStream::from(socket.try_clone().unwrap())
-                    .local_addr()
-                    .unwrap()
-                    .port();
-                (socket, port)
-            });
-            let port = TcpStream::from(socket.try_clone().unwrap())
-                .local_addr()
-                .unwrap()
-                .port();
-            let v4 = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-            if std::net::TcpListener::bind(v4).is_ok() {
-                return (socket, v4);
+            let kept = crate::test_ports::keep(Ipv4Addr::LOCALHOST);
+            let socket = probe_socket(rustix::net::AddressFamily::INET6).unwrap();
+            rustix::net::sockopt::set_socket_reuseaddr(&socket, reuse).unwrap();
+            let v6 = SocketAddr::from((Ipv6Addr::LOCALHOST, kept.port()));
+            if rustix::net::bind(&socket, &v6).is_ok() {
+                return (socket, kept);
             }
-            rejected.push(socket);
+            rejected.push(kept);
         }
-        panic!("no [::1] port free on 127.0.0.1 too");
+        panic!("no port kept on 127.0.0.1 free on [::1] too");
     }
 
     /// The proxy binds both `[::1]:P` and `127.0.0.1:P`, so a holder on
     /// `[::1]:P` (bound-never-listening or listening) must make `free` say no
-    /// for `127.0.0.1:P`.
+    /// for `127.0.0.1:P`. `127.0.0.1:P` is kept from other tests' binds until
+    /// just before the probe binds it, as nothing binds beside the probe.
     #[test]
     fn a_port_held_on_ipv6_loopback_is_not_free() {
         if probe(SocketAddr::from((Ipv6Addr::LOCALHOST, 0))) != Probe::Bound {
@@ -258,15 +245,17 @@ mod tests {
         }
         let wait = Duration::from_millis(200);
         for reuse in [false, true] {
-            let (held, v4) = bound_never_listening_v6(reuse);
+            let (held, kept) = bound_never_listening_v6(reuse);
+            let v4 = kept.release();
             assert_eq!(probe(v4), Probe::Bound, "reuse {reuse}: 127.0.0.1 is free");
             assert!(!super::free(v4, wait), "reuse {reuse}: [::1] is held");
             drop(held);
         }
-        let listener =
-            crate::test_ports::tcp_listener_free_at(Ipv6Addr::LOCALHOST, Ipv4Addr::LOCALHOST);
-        let v4 = SocketAddr::from((Ipv4Addr::LOCALHOST, listener.local_addr().unwrap().port()));
+        let (listener, kept) =
+            crate::test_ports::tcp_listener_kept_at(Ipv6Addr::LOCALHOST, Ipv4Addr::LOCALHOST);
+        let v4 = kept.release();
         assert_eq!(probe(v4), Probe::Bound, "127.0.0.1 is free");
+        assert_eq!(v4.port(), listener.local_addr().unwrap().port());
         assert!(!super::free(v4, wait), "[::1] listener holds the port");
         drop(listener);
     }
