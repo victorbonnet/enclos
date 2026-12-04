@@ -134,15 +134,25 @@ impl Drop for Kept {
 /// from just above it, as [`tcp_listener`] does.
 pub(crate) fn keep(address: impl Into<IpAddr>) -> Kept {
     let address = address.into();
+    kept_as_the_system_chooses(address)
+        .or_else(|| kept_by_number(address))
+        .unwrap_or_else(|| panic!("no port outside {PORT_FIRST} to {PORT_LAST} to keep"))
+}
+
+/// A port at `address` [kept](Kept), bound on port 0 so the system chooses
+/// it, outside the proxy range; `None` after [`TRIES`] inside it.
+fn kept_as_the_system_chooses(address: IpAddr) -> Option<Kept> {
     try_clear_of_proxies(|| {
         let kept = Kept(listening((address, 0).into()).unwrap());
         let port = kept.port();
         (kept, port)
     })
-    .or_else(|| {
-        (PORT_LAST + 1..=u16::MAX).find_map(|port| listening((address, port).into()).ok().map(Kept))
-    })
-    .unwrap_or_else(|| panic!("no port outside {PORT_FIRST} to {PORT_LAST} to keep"))
+}
+
+/// The first port above the proxy range free at `address`, asked for by
+/// number and [kept](Kept); `None` if none is free.
+fn kept_by_number(address: IpAddr) -> Option<Kept> {
+    (PORT_LAST + 1..=u16::MAX).find_map(|port| listening((address, port).into()).ok().map(Kept))
 }
 
 /// A listener at `addr` without `SO_REUSEADDR`.
@@ -326,10 +336,13 @@ mod tests {
     /// A child another test starts has a copy of each of this process's
     /// sockets until it runs its program. The control: a listener closed
     /// here while such a copy is open still holds its port, as the socket
-    /// that found a port free used to. A kept port let go does not.
+    /// that found a port free used to. A port the system chose, kept and let
+    /// go, does not. Where the system gives only ports inside the proxy
+    /// range, [`keep`] never keeps such a port, and that half is skipped;
+    /// the next test covers the port it keeps instead.
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_kept_port_let_go_is_free_while_a_copy_is_open() {
+    fn a_port_the_system_chose_kept_and_let_go_is_free_while_a_copy_is_open() {
         let closed = tcp_listener(Ipv4Addr::LOCALHOST);
         let at = closed.local_addr().unwrap();
         let copy = closed.try_clone().unwrap();
@@ -337,11 +350,32 @@ mod tests {
         assert!(!binds_as_the_probe(at), "the control");
         drop(copy);
 
-        let kept = keep(Ipv4Addr::LOCALHOST);
+        let Some(kept) = kept_as_the_system_chooses(Ipv4Addr::LOCALHOST.into()) else {
+            eprintln!(
+                "skipped: the system gave no port outside {PORT_FIRST} to {PORT_LAST} in {TRIES} tries"
+            );
+            return;
+        };
         let copy = kept.0.try_clone().unwrap();
         let at = kept.release();
         assert!(binds_as_the_probe(at));
         drop(copy);
+    }
+
+    /// A port kept by number, as [`keep`] does where the system gives only
+    /// ports inside the proxy range, is not given back on shutdown: let go
+    /// while a copy is open, it stays held until that last copy is closed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_port_kept_by_number_and_let_go_is_held_until_its_last_copy_is_closed() {
+        let kept = kept_by_number(Ipv4Addr::LOCALHOST.into())
+            .unwrap_or_else(|| panic!("no port above {PORT_LAST} free to keep"));
+        let copy = kept.0.try_clone().unwrap();
+        let at = kept.release();
+        assert!(at.port() > PORT_LAST, "{at}");
+        assert!(!binds_as_the_probe(at), "held by the copy");
+        drop(copy);
+        assert!(binds_as_the_probe(at), "let go with the last copy");
     }
 
     #[cfg(target_os = "linux")]
