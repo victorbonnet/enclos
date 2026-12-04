@@ -149,14 +149,16 @@ covered the installer refresh and channel reload changes between upstream
   once its own start settles while another account is still starting.
   [Reload change](https://github.com/openclaw/openclaw/commit/b736db4b48920570b369b340890a70939b465a55).
 
-The source check covers those upstream paths. Live installer behavior,
+The remainder of the upstream comparison remains unverified. The 16 SDK
+entry files were not compared for this tag range. Live installer behavior,
 Gateway loading and replacement, and reconnect with the shipped channel
 remain to be verified for this release.
 
-On Linux x86_64 with Node 24.22.3, the worktree based on enclos merge
-`01d7b08f` ran `node --test channels/openclaw/tests/*.test.js` against both
-SDK packages. The 2026.12.2 run used the default version expectation. The
-2026.11.5 run used the explicit minimum override.
+On Linux x86_64 with Node 24.22.3, `node --test channels/openclaw/tests/*.test.js`
+ran against both SDK packages on the uncommitted candidate based on enclos
+merge `01d7b08f`, later committed as `c839167b`. The 2026.12.2 run used the
+default version expectation. The 2026.11.5 run used the explicit minimum
+override.
 
 | OpenClaw target | Passed | Failed | Skipped |
 | --- | ---: | ---: | ---: |

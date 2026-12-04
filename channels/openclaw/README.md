@@ -246,9 +246,10 @@ session-key checks are optional when the exact installed package is unavailable.
 The approval test harness uses public SDK lifecycle calls and an in-memory
 canonical resolver transport: it verifies native action sets, exact reviewer
 parameters and receipts without starting a gateway client or executing a command.
-The SDK tests exercise selected interfaces directly. A separate loader fixture
-registered the shipped channel with 2026.12.1 build metadata on OpenClaw
-2026.11.5 and 2026.12.1. Live Gateway loading, Seatbelt socket reachability,
+The SDK tests exercise selected interfaces directly. A separate historical
+loader fixture registered the channel built with 2026.12.1 metadata on
+OpenClaw 2026.11.5 and 2026.12.1. The current 2026.12.2 package is outside
+that fixture's coverage. Live Gateway loading, Seatbelt socket reachability,
 and real model or scheduled output require separate verification. See
 `prototype/m5/` for historical live observations.
 
