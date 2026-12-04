@@ -23,6 +23,7 @@ pub mod avatar;
 pub mod decision;
 pub mod device;
 mod envelope;
+pub mod feature_progress;
 pub mod held_task;
 mod ids;
 pub mod incoming;

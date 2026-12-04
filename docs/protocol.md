@@ -413,7 +413,7 @@ When an agent's message is stored for a conversation whose owner has no device c
 {"v":"1","host":"<host name>","seq":"1234","preview":"<base64url: nonce ‖ ciphertext>"}
 ```
 
-`host` is the name `enclos app serve` reads from its transport's address as it starts, as `enclos app pair` names the host in its links when given no `--url`; `host` when the address cannot be read, which `app serve` says. A device need not know the name: it opens a preview under the push's own `host`. `seq` is the message's (the last piece's, for a message stored in several). Pushes waiting together go once per device, the newest.
+`host` is the name `enclos app serve` reads from its transport's address as it starts, as `enclos app pair` names the host in its links when given no `--url`; `host` when the address cannot be read, which `app serve` says. A device need not know the name: it opens a preview under the push's own `host`. `seq` is the message's (the last piece's, for a message stored in several). Message pushes waiting together go once per device, the newest. Held decision reminders have separate claims and are dispatched independently of that batch selection.
 
 `preview` is XChaCha20-Poly1305 under the device's `push_key`, over `{"agent":"lab/main","conversation":…,"text":"<at most 120 characters>"}`, padded to 2,048 bytes (the byte `0x80`, then zeros) so its length does not tell the text's. The text is the message on one line, without hidden characters and with its markdown marks, which the app takes out. Its associated data are `v`, `host` and `seq`, so a preview opens only with the ones it was sealed with: one kept by the push service cannot come back under another `seq`. Google sees the host's name, a number and ciphertext of one size. The Android app (enclos-app; not yet tried on a phone, design §14) opens it with the `push_key` of each host it paired with, under the push's own `host`; it shows no notification for a preview that opens under none, and drops a `seq` it has already shown. It shows the notification, and fetches the message with `sync` over the tailnet when it can.
 
@@ -483,7 +483,7 @@ The counts come from inside the sandbox, which the agent writes: they guide the 
 | `not_allowed` | The person may not do this (no share, or not that ability) |
 | `unknown_agent`, `unknown_conversation` | No such agent or conversation for this person |
 | `agent_unavailable` | The plugin is not reachable; conversation messages are kept and sent when it is, but live routine controls and held-task resumes are not queued, and none was sent. A conversation message waits up to 15 seconds for the channel of an agent whose sandbox is recorded running and whose channel answered earlier in this bridge run, and is sent with no error at all when the channel comes back inside that time; the wait bounds when a retry starts, not the whole answer: a retry itself waits for the bridge's per-agent and per-plugin locks and for writes of up to 10 seconds, so a channel under contention can be answered more than 15 seconds after the failed attempt. If the sandbox is being restarted and the wait runs out, `message` is `The agent is restarting. Your message is kept and will be sent when it is back.`; if the sandbox is recorded stopped or created, a conversation message says `The sandbox is stopped — start it and your message goes.`; a sandbox recorded failed, a channel that never answered in this bridge run, and any other failure say what the bridge saw, as before. A message with files waits as long, and is never kept, so it never promises a delivery: it keeps its own message, even when the sandbox is recorded stopped or created. A routine control that was sent and then met a disconnection or timeout answers `unknown`. For a question answer, the bridge sent nothing: answering again is safe |
-| `unconfirmed` | A question answer or a held task's resume may have reached the agent, but its outcome was not confirmed (a timeout, or a disconnect after sending); check the question or the card after the next sync before answering or resuming again |
+| `unconfirmed` | After a timeout or disconnect following dispatch, a question answer or held-task resume may have reached the agent. Check the question or card after the next sync. If the bridge refuses a card action because an earlier answer is unresolved, it sends nothing new. The card stays blocked for Answer and Resume across syncs. |
 | `conflict` | What the request changes changed since the revision it names, or a request id was reused; nothing was changed. Refresh before deciding whether to retry |
 | `busy` | Another provisioning operation is running in this sandbox; nothing was changed. Try again once it ends |
 | `operation_failed` | The engine or installer refused or failed; the message says why, and whether a policy edit was saved anyway. Check the sandbox on the host before retrying |
@@ -597,6 +597,92 @@ Every id and label passes the shared rule of `enclos_protocol::visible` (no cont
 
 ## Held tasks
 
+### Negotiated decision snapshots
+
+`held_task_decisions` in both channel hellos selects `held_tasks.snapshot`
+in place of `held_tasks`. The report has a strictly increasing positive
+`revision` per connection, `observed_at` as Unix seconds, and a
+`tasks` array of at most 32 entries. An incomplete source read sends no
+current snapshot. A complete untruncated snapshot releases absent active
+cards. With `hold_snapshot_limits` in both hellos, a complete source read
+that exceeds 32 entries sends the bounded projection with `truncated: true`.
+Omitted active cards expire from the projection without asserting release.
+The next report can restore a card when it fits again. A source must omit
+the overflow report if the bridge has not advertised this capability.
+Only the active channel may supply the report. At 45 seconds without a
+current observation, the last-known projection is stale.
+
+- `decision_owner` is `person`, `team` or `unknown`. Missing or unrecognized
+  values are unknown. A team wait stays out of Needs you. Unknown stays in
+  Needs you without a reminder.
+- If separately negotiated, `hold_episodes` permits `episode` with a
+  stable opaque `id` and trusted `started_at` in Unix seconds. Omission
+  means unknown. The source must retain its identity across revisions and
+  restarts and use a new identity on release and re-hold or change of recipient.
+- With `hold_reminders` as well, `episode.reminder_eligible: true` explicitly
+  permits consideration. The host requires 15 minutes by the source clock
+  and by observed monotonic continuity. Continuity starts over if consecutive
+  reports arrive at least 45 seconds apart or if the elapsed source time
+  differs from the elapsed monotonic time by at least 3 seconds. The host
+  deduplicates before enqueue and sends only when away to paired devices
+  with a push token that opted in.
+  Delivery may remain unknown even after a durable claim.
+
+A device opts in by naming `held_task_decisions` in `auth.capabilities`.
+The authenticated capability of the same name advertises host support.
+`held_tasks.status` takes an `agent` and returns a correlated response
+(`of`) with `availability` (`current`, `stale`, `unknown`, or `unsupported`),
+`observed_at` when known, `truncated: true` when the last reported
+projection exceeded its limit,
+`episodes`, `reminders`, `answer_forms`, and `resume`. The bridge reports
+an empty `answer_forms` list. Held-task answers use the conversation-message
+path described below. Treat unrecognized availability as unknown. For quiet
+snapshot cards, offer Resume only when the status explicitly allows it and
+the card is current and resumable. `resume` currently reads false and
+defaults to false when omitted. The card's legacy `resumable` field still
+applies on the legacy path. Decision entries of `open_items` carry the same availability
+vocabulary and an optional `episode`. Legacy clients keep their existing
+immediate pushes for explicit person decisions even with a newer adapter.
+An opted-in client needs support for the sealed `held_decision_reminder`
+preview with generic `text` and no conversation routing fields. Open it into
+a fresh, authenticated projection. The outer `seq` is the associated
+history message sequence used for authentication and may precede the
+client's latest message push. Do not compare it to the message push cursor
+or advance that cursor. Clients that only handle conversation previews
+should leave quiet decisions disabled.
+
+The bridge ignores source advertisements for conditional answer forms.
+An answer or Resume on a current card with an unresolved earlier answer
+from a development build returns `unconfirmed` after the normal authority
+and revision checks. Sync updates the card without resolving that outcome.
+While the earlier answer remains unresolved, the bridge sends no reminders
+for the card. Devices opted into quiet decisions receive no push for it.
+Older devices that have yet to opt in still receive the immediate push
+when otherwise eligible.
+Recovery is deferred (see [ADR 0081](adr/0081-held-task-answers-stay-in-conversations.md)).
+
+### Reported feature progress
+
+With `feature_progress` in both channel hellos, a channel may send a
+full `feature_progress` frame with `revision`, `observed_at` (Unix seconds)
+and `features`. The source keeps revisions ordered across reconnects and
+sends a fresh authoritative observation on connect. Up to eight features
+per agent are allowed, with their opaque `id`, `label` and up to eight
+`stages` each. A stage has a `label`, optional `owner`, `status`, `reason`,
+and `wait` (`person`, `team`, `scheduled`, `failure` or `unknown`).
+Labels are bounded and stripped of hidden characters. Multiple simultaneous
+stages preserve the reported order. No agent or feature associations are
+derived by the bridge.
+
+A device can ask `feature_progress.get` with an `agent` if advertised at
+authentication. The reply is correlated by `of` and reports the agent,
+`availability`, and the optional `snapshot`. A fresh, explicit empty
+snapshot is different from unavailable data. The bridge retains last-known
+reports in memory, scoped to the recipient and agent, and rejects older
+revisions during the bridge run. See [ADR 0080](adr/0080-quiet-held-decisions-and-reported-progress.md).
+
+### Legacy held-task reports
+
 A held task is background work an agent's runtime started that has stopped and waits for a person before it runs again, such as a blocked task on Hermes's kanban board ([ADR 0066](adr/0066-held-tasks-stay-with-the-runtime.md), proposed). The runtime keeps the task: its definition, state, retries and history. enclos keeps no second board and never runs or retries the work; the bridge keeps a card for each held task, not the task. An optional `held_tasks` capability, in both the bridge's and the plugin's `hello`, carries them; the types are `enclos_protocol::held_task`. What is built so far, and what is still to verify, is in [design §14](design.md#14-awaiting-prototype-verification).
 
 **The plugin's report.** A plugin that announces `held_tasks` to a bridge that announced it sends `held_tasks` with `tasks`: every task held now that its own agent started, less those its runtime wakes that agent for and that the agent has not handed to the person ([ADR 0072](adr/0072-a-held-task-asks-the-person-only-when-its-agent-says-so.md), proposed; Hermes below), after the `hello`, and again whenever one is held, changes or is no longer held. It reads them from the runtime's own state, prompted by the runtime's events or a periodic read, never from the text of the runtime's notifications. The message is the whole list, not a change: a task absent from it is no longer held. So it is not kept in the plugin's outbox: the bridge acknowledges it once stored, and one lost or refused is replaced by the next, or by the one after the next `hello`. Each task has:
@@ -631,7 +717,7 @@ A device reads a state it does not know as one with no Resume.
 
 When a task is first held, or held again after its card left `held`, the bridge stores the card as `held` and, in the same transaction, a message in that Home: `kind: notify`, from the agent, with readable text (the title, the reason, the last error and what resuming does, after `Resume:`; for a task that is not `resumable`, its `resume` as a plain line, or "This task cannot be resumed from the app." when that is empty) and `held_task`, the task's id. So the person is notified, the card survives an app restart, and an older app shows the text. When a card leaves `held`, or a resume is confirmed for a card already released, the bridge appends a quiet `kind: status` message linked the same way ("Resumed from the app: …", "No longer held: …", "No longer tracked: …"). New fields on a card still held (another reason, a new error, `resumable` alone turning either way) update it, advancing its revision once, with no new message; the same task reported again, or a card an older bridge stored without `resumable` reported again as `true`, changes nothing. An `ask` that is new on a held card, or another than the card had (another `asked` included), and not `settled`, updates it and adds a `kind: notify` message linked the same way, which reads on its own: the decision, what is blocked, the choices (the recommended one marked) and the task's title. So the person is told when the agent hands the task to them. A `settled` ask makes a held card `answered` ("Answered in the conversation."), with a quiet line. An `answered` card stays so while its task is listed with the same `since` and an ask that is the same or `settled`, its other fields updated with no message. It is held again, with a new message, when the task is listed with another `since` (a new hold) or with another ask that is not `settled` (the agent asks again), and released as a held card is when the task is not listed. The bridge sends a card's `held_task` before every live or synced message linked to it, and at every `sync` each card still `held` or `answered`, whatever `since`, as for [questions](#questions): a device that lost an answer's reply learns it was taken. Only `held` cards are open items. The largest card fits one device message.
 
-**Resume.** A device sends `held_task.resume` with `agent`, `task` and the card's `revision`. Only the host's person on a still-paired device may: a runtime's background work is shared by the sandbox's agents rather than owned by a conversation, as for [routines](#routines). Before sending anything to the plugin, the bridge answers `not_allowed` to anyone else; `not_found` for a card it does not have (another agent's or an unknown one alike); `conflict` when the revision is not the card's or the card is not `held`; then `unsupported` when the card is not `resumable`, before the agent's plugin is opened or anything is logged or sent; `agent_unavailable` when the agent's plugin cannot be reached; and `unsupported` when it is connected without `held_tasks`. So a card that is not `resumable` is said to be so only to whoever may resume it as it is. An older app may still show Resume for such a card; the bridge refuses it all the same. An older bridge does not know the field and sends such a resume to the plugin, which must refuse it itself (Hermes does, below). A bridge that does not keep held tasks answers every `held_task.resume` with `unsupported`.
+**Resume.** A device sends `held_task.resume` with `agent`, `task` and the card's `revision`. Only the host's person on a still-paired device may: a runtime's background work is shared by the sandbox's agents rather than owned by a conversation, as for [routines](#routines). Before sending anything to the plugin, the bridge answers `not_allowed` to anyone else; `not_found` for a card it does not have (another agent's or an unknown one alike); `conflict` for a stale revision or a card outside `held` and `answered`. On a current card with an unresolved earlier answer, the bridge returns `unconfirmed` before logging or sending anything. Sync leaves that refusal in effect. For other cards, it returns `conflict` if the card is `answered`. It then answers `unsupported` when the card is not `resumable`, before the agent's plugin is opened or anything is logged or sent; `agent_unavailable` when the agent's plugin cannot be reached; and `unsupported` when it is connected without `held_tasks`. So a card that is not `resumable` is said to be so only to whoever may resume it as it is. An older app may still show Resume for such a card; the bridge refuses it all the same. An older bridge does not know the field and sends such a resume to the plugin, which must refuse it itself (Hermes does, below). A bridge that does not keep held tasks answers every `held_task.resume` with `unsupported`.
 
 Otherwise it writes an audit entry (`held_task.resume`, with the device, the person, the agent and the task), and only once that is written (else `internal`, nothing sent) sends the plugin `held_task.resume` with `task`, the runtime's `revision` from the card, and `person` and `device` as it authenticated them. The plugin checks that the task is still held at that revision, then calls the runtime's own resume operation, which changes the task only while it is still held; a runtime that cannot check the revision and resume in one step says so (Hermes, below). It answers `held_task.resumed` (`of`: its id) or an `error`: `conflict` when the task was no longer held at that revision when it checked, `not_found` when the runtime has no such task, `unsupported` when the runtime holds it but does not resume it this way, `internal` when the runtime failed. Then it sends a fresh `held_tasks`. On `held_task.resumed` the bridge marks the card `resumed`, appends its status message and sends the card and that message to the person's devices, the asking one included, then answers the asking device `held_task.result` (`of`: the device's request; `held_task`: the card). A plugin's `error` reaches the device with its code. No reply within 25 seconds, or a connection that ends after sending, answers `unconfirmed`: the task may have resumed. A confirmation that comes after the timeout still marks the card `resumed`, and is logged (`confirmed late`); a confirmation the bridge cannot store yet is answered with the card as `resumed` and recorded at the next chance. The answer to a device's request, whatever it was, `unconfirmed` included, is kept: the same request sent again gets it, and never reaches the runtime twice. Each answer, a kept one included, goes only to the asking device while it is still paired to its person, and one still waiting for the runtime goes only to the pairing that asked, with the keys it asked with; each is `unconfirmed` with the fixed text alone, nothing of the card or the runtime's answer, when that person is no longer the host's, the card no longer theirs, or the bridge cannot read either. Each outcome is a second audit entry: `confirmed`, the plugin's code, or `unknown`. A resume is never queued or sent again on its own; after a lost reply, the app syncs before the person decides again.
 
@@ -642,7 +728,7 @@ Otherwise it writes an audit entry (`held_task.resume`, with the device, the per
   - `{kind:"choice",index}`: one of the card's `ask` choices, by its zero-based index;
   - `{kind:"text",text}`: a typed answer, nonblank, at most 2,000 characters, with no hidden character other than a newline;
   - `{kind:"agent"}`: ask the agent to look into the task and say what it needs.
-- **The checks.** The bridge checks as for a resume: `not_allowed` to anyone but the host's person on a still-paired device, `not_found` for a card it does not have, and `conflict` when the revision is not the card's or the card is not `held`. It answers `bad_message` for a choice the card's `ask` does not have (or a card with no `ask`) and for a text outside its rule. It answers `conflict` too while a resume of that card is on its way to the runtime, and when the card's conversation cannot take a message (gone, another person's, or being deleted). A resume the runtime confirms for a card answered meanwhile still marks it `resumed`.
+- **The checks.** The bridge checks as for a resume: `not_allowed` to anyone but the host's person on a still-paired device, `not_found` for a card it does not have, and `conflict` for a stale revision or a card outside `held` and `answered`. On a current card with an unresolved earlier answer, the bridge returns `unconfirmed` before logging or sending anything. Sync leaves that refusal in effect. For other cards, it returns `conflict` if the card is `answered`. It answers `bad_message` for a choice the card's `ask` does not have (or a card with no `ask`) and for a text outside its rule. It answers `conflict` too while a resume of that card is on its way to the runtime, and when the card's conversation cannot take a message (gone, another person's, or being deleted). A resume the runtime confirms for a card answered meanwhile still marks it `resumed`.
 - **Logging and delivery.** It then writes an audit entry (`held_task.answer`, with the device, the person, the agent, the task and the answer's kind; else `internal`, nothing sent), and a second one with its outcome: `taken`, `conflict`, `not sent` or `unknown`. It stores the person's message in the card's conversation, the agent's Home, and gives it to the agent as `message.in`, as it does a `message.send`: now, or once the agent's plugin can be reached. The message reads on its own:
   - `About held task <task> "<title>": <decision>`, then `My answer: <label or text>` on a second line;
   - for `agent`, `About held task <task> "<title>": look into it and tell me what you need from me.`;
