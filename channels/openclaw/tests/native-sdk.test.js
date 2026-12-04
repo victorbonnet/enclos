@@ -14,6 +14,13 @@ import { message } from '../protocol.js';
 import { accountFixture, bridge, waitFor } from './helpers.js';
 
 const installed = process.env.ENCLOS_OPENCLAW_PACKAGE;
+const expectedVersion = process.env.ENCLOS_OPENCLAW_EXPECTED_VERSION ?? TESTED_OPENCLAW;
+if (process.env.ENCLOS_OPENCLAW_EXPECTED_VERSION !== undefined) {
+  assert.ok(installed, 'ENCLOS_OPENCLAW_PACKAGE is required when ENCLOS_OPENCLAW_EXPECTED_VERSION is set');
+}
+const installedVersion = installed
+  ? JSON.parse(readFileSync(path.join(installed, 'package.json'), 'utf8')).version
+  : undefined;
 // Native database helpers also own a shared schema/lease registry. Select a
 // disposable native state root before importing any SDK runtime, not just a
 // temporary session-store filename.
@@ -36,14 +43,14 @@ test('the installed package exports what enclos usage\'s reader loads from it (#
 });
 
 test('the installed public SDK registers the package and builds isolated session keys', { skip: !installed }, async () => {
-  assert.equal(JSON.parse(readFileSync(path.join(installed, 'package.json'))).version, TESTED_OPENCLAW);
+  assert.equal(installedVersion, expectedVersion);
   const sdk = await import(pathToFileURL(path.join(installed, 'dist/plugin-sdk/channel-core.js')));
   const routing = await import(pathToFileURL(path.join(installed, 'dist/plugin-sdk/routing.js')));
   const channel = createChannel();
   const entry = sdk.defineChannelPluginEntry({ id: 'enclos', name: 'enclos app', description: 'enclos',
     plugin: channel.plugin, setRuntime: channel.setRuntime });
   let registered;
-  entry.register({ registrationMode: 'full', runtime: { version: TESTED_OPENCLAW }, registerChannel(value) { registered = value.plugin; } });
+  entry.register({ registrationMode: 'full', runtime: { version: installedVersion }, registerChannel(value) { registered = value.plugin; } });
   assert.equal(registered.id, 'enclos');
   const route = conversation => routing.buildAgentSessionKey({ agentId: 'main', channel: 'enclos', accountId: 'main',
     peer: { kind: 'direct', id: sessionPeer(conversation, 'alice') }, dmScope: 'per-account-channel-peer' });
@@ -79,7 +86,7 @@ test('the combined channel registers the native approval context with its actual
     runtimeContexts: { register(params) { registration = params; return { dispose() { disposed = true; } }; } } };
   const channel = createChannel({ nativeApprovals });
   assert.equal(channel.plugin.approvalCapability, nativeApprovals.approvalCapability);
-  channel.setRuntime({ version: TESTED_OPENCLAW, channel: channelRuntime, config: { current: () => cfg } });
+  channel.setRuntime({ version: installedVersion, channel: channelRuntime, config: { current: () => cfg } });
   const abort = new AbortController();
   const lifetime = channel.plugin.gateway.startAccount({ cfg, accountId: 'main', abortSignal: abort.signal, setStatus() {} });
   t.after(async () => { abort.abort(); await lifetime; });
@@ -249,7 +256,7 @@ test('an installed native resolver failure reaches the app and settles answering
     session: { store: path.join(folder, 'sessions.json') } };
   let resolverCalls = 0;
   const channel = createChannel();
-  channel.setRuntime({ version: TESTED_OPENCLAW, config: { current: () => cfg }, channel: { routing,
+  channel.setRuntime({ version: installedVersion, config: { current: () => cfg }, channel: { routing,
     inbound: {
       ingress: { resolve: async () => ({ ingress: { admission: 'dispatch' }, senderAccess: { allowed: true }, routeAccess: { allowed: true }, activationAccess: {}, commandAccess: {} }) },
       buildContext: sdk.buildChannelInboundEventContext,
@@ -293,7 +300,7 @@ test('the native message target resolver accepts owned bridge conversations with
   const channel = createChannel();
   const targets = [];
   let resolve;
-  channel.setRuntime({ version: TESTED_OPENCLAW, config: { current: () => cfg }, channel: { routing,
+  channel.setRuntime({ version: installedVersion, config: { current: () => cfg }, channel: { routing,
     inbound: { ingress: { resolve: async () => ({ ingress: { admission: 'dispatch' }, senderAccess: { allowed: true }, routeAccess: { allowed: true } }) },
       buildContext: value => value, dispatch: async () => {
         for (const input of [account.home, `enclos:${account.home}`, 'home', conversation, 'home.other.scout', 'alice@example.com']) {
