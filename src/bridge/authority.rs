@@ -30,6 +30,8 @@ impl Hub {
         ];
         if self.known_host().as_deref() == Some(person) {
             capabilities.push("audit".to_owned());
+            capabilities.push("held_task_decisions".to_owned());
+            capabilities.push("feature_progress.get".to_owned());
             capabilities.push(enclos_protocol::device::HELD_TASK_BOARD.to_owned());
             capabilities.push(enclos_protocol::device::HELD_TASK_ANSWER.to_owned());
             capabilities.push(enclos_protocol::device::APPROVAL_CLOSE.to_owned());

@@ -21,6 +21,7 @@ import threading
 import time
 import types
 import unittest
+from types import SimpleNamespace
 from pathlib import Path
 from typing import Optional
 from unittest.mock import patch
@@ -330,7 +331,7 @@ class Reading(FakeBoardCase):
         self.assertEqual(self.board.read("main"), [{
             "task": "t_mine", "title": "Write the weekly report", "reason": "Which client is it for?",
             "since": 5_000, "revision": self.revision("t_mine"), "resume": held_tasks.RESUME, "resumable": True,
-            "waits_on": "person",
+            "waits_on": "person", "decision_owner": "unknown",
         }])
         self.assertEqual([t["task"] for t in self.board.read("research")], ["t_theirs"])
 
@@ -351,6 +352,7 @@ class Reading(FakeBoardCase):
         expected = json.loads((Path(__file__).resolve().parents[3] / "crates" / "enclos-protocol" / "tests"
                                / "fixtures" / "plugin" / "from_plugin_held_tasks.json").read_text())["tasks"][0]
         expected["revision"] = self.revision("t_a1b2")
+        expected["decision_owner"] = "team"
         self.assertEqual(self.board.read("main"), [expected])
 
     def test_the_gave_up_event_s_error_stands_in_for_a_cleared_one_and_one_failure_is_singular(self):
@@ -669,7 +671,7 @@ class Reading(FakeBoardCase):
         self.assertEqual(self.board.read("main"), [{
             "task": "t_loop", "title": "Write the weekly report", "reason": "Which client?", "since": 5_000,
             "revision": self.revision("t_loop"), "resume": "Decide on the agent's task board.", "resumable": False,
-            "waits_on": "person"}])
+            "waits_on": "person", "decision_owner": "unknown"}])
 
     def test_a_hermes_with_no_triage_status_still_reports_its_blocked_tasks(self):
         self.kb.create("t_1")
@@ -908,6 +910,63 @@ class Sent(FakeBoardCase, unittest.IsolatedAsyncioTestCase):
     async def test_an_empty_list_is_sent_so_the_bridge_releases_old_cards(self):
         await self.manager().refresh()
         self.assertEqual(self.lists(), [[]])
+
+    async def test_negotiated_snapshots_do_not_infer_recipient_or_episode(self):
+        self.kb.create("t_unknown")
+        self.kb.hold("t_unknown", payload={"kind": "needs_input"})
+        self.kb.create("t_team")
+        self.kb.hold("t_team", payload={"kind": "dependency"})
+        manager = self.manager()
+        await manager.refresh()
+        self.assertEqual(self.sent[-1]["type"], "held_tasks")
+        self.assertTrue(all("decision_owner" not in t for t in self.sent[-1]["tasks"]))
+
+        manager.decision_snapshots = True
+        with patch.object(held_tasks.time, "time", return_value=1_763_000_000):
+            await manager.refresh()
+            await manager.refresh()
+        self.assertEqual(self.sent[-1]["type"], "held_tasks.snapshot")
+        self.assertEqual(self.sent[-1]["revision"], 2)
+        self.assertEqual(self.sent[-1]["observed_at"], 1_763_000_000)
+        self.assertEqual({t["task"]: t["decision_owner"] for t in self.sent[-1]["tasks"]},
+                         {"t_team": "team", "t_unknown": "unknown"})
+        self.assertTrue(all("episode" not in t for t in self.sent[-1]["tasks"]))
+
+        self.kb.listing_error = RuntimeError("unavailable")
+        with self.assertLogs("enclos.held_tasks", "ERROR"):
+            await manager.refresh()
+        self.assertEqual(self.sent[-1]["revision"], 2)
+
+    async def test_snapshot_overflow_prioritizes_possible_decisions_and_recovers(self):
+        for index in range(32):
+            task = f"t_team{index}"
+            self.kb.create(task)
+            self.kb.hold(task, at=3000 + index, payload={"kind": "dependency"})
+        self.kb.create("t_person")
+        self.kb.hold("t_person", at=2000, payload={"kind": "dependency"})
+        manager = self.manager()
+        manager.decision_snapshots = True
+        manager.asks = SimpleNamespace(attach=lambda held, _: [
+            dict(entry, ask={"asked": 2000, "decision": "Synthetic question"})
+            if entry["task"] == "t_person" else entry for entry in held
+        ])
+        await manager.refresh()
+        self.assertEqual(self.sent, [])
+        manager.snapshot_limits = True
+        with self.assertLogs("enclos.held_tasks", "WARNING"):
+            await manager.refresh()
+        snapshot = self.sent[-1]
+        self.assertTrue(snapshot["truncated"])
+        self.assertEqual(len(snapshot["tasks"]), 32)
+        self.assertEqual(snapshot["tasks"][0]["task"], "t_person")
+        self.assertEqual(snapshot["tasks"][0]["decision_owner"], "person")
+        self.assertNotIn("episode", snapshot["tasks"][0])
+        self.kb.move("t_team0", "ready", "unblocked")
+        await manager.refresh()
+        self.assertEqual(self.sent[-1]["revision"], snapshot["revision"] + 1)
+        self.assertEqual(len(self.sent[-1]["tasks"]), 32)
+        self.assertNotIn("truncated", self.sent[-1])
+
 
     async def test_the_timer_reads_the_board_again(self):
         manager = self.manager(refresh_seconds=0.02)

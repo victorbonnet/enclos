@@ -112,7 +112,7 @@ def setUpModule():
     from gateway.config import PlatformConfig
 
 
-from enclos import held_tasks, protocol, task_events  # noqa: E402
+from enclos import held_tasks, protocol, questions, runtime_approvals, task_events  # noqa: E402
 
 TOKEN = "t" * 64
 
@@ -143,6 +143,55 @@ class AdapterTest(unittest.IsolatedAsyncioTestCase):
         await writer.drain()
         answer = json.loads(await asyncio.wait_for(reader.readline(), 5))
         self.assertEqual(answer["type"], "hello")
+
+    async def test_a_connect_while_a_stop_closes_the_server_waits_for_that_stop(self):
+        # Private review 2150, finding 2: `connect` bound the new listener while the old
+        # stop still waited for its server to close; that stop then cut off the
+        # connections the new listener had handed over, and removed the new socket. Now
+        # `connect` waits for the stop under way to end its teardown first: the new
+        # socket stays, and a bridge connecting to it stays connected.
+        self.adapter.STOP_JOIN_SECONDS = 0.2
+        old = self.adapter._server
+        entered = asyncio.Event()
+
+        async def stalled():
+            entered.set()
+            await asyncio.Event().wait()
+        self.adapter._server = types.SimpleNamespace(close=old.close, wait_closed=stalled)
+        stopping = asyncio.create_task(self.adapter.disconnect())
+        await asyncio.wait_for(entered.wait(), 5)
+        with self.assertLogs("enclos.adapter", "WARNING"):
+            self.assertTrue(await asyncio.wait_for(self.adapter.connect(), 5))
+            self.assertTrue(stopping.done())
+            await stopping
+        self.assertTrue(os.path.exists(self.path))
+        reader, writer = await self.bridge()
+        await self.hello(reader, writer)
+        self.assertIsNotNone(self.adapter._bridge)
+        self.assertTrue(self.adapter._serving)
+        writer.close()
+
+    async def test_a_question_update_whose_bridge_connection_fails_is_logged(self):
+        # Review 1548: the adapter's write returns False on `ConnectionError` instead of
+        # raising. A watcher's delivery of a question update logs that as it logs a write
+        # that raises; nothing is raised.
+        class Broken:
+            def write(self, data):
+                raise ConnectionResetError("synthetic: the bridge went away")
+
+            async def drain(self):
+                pass
+
+            def close(self):
+                pass
+        self.adapter._bridge = Broken()
+        update = protocol.message("question.update", question="synthetic-question", state="cancelled")
+        self.assertFalse(await self.adapter._write(update))
+        with self.assertLogs("enclos.questions", "WARNING") as logs:
+            await self.adapter._questions._deliver_watched(update)
+        self.assertTrue(any("synthetic-question" in r.getMessage() and "could not be delivered to the bridge"
+                            in r.getMessage() for r in logs.records))
+        self.adapter._bridge = None
 
     async def test_runtime_consumed_text_needs_no_file_receiver(self):
         from collections import OrderedDict
@@ -237,6 +286,272 @@ class AdapterTest(unittest.IsolatedAsyncioTestCase):
                 release.set()
                 await worker
             await self.adapter.disconnect()
+
+    @staticmethod
+    async def ended(reader) -> bytes:
+        """What the connection reads next, b"" where the adapter closed it."""
+        try:
+            return await asyncio.wait_for(reader.readline(), 3)
+        except ConnectionError:
+            return b""
+
+    @staticmethod
+    async def frames_until(reader, kind, seen):
+        """Reads frames into `seen` up to the first of `kind`, which it returns."""
+        while True:
+            frame = json.loads(await asyncio.wait_for(reader.readline(), 5))
+            seen.append(frame)
+            if frame["type"] == kind:
+                return frame
+
+    @staticmethod
+    async def frames_within(reader, seconds):
+        """The frames the bridge reads within `seconds`."""
+        frames = []
+        try:
+            while True:
+                frames.append(json.loads(await asyncio.wait_for(reader.readline(), seconds)))
+        except TimeoutError:
+            return frames
+
+    async def test_an_ack_that_frees_the_outbox_sends_the_update_and_notice_it_could_not_take(self):
+        # Private review 2039, finding 1: with the outbox full, a runtime approval's card
+        # closed and neither its terminal update nor its notice could be saved. The hello
+        # tried both before its replay was acknowledged, and nothing tried them again once
+        # the acknowledgements freed room: each needed another connection. Now each ack
+        # that frees room tries them, update first: one connection, the real hello and
+        # ack handlers, delivers both, each once, with room for one message at a time.
+        manager = self.adapter._questions
+        outbox = self.adapter._outbox
+        outbox._limit = 1
+        earlier = protocol.message_out("c", "an earlier reply")
+        self.assertTrue(outbox.put(earlier))
+        update = protocol.message("question.update", question="q-1", state="cancelled")
+        card = questions.Card(definition={"id": "q-1"}, conversation="c", native_id="n-1", session_key="s",
+                              entry=types.SimpleNamespace(uncertain_by=frozenset({runtime_approvals.APP})),
+                              native=None, ask_id="a-1", state="cancelled", update=update, queued=False)
+        manager.cards["q-1"] = card
+        manager.approval_ids.add("q-1")
+        manager.untold["q-1"] = (card, "stopped")
+        reader, writer = await self.bridge()
+        self.addCleanup(writer.close)
+        seen = []
+        with self.assertLogs("enclos.questions", "ERROR") as logs:
+            writer.write(line("hello", token=TOKEN, capabilities=["runtime_approvals"]))
+            await writer.drain()
+            await self.frames_until(reader, "hello", seen)
+            replayed = await self.frames_until(reader, "message.out", seen)
+            self.assertEqual(replayed["id"], earlier["id"])
+            # The hello tried both: the outbox, full, took neither.
+            for _ in range(100):
+                if "q-1" in manager.untold and not manager.notices:
+                    break
+                await asyncio.sleep(0.01)
+            self.assertIn("q-1", manager.untold)
+            self.assertFalse(card.queued)
+            # Its ack frees room for one: the update, which goes first.
+            writer.write(protocol.encode_line(protocol.ack(earlier["id"])))
+            await writer.drain()
+            written = await self.frames_until(reader, "question.update", seen)
+            self.assertEqual((written["id"], written["state"]), (update["id"], "cancelled"))
+            self.assertTrue(card.queued)
+            # The update's ack frees room for the notice.
+            writer.write(protocol.encode_line(protocol.ack(update["id"])))
+            await writer.drain()
+            notice = await self.frames_until(reader, "message.out", seen)
+            self.assertEqual(notice["text"], runtime_approvals.UNKNOWN_STOPPED)
+            writer.write(protocol.encode_line(protocol.ack(notice["id"])))
+            await writer.drain()
+            seen.extend(await self.frames_within(reader, 0.3))
+        self.assertTrue(any("could not be sent" in r.getMessage() for r in logs.records))
+        self.assertEqual([(f["type"], f["id"]) for f in seen if f["type"] in ("question.update", "message.out")],
+                         [("message.out", earlier["id"]), ("question.update", update["id"]),
+                          ("message.out", notice["id"])])
+        self.assertEqual(manager.untold, {})
+        self.assertEqual(outbox.pending(), [])
+
+    async def test_a_hello_that_comes_as_the_server_closes_takes_no_bridge_and_holds_no_stop(self):
+        # Private review 2039, finding 2: a connection still waiting for its hello as the
+        # channel stopped could send it while the stop waited for the server to close,
+        # take the bridge, be answered, and hold the stop until it ended. Now the stop
+        # closes such a connection, and a hello read while a stop is under way takes nothing.
+        reader, writer = await self.bridge()
+        self.addCleanup(writer.close)
+        for _ in range(100):
+            if self.adapter._connections:
+                break
+            await asyncio.sleep(0.01)
+        self.assertEqual(len(self.adapter._connections), 1)
+        server = self.adapter._server
+        wait_closed = server.wait_closed
+        entered, release = asyncio.Event(), asyncio.Event()
+        self.addCleanup(release.set)
+
+        async def held():
+            entered.set()
+            await release.wait()
+            await wait_closed()
+        with patch.object(server, "wait_closed", held):
+            stopping = asyncio.create_task(self.adapter.disconnect())
+            await asyncio.wait_for(entered.wait(), 3)
+            try:
+                writer.write(line("hello", token=TOKEN))
+                await writer.drain()
+            except ConnectionError:
+                pass
+            self.assertEqual(await self.ended(reader), b"")
+            self.assertIsNone(self.adapter._bridge)
+            release.set()
+            await asyncio.wait_for(stopping, 3)
+        self.assertIsNone(self.adapter._bridge)
+        self.assertEqual(self.adapter._connections, frozenset())
+
+    async def test_a_hello_while_a_stop_is_under_way_takes_no_bridge(self):
+        # The same before the stop closes anything: a hello that comes while the questions
+        # channel closes is refused rather than adopted by a channel about to close it.
+        entered, release = asyncio.Event(), asyncio.Event()
+        self.addCleanup(release.set)
+        close = self.adapter._questions.close
+
+        async def held():
+            entered.set()
+            await release.wait()
+            await close()
+        with patch.object(self.adapter._questions, "close", held):
+            stopping = asyncio.create_task(self.adapter.disconnect())
+            await asyncio.wait_for(entered.wait(), 3)
+            reader, writer = await self.bridge()
+            self.addCleanup(writer.close)
+            writer.write(line("hello", token=TOKEN))
+            await writer.drain()
+            self.assertEqual(await self.ended(reader), b"")
+            self.assertIsNone(self.adapter._bridge)
+            release.set()
+            await asyncio.wait_for(stopping, 3)
+
+    def held_closes(self):
+        """Holds each stop at the questions channel's close until `release` is set;
+        `entered` counts the stops held there."""
+        entered, release = [], asyncio.Event()
+        self.addCleanup(release.set)
+        close = self.adapter._questions.close
+
+        async def held():
+            entered.append(True)
+            await release.wait()
+            await close()
+        return patch.object(self.adapter._questions, "close", held), entered, release
+
+    async def until(self, condition):
+        for _ in range(300):
+            if condition():
+                return
+            await asyncio.sleep(0.01)
+        self.fail("The condition did not come")
+
+    async def test_a_stop_cancelled_before_it_closes_the_bridge_restores_the_channel(self):
+        # Private review 2039, finding 3: a stop cancelled before it closed the bridge left
+        # the bridge served but the adapter out of the plugin hooks' routing (`_ADAPTERS`),
+        # its board watch and incoming-files expiry stopped, until another stop. Now the
+        # channel is restored as it was, and the next stop completes the teardown.
+        registry = EnclosAdapter.disconnect.__globals__["_ADAPTERS"]
+        reader, writer = await self.bridge()
+        self.addCleanup(writer.close)
+        await self.hello(reader, writer)
+        self.assertIn(self.adapter, registry)
+        holding, entered, _ = self.held_closes()
+        with holding, patch.object(self.adapter._reporter, "start", wraps=self.adapter._reporter.start) as start:
+            stopping = asyncio.create_task(self.adapter.disconnect())
+            await self.until(lambda: entered)
+            self.assertNotIn(self.adapter, registry)
+            self.assertIsNone(self.adapter._incoming_cleanup)
+            stopping.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await stopping
+            start.assert_called_once_with()
+        self.assertIn(self.adapter, registry)
+        self.assertTrue(self.adapter._serving)
+        self.assertFalse(self.adapter._incoming_cleanup.done())
+        self.assertIsNone(self.adapter._drain_deadline)
+        self.assertEqual(self.adapter._stops, 0)
+        self.assertTrue(os.path.exists(self.path))
+        # The bridge is still served: a second hello is answered as one.
+        writer.write(line("hello", token=TOKEN))
+        await writer.drain()
+        answer = json.loads(await asyncio.wait_for(reader.readline(), 5))
+        self.assertEqual((answer["type"], answer["code"]), ("error", "bad_message"))
+        # The next stop completes the teardown.
+        await asyncio.wait_for(self.adapter.disconnect(), 5)
+        self.assertNotIn(self.adapter, registry)
+        self.assertFalse(self.adapter._serving)
+        self.assertIsNone(self.adapter._bridge)
+        self.assertIsNone(self.adapter._server)
+        self.assertFalse(os.path.exists(self.path))
+        self.assertEqual(await self.ended(reader), b"")
+
+    async def test_overlapping_stops_restore_only_once_none_goes_on(self):
+        # Two stops under way: cancelling one leaves the other stopping, and restores
+        # nothing; cancelling the last restores the channel. A stop that ends early once
+        # another has completed the teardown restores nothing either.
+        registry = EnclosAdapter.disconnect.__globals__["_ADAPTERS"]
+        holding, entered, _ = self.held_closes()
+        with holding:
+            first = asyncio.create_task(self.adapter.disconnect())
+            second = asyncio.create_task(self.adapter.disconnect())
+            await self.until(lambda: len(entered) == 2)
+            first.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await first
+            self.assertNotIn(self.adapter, registry)
+            self.assertIsNone(self.adapter._incoming_cleanup)
+            self.assertEqual(self.adapter._stops, 1)
+            self.assertIsNotNone(self.adapter._drain_deadline)
+            second.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await second
+        self.assertIn(self.adapter, registry)
+        self.assertTrue(self.adapter._serving)
+        self.assertFalse(self.adapter._incoming_cleanup.done())
+        # A stop completes the teardown; one cancelled after it restores nothing.
+        await asyncio.wait_for(self.adapter.disconnect(), 5)
+        holding, entered, _ = self.held_closes()
+        with holding:
+            late = asyncio.create_task(self.adapter.disconnect())
+            await self.until(lambda: entered)
+            late.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await late
+        self.assertNotIn(self.adapter, registry)
+        self.assertFalse(self.adapter._serving)
+        self.assertIsNone(self.adapter._incoming_cleanup)
+        self.assertFalse(os.path.exists(self.path))
+
+    async def test_a_stop_cancelled_once_it_closed_the_bridge_completes_its_teardown(self):
+        # Past the questions channel's close, nothing is restored: a stop cancelled while
+        # the server closes has closed the bridge, forgets the server and removes the socket.
+        registry = EnclosAdapter.disconnect.__globals__["_ADAPTERS"]
+        reader, writer = await self.bridge()
+        self.addCleanup(writer.close)
+        await self.hello(reader, writer)
+        server = self.adapter._server
+        entered = asyncio.Event()
+
+        async def held():
+            entered.set()
+            await asyncio.Event().wait()
+        with patch.object(server, "wait_closed", held):
+            stopping = asyncio.create_task(self.adapter.disconnect())
+            await asyncio.wait_for(entered.wait(), 3)
+            stopping.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await stopping
+        self.assertNotIn(self.adapter, registry)
+        self.assertFalse(self.adapter._serving)
+        self.assertIsNone(self.adapter._bridge)
+        self.assertIsNone(self.adapter._server)
+        self.assertIsNone(self.adapter._incoming_cleanup)
+        self.assertFalse(os.path.exists(self.path))
+        self.assertEqual(await self.ended(reader), b"")
 
     async def test_unknown_admission_releases_completed_capture_for_expiry(self):
         from test_incoming import message_in, part
