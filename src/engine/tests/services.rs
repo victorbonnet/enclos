@@ -3645,8 +3645,8 @@ fn a_stop_keeps_the_mark_while_an_unrecorded_updater_may_run() {
 /// for ended. The update runs no other command, starts no service again,
 /// keeps its mark and fails saying so, soon, however long the survivor
 /// holds its output; the run is in the audit log as failed. The next
-/// update and a start are refused until a `sandbox stop`, which ends what
-/// is left of it, clears the mark.
+/// update and a start are refused while the mark remains. A stop ends
+/// recorded sessions and clears the mark only if it can check the output.
 #[test]
 fn an_updater_whose_child_survives_runs_nothing_after_and_keeps_the_mark() {
     let (dir, engine, fake, name) = running_hermes("0.23.1");
@@ -3682,8 +3682,7 @@ fn an_updater_whose_child_survives_runs_nothing_after_and_keeps_the_mark() {
     assert!(message.contains("not seen to end"), "{message}");
     refused_after_unended(&engine, &name);
 
-    done(engine.stop_sandbox(&alice(), &name, Confirm::Yes).unwrap());
-    assert!(!running_mark(&engine).exists());
+    check_stop_after_output_released(&engine, &name);
     assert!(open_sessions(&engine, &name).is_empty());
 }
 
@@ -3763,6 +3762,32 @@ fn last_stop_entry(engine: &Engine) -> (AuditResult, String) {
     (finished.outcome.result, finished.outcome.message)
 }
 
+fn assert_output_lookup_unavailable(message: &str) {
+    assert!(
+        message.contains("whether a process still holds its updater's output could not be told")
+            && message.contains("which processes hold pipe")
+            && message.contains("cannot be looked at on this host"),
+        "{message}"
+    );
+}
+
+/// Linux can confirm the pipe is unheld. macOS keeps the mark even after
+/// the test has ended every process holding the pipe.
+fn check_stop_after_output_released(engine: &Engine, name: &SandboxName) {
+    let stopped = engine.stop_sandbox(&alice(), name, Confirm::Yes);
+    if cfg!(target_os = "macos") {
+        assert_output_lookup_unavailable(&stopped.unwrap_err().to_string());
+        assert!(running_mark(engine).exists());
+        let (result, message) = last_stop_entry(engine);
+        assert_eq!(result, AuditResult::Failed, "{message}");
+        assert_output_lookup_unavailable(&message);
+        refused_after_unended(engine, name);
+    } else {
+        done(stopped.unwrap());
+        assert!(!running_mark(engine).exists());
+    }
+}
+
 /// The number of the last audit entry, to look at those written after it.
 fn last_seq(engine: &Engine) -> u64 {
     engine.audit(None).unwrap().last().map_or(0, |e| e.seq)
@@ -3821,7 +3846,7 @@ fn one_failed_whole_stop_since(engine: &Engine, since: u64) {
 /// output, and its session stays open. A `sandbox stop` ends that session
 /// but fails while the output is held, its audit entry failed, and keeps
 /// the mark: the next update and a start are still refused. Once nothing
-/// holds it, a stop clears the mark.
+/// holds it, a stop clears the mark on Linux and keeps it on macOS.
 #[test]
 fn an_updater_whose_output_a_hidden_process_holds_does_not_hang() {
     let (_dir, mut engine, fake, name) = running_hermes("0.23.1");
@@ -3865,19 +3890,22 @@ fn an_updater_whose_output_a_hidden_process_holds_does_not_hang() {
         .stop_sandbox(&alice(), &name, Confirm::Yes)
         .unwrap_err()
         .to_string();
-    assert!(
-        said.contains("processes still hold its updater's output")
-            && said.contains(&held.to_string()),
-        "{said}"
-    );
+    if cfg!(target_os = "macos") {
+        assert_output_lookup_unavailable(&said);
+    } else {
+        assert!(
+            said.contains("processes still hold its updater's output")
+                && said.contains(&held.to_string()),
+            "{said}"
+        );
+    }
     assert!(running_mark(&engine).exists());
     let (result, message) = last_stop_entry(&engine);
     assert_eq!(result, AuditResult::Failed, "{message}");
     refused_after_unended(&engine, &name);
 
     end_hidden(&hidden);
-    done(engine.stop_sandbox(&alice(), &name, Confirm::Yes).unwrap());
-    assert!(!running_mark(&engine).exists());
+    check_stop_after_output_released(&engine, &name);
     assert!(open_sessions(&engine, &name).is_empty());
 }
 
@@ -3921,7 +3949,8 @@ fn stop_from_another_command(
 /// update and ends the updater's session, then waits for the update to end
 /// and fails, its audit entry failed, as the update's mark stays while that
 /// output is held. It never says the sandbox stopped while that is not
-/// confirmed. Once nothing holds it, a stop succeeds and clears the mark.
+/// confirmed. Once nothing holds it, a stop clears the mark on Linux
+/// and keeps it on macOS.
 #[test]
 fn a_stop_that_cancels_an_update_whose_output_stays_held_fails() {
     let (dir, mut engine, fake, name) = running_hermes("0.23.1");
@@ -3955,18 +3984,21 @@ fn a_stop_that_cancels_an_update_whose_output_stays_held_fails() {
     assert_eq!(spawned.get(), 1);
     assert!(fake.started.borrow().is_empty(), "nothing started again");
     let stopped = stopped.unwrap_err();
-    assert!(
-        stopped.contains("processes still hold its updater's output"),
-        "{stopped}"
-    );
+    if cfg!(target_os = "macos") {
+        assert_output_lookup_unavailable(&stopped);
+    } else {
+        assert!(
+            stopped.contains("processes still hold its updater's output"),
+            "{stopped}"
+        );
+    }
     assert!(running_mark(&engine).exists());
     one_failed_whole_stop_since(&engine, since);
     assert_eq!(state_of(&engine, &name), SandboxState::Stopped);
     refused_after_unended(&engine, &name);
 
     end_hidden(&hidden);
-    done(engine.stop_sandbox(&alice(), &name, Confirm::Yes).unwrap());
-    assert!(!running_mark(&engine).exists());
+    check_stop_after_output_released(&engine, &name);
 }
 
 /// A `sandbox stop` that cancels an update whose end it cannot see (the
@@ -4100,8 +4132,7 @@ fn an_updater_whose_leftovers_cannot_be_looked_at_keeps_the_mark() {
     assert!(running_mark(&engine).exists());
 
     engine.update_at = None;
-    done(engine.stop_sandbox(&alice(), &name, Confirm::Yes).unwrap());
-    assert!(!running_mark(&engine).exists());
+    check_stop_after_output_released(&engine, &name);
 }
 
 /// A `sandbox stop` that takes the lifecycle turn just before step 9 of an
@@ -4329,7 +4360,8 @@ fn a_policy_put_in_force_during_an_update_starts_no_updater_under_it() {
 /// its mark and fails; a `sandbox stop` keeps the mark while that output is
 /// held. Then, with nothing left of it, the update still keeps its mark,
 /// as nothing (no scope here) shows that all it started ended, and a stop
-/// that finds nothing holding its output or a marker clears it.
+/// that finds nothing holding its output or a marker clears it on Linux.
+/// On macOS, stop cannot check the pipe and keeps the mark.
 #[test]
 fn an_updater_started_but_not_recorded_keeps_the_mark_and_starts_nothing() {
     use std::os::unix::process::CommandExt;
@@ -4396,12 +4428,18 @@ fn an_updater_started_but_not_recorded_keeps_the_mark_and_starts_nothing() {
         .stop_sandbox(&alice(), &name, Confirm::Yes)
         .unwrap_err()
         .to_string();
-    assert!(
-        said.contains("processes still hold its updater's output")
-            && said.contains(&left.to_string()),
-        "{said}"
-    );
+    if cfg!(target_os = "macos") {
+        assert_output_lookup_unavailable(&said);
+    } else {
+        assert!(
+            said.contains("processes still hold its updater's output")
+                && said.contains(&left.to_string()),
+            "{said}"
+        );
+    }
     assert!(running_mark(&engine).exists());
+    let (result, message) = last_stop_entry(&engine);
+    assert_eq!(result, AuditResult::Failed, "{message}");
 
     kill(left, false);
     let begun = std::time::Instant::now();
@@ -4415,8 +4453,12 @@ fn an_updater_started_but_not_recorded_keeps_the_mark_and_starts_nothing() {
         );
         std::thread::sleep(Duration::from_millis(20));
     }
-    done(engine.stop_sandbox(&alice(), &name, Confirm::Yes).unwrap());
-    assert!(!running_mark(&engine).exists());
+    check_stop_after_output_released(&engine, &name);
+    if cfg!(target_os = "macos") {
+        // The test has verified the survivor exited. Remove the retained
+        // mark to exercise a second update with no surviving process.
+        std::fs::remove_file(running_mark(&engine)).unwrap();
+    }
 
     // Nothing of it left, and still not seen to have ended whole.
     leave.set(false);
@@ -4432,8 +4474,7 @@ fn an_updater_started_but_not_recorded_keeps_the_mark_and_starts_nothing() {
     );
     assert!(fake.started.borrow().is_empty(), "no service put back");
     assert!(running_mark(&engine).exists());
-    done(engine.stop_sandbox(&alice(), &name, Confirm::Yes).unwrap());
-    assert!(!running_mark(&engine).exists());
+    check_stop_after_output_released(&engine, &name);
 }
 
 /// A sandbox awaiting a whole start, with the mark of an update that did
@@ -5578,7 +5619,8 @@ fn a_stop_with_survivors_whose_cancellation_is_unconfirmed_keeps_the_survivors()
 /// The mark of an update that did not end names its updater's output in a
 /// line that does not read: that is never taken for no output named. The
 /// stop keeps the mark and fails saying so; with the line put right and
-/// nothing holding that output, a stop clears it.
+/// nothing holding that output, a stop clears it on Linux and keeps it
+/// on macOS, where the pipe lookup is unavailable.
 #[test]
 fn a_stop_keeps_the_mark_while_its_updaters_output_cannot_be_read() {
     let (_dir, engine, _fake, name) = hermes_with_services();
@@ -5605,8 +5647,7 @@ fn a_stop_keeps_the_mark_while_its_updaters_output_cannot_be_read() {
     let pipe = rustix::fs::fstat(&reader).unwrap().st_ino;
     drop((reader, writer));
     engine.mark_update_output(&name, pipe).unwrap();
-    done(engine.stop_sandbox(&alice(), &name, Confirm::Yes).unwrap());
-    assert!(!running.exists());
+    check_stop_after_output_released(&engine, &name);
 }
 
 /// What an updater left holds its output, unseen: the look at that pipe
