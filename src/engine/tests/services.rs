@@ -4590,19 +4590,20 @@ fn a_host_pause_recorded_before_an_update_keeps_the_gateway_down_after_it() {
     assert!(engine.installed_labels(&name).unwrap().contains(&gateway));
 }
 
-/// A pause asked between step 6 and step 9 of a runtime update is refused
-/// before anything is written, asking to run it again once the update has
-/// ended, rather than recorded where step 9 would not see it or with nothing
-/// to hold: never silently lost. The update then starts its services again,
-/// and the pause run again holds the gateway down.
+/// A pause asked between step 6 and step 9 of a runtime update, when the
+/// sandbox has no runtime service installed, is neither refused nor lost: its
+/// coverage is recorded, a sandbox pause included, and step 9 then starts
+/// the sandbox's other services and keeps the gateway down, owed to that
+/// pause, for `sandbox resume` to install.
 #[test]
-fn a_pause_asked_while_an_update_runs_is_refused_and_not_lost() {
-    let (_dir, mut engine, _fake, name) = running_hermes("0.23.1");
-    let gateway = engine.label(&name, Unit::Runtime(GATEWAY)).unwrap();
+fn a_pause_asked_while_an_update_runs_is_recorded_and_honoured() {
+    let (_dir, mut engine, fake, name) = running_hermes("0.23.1");
+    let [proxy, gateway] =
+        [Unit::Proxy, Unit::Runtime(GATEWAY)].map(|u| engine.label(&name, u).unwrap());
     let spawned = Rc::new(Cell::new(0));
     stand_in_updater(&mut engine, "echo updated", &spawned, |_| {});
-    let refused = Rc::new(RefCell::new(Vec::new()));
-    let said = Rc::clone(&refused);
+    let asked = Rc::new(RefCell::new(Vec::new()));
+    let said = Rc::clone(&asked);
     at_each_step(&mut engine, move |engine, at| {
         if at != UpdateAt::Command(0) {
             return;
@@ -4624,28 +4625,30 @@ fn a_pause_asked_while_an_update_runs_is_refused_and_not_lost() {
             .unwrap(),
     );
     assert!(end.succeeded && !end.cancelled, "{end:?}");
-    let refused = refused.borrow();
-    assert_eq!(refused.len(), 2);
-    for said in refused.iter() {
-        let said = said.as_ref().unwrap_err();
-        assert!(
-            said.contains("a runtime update of sandbox home is running or did not end")
-                && said.contains("nothing was paused")
-                && said.contains("Run the pause again once the update has ended"),
-            "{said}"
-        );
+    let asked = asked.borrow();
+    assert_eq!(asked.len(), 2);
+    for said in asked.iter() {
+        assert!(said.is_ok(), "{said:?}");
     }
+    let installed = engine.installed_labels(&name).unwrap();
     assert!(
-        engine.state.host_pause().unwrap().is_none(),
-        "nothing written"
+        !installed.contains(&gateway) && installed.contains(&proxy),
+        "{installed:?} {end:?}"
     );
-    assert!(engine.installed_labels(&name).unwrap().contains(&gateway));
+    assert_eq!(state_of(&engine, &name), SandboxState::Running);
+    assert!(engine.read_host_pause().in_force());
+    let row = engine.state.sandbox_pause(&name).unwrap().unwrap();
+    assert!(
+        row.released.is_none() && row.labels.contains(&gateway.to_string()),
+        "owed: {row:?}"
+    );
 
-    let paused = engine
-        .pause_sandboxes(&alice(), crate::engine::PauseScope::All, None)
+    let resumed = engine
+        .resume_sandboxes(&alice(), crate::engine::PauseScope::All, None)
         .unwrap();
-    assert!(!paused.any_failed(), "{paused:?}");
-    assert!(!engine.installed_labels(&name).unwrap().contains(&gateway));
+    assert!(!resumed.any_failed(), "{resumed:?}");
+    assert!(engine.installed_labels(&name).unwrap().contains(&gateway));
+    assert_eq!(units_of(&fake, &gateway).len(), 1);
 }
 
 /// An agent's command paused the gateway after the update looked at the
@@ -5298,6 +5301,75 @@ fn paused_runtime_services_are_back_after_step_six_fails_before_any_stop() {
     assert_eq!(state_of(&engine, &name), SandboxState::Running);
     assert!(!engine.layout.run_dir().join("home.update.paused").exists());
     assert!(!running_mark(&engine).exists());
+}
+
+/// A host pause has recorded the gateway and not yet stopped it when step 6
+/// of an update removes it, then fails as the proxy refuses its stop. The
+/// put-back reads that record under the lock it installs under: the gateway
+/// stays down and owed to the pause (ADR 0079), and `sandbox resume`
+/// installs it.
+#[test]
+fn a_step_six_put_back_keeps_a_gateway_a_recorded_pause_holds_down() {
+    let (_dir, mut engine, fake, name) = running_hermes("0.23.1");
+    let [proxy, gateway] =
+        [Unit::Proxy, Unit::Runtime(GATEWAY)].map(|u| engine.label(&name, u).unwrap());
+    let spawned = Rc::new(Cell::new(0));
+    stand_in_updater(&mut engine, "echo updated", &spawned, |_| {});
+    let manager = Rc::clone(&fake);
+    let (held, kept) = (gateway.to_string(), proxy.to_string());
+    at_each_step(&mut engine, move |engine, at| {
+        if at != UpdateAt::StepSix {
+            return;
+        }
+        // The pause's row, as written before it stops what it records.
+        let lock = engine.state.lock().unwrap();
+        let row = crate::model::pause::SandboxPauseRecord {
+            sandbox: "home".parse().unwrap(),
+            labels: vec![held.clone()],
+            kept: vec![kept.clone()],
+            released: None,
+            at: crate::model::now(),
+            by: alice(),
+        };
+        engine
+            .state
+            .begin_pause(&lock, true, false, &alice(), row.at, &[row])
+            .unwrap();
+        drop(lock);
+        *manager.refuse_stop.borrow_mut() = Some(kept.clone());
+        *manager.refuse_stop_once.borrow_mut() = true;
+    });
+
+    let said = engine
+        .update_runtime(&alice(), &name, Confirm::Yes)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        said.contains("its services and sessions could not be stopped"),
+        "{said}"
+    );
+    assert_eq!(spawned.get(), 0, "no updater ran");
+    assert!(
+        fake.stopped.borrow().contains(&gateway),
+        "step 6 removed it"
+    );
+    let installed = engine.installed_labels(&name).unwrap();
+    assert!(
+        !installed.contains(&gateway) && installed.contains(&proxy),
+        "{installed:?}"
+    );
+    assert!(units_of(&fake, &gateway).is_empty(), "not installed again");
+    let row = engine.state.sandbox_pause(&name).unwrap().unwrap();
+    assert!(
+        row.released.is_none() && row.labels.contains(&gateway.to_string()),
+        "owed: {row:?}"
+    );
+
+    let resumed = engine
+        .resume_sandboxes(&alice(), crate::engine::PauseScope::All, None)
+        .unwrap();
+    assert!(!resumed.any_failed(), "{resumed:?}");
+    assert!(engine.installed_labels(&name).unwrap().contains(&gateway));
 }
 
 /// A `sandbox stop` cancels an update: the mark is written, then the state

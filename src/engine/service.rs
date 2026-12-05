@@ -357,7 +357,9 @@ impl Engine {
         // No undo: what was installed stays, as each can run without the
         // others, and no stop is asked outside the lock of a label another
         // command may have installed since.
-        let started = match self.install_services(by, name, kept, Some(&only), false, &trace) {
+        // A pause recorded before or during the update keeps its members
+        // down and owed to it (ADR 0079), as at step 9.
+        let started = match self.install_services(by, name, kept, Some(&only), true, &trace) {
             Ok(started) => started,
             // Before any install was asked: nothing of it to say, but what
             // became of `plan.replace` under the lock, when it was removed
@@ -653,9 +655,9 @@ impl Engine {
     /// installed on its own, the sessions it replaces ended first for it
     /// alone, and those refused or not asked are told back in `only.failed`
     /// ([`Engine::put_back_services`]); a namespace holder among them is
-    /// looked at and installed in the holder turn alone. Given `hold_paused`
-    /// and no `only`, the runtime services a pause record holds down are
-    /// left out ([`Engine::held_by_pause`]). `trace` keeps what the undo of
+    /// looked at and installed in the holder turn alone. Given `hold_paused`,
+    /// the runtime services a pause record holds down are left out
+    /// ([`Engine::held_by_pause`]), neither installed nor said failed. `trace` keeps what the undo of
     /// a failed install needs.
     fn install_services(
         &self,
@@ -793,7 +795,7 @@ impl Engine {
                             units.push((unit, service));
                         }
                     }
-                    if hold_paused && only.is_none() {
+                    if hold_paused {
                         let held = self.held_by_pause(lock, by, &record)?;
                         units.retain(|(_, s)| !held.contains(&s.label));
                     }
@@ -1118,16 +1120,18 @@ impl Engine {
         Ok(self.installed_labels(name)?.iter().any(|l| *l != holder))
     }
 
-    /// For step 9 of `runtime update`, under the state `lock` its install is
-    /// made under: the labels of the sandbox's runtime services that a host
+    /// For each path of `runtime update` that installs its runtime services
+    /// again (step 9, step 6's put-back, the put-back of what an agent's
+    /// command paused), under the state `lock` its install is made under:
+    /// the labels of the sandbox's runtime services that a host
     /// or sandbox pause record in force now holds down (ADR 0079), which are
     /// not installed. Held is a member whose row is not released, or one
     /// with no row while the pause covers every sandbox. Each held is
     /// recorded owed to that pause, beside the services the start installs
     /// that stay running (the proxy, the namespace holder), so that
-    /// `sandbox resume` installs it. A pause asked while an update runs is
-    /// refused ([`Engine::pause_sandboxes`]), so a record step 9 does not see
-    /// here is never written before the update ends.
+    /// `sandbox resume` installs it. A pause asked while an update runs
+    /// records its coverage all the same ([`Engine::pause_sandboxes`]), an
+    /// empty row when no runtime service is installed then.
     pub(super) fn held_by_pause(
         &self,
         lock: &StateLock,

@@ -395,7 +395,7 @@ impl Engine {
             "services start",
             Some(name.to_string()),
             installed_again,
-            |_lock| self.install_paused(name, paused, false),
+            |_lock| self.install_paused(name, paused, false, None),
         );
         drop(turn);
         Ok(restarted)
@@ -405,12 +405,16 @@ impl Engine {
     /// as `sandbox start` installs them, unless the sandbox was stopped
     /// meanwhile (it is no longer recorded running, or its other services
     /// were removed): `None` then. Given `missing`, only those not installed
-    /// now.
+    /// now. Given `hold`, the state lock this is called under and who for,
+    /// for an update's own put-back: the runtime services a host or sandbox
+    /// pause record in force holds down are not installed and stay owed to
+    /// it ([`Engine::held_by_pause`]).
     fn install_paused(
         &self,
         name: &SandboxName,
         paused: &Paused,
         missing: bool,
+        hold: Option<(&StateLock, &Actor)>,
     ) -> Result<Option<Vec<ServiceLabel>>> {
         let record = self.record(name)?;
         if !matches!(record.state, SandboxState::Running) {
@@ -420,12 +424,16 @@ impl Engine {
         if paused.others.iter().any(|l| !installed.contains(l)) {
             return Ok(None);
         }
+        let held = match hold {
+            Some((lock, by)) => self.held_by_pause(lock, by, &record)?,
+            None => Vec::new(),
+        };
         let store_env = self.service_store_env(&self.policy(name)?.snapshot.policy)?;
         self.create_logs_dir(name)?;
         let mut labels = Vec::new();
         for unit in &paused.units {
             let unit = self.service_unit(&record, *unit, &store_env)?;
-            if missing && installed.contains(&unit.label) {
+            if (missing && installed.contains(&unit.label)) || held.contains(&unit.label) {
                 continue;
             }
             self.services.start(&unit)?;
@@ -506,7 +514,9 @@ impl Engine {
                     "services start",
                     Some(name.to_string()),
                     installed_again,
-                    |_lock| self.install_paused(name, &paused, true),
+                    // A pause recorded since keeps its members down and
+                    // owed to it (ADR 0079).
+                    |lock| self.install_paused(name, &paused, true, Some((lock, by))),
                 )
                 .map(|_| ()),
         }
@@ -527,25 +537,6 @@ impl Engine {
     ) -> Result<PauseReport> {
         let lock = self.state.lock()?;
         let (is_all, targets) = self.resolve_pause_targets(&scope)?;
-        // Refused while a runtime update of a target runs or did not end
-        // (its mark there), before anything is written: its step 9 decides
-        // what is installed from the pause records it reads under this lock,
-        // and a pause between its steps 6 and 9 finds no runtime service to
-        // record. Checked under the lock this pause writes its record in, so
-        // an update that marks itself after this check meets that record.
-        let updating: Vec<&str> = targets
-            .iter()
-            .filter(|n| self.unfinished_update(n))
-            .map(SandboxName::as_str)
-            .collect();
-        if !updating.is_empty() {
-            return Err(Error::Session {
-                what: format!(
-                    "a runtime update of sandbox {} is running or did not end, so nothing was paused and nothing was changed. Run the pause again once the update has ended; `enclos sandbox stop` ends an update that did not.",
-                    updating.join(", ")
-                ),
-            });
-        }
         let current_host = self.state.host_pause()?;
         let current_rev = current_host.as_ref().map_or(0, |h| h.revision);
         if let Some(expected) = expected_revision
@@ -588,11 +579,21 @@ impl Engine {
         let mut any_to_stop = false;
         let mut any_repause_owed = false;
         let mut any_membership_change = false;
+        // A target whose runtime update runs or did not end (its mark there)
+        // is never refused nor left out: between its steps 6 and 9 it has no
+        // runtime service to stop, so its coverage is recorded all the same,
+        // an empty row if it has none, and every path of that update that
+        // installs its runtime services again reads this record under the
+        // state lock it installs under and withholds them, owed to this
+        // pause ([`Engine::held_by_pause`]). Read under the lock this record
+        // is written in, so an update that marks itself after meets it.
+        let mut any_updating = false;
 
         for name in &targets {
             let record = self.record(name)?;
             let installed_rt = self.installed_runtime_services(name)?;
             let existing = self.state.sandbox_pause(name)?;
+            let updating = self.unfinished_update(name);
             if !installed_rt.is_empty() {
                 let rt_labels: Vec<ServiceLabel> =
                     installed_rt.iter().map(|(_, l)| l.clone()).collect();
@@ -612,6 +613,7 @@ impl Engine {
                         planned.push((name.clone(), TargetPlan::RePauseOwed { row: row.clone() }));
                     } else {
                         any_membership_change = true;
+                        any_updating |= updating;
                         planned
                             .push((name.clone(), TargetPlan::ClearReleased { row: row.clone() }));
                     }
@@ -632,6 +634,7 @@ impl Engine {
                 }
             } else {
                 any_membership_change = true;
+                any_updating |= updating;
                 planned.push((
                     name.clone(),
                     TargetPlan::NoServices {
@@ -645,8 +648,11 @@ impl Engine {
         // at least one named sandbox has services to stop. When a record IS in
         // force, membership grows to include newly named stopped sandboxes and
         // clears `released` on previously released members.
-        let write_record =
-            is_all || any_to_stop || any_repause_owed || (in_force && any_membership_change);
+        let write_record = is_all
+            || any_to_stop
+            || any_repause_owed
+            || any_updating
+            || (in_force && any_membership_change);
 
         // Open one audit entry BEFORE the first row is written.
         let subject = scope.subject();
