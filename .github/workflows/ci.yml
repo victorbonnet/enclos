@@ -539,7 +539,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [macos-26, ubuntu-24.04]
-        openclaw: [tested, '2026.11.5']
+        openclaw: [tested, minimum]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -554,12 +554,17 @@ jobs:
       - name: Install the supported public SDK without running package scripts
         shell: bash
         env:
-          OPENCLAW_MATRIX_VERSION: ${{ matrix.openclaw }}
+          OPENCLAW_MATRIX_RELEASE: ${{ matrix.openclaw }}
         run: |
-          version="$OPENCLAW_MATRIX_VERSION"
-          if [[ "$version" == tested ]]; then
-            version=$(sed -n "s/^export const TESTED_OPENCLAW = '\([0-9][0-9.]*\)';\$/\1/p" channels/openclaw/channel.js)
-          fi
+          case "$OPENCLAW_MATRIX_RELEASE" in
+            tested)
+              version=$(sed -n "s/^export const TESTED_OPENCLAW = '\([0-9][0-9.]*\)';\$/\1/p" channels/openclaw/channel.js)
+              ;;
+            minimum)
+              version=$(sed -n "s/^const MINIMUM_OPENCLAW = '\([0-9][0-9.]*\)';\$/\1/p" channels/openclaw/channel.js)
+              ;;
+            *) version='' ;;
+          esac
           if [[ ! "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
             echo "::error::Expected exactly one OpenClaw release version"
             exit 1

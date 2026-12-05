@@ -239,8 +239,11 @@ ENCLOS_OPENCLAW_PACKAGE=/path/to/installed/openclaw node --test channels/opencla
 The build uses Node's type stripper to emit `index.js` from `index.ts`; the emitted
 JavaScript ships with enclos. No TypeScript compiler or upstream development
 dependencies are installed. The transport tests use disposable Unix sockets and
-fake secrets, and read the Rust/Hermes wire fixtures. Native SDK registration and
-session-key checks are optional when the exact installed package is unavailable.
+fake secrets, and read the Rust/Hermes wire fixtures. Set `ENCLOS_OPENCLAW_PACKAGE`
+to the installed OpenClaw package directory to enable the native SDK probes.
+The installed version must match `TESTED_OPENCLAW` by default. To probe another
+supported release, set `ENCLOS_OPENCLAW_EXPECTED_VERSION` to its exact version.
+The native SDK tests fail if that variable is set without `ENCLOS_OPENCLAW_PACKAGE`.
 The approval source harness uses public SDK lifecycle calls and an in-memory
 canonical resolver transport: it verifies native action sets, exact reviewer
 parameters and receipts without starting a gateway client or executing a command.
