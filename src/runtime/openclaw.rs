@@ -10,10 +10,10 @@ use serde_json::{Value, json};
 use super::home::{read_text, unreadable};
 use super::settings::{Held, SettingsFile, SettingsFinding, dotenv_line, names_a_secret};
 use super::{
-    AgentDeleteMode, AgentFacts, AppChannel, DiskPart, HomeFile, HomePath, Installer,
-    ListenerPorts, NotRead, RuntimeAdapter, RuntimeAgentName, RuntimeFacts, RuntimeListener,
-    RuntimeRequirement, RuntimeService, SandboxCommand, SecretFileFormat, SecretFiles,
-    SecretTarget, ServiceName, Unreadable, ValueAt,
+    AgentDeleteMode, AgentFacts, AppChannel, DiskPart, FreshDefaults, FreshSettings, HomeFile,
+    HomePath, Installer, ListenerPorts, NotRead, RuntimeAdapter, RuntimeAgentName, RuntimeFacts,
+    RuntimeListener, RuntimeRequirement, RuntimeService, SandboxCommand, SecretFileFormat,
+    SecretFiles, SecretTarget, ServiceName, Unreadable, ValueAt,
 };
 use crate::model::agent::AgentName;
 use crate::model::channel::{Channel, ChannelUser};
@@ -28,8 +28,16 @@ const LATEST_RELEASE: &str = "https://registry.npmjs.org/openclaw/latest";
 /// The OpenClaw releases enclos's runtime tests passed with before this
 /// enclos release (ADR 0074, proposed): `TESTED_OPENCLAW`, which CI
 /// installs, among them.
-const CHECKED_RELEASES: &[&str] = &["2026.11.5"];
+const CHECKED_RELEASES: &[&str] = &["2026.11.5", "2026.11.12"];
 const CONFIG: &str = ".openclaw/openclaw.json";
+/// The sandbox-wide setting a fresh install turns off: OpenClaw's legacy
+/// (v1) browser-relay login.
+const LEGACY_RELAY_AUTH: &str = "browser.extensionRelay.allowLegacyAuth";
+const LEGACY_RELAY_AUTH_AT: &str = "/browser/extensionRelay/allowLegacyAuth";
+/// The whole settings file a fresh install creates before its installer
+/// runs ([`RuntimeAdapter::fresh_settings`]): the legacy login off as a JSON
+/// boolean, and nothing else.
+const FRESH_CONFIG: &str = "{\"browser\":{\"extensionRelay\":{\"allowLegacyAuth\":false}}}\n";
 const MAX_CONFIG: u64 = 256 * 1024;
 const MAX_AGENTS: usize = 512;
 const GATEWAY: ServiceName = ServiceName::new("gateway");
@@ -288,6 +296,36 @@ impl RuntimeAdapter for OpenClaw {
     }
     fn create_agent(&self, name: &AgentName) -> SandboxCommand {
         SandboxCommand::from_words(&["enclos-openclaw-agent", "add", name.as_str()])
+    }
+    fn fresh_settings(&self) -> Option<FreshSettings> {
+        // OpenClaw's legacy (v1) browser-relay login off, for a sandbox
+        // whose `~/.openclaw` enclos creates before the installer runs; v2
+        // clients are unaffected. The key is sandbox-wide, so it covers the
+        // implicit `main` and every later agent. A home that has
+        // `~/.openclaw` already, a reinstall, and anything a person or the
+        // installer writes there later are left as they are. That the
+        // served installer and OpenClaw accept this file as the whole of
+        // their settings has not been run against a live OpenClaw.
+        Some(FreshSettings {
+            folder: ".openclaw",
+            file: "openclaw.json",
+            contents: FRESH_CONFIG,
+            setting: LEGACY_RELAY_AUTH,
+            value: "false",
+        })
+    }
+    fn fresh_defaults(&self, home: &Path) -> Result<FreshDefaults, Unreadable> {
+        // Only a JSON boolean `false` turns the legacy login off; anything
+        // else a person wrote there is theirs, kept and named, its value
+        // shown only when it is a boolean.
+        Ok(match config(home)?.pointer(LEGACY_RELAY_AUTH_AT) {
+            None => FreshDefaults::Absent,
+            Some(Value::Bool(false)) => FreshDefaults::Applied,
+            Some(Value::Bool(true)) => FreshDefaults::Kept(format!("{LEGACY_RELAY_AUTH} is true")),
+            Some(_) => FreshDefaults::Kept(format!(
+                "{LEGACY_RELAY_AUTH} holds a value other than false"
+            )),
+        })
     }
     fn agent_delete_mode(&self) -> AgentDeleteMode {
         AgentDeleteMode::RuntimeService
@@ -1077,6 +1115,99 @@ mod tests {
     fn save(home: &Path, text: &str) {
         std::fs::create_dir_all(home.join(".openclaw")).unwrap();
         std::fs::write(home.join(CONFIG), text).unwrap();
+    }
+
+    #[test]
+    fn the_legacy_login_default_is_not_set_per_agent() {
+        let name: AgentName = "scout".parse().unwrap();
+        assert!(
+            OpenClaw.after_create_agent(&name).is_empty(),
+            "sandbox-wide setting must not run per agent"
+        );
+    }
+
+    /// The settings a fresh install creates are `~/.openclaw/openclaw.json`
+    /// and nothing else, holding the legacy login off as the JSON boolean
+    /// OpenClaw's guard needs, which enclos's own reading of them then
+    /// calls applied; they parse as the settings of one implicit `main`.
+    #[test]
+    fn fresh_settings_are_the_whole_config_with_the_legacy_login_off() {
+        let fresh = OpenClaw.fresh_settings().unwrap();
+        assert_eq!(
+            format!("{}/{}", fresh.folder, fresh.file),
+            CONFIG,
+            "the file OpenClaw reads"
+        );
+        assert_eq!(fresh.setting, LEGACY_RELAY_AUTH);
+        assert_eq!(fresh.value, "false");
+        let parsed = parse(fresh.contents).unwrap();
+        assert_eq!(
+            parsed,
+            json!({"browser": {"extensionRelay": {"allowLegacyAuth": false}}})
+        );
+        let home = tempfile::tempdir().unwrap();
+        save(home.path(), fresh.contents);
+        assert_eq!(
+            OpenClaw.fresh_defaults(home.path()),
+            Ok(FreshDefaults::Applied)
+        );
+        assert_eq!(OpenClaw.agents_in(home.path()).unwrap(), [agent("main")]);
+    }
+
+    #[test]
+    fn fresh_defaults_tell_absent_from_applied_from_kept_and_fail_closed_on_corrupt_or_linked_config()
+     {
+        let home = tempfile::tempdir().unwrap();
+        let read = || OpenClaw.fresh_defaults(home.path());
+        assert_eq!(read(), Ok(FreshDefaults::Absent));
+
+        save(home.path(), "{}");
+        assert_eq!(read(), Ok(FreshDefaults::Absent));
+
+        save(
+            home.path(),
+            r#"{"browser":{"extensionRelay":{"allowLegacyAuth":false}}}"#,
+        );
+        assert_eq!(read(), Ok(FreshDefaults::Applied));
+
+        // JSON5, as OpenClaw reads it.
+        save(
+            home.path(),
+            "{browser: {extensionRelay: {allowLegacyAuth: false}}, // set\n}",
+        );
+        assert_eq!(read(), Ok(FreshDefaults::Applied));
+
+        save(
+            home.path(),
+            r#"{"browser":{"extensionRelay":{"allowLegacyAuth":true}}}"#,
+        );
+        assert_eq!(
+            read(),
+            Ok(FreshDefaults::Kept(
+                "browser.extensionRelay.allowLegacyAuth is true".into()
+            ))
+        );
+
+        // The string "false" is not the boolean OpenClaw's guard needs: kept,
+        // and its value is not repeated.
+        save(
+            home.path(),
+            r#"{"browser":{"extensionRelay":{"allowLegacyAuth":"false-ish"}}}"#,
+        );
+        let Ok(FreshDefaults::Kept(said)) = read() else {
+            panic!("a string is a value a person set");
+        };
+        assert!(!said.contains("false-ish"), "{said}");
+
+        // Partial/truncated JSON5 fails closed as Unreadable.
+        save(home.path(), r#"{"browser":{"extensionRelay":{"#);
+        assert!(read().is_err());
+
+        // Symlinked `.openclaw` fails closed as Unreadable.
+        let link_home = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), link_home.path().join(".openclaw")).unwrap();
+        assert!(OpenClaw.fresh_defaults(link_home.path()).is_err());
     }
 
     #[test]

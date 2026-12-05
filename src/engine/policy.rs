@@ -390,6 +390,33 @@ impl Engine {
         Ok(self.record(name)?.backend)
     }
 
+    /// Refuses `snapshot`, `what` of sandbox `name`, as a policy to put in
+    /// force when it was resolved with a runtime's layer and the sandbox has
+    /// no such runtime recorded: those destinations come with a recorded
+    /// runtime alone, never back from history, a pending change or an
+    /// earlier enclos's interrupted install (design §7). The snapshot itself
+    /// is kept where it is.
+    pub(super) fn refuse_layer_without_its_runtime(
+        &self,
+        name: &SandboxName,
+        snapshot: &PolicySnapshot,
+        what: &str,
+    ) -> Result<()> {
+        let recorded = self.record(name)?.runtime;
+        let Some(runtime) = snapshot.layer_without_its_runtime(recorded) else {
+            return Ok(());
+        };
+        let has = match recorded {
+            None => "it has no runtime recorded".to_owned(),
+            Some(other) => format!("{other} is its runtime recorded, not {runtime}"),
+        };
+        Err(Error::Session {
+            what: format!(
+                "{what} of sandbox {name} was resolved with {runtime}'s destinations, and {has}: those destinations come only with {runtime} recorded as installed, so it is not put in force, and nothing was changed"
+            ),
+        })
+    }
+
     /// The limits `policy`'s programs run under in sandbox `record`: checked
     /// again against its backend, though stored checked, and against the
     /// hard limits enclos itself runs under, so a session is refused before

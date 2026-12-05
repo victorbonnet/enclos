@@ -202,23 +202,6 @@ impl Engine {
         self.run_in_sandbox_signalled(by, name, command, audit_name, kind, at, true)
     }
 
-    /// [`Engine::run_in_sandbox`], told to end at `deadline`, as `launch`
-    /// is when its service stops: every member of the session is stopped,
-    /// TERM then KILL, whatever its process group, and so is what it left
-    /// running, before the end is recorded. Also says whether it was told
-    /// to end.
-    pub(super) fn run_in_sandbox_within(
-        &self,
-        by: &Actor,
-        name: &SandboxName,
-        command: SandboxCommand,
-        audit_name: &str,
-        deadline: Instant,
-    ) -> Result<(SessionEnd, bool)> {
-        let kind = CommandKind::Interactive;
-        self.run_in_sandbox_as(by, name, command, audit_name, kind, Some(deadline))
-    }
-
     /// Runs `command` in the sandbox as a recorded session of `kind`, with
     /// this process's input and output (design §8 steps 1-6), and returns
     /// when it exits, ending it at `deadline`, and whether it did.
@@ -232,6 +215,39 @@ impl Engine {
         deadline: Option<Instant>,
     ) -> Result<(SessionEnd, bool)> {
         self.run_in_sandbox_signalled(by, name, command, audit_name, kind, deadline, false)
+    }
+
+    /// Runs a runtime install's own command in the sandbox, its installer,
+    /// with `before_spawn` invoked under the state lock immediately before
+    /// the backend's wrapper is spawned, and reports via `spawned` whether
+    /// the wrapper was spawned (which does not say the command inside it
+    /// ran). It starts under the policy as any launch does, guarded alike
+    /// ([`Engine::revoke_abandoned_install_policy`]).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_in_sandbox_for_install(
+        &self,
+        by: &Actor,
+        name: &SandboxName,
+        command: SandboxCommand,
+        audit_name: &str,
+        deadline: Option<Instant>,
+        before_spawn: impl FnOnce(
+            &crate::state::StateLock,
+            &crate::model::sandbox::SandboxRecord,
+        ) -> Result<()>,
+        spawned: &mut bool,
+    ) -> Result<(SessionEnd, bool)> {
+        self.run_in_sandbox_with_hook(
+            by,
+            name,
+            command,
+            audit_name,
+            CommandKind::Interactive,
+            deadline,
+            false,
+            before_spawn,
+            spawned,
+        )
     }
 
     /// [`Engine::run_in_sandbox_as`]; with `then_end`, a signal this
@@ -248,6 +264,36 @@ impl Engine {
         deadline: Option<Instant>,
         then_end: bool,
     ) -> Result<(SessionEnd, bool)> {
+        let mut spawned = false;
+        self.run_in_sandbox_with_hook(
+            by,
+            name,
+            command,
+            audit_name,
+            kind,
+            deadline,
+            then_end,
+            |_, _| Ok(()),
+            &mut spawned,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_in_sandbox_with_hook(
+        &self,
+        by: &Actor,
+        name: &SandboxName,
+        command: SandboxCommand,
+        audit_name: &str,
+        kind: CommandKind,
+        deadline: Option<Instant>,
+        then_end: bool,
+        before_spawn: impl FnOnce(
+            &crate::state::StateLock,
+            &crate::model::sandbox::SandboxRecord,
+        ) -> Result<()>,
+        spawned: &mut bool,
+    ) -> Result<(SessionEnd, bool)> {
         let (command, reads) = command.into_parts();
         let summary = |started: &Started<KeepWaiting>| format!("session {}", started.session.id);
         let me = std::process::id();
@@ -263,12 +309,23 @@ impl Engine {
             unreachable,
             prepared: keep_waiting,
         } = self.write(by, audit_name, Some(name.to_string()), summary, |lock| {
+            // Never under a runtime's layer with no such runtime recorded,
+            // which an interrupted install of an earlier enclos left.
+            self.revoke_abandoned_install_policy(lock, by, name)?;
             let starting = Starting::Command {
                 kind,
                 group,
                 reads: &reads,
             };
-            let started = self.start_session(lock, name, &command, starting, KeepWaiting::new);
+            let started = self.start_session_with_spawn_hook(
+                lock,
+                name,
+                &command,
+                starting,
+                before_spawn,
+                spawned,
+                KeepWaiting::new,
+            );
             self.failed_on_error(lock, name, audit_name, started)
         })?;
 

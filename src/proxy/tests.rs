@@ -1872,6 +1872,7 @@ fn diagnostic_provenance_keeps_private_probe_blocked_but_out_of_approvals() {
             &lock,
             &SandboxRecord {
                 name: name.clone(),
+                instance_id: "inst-proxy-test".to_owned(),
                 backend: BackendKind::Seatbelt,
                 created_from: "assistant".parse().unwrap(),
                 proxy_port: 41000,
