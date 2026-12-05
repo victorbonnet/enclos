@@ -30,10 +30,16 @@ board hooks, its dispatcher tick and a timer; no hook waits on them.
 A hold goes to the agent first (ADR 0072): `Board.read` marks a hold that
 Hermes wakes the agent for (`WOKEN`: a subscription in its board's
 `kanban_notify_subs`), and the list sent leaves such a hold out until the
-agent hands it to the person (`asks.py`), and so does a task the agent
-blocked itself (`_self_held`: one it created for itself, blocked before any
-worker took it), often a question for the person written as a task. Any
-other hold is the person's at once.
+agent hands it to the person (`asks.py`). A task the board shows the agent
+blocked itself (`_self_held`: created for itself already blocked, the one
+block whose actor Hermes records), often a question for the person written
+as a task, waits for its ask too, but only for a while (`Board._awaits_ask`):
+one never handed over (the turn ended first, the ask was refused or not
+saved) is the person's once ASK_GRACE_SECONDS have passed, one held before
+the plugin started (an upgrade, a restart) is the person's at once, and one
+listed once is never left out again. Any other hold, among them every block
+whose actor the board does not record, is the person's at once (ADR 0080:
+unknown ownership stays visible).
 """
 
 import asyncio
@@ -104,13 +110,32 @@ _SUBSCRIPTIONS = "kanban_notify_subs"
 _SUBSCRIPTION_COLUMNS = {"task_id", "notifier_profile", "delivery_mode"}
 _WAKING_MODES = ("wake", "notify+wake")
 # The key `Board.read` sets, to True, on a hold that goes to the agent first:
-# one Hermes wakes the agent for, and one the agent made itself (`_self_held`).
-# Never sent: `Manager` reads it and leaves the hold out of the list until the
-# agent asks.
+# one Hermes wakes the agent for, and one the agent made itself (`_self_held`)
+# while it still waits for its ask (`Board._awaits_ask`). Never sent:
+# `Manager` reads it and leaves the hold out of the list until the agent asks.
 WOKEN = "woken"
-# The event of a worker taking a task: a task held before any was taken by
-# no worker.
-_CLAIMED = "claimed"
+# The one `blocked` event Hermes writes with who blocked: `create_task` with
+# `initial_status="blocked"` writes it right after the task's `created` event,
+# in the same transaction, with these keys and `actor` its `created_by`.
+# `block_task` (a worker's, another profile's `kanban_block`, the CLI's or the
+# dashboard's) names no actor and always writes `kind`: such a block's actor
+# is unknown, and it is never read as the agent's own.
+_CREATED_BLOCKED = {"reason": "initial_status", "status": "blocked"}
+_CREATED_BLOCKED_KEYS = {*_CREATED_BLOCKED, "actor"}
+# The events that may follow that block while the task is still held by it:
+# they change neither its status nor its assignee (Hermes's `comment_task`,
+# `edit_task`, `add_attachment`, `remove_attachment`). Any other event, by any
+# spelling (a claim, an assignment, an unblock, a later block, one this
+# plugin does not know), and the block is no longer shown to be the agent's.
+_QUIET = ("commented", "edited", "reprioritized", "attached", "attachment_removed")
+# The most events of a task read to tell; a longer history is not told apart.
+_HISTORY_LIMIT = 64
+# How long a hold the agent made itself waits for its ask before it is the
+# person's all the same. The agent creates such a task and asks in the same
+# turn; one still not asked about by then was not handed over (the turn
+# ended first, the ask was refused or could not be saved, or it ran where no
+# channel is connected), and is not to be lost.
+ASK_GRACE_SECONDS = 600
 
 
 class Unavailable(Exception):
@@ -254,17 +279,48 @@ def _wakes(conn: Any, task_id: str, profile: str) -> bool:
         (task_id, profile, *_WAKING_MODES)).fetchone() is not None
 
 
+def _payload(value: Any) -> Optional[dict]:
+    """An event's payload as a dict, or None when it is none (absent, not
+    JSON, not an object)."""
+    try:
+        payload = json.loads(value) if isinstance(value, (str, bytes)) else None
+    except (TypeError, ValueError, RecursionError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
 def _self_held(conn: Any, task: Any, task_id: str, profile: str, kind: str) -> bool:
-    """Whether the agent blocked this task itself: a task it created for
-    itself, blocked before any worker took it. No worker ran it, so the block
-    is the agent's own, often a question for the person written as a task;
-    the agent knows of it, and it reaches the person through
-    `enclos_ask_person`, with its explanation and choices, like a hold Hermes
-    wakes the agent for."""
-    if kind != "blocked" or _text(getattr(task, "assignee", None)).strip() != profile:
+    """Whether the board shows that `profile` blocked this task itself, and
+    that the task is still held by that block: it was created by `profile`,
+    for itself, already blocked (Hermes's `initial_status="blocked"`), the
+    one block whose actor Hermes records (`_CREATED_BLOCKED`), and nothing
+    since but `_QUIET` events. Often a question for the person written as a
+    task, which reaches them through `enclos_ask_person` with its explanation
+    and choices.
+
+    Every value is compared as written, never trimmed or folded, and any
+    event or field this does not recognise reads as not the agent's own: a
+    block whose actor is unknown is the person's at once (ADR 0080). A task
+    created ready and blocked later, by anyone, is never read as the agent's
+    own, since Hermes's `block_task` does not say who blocked; nor one
+    resumed and blocked again, assigned anew, taken by a worker, created for
+    another, or whose `created` event does not name its status and assignee
+    (an older Hermes)."""
+    if kind != "blocked" or getattr(task, "status", None) != "blocked":
         return False
-    return conn.execute("SELECT 1 FROM task_events WHERE task_id = ? AND kind = ? LIMIT 1",
-                        (task_id, _CLAIMED)).fetchone() is None
+    if getattr(task, "assignee", None) != profile or getattr(task, "created_by", None) != profile:
+        return False
+    rows = conn.execute("SELECT kind, payload FROM task_events WHERE task_id = ? ORDER BY id LIMIT ?",
+                        (task_id, _HISTORY_LIMIT + 1)).fetchall()
+    if not 2 <= len(rows) <= _HISTORY_LIMIT:
+        return False
+    created, blocked = _payload(rows[0][1]), _payload(rows[1][1])
+    return (rows[0][0] == "created" and created is not None
+            and created.get("status") == "blocked" and created.get("assignee") == profile
+            and rows[1][0] == "blocked" and blocked is not None
+            and set(blocked) == _CREATED_BLOCKED_KEYS and blocked.get("actor") == profile
+            and all(blocked.get(key) == value for key, value in _CREATED_BLOCKED.items())
+            and all(row[0] in _QUIET for row in rows[2:]))
 
 
 def _reason(kind: str, payload: dict) -> str:
@@ -300,10 +356,19 @@ class Board:
     read-only; `connect` is Hermes's writer, for a resume alone. Blocking:
     called off the gateway's loop, one call at a time."""
 
-    def __init__(self, kb: Any, connect: Callable[..., Any], read_only: Callable[[Any], Any] = tasks.read_only):
+    def __init__(self, kb: Any, connect: Callable[..., Any], read_only: Callable[[Any], Any] = tasks.read_only,
+                 clock: Callable[[], float] = time.time):
         self.kb = kb
         self.connect = connect
         self.read_only = read_only
+        # The wall clock a hold's `since` (Hermes's own stamp) is read
+        # against, and when this began reading: a hold from before is no
+        # handoff this plugin can still see made (`_awaits_ask`).
+        self.clock = clock
+        self.started = int(clock())
+        # By board: the holds (task, since) its last good reading reported
+        # as the person's, which never wait for an ask again (`_awaits_ask`).
+        self._listed: dict[str, set[tuple[str, int]]] = {}
         # Tasks already said to be unusable, said once.
         self._told: set[str] = set()
         # By board: its tasks at its last good reading, which stand while it
@@ -328,7 +393,7 @@ class Board:
     def read(self, profile: str) -> list[dict[str, Any]]:
         """Every task held now that `profile` created, newest first, each
         once; one that Hermes wakes `profile` for, or that `profile` blocked
-        itself (`_self_held`), carries `WOKEN`. A board
+        itself while it waits for its ask (`_awaits_ask`), carries `WOKEN`. A board
         that cannot be read stands with its tasks at its last good reading,
         said in the log; raises only when the boards cannot be listed: a list
         without a board's tasks would release their cards."""
@@ -343,6 +408,7 @@ class Board:
                 self._cannot_read(slug, error, len(entries))
             else:
                 self._last[slug] = entries
+                self._listed[slug] = {(entry["task"], entry["since"]) for entry in entries if not entry.get(WOKEN)}
                 if self._failing.pop(slug, None) is not None:
                     logger.warning("The kanban board %s reads again", slug)
             held.extend(entries)
@@ -428,9 +494,28 @@ class Board:
         error = getattr(task, "last_failure_error", None) or (payload.get("error") if kind == "gave_up" else None)
         if isinstance(error, (str, bytes)) and _text(error).strip():
             entry["last_error"] = _cut(error, MAX_ERROR_CHARS)
-        if (subscriptions and _wakes(conn, task_id, profile)) or _self_held(conn, task, task_id, profile, kind):
+        if _self_held(conn, task, task_id, profile, kind):
+            # Before the subscription: Hermes's wake never tells the agent of
+            # this block (a subscription starts after the events already
+            # written, and this one is written with the task), so it waits
+            # for the agent's ask for a while only, subscription or none.
+            if self._awaits_ask(slug, ref, since):
+                entry[WOKEN] = True
+        elif subscriptions and _wakes(conn, task_id, profile):
             entry[WOKEN] = True
         return entry
+
+    def _awaits_ask(self, slug: str, ref: str, since: int) -> bool:
+        """Whether a hold the agent made itself, since `since`, still waits
+        for its ask: made since this began reading (a hold from before an
+        upgrade or a restart is the person's at once, as it was), not ahead
+        of the clock, for less than ASK_GRACE_SECONDS, and not reported as the
+        person's by the board's last good reading (a card the person has is
+        never withdrawn for this). So a handoff that never came hides the
+        hold for that long at most."""
+        if (ref, since) in self._listed.get(slug, ()):
+            return False
+        return self.started <= since <= self.clock() < since + ASK_GRACE_SECONDS
 
     def _path(self, slug: str) -> Path:
         path = next((p for s, p in self._databases() if s == slug), None)
@@ -506,11 +591,11 @@ class Board:
 
 def for_the_person(held: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """The holds of `held`, asks attached, that are the person's (ADR 0072):
-    one Hermes does not wake that agent for and it did not block itself, and
-    one its agent handed to
-    them with `enclos_ask_person` (an `ask` it made, which carries `asked`),
-    settled or not. One Hermes wakes the agent for is the agent's to act on,
-    and is left out until it asks: an ask `enclos_person_answered` made up
+    one Hermes does not wake that agent for and that does not wait for its
+    ask as one it blocked itself (`Board._awaits_ask`), and one its agent
+    handed to them with `enclos_ask_person` (an `ask` it made, which carries
+    `asked`), settled or not. One Hermes wakes the agent for is the agent's
+    to act on, and is left out until it asks: an ask `enclos_person_answered` made up
     for a hold the agent never handed over does not count, so the person
     never gets a card for a hold they never saw. `WOKEN` is never sent."""
     def asked(entry: dict[str, Any]) -> bool:

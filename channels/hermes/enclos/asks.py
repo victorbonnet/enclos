@@ -11,7 +11,11 @@ instead. An ask is kept for the hold it was given for (the task and its
 `since`), in a file beside the agent's socket so a gateway restart keeps
 it, attached to that task in each `held_tasks` (`held_tasks.Manager`) and
 forgotten once the task is no longer held or is held anew. A hold Hermes
-wakes the agent for reaches the person only with an ask (ADR 0072).
+wakes the agent for reaches the person only with an ask (ADR 0072); a task
+the agent created for itself already blocked waits for its ask for
+`held_tasks.ASK_GRACE_SECONDS` at most, and an ask given later is attached
+to the card it then has. Any other hold is listed at once, and an ask
+attached to it when given.
 """
 
 import json
@@ -37,9 +41,10 @@ MAX_CHOICE_CHARS = 80
 # in every turn.
 HINT = (
     "When a kanban task you created stops, act on it yourself first: answer its assignee, resume it or end it. "
-    "The person sees it only once you call enclos_ask_person, which you do when only they can decide; a task "
-    "you block yourself to wait for them is no exception, so put its explanation and choices in the ask. They "
-    "decide from its card alone, so say what was tried, why it stopped and what each choice costs. "
+    "Call enclos_ask_person when only the person can decide. To put a question to them as a task, create it "
+    f"for yourself with initial_status blocked and ask right after: it waits "
+    f"{held_tasks.ASK_GRACE_SECONDS // 60} minutes for your ask, then reaches them without it. They decide "
+    "from its card alone, so say what was tried, why it stopped and what each choice costs. "
     "The answer comes back to you as their message naming the task. If they answer in the conversation "
     "instead, call enclos_person_answered. Write for the person: no run numbers, hashes or board terms."
 )

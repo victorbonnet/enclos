@@ -193,6 +193,24 @@ class Tools(unittest.TestCase):
         self.assertIn("not connected", self.call("enclos_ask_person", GOOD)["error"])
         self.assertEqual(self.main._asks.attach([entry("t_1", 100)]), [entry("t_1", 100)])
 
+    def test_an_ask_for_a_hold_left_with_the_agent_is_kept(self):
+        # A task the agent created blocked, or one Hermes wakes it for, is read
+        # but not listed until it asks: the tool finds it all the same.
+        self.main._held.board.held["main"] = [entry("t_1", 100, **{held_tasks.WOKEN: True})]
+        self.assertEqual(self.call("enclos_ask_person", GOOD)["status"], "asked")
+        listed = self.main._asks.attach([entry("t_1", 100, **{held_tasks.WOKEN: True})])
+        self.assertEqual(listed[0]["ask"]["decision"], GOOD["decision"])
+
+    def test_an_ask_that_cannot_be_saved_tells_the_agent_and_keeps_nothing(self):
+        # The agent may give it again; a task it created blocked reaches the
+        # person without it after held_tasks.ASK_GRACE_SECONDS all the same.
+        Path(self.main._asks.path).write_text("not json")
+        said = self.call("enclos_ask_person", GOOD)
+        self.assertIn("cannot be read", said["error"])
+        self.assertEqual(self.main._loop.called, [])
+        Path(self.main._asks.path).unlink()
+        self.assertEqual(self.main._asks.attach([entry("t_1", 100)]), [entry("t_1", 100)])
+
     def test_the_person_answered_in_the_conversation(self):
         self.call("enclos_ask_person", GOOD)
         said = self.call("enclos_person_answered", {"task": "t_1"})
@@ -254,6 +272,10 @@ class Hint(unittest.TestCase):
         self.assertIn("enclos_ask_person", text)
         self.assertIn("enclos_person_answered", text)
         self.assertLess(len(text), 700)
+
+    def test_the_hint_says_how_long_a_task_created_blocked_for_the_person_waits_for_its_ask(self):
+        self.assertIn("initial_status blocked", asks.HINT)
+        self.assertIn(f"{held_tasks.ASK_GRACE_SECONDS // 60} minutes", asks.HINT)
 
 
 if __name__ == "__main__":
