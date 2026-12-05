@@ -37,7 +37,8 @@ MAX_CHOICE_CHARS = 80
 # in every turn.
 HINT = (
     "When a kanban task you created stops, act on it yourself first: answer its assignee, resume it or end it. "
-    "The person sees it only once you call enclos_ask_person, which you do when only they can decide. They "
+    "The person sees it only once you call enclos_ask_person, which you do when only they can decide; a task "
+    "you block yourself to wait for them is no exception, so put its explanation and choices in the ask. They "
     "decide from its card alone, so say what was tried, why it stopped and what each choice costs. "
     "The answer comes back to you as their message naming the task. If they answer in the conversation "
     "instead, call enclos_person_answered. Write for the person: no run numbers, hashes or board terms."

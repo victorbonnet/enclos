@@ -30,8 +30,10 @@ board hooks, its dispatcher tick and a timer; no hook waits on them.
 A hold goes to the agent first (ADR 0072): `Board.read` marks a hold that
 Hermes wakes the agent for (`WOKEN`: a subscription in its board's
 `kanban_notify_subs`), and the list sent leaves such a hold out until the
-agent hands it to the person (`asks.py`). A hold Hermes does not wake the
-agent for is the person's at once.
+agent hands it to the person (`asks.py`), and so does a task the agent
+blocked itself (`_self_held`: one it created for itself, blocked before any
+worker took it), often a question for the person written as a task. Any
+other hold is the person's at once.
 """
 
 import asyncio
@@ -101,9 +103,14 @@ _EVENT_COLUMNS = {"id", "task_id", "kind", "payload", "created_at"}
 _SUBSCRIPTIONS = "kanban_notify_subs"
 _SUBSCRIPTION_COLUMNS = {"task_id", "notifier_profile", "delivery_mode"}
 _WAKING_MODES = ("wake", "notify+wake")
-# The key `Board.read` sets, to True, on a hold that Hermes wakes the agent
-# for. Never sent: `Manager` reads it and leaves it out of the list.
+# The key `Board.read` sets, to True, on a hold that goes to the agent first:
+# one Hermes wakes the agent for, and one the agent made itself (`_self_held`).
+# Never sent: `Manager` reads it and leaves the hold out of the list until the
+# agent asks.
 WOKEN = "woken"
+# The event of a worker taking a task: a task held before any was taken by
+# no worker.
+_CLAIMED = "claimed"
 
 
 class Unavailable(Exception):
@@ -247,6 +254,19 @@ def _wakes(conn: Any, task_id: str, profile: str) -> bool:
         (task_id, profile, *_WAKING_MODES)).fetchone() is not None
 
 
+def _self_held(conn: Any, task: Any, task_id: str, profile: str, kind: str) -> bool:
+    """Whether the agent blocked this task itself: a task it created for
+    itself, blocked before any worker took it. No worker ran it, so the block
+    is the agent's own, often a question for the person written as a task;
+    the agent knows of it, and it reaches the person through
+    `enclos_ask_person`, with its explanation and choices, like a hold Hermes
+    wakes the agent for."""
+    if kind != "blocked" or _text(getattr(task, "assignee", None)).strip() != profile:
+        return False
+    return conn.execute("SELECT 1 FROM task_events WHERE task_id = ? AND kind = ? LIMIT 1",
+                        (task_id, _CLAIMED)).fetchone() is None
+
+
 def _reason(kind: str, payload: dict) -> str:
     """Why the task is held, in Hermes's words."""
     if kind == "gave_up":
@@ -307,7 +327,8 @@ class Board:
 
     def read(self, profile: str) -> list[dict[str, Any]]:
         """Every task held now that `profile` created, newest first, each
-        once; one that Hermes wakes `profile` for carries `WOKEN`. A board
+        once; one that Hermes wakes `profile` for, or that `profile` blocked
+        itself (`_self_held`), carries `WOKEN`. A board
         that cannot be read stands with its tasks at its last good reading,
         said in the log; raises only when the boards cannot be listed: a list
         without a board's tasks would release their cards."""
@@ -407,7 +428,7 @@ class Board:
         error = getattr(task, "last_failure_error", None) or (payload.get("error") if kind == "gave_up" else None)
         if isinstance(error, (str, bytes)) and _text(error).strip():
             entry["last_error"] = _cut(error, MAX_ERROR_CHARS)
-        if subscriptions and _wakes(conn, task_id, profile):
+        if (subscriptions and _wakes(conn, task_id, profile)) or _self_held(conn, task, task_id, profile, kind):
             entry[WOKEN] = True
         return entry
 
@@ -485,7 +506,8 @@ class Board:
 
 def for_the_person(held: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """The holds of `held`, asks attached, that are the person's (ADR 0072):
-    one Hermes does not wake that agent for, and one its agent handed to
+    one Hermes does not wake that agent for and it did not block itself, and
+    one its agent handed to
     them with `enclos_ask_person` (an `ask` it made, which carries `asked`),
     settled or not. One Hermes wakes the agent for is the agent's to act on,
     and is left out until it asks: an ask `enclos_person_answered` made up

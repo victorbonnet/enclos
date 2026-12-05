@@ -1271,6 +1271,37 @@ class AgentFirst(FakeBoardCase, unittest.IsolatedAsyncioTestCase):
         self.kb.unsubscribe_all()
         self.assertEqual([t["task"] for t in await self.listed()], ["t_1"])
 
+    def self_question(self, task_id="t_q"):
+        """As an agent writes a question for the person as a task: created
+        for itself, then blocked at once, before any worker took it."""
+        self.kb.create(task_id, title="Needs you: build the safer safeguards?", assignee="main")
+        self.kb.hold(task_id, payload={"reason": "Build it (recommended), or keep holding?", "kind": "needs_input"},
+                     at=3_000)
+
+    async def test_a_task_the_agent_blocked_itself_waits_for_its_ask(self):
+        self.self_question()
+        read = {task["task"]: task.get(held_tasks.WOKEN, False) for task in self.board.read("main")}
+        self.assertEqual(read, {"t_q": True, "t_1": False})
+        self.assertEqual([t["task"] for t in await self.listed()], ["t_1"])
+        task, ask = asks.validate({**ASK, "task": "t_q"})
+        self.manager.asks.put(task, 3_000, ask)
+        [question, _] = await self.listed()
+        self.assertEqual((question["task"], question["ask"]["decision"], question["waits_on"]),
+                         ("t_q", ASK["decision"], "person"))
+
+    async def test_a_hold_a_worker_made_or_on_another_s_task_is_the_person_s_at_once(self):
+        # A worker took the task: the block is the worker's, not the agent's own.
+        self.self_question("t_run")
+        self.kb.move("t_run", "running", "claimed", {})
+        self.kb.hold("t_run", payload={"kind": "needs_input"}, at=4_000)
+        # Assigned to another agent: its worker's block, or a hold it reports.
+        self.kb.create("t_other", assignee="writer")
+        self.kb.hold("t_other", at=5_000)
+        # Gave up after retries: never a question of its own.
+        self.kb.create("t_gave", assignee="main")
+        self.kb.hold("t_gave", kind="gave_up", payload={"failures": 3}, at=6_000)
+        self.assertEqual([t["task"] for t in await self.listed()], ["t_gave", "t_other", "t_run", "t_1"])
+
     async def test_an_ask_on_a_woken_hold_is_kept_while_the_hold_is_left_out(self):
         self.ask()
         self.kb.subscribe("t_1")
