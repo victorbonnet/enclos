@@ -4,16 +4,16 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="theme-color" content="#fafaf8">
-    <meta name="description" content="Let your agents work and keep your computer yours. See what runs, what it reached and what changed. Each agent works in a lightweight sandbox, limited to what you allow there.">
+    <meta name="description" content="enclos runs your agents in sandboxes on machines you own and gathers every machine into one list on your phone. Answer a question from the train; the machine does the work.">
     <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src https://api.github.com; img-src 'self' data:; base-uri 'none'; form-action 'none'">
     <meta name="color-scheme" content="light dark">
     <link rel="canonical" href="https://enclos.dev/">
     <meta property="og:type" content="website">
     <meta property="og:url" content="https://enclos.dev/">
-    <meta property="og:title" content="enclos — Let your agents work. Keep your computer yours.">
-    <meta property="og:description" content="Let your agents work and keep your computer yours. See what runs, what it reached and what changed. Each agent works in a lightweight sandbox, limited to what you allow there.">
+    <meta property="og:title" content="enclos — Leave your agents running. Reach them from your phone.">
+    <meta property="og:description" content="enclos runs your agents in sandboxes on machines you own and gathers every machine into one list on your phone. Answer a question from the train; the machine does the work.">
     <meta name="twitter:card" content="summary">
-    <title>enclos — Let your agents work. Keep your computer yours.</title>
+    <title>enclos — Leave your agents running. Reach them from your phone.</title>
     <link rel="icon" href="./favicon.svg" type="image/svg+xml">
     <link rel="stylesheet" href="./styles.css">
     <script src="./script.js" defer></script>
@@ -31,39 +31,173 @@
 
     <main id="main">
       <section class="hero wrap" aria-labelledby="hero-heading">
-        <div>
-          <h1 id="hero-heading">Let your agents work.<br><span class="serif-word">Keep your computer yours.</span></h1>
-          <p class="lead">See what runs, what it reached and what changed. Each agent works in a lightweight sandbox, limited to what you allow there.</p>
+        <div class="hero-copy">
+          <h1 id="hero-heading">Leave your agents running. <span class="serif-word serif-line">Reach them from<span class="br-narrow"><br></span> your phone.</span></h1>
+          <p class="lead">Your agents run in sandboxes on machines you own — your laptop, the mini at home, the box at work — and the phone gathers every machine into one list. Answer a question from the train; the machine does the work.</p>
           <div class="install">
             <code id="install-code">curl -fsSL https://enclos.dev/install.sh | bash</code>
             <button class="copy-button" id="copy-install" type="button" hidden>Copy</button>
           </div>
           <span id="copy-status" class="sr-only" role="status"></span>
-          <p class="today">Today: Hermes on macOS and Linux. Next: OpenClaw. <span id="release-state"></span></p>
+          <p class="today">Today: Hermes on macOS and Linux, reached from the app on Android. Next: OpenClaw on the machine, iOS on the phone. <span id="release-state"></span></p>
         </div>
 
-        <figure class="terminal">
-          <pre><code><span class="command">enclos status</span>
+        <div class="hero-visual">
+          <figure class="phone-figure">
+            <div class="phone" aria-hidden="true">
+              <div class="phone-screen">
+                <div class="pstatus"><span>9:41</span><span class="batt"></span></div>
+                <div class="pbar">
+                  <span class="pswitch"><span class="on"><svg viewBox="0 0 16 16" width="10" height="10" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M2.4 3.4h11.2v7h-6.2L5 12.6v-2.2H2.4z"/></svg></span><span><svg viewBox="0 0 16 16" width="10" height="10" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M3 4.4h10M3 8h10M3 11.6h6.5"/></svg></span></span>
+                  <span class="pgear"><svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"><circle cx="8" cy="8" r="2.1"/><path d="M8 1.7v1.7M8 12.6v1.7M1.7 8h1.7M12.6 8h1.7M3.6 3.6l1.2 1.2M11.2 11.2l1.2 1.2M12.4 3.6l-1.2 1.2M4.8 11.2l-1.2 1.2"/></svg></span>
+                </div>
+                <div class="plist">
+                  <div class="phost"><span class="sq"></span><span class="name">mac-mini</span><span class="fold">▾</span></div>
+                  <div class="psbx"><svg class="mark" viewBox="0 0 32 32" fill="none"><path d="M12 4H4v8m16-8h8v8M4 20v8h8m16-8v8h-8" stroke="currentColor" stroke-width="4"/><path d="M12 12h8v8h-8z" fill="currentColor"/></svg><span class="line">lab · Hermes</span></div>
+                  <div class="pagent"><div class="head"><span class="an">default</span><span class="act">active 3 hours ago</span></div><span class="chev">›</span></div>
+                  <div class="pagent"><div class="head"><span class="an">main</span><span class="act">active 3 min ago</span></div><span class="chev">›</span></div>
+                  <div class="phost"><span class="sq"></span><span class="name">thinkpad</span><span class="fold">▾</span></div>
+                  <div class="psbx"><svg class="mark" viewBox="0 0 32 32" fill="none"><path d="M12 4H4v8m16-8h8v8M4 20v8h8m16-8v8h-8" stroke="currentColor" stroke-width="4"/><path d="M12 12h8v8h-8z" fill="currentColor"/></svg><span class="line">work · Hermes</span></div>
+                  <div class="pagent"><div class="head"><span class="an">review</span><span class="act">active yesterday</span></div><span class="chev">›</span></div>
+                </div>
+                <div class="psearch"><svg viewBox="0 0 16 16" width="10" height="10" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="7" cy="7" r="4.2"/><path d="M10.2 10.2L13.4 13.4"/></svg>Search</div>
+              </div>
+            </div>
+            <figcaption>Two machines, one list. Example, shortened.</figcaption>
+          </figure>
+
+          <figure class="terminal">
+            <pre><code><span class="command">enclos status</span>
 2 sandboxes, 3 agents, 5.1 GB in ~/.enclos
 
-lab   running   Hermes, logged in
+lab   running   Hermes 0.23.2, logged in              3.4 GB
   proxy running, gateway running · policy v2 · last connect 3m ago · last network 3m ago
-  AGENT    LAST ACTIVE      SIZE
-  default  2h ago         1.2 MB
-  main     3m ago        18.4 MB
+  AGENT    LAST ACTIVE        SIZE  MODEL
+  default  3h ago           1.2 MB  …
+  main     3m ago          18.4 MB  …
 
-work  stopped   Hermes, logged in
+work  stopped   Hermes 0.23.2, logged in              1.7 GB
   policy v1 · last connect 2d ago · last network 2d ago
-  AGENT    LAST ACTIVE      SIZE
-  default  2d ago         6.3 MB</code></pre>
-          <figcaption>Example output on macOS, shortened.</figcaption>
-        </figure>
+  AGENT    LAST ACTIVE        SIZE  MODEL
+  default  2d ago           6.3 MB  …</code></pre>
+            <figcaption>Example output from one machine on macOS, shortened. Each machine keeps its own.</figcaption>
+          </figure>
+        </div>
+      </section>
+
+      <section class="machines wrap" aria-labelledby="machines-heading">
+        <h2 id="machines-heading">One list, however many machines.</h2>
+        <p class="machines-intro">Each machine you install on keeps its own sandboxes, its own policy and its own log, and no machine knows another exists. A sandbox runs its agent runtime with the same commands: Hermes today, OpenClaw next. On the machine, <code>enclos app serve</code> runs its bridge and <code>tailscale serve --bg 47100</code> puts it on your tailnet; <code>enclos app pair</code> prints a code for the phone to scan, then asks you to confirm it. Every machine you add becomes a heading in the same list.</p>
+        <div class="machines-pair">
+          <figure class="phone-figure">
+            <div class="list-crop" aria-hidden="true">
+              <div class="plist">
+                <div class="phost"><span class="sq"></span><span class="name">mac-mini</span><span class="fold">▾</span></div>
+                <div class="psbx"><svg class="mark" viewBox="0 0 32 32" fill="none"><path d="M12 4H4v8m16-8h8v8M4 20v8h8m16-8v8h-8" stroke="currentColor" stroke-width="4"/><path d="M12 12h8v8h-8z" fill="currentColor"/></svg><span class="line">lab · Hermes</span></div>
+                <div class="pagent"><div class="head"><span class="an">default</span><span class="act">active 3 hours ago</span></div><span class="chev">›</span></div>
+                <div class="phost"><span class="sq"></span><span class="name">thinkpad</span><span class="fold">▾</span></div>
+                <div class="psbx"><svg class="mark" viewBox="0 0 32 32" fill="none"><path d="M12 4H4v8m16-8h8v8M4 20v8h8m16-8v8h-8" stroke="currentColor" stroke-width="4"/><path d="M12 12h8v8h-8z" fill="currentColor"/></svg><span class="line">work · Hermes</span></div>
+                <div class="pagent"><div class="head"><span class="an">review</span><span class="act">active yesterday</span></div><span class="chev">›</span></div>
+              </div>
+            </div>
+            <figcaption>Two machines, one list. Example, shortened.</figcaption>
+          </figure>
+          <figure class="terminal">
+            <pre><code><span class="command">enclos app serve</span>
+The bridge serves 3 agent(s) on 127.0.0.1:47100, through tailscale, … Put it on your network with:
+  tailscale serve --bg 47100
+then pair a device with `enclos app pair`. Ctrl-C to stop.
+…
+
+<span class="command">enclos app pair</span>          <span class="comment"># another terminal</span>
+[ a code like the one the app scans ]
+… wants to pair. Accept? [y/N] y
+Paired: device pixel-9.</code></pre>
+            <figcaption>Example output from macOS, shortened: … marks a cut, and the code is not drawn.</figcaption>
+          </figure>
+        </div>
+        <p class="today">Today: one bridge per machine, over Tailscale; enclos app serve runs until Ctrl-C. Next: a service that starts with the machine.</p>
+      </section>
+
+      <section class="ask-section wrap" aria-labelledby="ask-heading">
+        <h2 id="ask-heading">Ask, allow, schedule, read.</h2>
+        <p class="ask-lead">Four things you do from the phone, drawn small and simplified.</p>
+        <div class="asks">
+          <article class="ask">
+            <div class="ask-figure">
+              <div class="dcard" aria-hidden="true">
+                <p class="label">The agent asks · answering changes no access</p>
+                <p class="q">Which branch should I deploy?</p>
+                <div class="opt sel"><span class="dot"></span>main</div>
+                <div class="opt"><span class="dot"></span>release/1.4</div>
+                <div class="opt"><span class="dot"></span>hotfix/login</div>
+                <div class="drow"><span class="dbtn primary grow">Send answer</span></div>
+                <div class="drow"><span class="dbtn quiet grow">Skip question</span></div>
+              </div>
+            </div>
+            <div class="ask-copy">
+              <h3>Answer a question.</h3>
+              <p class="body">The agent asks a question with the choices it was given, and nothing is answered until you tap Send answer. Answering changes no access.</p>
+              <p class="host-line">enclos app chat lab/main — start a new conversation from the machine, or use --conversation &lt;id&gt; to continue one for the same person, sandbox and agent.</p>
+            </div>
+          </article>
+          <article class="ask">
+            <div class="ask-figure">
+              <div class="dcard" aria-hidden="true">
+                <p class="label">The runtime asks to run a command</p>
+                <pre class="cmd">bash -lc "rm -rf build &amp;&amp; make -j8"</pre>
+                <p class="reason">Reason: rebuild the site so the new layout can be checked.</p>
+              </div>
+            </div>
+            <div class="ask-copy">
+              <h3>Allow one command.</h3>
+              <p class="body">The runtime asks to run a command: you see the whole command and its reason, and the request waits for your decision.</p>
+              <p class="host-line">In app conversations, the bridge refuses typed approval commands; use the approval buttons.</p>
+            </div>
+          </article>
+          <article class="ask">
+            <div class="ask-figure">
+              <div class="dcard" aria-hidden="true">
+                <p class="rt-name">weekly-deps</p>
+                <span class="rt-sched">Mon at 09:00</span>
+                <span class="rt-meta">Next: 7 Dec 2026 09:00 +01:00</span>
+                <hr class="rt-sep">
+                <div class="chips"><span class="chip">Daily</span><span class="chip on">Weekly</span><span class="chip">Monthly</span><span class="chip">Repeat</span><span class="chip">Once</span><span class="chip">Custom</span></div>
+                <div class="rt-send"><span>Send to</span><b>Home</b></div>
+              </div>
+            </div>
+            <div class="ask-copy">
+              <h3>Put an agent on a schedule.</h3>
+              <p class="body">Daily at 09:00, a weekday, a cron line; the schedule is the runtime’s and runs on the machine, with the phone closed.</p>
+              <p class="host-line">The runtime keeps the schedule; the app edits the same definition.</p>
+            </div>
+          </article>
+          <article class="ask">
+            <div class="ask-figure">
+              <div class="dcard" aria-hidden="true">
+                <div class="art-bar"><span class="back">‹ Back</span><span class="name">report.html</span><span>Share</span></div>
+                <div class="art-page">
+                  <p class="h">Nightly report</p>
+                  <div class="art-bars"><i class="b1"></i><i class="b2"></i><i class="b3"></i><i class="b4"></i><i class="b5"></i></div>
+                  <p class="cap"><span>Mon</span><span>Wed</span><span>Fri</span></p>
+                </div>
+              </div>
+            </div>
+            <div class="ask-copy">
+              <h3>Read what it made.</h3>
+              <p class="body">A page, a chart, a PDF: the agent sends the file and the phone <em>opens</em> it in its own viewer.</p>
+              <p class="host-line">The bridge keeps its copy on the machine until the conversation is deleted.</p>
+            </div>
+          </article>
+        </div>
+        <p class="today">Today: answers, approvals, routines and files on Android.</p>
       </section>
 
       <section class="policy wrap" aria-labelledby="policy-heading">
         <div class="policy-intro">
           <h2 id="policy-heading">One policy, compiled for each backend.</h2>
-          <p>You write one small file. enclos compiles it to what your sandbox’s backend enforces, and refuses what that backend cannot. The network stays with the sandbox’s proxy, so a change there needs no restart.</p>
+          <p class="policy-lead">The phone reaches an agent you left running; the policy on its machine decides what that agent can do.</p>
+          <p>You write one small file. enclos compiles it to what your sandbox’s backend enforces, and refuses what that backend cannot. Network-only edits go live without a restart.</p>
         </div>
         <div class="policy-compile">
           <figure class="terminal">
@@ -94,34 +228,26 @@ allow_add = ["api.telegram.org"]</code></pre>
             <figcaption>What Seatbelt enforces on macOS, shortened.</figcaption>
           </figure>
         </div>
+        <p class="policy-after">While sessions run, a change to files or limits waits as pending until <code>enclos policy apply lab</code> restarts the sandbox into it (add <code>--yes</code> when that ends a session you started). A change made with <code>enclos --yes policy edit lab</code> restarts the sandbox at once. What the proxy recorded stays on the machine: <code>enclos net log lab</code>.</p>
         <p class="today">Today: Seatbelt on macOS and bubblewrap on Linux. Moving a policy from one to the other is not yet shown.</p>
         <a class="text-link" href="./policy-compilation.html">How a policy compiles <span aria-hidden="true">→</span></a> <a class="text-link" href="./policy-compilation.html#settings">Every setting <span aria-hidden="true">→</span></a>
       </section>
 
-      <section class="wins wrap" aria-label="What enclos gives you">
-        <article class="win win-wide">
-          <div>
-            <h2>See what your agents do</h2>
-            <p>Run as many sandboxes as you need, each with its own agents, policy and proxy. One CLI lists them all, shows which services run, and records what each sandbox connected to.</p>
-          </div>
-          <dl class="commands">
-            <div><dt><code>enclos sandbox list</code></dt><dd>every sandbox, its policy version and state</dd></div>
-            <div><dt><code>enclos status</code></dt><dd>every sandbox and its agents</dd></div>
-            <div><dt><code>enclos net log lab</code></dt><dd>every connection</dd></div>
-            <div><dt><code>enclos net denied lab</code></dt><dd>what was refused</dd></div>
-            <div><dt><code>enclos audit</code></dt><dd>every change made through enclos</dd></div>
-          </dl>
-        </article>
-        <article class="win">
-          <h2>Agent agnostic</h2>
-          <p>Built for any agent runtime: the same commands, whatever runs inside.</p>
-          <p class="today">Today: Hermes. Next: OpenClaw. Then Claude Code, Codex, DeepSeek Harness and more.</p>
-        </article>
-        <article class="win">
-          <h2>Lightweight sandboxes</h2>
-          <p>No virtual machine, no Docker. A sandbox uses your operating system’s own isolation and starts at once, with its own home and proxy.</p>
-          <p class="today">Today: Seatbelt on macOS and bubblewrap on Linux.</p>
-        </article>
+      <section class="cli wrap" aria-labelledby="cli-heading">
+        <div class="cli-intro">
+          <h2 id="cli-heading">The same work, as commands.</h2>
+          <p>The phone is a window on machines, not a second system: the sandboxes and agents it shows are a command here, or the runtime’s own. In app conversations, use the approval buttons. A routine stays in the runtime that runs it. No virtual machine, no Docker: a sandbox uses your operating system’s own isolation and starts at once, with its own home and proxy.</p>
+        </div>
+        <dl class="commands">
+          <div><dt><code>enclos status</code></dt><dd>every sandbox on this machine and its agents</dd></div>
+          <div><dt><code>enclos sandbox list</code></dt><dd>every sandbox, its policy version and state</dd></div>
+          <div><dt><code>enclos net log lab</code></dt><dd>every connection</dd></div>
+          <div><dt><code>enclos net denied lab</code></dt><dd>what was refused</dd></div>
+          <div><dt><code>enclos audit</code></dt><dd>audit entries for state-changing enclos commands, including failed or unfinished attempts</dd></div>
+          <div><dt><code>enclos app serve</code></dt><dd>the bridge a phone pairs with</dd></div>
+          <div><dt><code>enclos app pair</code></dt><dd>a code to scan, then your confirmation</dd></div>
+          <div><dt><code>enclos app chat lab/main</code></dt><dd>start a new conversation with that agent; <code>--conversation &lt;id&gt;</code> continues a matching conversation belonging to you</dd></div>
+        </dl>
       </section>
 
       <section class="start wrap" id="start" aria-labelledby="start-heading">
@@ -129,6 +255,7 @@ allow_add = ["api.telegram.org"]</code></pre>
           <h2 id="start-heading">Up in a few minutes.</h2>
           <p>You need an Apple silicon Mac on macOS 15 or later, or Linux on x86_64 or arm64 (Ubuntu 24.04 or 26.04, Debian 13, 64-bit Raspberry Pi OS) with systemd 254 or later, bubblewrap and user namespaces. You also need an account with a model provider Hermes supports, and about 2.5 GB free per sandbox.</p>
           <p>On Linux, install bubblewrap first (<code>sudo apt install bubblewrap</code>); Ubuntu 24.04 also needs an AppArmor rule for it. See the <a href="./getting-started.html#linux">Linux requirements</a>.</p>
+          <p>To reach it from your phone: the <a href="https://github.com/victorbonnet/enclos-app">enclos app</a> on Android, and Tailscale on the phone and on each machine. The app is built from source with <code>just android</code> for now: no release build is configured, and iOS is not started. Each agent the phone talks to needs its <a href="https://github.com/victorbonnet/enclos/blob/main/docs/release-notes/0.5.0.md#the-mobile-app-and-its-bridge">app channel</a>, set up on the machine.</p>
           <a class="text-link" href="./getting-started.html">Getting started guide <span aria-hidden="true">→</span></a> <a class="text-link" href="./cheatsheet.html">Every command <span aria-hidden="true">→</span></a>
           <p>Or let Claude Code or Codex do it: the <a href="https://github.com/victorbonnet/enclos/tree/main/plugins/enclos">enclos plugin</a> teaches them every command, and <code>/enclos:setup</code> walks you through.</p>
         </div>
@@ -145,7 +272,13 @@ allow_add = ["api.telegram.org"]</code></pre>
 <span class="command">enclos connect lab -- hermes -p default setup</span>
 
 <span class="comment"># talk to your agent</span>
-<span class="command">enclos connect lab -- hermes -p default</span></code></pre>
+<span class="command">enclos connect lab -- hermes -p default</span>
+
+<span class="comment"># reach it from the phone, once it has its app channel</span>
+<span class="command">enclos app serve</span>
+<span class="comment"># in another terminal</span>
+<span class="command">tailscale serve --bg 47100</span>
+<span class="command">enclos app pair</span></code></pre>
         </div>
       </section>
 
@@ -157,6 +290,9 @@ allow_add = ["api.telegram.org"]</code></pre>
           <li><strong>The <code>assistant</code> template opens the web.</strong> An agent there can send what it reads to a public website. Allowlist mode keeps it to the sites you choose and those its runtime needs.</li>
           <li><strong>Logs show where, not what.</strong> The proxy records where an HTTPS connection goes, not its content, as long as enclos can write its state.</li>
           <li><strong>Agents share their sandbox.</strong> Use separate sandboxes for agents that need different access.</li>
+          <li><strong>Android today.</strong> The app is Android; iOS is not started, and no release build is configured — a debug build from source installs the same app.</li>
+          <li><strong>The bridge runs in a terminal.</strong> <code>enclos app serve</code> serves on the machine’s loopback until Ctrl-C, and <code>tailscale serve --bg 47100</code> puts it on your tailnet, where the phone reaches it. Nothing starts it at login yet.</li>
+          <li><strong>A phone you lose.</strong> <code>enclos app unpair &lt;device&gt;</code> on the machine removes it: it can no longer connect.</li>
         </ul>
         <p><a class="text-link" href="https://github.com/victorbonnet/enclos/blob/main/docs/adr/0014-threat-model-accidental-damage.md">Threat model <span aria-hidden="true">↗</span></a> <a class="text-link" href="https://github.com/victorbonnet/enclos/releases/latest">Known gaps <span aria-hidden="true">↗</span></a></p>
       </section>
