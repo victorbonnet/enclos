@@ -133,19 +133,21 @@ The focused source review covered selected changes between upstream tags
 [tag comparison](https://github.com/openclaw/openclaw/compare/v2026.12.2...v2026.12.3).
 
 - Plugin discovery, metadata scans and hook directory scans skip
-  `.openclaw-install-` staging, rollback and backup trees, including leftovers
-  from interrupted installs. Explicit plugin paths follow a distinct path
-  through discovery and remain unverified. (#211376)
+  `.openclaw-install-` staging, rollback and backup trees. Explicit plugin paths
+  follow a distinct path through discovery and remain unverified.
+  (openclaw/openclaw#211376)
 - The Linux installer uses a hidden `--stage-only` refresh for inactive managed
   Gateways so they stay stopped. It skips refresh when runtime state is unknown.
-  Active managed Gateways follow a different refresh path. (#211294)
-- Doctor changes its compile-cache and respawn recommendations. (#211091)
-- Concurrent duplicate Codex native MCP calls get separate approval handling.
-  The enclos app's approval decision path remains unverified. (#211269)
+  Active managed Gateways follow a different refresh path. (openclaw/openclaw#211294)
+- Doctor changes its compile-cache and respawn recommendations.
+  (openclaw/openclaw#211091)
+- OpenClaw changes how it handles approvals for concurrent duplicate Codex
+  native MCP calls. The enclos app's approval decision path remains unverified.
+  (openclaw/openclaw#211269)
 - Cron filters empty active windows for recurring and one-shot deferred
-  receivers. (#211404)
+  receivers. (openclaw/openclaw#211404)
 - The Gateway changes plugin planning and hot reload when selected providers
-  change. (#211449)
+  change. (openclaw/openclaw#211449)
 
 The remainder of the 284-commit comparison was unreviewed. The disposable VM
 smoke did not run. Live installer behavior, plugin loading and hot reload,
