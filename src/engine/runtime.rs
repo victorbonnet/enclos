@@ -163,6 +163,11 @@ pub(super) enum UpdateAt {
     Reconcile,
     /// Step 9 holds the lifecycle turn, and has not read the sandbox yet.
     InTurn,
+    /// Step 6 holds the lifecycle turn, has listed the services, and is
+    /// about to stop them.
+    StepSix,
+    /// The update ended, its claim let go, and it holds no turn.
+    Ended,
 }
 
 /// What step 9 of `runtime update` did ([`Engine::reconcile_after_update`]).
@@ -660,18 +665,24 @@ impl Engine {
     ) -> Result<Planned<UpdateEnd>> {
         // An update that fails before its step 6, its updater never run,
         // puts back what an agent's command paused while it held its claim
-        // and left to it, still holding that claim
+        // and left to it, and lets that claim go in the same lifecycle turn
         // ([`Engine::put_back_paused`]): its step 6 and step 9, which would
-        // have put them back with the rest, never come.
+        // have put them back with the rest, never come. A step 6 that fails
+        // before any stop does so itself, in its own turn.
         let mut claim = None;
         let ended =
             self.update_runtime_claimed(by, name, runtime, confirm, limit, shown, &mut claim);
-        match ended {
-            Err(error) if claim.as_ref().is_some_and(|c| !c.stopping()) => {
-                Err(self.put_back_paused(by, name, error))
+        let ended = match (ended, claim.take()) {
+            (Err(error), Some(claim)) if !claim.stopping() => {
+                Err(self.put_back_paused(by, name, claim, error))
             }
-            ended => ended,
-        }
+            (ended, claim) => {
+                drop(claim);
+                ended
+            }
+        };
+        self.update_at(UpdateAt::Ended);
+        ended
     }
 
     /// [`Engine::update_runtime_shown`], its claim kept in `claim` once
@@ -933,7 +944,9 @@ impl Engine {
         // services step 6 removed, as `sandbox start` installs them (ADR
         // 0074). The run is in the audit log as failed, as a step-7 failure
         // is. From here, what runs again is step 6's put-back's or step 9's
-        // to decide, not [`Engine::put_back_paused`].
+        // to decide, not [`Engine::put_back_paused`]; a step 6 that fails
+        // before it asks any stop puts back what was paused itself.
+        self.update_at(UpdateAt::StepSix);
         if let Some(claim) = claim.as_mut() {
             claim.stops_services();
         }
@@ -1202,6 +1215,23 @@ impl Engine {
                     ));
                 }
             }
+            // A step 6 that asked no stop ended the update before it stopped
+            // any service: what an agent's command paused while the update
+            // held its claim, and left to it, is installed again here, in
+            // this turn, before the claim is let go (ADR 0074, proposed), as
+            // [`Engine::put_back_paused`] does for an update that ends
+            // earlier. Its listing before step 6 did not have them, so its
+            // own put-back never does.
+            if phase == StopPhase::BeforeStops
+                && let Err(why) = self.put_back_paused_in_turn(by, name)
+            {
+                reason.push_str(&format!(
+                    "; runtime services an agent's command paused meanwhile were not installed again ({why})"
+                ));
+                said.push_str(&format!(
+                    " Runtime services an agent's command paused meanwhile were not installed again ({why}): `enclos sandbox start {name}` starts them."
+                ));
+            }
             // Whoever installs the next namespace holder, and whatever the
             // put-back did.
             self.say_old_namespace(name, &stops, step_six_ended, &mut reason, &mut said);
@@ -1250,6 +1280,10 @@ impl Engine {
                     " Fix the cause, then run `enclos runtime update {name}` again."
                 )),
             }
+            // The update ends here, in the lifecycle turn: a resume that
+            // takes it after finds no update, and installs what it paused
+            // itself rather than leave it to this one.
+            drop(claim.take());
             return Err(Error::WithContext { error, what: said });
         }
         // Step 6 is done: a stop may run while the updater does, and cancels

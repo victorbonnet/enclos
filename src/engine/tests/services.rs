@@ -2231,6 +2231,15 @@ impl AuditLog for UnfinishingAudit {
         self.inner.finish(ticket, outcome)
     }
 
+    fn finish_entry(
+        &self,
+        lock: &StateLock,
+        entry: u64,
+        outcome: Outcome,
+    ) -> crate::audit::Result<()> {
+        self.inner.finish_entry(lock, entry, outcome)
+    }
+
     fn entries(&self, filter: &AuditFilter) -> crate::audit::Result<Vec<AuditEntry>> {
         self.inner.entries(filter)
     }
@@ -3106,6 +3115,15 @@ impl AuditLog for RefusingEntry {
             });
         }
         self.inner.finish(ticket, outcome)
+    }
+
+    fn finish_entry(
+        &self,
+        lock: &StateLock,
+        entry: u64,
+        outcome: Outcome,
+    ) -> crate::audit::Result<()> {
+        self.inner.finish_entry(lock, entry, outcome)
     }
 
     fn entries(&self, filter: &AuditFilter) -> crate::audit::Result<Vec<AuditEntry>> {
@@ -4486,6 +4504,37 @@ fn paused_runtime_services_stay_down_while_an_update_did_not_end() {
     assert!(fake.started.borrow().is_empty());
 }
 
+/// A host pause's `sandbox resume` installs nothing while a runtime update
+/// did not end (its mark there), as an agent's resume does not: the gateway
+/// would run beside its updater. The resume of that sandbox fails asking to
+/// run it again, the pause record keeps the gateway owed, and the resume run
+/// again once no update runs installs it.
+#[test]
+fn a_host_resume_installs_nothing_while_an_update_did_not_end() {
+    let (_dir, engine, fake, name) = running_hermes("0.23.1");
+    let gateway = engine.label(&name, Unit::Runtime(GATEWAY)).unwrap();
+    let scope = || crate::engine::PauseScope::Names(vec!["home".parse().unwrap()]);
+    let paused = engine.pause_sandboxes(&alice(), scope(), None).unwrap();
+    assert!(!paused.any_failed(), "{paused:?}");
+    assert!(!engine.installed_labels(&name).unwrap().contains(&gateway));
+    std::fs::write(running_mark(&engine), "").unwrap();
+
+    let refused = engine.resume_sandboxes(&alice(), scope(), None).unwrap();
+    assert!(refused.any_failed(), "{refused:?}");
+    let said = refused.sandboxes[0].error.clone().unwrap_or_default();
+    assert!(
+        said.contains("a runtime update of sandbox home runs or did not end")
+            && said.contains("Run `enclos sandbox resume home` to try again"),
+        "{said}"
+    );
+    assert!(units_of(&fake, &gateway).is_empty(), "nothing installed");
+
+    std::fs::remove_file(running_mark(&engine)).unwrap();
+    let resumed = engine.resume_sandboxes(&alice(), scope(), None).unwrap();
+    assert!(!resumed.any_failed(), "{resumed:?}");
+    assert!(engine.installed_labels(&name).unwrap().contains(&gateway));
+}
+
 /// An agent's command paused the gateway after the update looked at the
 /// sandbox and before step 6 listed its services, and its resume ran while
 /// the updater did, refused. The update succeeds, and its step 9 starts the
@@ -4670,6 +4719,17 @@ fn stop_entries_since(engine: &Engine, since: u64) -> Vec<(String, AuditResult, 
         .collect()
 }
 
+/// Whether a `sessions stop` entry written after the entry numbered `since`
+/// is finished: for a test polling while another command writes it, which
+/// may be seen between its begin and its finish.
+fn sessions_stop_finished_since(engine: &Engine, since: u64) -> bool {
+    engine
+        .audit(None)
+        .unwrap()
+        .into_iter()
+        .any(|e| e.seq > since && e.intent.command == "sessions stop" && e.finished.is_some())
+}
+
 /// A `sandbox stop` from another command cancels an update before its
 /// updater starts, and a session open then leaves members running: its
 /// program is gone, and what it left in the group made for it is only
@@ -4725,11 +4785,7 @@ fn a_stop_that_cancels_an_update_and_leaves_survivors_records_a_failed_stop() {
             engine,
             root.clone(),
             |engine| engine,
-            move |engine| {
-                stop_entries_since(engine, since)
-                    .iter()
-                    .any(|e| e.0 == "sessions stop")
-            },
+            move |engine| sessions_stop_finished_since(engine, since),
         ));
     });
 
@@ -4963,6 +5019,316 @@ fn paused_runtime_services_are_back_after_an_update_ends_before_stopping_any() {
     );
     // Nothing is left owed once they are back.
     assert!(!engine.layout.run_dir().join("home.update.paused").exists());
+}
+
+/// An update ends before it stops any service, and puts back what an
+/// agent's command left to it. Another agent's command pauses the gateway
+/// as soon as that update ended, before anything else runs: the update let
+/// its claim go in the lifecycle turn it looked in, so this resume finds no
+/// update, and installs the gateway itself rather than leave it to an
+/// update that will never look again.
+#[test]
+fn a_resume_right_after_an_update_ended_early_installs_what_it_paused() {
+    let (_dir, mut engine, _fake, name) = running_hermes("0.23.1");
+    let gateway = engine.label(&name, Unit::Runtime(GATEWAY)).unwrap();
+    let spawned = Rc::new(Cell::new(0));
+    stand_in_updater(&mut engine, "echo updated", &spawned, |_| {});
+    let (_, shown) = engine.update_plan(&name).unwrap();
+    let resumed = Rc::new(RefCell::new(None));
+    let kept = Rc::clone(&resumed);
+    at_each_step(&mut engine, move |engine, at| {
+        let name: SandboxName = "home".parse().unwrap();
+        match at {
+            // The sandbox changes since the plan, so the update ends before
+            // step 6; what this resume left to it, it puts back.
+            UpdateAt::Ready => {
+                let gone = engine.pause_runtime(&alice(), &name, "for a test").unwrap();
+                let _ = engine.resume_runtime(&alice(), &name, gone).unwrap_err();
+            }
+            UpdateAt::Ended if kept.borrow().is_none() => {
+                let gone = engine.pause_runtime(&alice(), &name, "for a test").unwrap();
+                *kept.borrow_mut() = Some(
+                    engine
+                        .resume_runtime(&alice(), &name, gone)
+                        .map_err(|e| e.to_string()),
+                );
+            }
+            _ => {}
+        }
+    });
+
+    let update = engine
+        .update_runtime_confirmed(&alice(), &name, &shown, None)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        update.contains("changed while the update got ready"),
+        "{update}"
+    );
+    assert_eq!(spawned.get(), 0, "no updater ran");
+    let resumed = resumed.borrow_mut().take().expect("a resume ran");
+    assert_eq!(resumed, Ok(()));
+    assert!(engine.installed_labels(&name).unwrap().contains(&gateway));
+    assert!(!engine.layout.run_dir().join("home.update.paused").exists());
+    assert!(!running_mark(&engine).exists());
+}
+
+/// An agent's command left the paused gateway to an update, then a `sandbox
+/// stop` from another command cancels that update before it stops anything
+/// and fails before it removes any service (its service manager does not
+/// answer). The update ends before step 6, as cancelled: it leaves the
+/// sandbox as that stop left it, and does not install the gateway again
+/// (ADR 0074: a cancelled update leaves them to `sandbox start`).
+#[test]
+fn a_cancelled_update_that_ends_before_stopping_any_leaves_paused_services_down() {
+    let (dir, mut engine, _fake, name) = running_hermes("0.23.1");
+    let [proxy, gateway] =
+        [Unit::Proxy, Unit::Runtime(GATEWAY)].map(|u| engine.label(&name, u).unwrap());
+    let spawned = Rc::new(Cell::new(0));
+    stand_in_updater(&mut engine, "echo updated", &spawned, |_| {});
+    let root = root_of(&dir);
+    let stopper = Rc::new(RefCell::new(None));
+    let kept = Rc::clone(&stopper);
+    at_each_step(&mut engine, move |engine, at| {
+        if at != UpdateAt::Ready {
+            return;
+        }
+        let name: SandboxName = "home".parse().unwrap();
+        let gone = engine.pause_runtime(&alice(), &name, "for a test").unwrap();
+        let _ = engine.resume_runtime(&alice(), &name, gone).unwrap_err();
+        let unanswered = |engine: Engine| {
+            let fake = FakeServices::default();
+            *fake.refuse_installed.borrow_mut() = true;
+            engine.with_services(Box::new(Rc::new(fake)))
+        };
+        // The stop ends before the update goes on.
+        let stop = stop_from_another_engine(engine, root.clone(), unanswered, |_| false);
+        *kept.borrow_mut() = Some(stop.join().unwrap());
+    });
+
+    let said = engine
+        .update_runtime(&alice(), &name, Confirm::Yes)
+        .unwrap_err()
+        .to_string();
+    let stopped = stopper
+        .borrow_mut()
+        .take()
+        .expect("a stop ran")
+        .unwrap_err();
+    assert!(
+        stopped.contains("the service manager did not answer"),
+        "{stopped}"
+    );
+    assert!(
+        said.contains("cancelled its runtime update before anything was stopped"),
+        "{said}"
+    );
+    assert!(
+        said.contains("were not installed again (a `sandbox stop` cancelled the update)"),
+        "{said}"
+    );
+    assert_eq!(spawned.get(), 0, "no updater ran");
+    let installed = engine.installed_labels(&name).unwrap();
+    assert!(
+        !installed.contains(&gateway) && installed.contains(&proxy),
+        "{installed:?}"
+    );
+    assert!(!engine.layout.run_dir().join("home.update.paused").exists());
+}
+
+/// An agent's command left the paused gateway to an update, whose step 6
+/// then fails before it asks any stop: the service manager does not answer
+/// the listing its removal reads. The update ended before it stopped any
+/// service, so it installs the gateway again itself, in that turn (ADR
+/// 0074), though its own listing before step 6 did not have it.
+#[test]
+fn paused_runtime_services_are_back_after_step_six_fails_before_any_stop() {
+    let (_dir, mut engine, fake, name) = running_hermes("0.23.1");
+    let [proxy, gateway] =
+        [Unit::Proxy, Unit::Runtime(GATEWAY)].map(|u| engine.label(&name, u).unwrap());
+    let spawned = Rc::new(Cell::new(0));
+    stand_in_updater(&mut engine, "echo updated", &spawned, |_| {});
+    let manager = Rc::clone(&fake);
+    at_each_step(&mut engine, move |engine, at| {
+        let name: SandboxName = "home".parse().unwrap();
+        match at {
+            UpdateAt::Ready => {
+                let gone = engine.pause_runtime(&alice(), &name, "for a test").unwrap();
+                let _ = engine.resume_runtime(&alice(), &name, gone).unwrap_err();
+            }
+            UpdateAt::StepSix => {
+                // The pause's stop is not step 6's.
+                manager.stopped.borrow_mut().clear();
+                *manager.refuse_installed.borrow_mut() = true;
+                *manager.refuse_installed_once.borrow_mut() = true;
+            }
+            _ => {}
+        }
+    });
+
+    let said = engine
+        .update_runtime(&alice(), &name, Confirm::Yes)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        said.contains("its services and sessions could not be stopped")
+            && said.contains("the service manager did not answer"),
+        "{said}"
+    );
+    assert!(fake.stopped.borrow().is_empty(), "no stop was asked");
+    assert_eq!(spawned.get(), 0, "no updater ran");
+    let installed = engine.installed_labels(&name).unwrap();
+    assert!(
+        installed.contains(&gateway) && installed.contains(&proxy),
+        "{installed:?}"
+    );
+    assert_eq!(state_of(&engine, &name), SandboxState::Running);
+    assert!(!engine.layout.run_dir().join("home.update.paused").exists());
+    assert!(!running_mark(&engine).exists());
+}
+
+/// A `sandbox stop` cancels an update: the mark is written, then the state
+/// lock it takes as a barrier cannot be taken. The stop fails saying the
+/// update was asked to stop and that this is not confirmed, and writes its
+/// failed `sandbox stop` entry, never leaving the cancellation unaccounted.
+#[test]
+fn a_stop_whose_cancellation_barrier_fails_records_a_failed_stop() {
+    let (_dir, mut engine, _fake, name) = running_hermes("0.23.1");
+    let spawned = Rc::new(Cell::new(0));
+    stand_in_updater(&mut engine, "echo updated", &spawned, |_| {});
+    let since = last_seq(&engine);
+    let stopped = Rc::new(RefCell::new(None));
+    let kept = Rc::clone(&stopped);
+    at_each_step(&mut engine, move |engine, at| {
+        if at != UpdateAt::Command(0) {
+            return;
+        }
+        let name: SandboxName = "home".parse().unwrap();
+        crate::engine::holder::test_hooks::fail_next_cancel_barrier_with(Error::Session {
+            what: "the state lock could not be taken".to_owned(),
+        });
+        *kept.borrow_mut() = Some(
+            engine
+                .stop_sandbox(&alice(), &name, Confirm::Yes)
+                .map(|_| ())
+                .map_err(|e| e.to_string()),
+        );
+    });
+
+    let said = engine
+        .update_runtime(&alice(), &name, Confirm::Yes)
+        .unwrap_err()
+        .to_string();
+    let stopped = stopped
+        .borrow_mut()
+        .take()
+        .expect("a stop ran")
+        .unwrap_err();
+    assert!(
+        stopped.contains("was asked to stop")
+            && stopped.contains("not confirmed")
+            && stopped.contains("the state lock could not be taken"),
+        "{stopped}"
+    );
+    assert!(said.contains("cancelled its runtime update"), "{said}");
+    assert_eq!(spawned.get(), 0, "no updater started");
+    let written = stop_entries_since(&engine, since);
+    let whole: Vec<_> = written.iter().filter(|e| e.0 == "sandbox stop").collect();
+    assert_eq!(whole.len(), 1, "{written:?}");
+    let (_, result, message) = whole[0];
+    assert_eq!(*result, AuditResult::Failed, "{message}");
+    assert!(message.contains("not confirmed ended"), "{message}");
+    assert!(
+        message.contains("the state lock could not be taken"),
+        "{message}"
+    );
+}
+
+/// A `sandbox stop` cancels an update, a session open then leaves members
+/// running, and the stop's wait for the update to end fails. The stop fails,
+/// and both what it says and its failed `sandbox stop` entry keep that
+/// members survived, never saying its sessions ended.
+#[test]
+fn a_stop_with_survivors_whose_cancellation_is_unconfirmed_keeps_the_survivors() {
+    use std::io::{BufRead, Write};
+    use std::os::unix::process::CommandExt;
+    let (_dir, mut engine, _fake, name) = running_hermes("0.23.1");
+    let spawned = Rc::new(Cell::new(0));
+    stand_in_updater(&mut engine, "echo updated", &spawned, |_| {});
+    let since = last_seq(&engine);
+    let stopped = Rc::new(RefCell::new(None));
+    let group = Rc::new(Cell::new(0));
+    let (kept, led) = (Rc::clone(&stopped), Rc::clone(&group));
+    at_each_step(&mut engine, move |engine, at| {
+        if at != UpdateAt::Command(0) {
+            return;
+        }
+        let name: SandboxName = "home".parse().unwrap();
+        // A session opened after step 6, whose program leaves a process in
+        // its group and exits once recorded.
+        let mut child = spawn_unmarked(
+            std::process::Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    "sleep 30 </dev/null >/dev/null 2>&1 & echo $!; read _",
+                ])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .process_group(0),
+        )
+        .unwrap();
+        led.set(child.id());
+        let mut line = String::new();
+        std::io::BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        assert!(line.trim().parse::<u32>().is_ok(), "{line}");
+        {
+            let lock = engine.state.lock().unwrap();
+            stand_in_session(engine, &lock, &name, &child).unwrap();
+        }
+        let mut input = child.stdin.take().unwrap();
+        let _ = input.write_all(b"\n");
+        drop(input);
+        child.wait().unwrap();
+        crate::engine::holder::test_hooks::fail_next_cancel_wait_with(Error::Session {
+            what: "the update could not be waited for".to_owned(),
+        });
+        *kept.borrow_mut() = Some(
+            engine
+                .stop_sandbox(&alice(), &name, Confirm::Yes)
+                .map(|_| ())
+                .map_err(|e| e.to_string()),
+        );
+    });
+
+    let said = engine
+        .update_runtime(&alice(), &name, Confirm::Yes)
+        .unwrap_err()
+        .to_string();
+    kill(group.get(), true);
+    let stopped = stopped
+        .borrow_mut()
+        .take()
+        .expect("a stop ran")
+        .unwrap_err();
+    assert!(
+        stopped.contains("left members running")
+            && stopped.contains("the update could not be waited for"),
+        "{stopped}"
+    );
+    assert!(!stopped.contains("its sessions ended"), "{stopped}");
+    assert!(said.contains("cancelled its runtime update"), "{said}");
+    assert_eq!(spawned.get(), 0, "no updater started");
+    let written = stop_entries_since(&engine, since);
+    let whole: Vec<_> = written.iter().filter(|e| e.0 == "sandbox stop").collect();
+    assert_eq!(whole.len(), 1, "{written:?}");
+    let (_, result, message) = whole[0];
+    assert_eq!(*result, AuditResult::Failed, "{message}");
+    assert!(message.contains("not confirmed ended"), "{message}");
+    assert!(message.contains("left members running"), "{message}");
+    assert!(!message.contains("its sessions ended"), "{message}");
 }
 
 /// The mark of an update that did not end names its updater's output in a

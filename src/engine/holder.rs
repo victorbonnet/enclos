@@ -273,6 +273,10 @@ impl Engine {
     /// past [`CANCEL_WAIT`]; and an end seen only after that is not taken
     /// for one seen within it.
     pub(super) fn await_cancelled_update(&self, name: &SandboxName) -> Result<Option<File>> {
+        #[cfg(test)]
+        if let Some(error) = test_hooks::take_wait_error() {
+            return Err(error);
+        }
         let begun = Instant::now();
         loop {
             if let Some(turn) = self.file_turn(name, "lifecycle", false)? {
@@ -403,10 +407,18 @@ impl Engine {
     /// began before the mark is recorded before the stop lists sessions,
     /// and one after it is never started ([`Engine::update_cancelled`]).
     /// The stop then ends the updater's session with every other.
-    pub(super) fn cancel_update(&self, name: &SandboxName) -> Result<()> {
+    ///
+    /// The outer error is the mark's, not written: nothing was asked. The
+    /// inner one is the barrier's, once the mark is durable: the update was
+    /// asked to stop, and the stop cannot tell that no updater session
+    /// escapes its listing.
+    pub(super) fn cancel_update(&self, name: &SandboxName) -> Result<Result<()>> {
         self.write_mark(&self.update_mark(name, "cancel"))?;
-        drop(self.state.lock()?);
-        Ok(())
+        #[cfg(test)]
+        if let Some(error) = test_hooks::take_barrier_error() {
+            return Ok(Err(error));
+        }
+        Ok(self.state.lock().map(drop).map_err(Error::from))
     }
 
     /// Whether a `sandbox stop` cancelled the runtime update that runs now
@@ -685,5 +697,37 @@ fn unfinished_update(name: &SandboxName, what: &str) -> Error {
         what: format!(
             "an earlier runtime update of sandbox {name} did not end (its process ended before it cleaned up, or its updater was not seen to end), and its updater may still run, so the sandbox was not {what} and nothing was changed. Run `enclos sandbox stop {name}`, which ends every session of it and clears this once nothing of that update runs, then run the command again."
         ),
+    }
+}
+
+/// Faults a test arms for the next cancellation of a runtime update by a
+/// `sandbox stop` on this thread: its state-lock barrier, once the mark is
+/// written ([`Engine::cancel_update`]), or its wait for the update to end
+/// ([`Engine::await_cancelled_update`]).
+#[cfg(test)]
+pub(super) mod test_hooks {
+    use std::cell::RefCell;
+
+    use crate::error::Error;
+
+    std::thread_local! {
+        static NEXT_BARRIER_ERROR: RefCell<Option<Error>> = const { RefCell::new(None) };
+        static NEXT_WAIT_ERROR: RefCell<Option<Error>> = const { RefCell::new(None) };
+    }
+
+    pub(in crate::engine) fn fail_next_cancel_barrier_with(error: Error) {
+        NEXT_BARRIER_ERROR.with(|slot| *slot.borrow_mut() = Some(error));
+    }
+
+    pub(in crate::engine) fn fail_next_cancel_wait_with(error: Error) {
+        NEXT_WAIT_ERROR.with(|slot| *slot.borrow_mut() = Some(error));
+    }
+
+    pub(super) fn take_barrier_error() -> Option<Error> {
+        NEXT_BARRIER_ERROR.with(|slot| slot.borrow_mut().take())
+    }
+
+    pub(super) fn take_wait_error() -> Option<Error> {
+        NEXT_WAIT_ERROR.with(|slot| slot.borrow_mut().take())
     }
 }

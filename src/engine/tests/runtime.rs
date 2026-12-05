@@ -6231,10 +6231,11 @@ fn a_failed_step_nine_record_read_writes_exactly_one_failed_audit_row() {
     // step 9 reads it: the updater and the version record both succeeded.
     change_record_when_version_lands(&lab, "corrupt");
     let before = runtime_update_rows(&lab);
-    let why = step_nine_failed(
-        lab.engine
-            .update_runtime_with(&alice(), &lab.name, &rt, Confirm::Yes),
-    );
+    let why =
+        step_nine_failed(
+            lab.engine
+                .update_runtime_with(&alice(), &lab.name, &rt, Confirm::Yes),
+        );
     assert!(
         why.starts_with("its services were left as they were (")
             && why.contains("unknown sandbox state"),
@@ -6299,10 +6300,11 @@ fn a_failed_step_nine_start_writes_exactly_one_failed_audit_row() {
     // at step 9.
     *fake.refuse.borrow_mut() = Some(gateway.as_str().to_owned());
     let before = runtime_update_rows(&lab);
-    let why = step_nine_failed(
-        lab.engine
-            .update_runtime_with(&alice(), &lab.name, &rt, Confirm::Yes),
-    );
+    let why =
+        step_nine_failed(
+            lab.engine
+                .update_runtime_with(&alice(), &lab.name, &rt, Confirm::Yes),
+        );
     assert!(
         why.starts_with("its services were not started again (")
             && why.contains(&format!("refused {gateway}"))
@@ -6338,10 +6340,11 @@ fn a_failed_step_nine_session_end_writes_exactly_one_failed_audit_row() {
     }));
     change_record_when_version_lands(&lab, "stopped");
     let before = runtime_update_rows(&lab);
-    let why = step_nine_failed(
-        lab.engine
-            .update_runtime_with(&alice(), &lab.name, &rt, Confirm::Yes),
-    );
+    let why =
+        step_nine_failed(
+            lab.engine
+                .update_runtime_with(&alice(), &lab.name, &rt, Confirm::Yes),
+        );
     assert!(
         why.starts_with("its sessions were not ended (")
             && why.contains(&format!("would not stop {holder}"))

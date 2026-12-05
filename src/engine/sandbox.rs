@@ -460,17 +460,28 @@ impl Engine {
         // command starts, and the stop below ends the one that runs with
         // every other session. When the mark cannot be written, nothing is
         // stopped and the stop fails: it never reports success while the
-        // update may go on.
+        // update may go on. When the mark is written and the barrier after
+        // it fails, the update was asked to stop: nothing is stopped either,
+        // and the stop's failed `sandbox stop` entry says so, as for one
+        // that fails later.
         let cancelled = match turn.is_some() && self.update_running(name)? {
             false => false,
             true => {
-                self.cancel_update(name)
-                    .map_err(|error| Error::WithContext {
+                let barrier = self.cancel_update(name).map_err(|error| Error::WithContext {
+                    what: format!(
+                        "a runtime update of sandbox {name} is running and could not be asked to stop ({error}), so the sandbox was not stopped and nothing was changed. Run `enclos sandbox stop {name}` again."
+                    ),
+                    error: Box::new(error),
+                })?;
+                if let Err(error) = barrier {
+                    let error = Error::WithContext {
                         what: format!(
-                            "a runtime update of sandbox {name} is running and could not be asked to stop ({error}), so the sandbox was not stopped and nothing was changed. Run `enclos sandbox stop {name}` again."
+                            "a runtime update of sandbox {name} is running and was asked to stop, but the state lock could not be taken after that ({error}), so whether its updater stopped is not confirmed and the sandbox was not stopped: no service was removed and no session ended. Run `enclos sandbox stop {name}` again."
                         ),
                         error: Box::new(error),
-                    })?;
+                    };
+                    return Err(self.stop_not_whole(by, name, error, None));
+                }
                 true
             }
         };
@@ -690,13 +701,18 @@ impl Engine {
             };
             let _turn = match confirmed {
                 Ok(turn) => turn,
+                // What this stop did is said as it was: members that
+                // survived it are kept in what it says, never folded into
+                // sessions ended.
                 Err(error) => {
-                    return Err(self.stop_not_whole(
-                        by,
-                        name,
-                        stop_failed_after(name, error),
-                        Some(until),
-                    ));
+                    let failed = match report.survivors.is_empty() {
+                        true => stop_failed_after(name, error),
+                        false => Error::FailedAfter {
+                            error: Box::new(error),
+                            done: format!("stopping sandbox {name}: {}", summary(&report)),
+                        },
+                    };
+                    return Err(self.stop_not_whole(by, name, failed, Some(until)));
                 }
             };
             // The whole stop, in one entry written once the update is seen
