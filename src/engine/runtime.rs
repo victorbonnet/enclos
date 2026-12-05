@@ -1700,10 +1700,13 @@ impl Engine {
         };
         match decided {
             ServicesAfter::StartedAgain | ServicesAfter::StartedMeanwhile => {
-                self.start_sandbox_in_turn(by, name).map_err(|error| {
-                    let lost = format!("its services were not started again ({error})");
-                    Box::new((error, lost))
-                })?;
+                // A recorded host or sandbox pause keeps its members down
+                // (ADR 0079): they stay owed to it, for `sandbox resume`.
+                self.start_sandbox_in_turn(by, name, true)
+                    .map_err(|error| {
+                        let lost = format!("its services were not started again ({error})");
+                        Box::new((error, lost))
+                    })?;
             }
             // Nothing is installed again, so end what the updater's own
             // session left open — the proxy it started for itself — as

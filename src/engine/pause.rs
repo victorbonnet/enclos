@@ -527,6 +527,25 @@ impl Engine {
     ) -> Result<PauseReport> {
         let lock = self.state.lock()?;
         let (is_all, targets) = self.resolve_pause_targets(&scope)?;
+        // Refused while a runtime update of a target runs or did not end
+        // (its mark there), before anything is written: its step 9 decides
+        // what is installed from the pause records it reads under this lock,
+        // and a pause between its steps 6 and 9 finds no runtime service to
+        // record. Checked under the lock this pause writes its record in, so
+        // an update that marks itself after this check meets that record.
+        let updating: Vec<&str> = targets
+            .iter()
+            .filter(|n| self.unfinished_update(n))
+            .map(SandboxName::as_str)
+            .collect();
+        if !updating.is_empty() {
+            return Err(Error::Session {
+                what: format!(
+                    "a runtime update of sandbox {} is running or did not end, so nothing was paused and nothing was changed. Run the pause again once the update has ended; `enclos sandbox stop` ends an update that did not.",
+                    updating.join(", ")
+                ),
+            });
+        }
         let current_host = self.state.host_pause()?;
         let current_rev = current_host.as_ref().map_or(0, |h| h.revision);
         if let Some(expected) = expected_revision

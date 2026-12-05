@@ -476,7 +476,7 @@ impl Engine {
                 if let Err(error) = barrier {
                     let error = Error::WithContext {
                         what: format!(
-                            "a runtime update of sandbox {name} is running and was asked to stop, but the state lock could not be taken after that ({error}), so whether its updater stopped is not confirmed and the sandbox was not stopped: no service was removed and no session ended. Run `enclos sandbox stop {name}` again."
+                            "a runtime update of sandbox {name} is running and was asked to stop, but that request could not be made durable or the state lock could not be taken after it ({error}), so whether its updater stopped is not confirmed and the sandbox was not stopped: no service was removed and no session ended. Run `enclos sandbox stop {name}` again."
                         ),
                         error: Box::new(error),
                     };

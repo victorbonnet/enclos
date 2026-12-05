@@ -221,6 +221,14 @@ impl Engine {
     /// aside, then renamed over `path`, so that a crash leaves the mark as
     /// it was or as it is now, never empty.
     fn write_mark_saying(&self, path: &std::path::Path, more: &str) -> Result<()> {
+        self.publish_mark(path, more)?
+    }
+
+    /// [`Engine::write_mark_saying`], telling apart where it failed: the
+    /// outer error is before the mark was renamed into place, so nobody can
+    /// see it; the inner one is after, when the folder's entry could not be
+    /// made durable, so a reader may see the mark already.
+    fn publish_mark(&self, path: &std::path::Path, more: &str) -> Result<Result<()>> {
         use std::io::Write;
         let dir = self.layout.run_dir();
         let name = path
@@ -237,10 +245,14 @@ impl Engine {
             .map_err(io(&aside))?;
         file.sync_all().map_err(io(&aside))?;
         std::fs::rename(&aside, path).map_err(io(path))?;
-        File::open(&dir)
+        #[cfg(test)]
+        if let Some(error) = test_hooks::take_mark_sync_error() {
+            return Ok(Err(error));
+        }
+        Ok(File::open(&dir)
             .and_then(|folder| folder.sync_all())
-            .map_err(io(&dir))?;
-        Ok(())
+            .map_err(io(&dir))
+            .map_err(Error::from))
     }
 
     /// Writes in the mark that the sandbox's runtime update runs which pipe
@@ -408,12 +420,15 @@ impl Engine {
     /// and one after it is never started ([`Engine::update_cancelled`]).
     /// The stop then ends the updater's session with every other.
     ///
-    /// The outer error is the mark's, not written: nothing was asked. The
-    /// inner one is the barrier's, once the mark is durable: the update was
-    /// asked to stop, and the stop cannot tell that no updater session
-    /// escapes its listing.
+    /// The outer error is the mark's, not in place: nothing was asked. The
+    /// inner one is once the mark is in place, which the updater may see
+    /// already: the folder's entry not made durable, or the barrier failed.
+    /// The update was asked to stop, and the stop cannot tell that the
+    /// request lasts or that no updater session escapes its listing.
     pub(super) fn cancel_update(&self, name: &SandboxName) -> Result<Result<()>> {
-        self.write_mark(&self.update_mark(name, "cancel"))?;
+        if let Err(error) = self.publish_mark(&self.update_mark(name, "cancel"), "")? {
+            return Ok(Err(error));
+        }
         #[cfg(test)]
         if let Some(error) = test_hooks::take_barrier_error() {
             return Ok(Err(error));
@@ -713,6 +728,17 @@ pub(super) mod test_hooks {
     std::thread_local! {
         static NEXT_BARRIER_ERROR: RefCell<Option<Error>> = const { RefCell::new(None) };
         static NEXT_WAIT_ERROR: RefCell<Option<Error>> = const { RefCell::new(None) };
+        static NEXT_MARK_SYNC_ERROR: RefCell<Option<Error>> = const { RefCell::new(None) };
+    }
+
+    /// The next mark renamed into place fails to make its folder's entry
+    /// durable with `error`.
+    pub(in crate::engine) fn fail_next_mark_sync_with(error: Error) {
+        NEXT_MARK_SYNC_ERROR.with(|slot| *slot.borrow_mut() = Some(error));
+    }
+
+    pub(super) fn take_mark_sync_error() -> Option<Error> {
+        NEXT_MARK_SYNC_ERROR.with(|slot| slot.borrow_mut().take())
     }
 
     pub(in crate::engine) fn fail_next_cancel_barrier_with(error: Error) {

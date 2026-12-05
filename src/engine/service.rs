@@ -195,7 +195,7 @@ impl Engine {
         self.require_sandbox(name)?;
         let _turn = self.lifecycle_turn(name)?;
         self.refuse_while_updating(name, "started")?;
-        self.start_sandbox_in_turn(by, name)
+        self.start_sandbox_in_turn(by, name, false)
     }
 
     /// [`Engine::start_sandbox`], for a caller that holds the sandbox's
@@ -210,10 +210,17 @@ impl Engine {
     /// asked whether one answers, as a session installed it since; the undo
     /// removes only what this start asked the manager to install, and of
     /// that a namespace holder only when it does not answer.
+    ///
+    /// Given `hold_paused`, for step 9 of `runtime update`: the runtime
+    /// services a host or sandbox pause record in force holds down, as read
+    /// under the state lock the install is made under, are not installed,
+    /// and stay owed to that pause, so that `sandbox resume` installs them
+    /// (ADR 0079, [`Engine::held_by_pause`]).
     pub(super) fn start_sandbox_in_turn(
         &self,
         by: &Actor,
         name: &SandboxName,
+        hold_paused: bool,
     ) -> Result<SandboxStarted> {
         let StartChecks {
             kept,
@@ -244,7 +251,7 @@ impl Engine {
         .into_result()?;
         let trace = RefCell::new(Trace::default());
         let started = self
-            .install_services(by, name, kept, None, &trace)
+            .install_services(by, name, kept, None, hold_paused, &trace)
             // None may stay installed but that namespace holder, and none
             // this start did not ask to install.
             .map_err(|error| {
@@ -350,7 +357,7 @@ impl Engine {
         // No undo: what was installed stays, as each can run without the
         // others, and no stop is asked outside the lock of a label another
         // command may have installed since.
-        let started = match self.install_services(by, name, kept, Some(&only), &trace) {
+        let started = match self.install_services(by, name, kept, Some(&only), false, &trace) {
             Ok(started) => started,
             // Before any install was asked: nothing of it to say, but what
             // became of `plan.replace` under the lock, when it was removed
@@ -646,14 +653,17 @@ impl Engine {
     /// installed on its own, the sessions it replaces ended first for it
     /// alone, and those refused or not asked are told back in `only.failed`
     /// ([`Engine::put_back_services`]); a namespace holder among them is
-    /// looked at and installed in the holder turn alone. `trace` keeps what
-    /// the undo of a failed install needs.
+    /// looked at and installed in the holder turn alone. Given `hold_paused`
+    /// and no `only`, the runtime services a pause record holds down are
+    /// left out ([`Engine::held_by_pause`]). `trace` keeps what the undo of
+    /// a failed install needs.
     fn install_services(
         &self,
         by: &Actor,
         name: &SandboxName,
         kept: Option<&ServiceLabel>,
         only: Option<&Only<'_>>,
+        hold_paused: bool,
         trace: &RefCell<Trace>,
     ) -> Result<Option<SandboxStarted>> {
         let view = self.policy(name)?;
@@ -782,6 +792,10 @@ impl Engine {
                         if chosen {
                             units.push((unit, service));
                         }
+                    }
+                    if hold_paused && only.is_none() {
+                        let held = self.held_by_pause(lock, by, &record)?;
+                        units.retain(|(_, s)| !held.contains(&s.label));
                     }
                     self.create_logs_dir(name)?;
                     let Some(only) = only else {
@@ -1102,6 +1116,70 @@ impl Engine {
     pub(super) fn has_services(&self, name: &SandboxName) -> Result<bool> {
         let holder = self.label(name, Unit::Holder)?;
         Ok(self.installed_labels(name)?.iter().any(|l| *l != holder))
+    }
+
+    /// For step 9 of `runtime update`, under the state `lock` its install is
+    /// made under: the labels of the sandbox's runtime services that a host
+    /// or sandbox pause record in force now holds down (ADR 0079), which are
+    /// not installed. Held is a member whose row is not released, or one
+    /// with no row while the pause covers every sandbox. Each held is
+    /// recorded owed to that pause, beside the services the start installs
+    /// that stay running (the proxy, the namespace holder), so that
+    /// `sandbox resume` installs it. A pause asked while an update runs is
+    /// refused ([`Engine::pause_sandboxes`]), so a record step 9 does not see
+    /// here is never written before the update ends.
+    pub(super) fn held_by_pause(
+        &self,
+        lock: &StateLock,
+        by: &Actor,
+        record: &SandboxRecord,
+    ) -> Result<Vec<ServiceLabel>> {
+        let name = &record.name;
+        let Some(host) = self.state.host_pause()? else {
+            return Ok(Vec::new());
+        };
+        let row = self.state.sandbox_pause(name)?;
+        let held = match &row {
+            Some(row) => row.released.is_none(),
+            None => host.pause_all,
+        };
+        if !held {
+            return Ok(Vec::new());
+        }
+        let mut runtime = Vec::new();
+        let mut others = Vec::new();
+        for unit in self.units(record) {
+            let label = self.label(name, unit)?;
+            match unit {
+                Unit::Runtime(_) => runtime.push(label),
+                Unit::Proxy | Unit::Holder => others.push(label.to_string()),
+            }
+        }
+        if runtime.is_empty() {
+            return Ok(runtime);
+        }
+        let at = crate::model::now();
+        let mut owed = crate::model::pause::SandboxPauseRecord {
+            sandbox: name.clone(),
+            labels: Vec::new(),
+            kept: others,
+            released: None,
+            at,
+            by: by.clone(),
+        };
+        if let Some(row) = row {
+            owed.labels = row.labels;
+            owed.at = row.at;
+            owed.by = row.by;
+        }
+        for label in &runtime {
+            let label = label.to_string();
+            if !owed.labels.contains(&label) {
+                owed.labels.push(label);
+            }
+        }
+        self.state.put_sandbox_pause(lock, &owed, at)?;
+        Ok(runtime)
     }
 
     /// Whether the sandbox's service `unit` is installed, running or not.
