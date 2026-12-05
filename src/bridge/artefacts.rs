@@ -1,34 +1,33 @@
 //! Per-sandbox artefacts folder (ADR 0078, proposed; `docs/protocol.md`,
 //! Artefacts): the bridge reads `<sandbox home>/.enclos-app/artefacts/`
-//! component by component without following a link, lists eligible files
-//! newest-first within its count and total-size bounds, and serves each
-//! fetch from a per-fetch copy in its own folder, never from the sandbox's
-//! path.
+//! component by component without following a link, and lists eligible
+//! files newest-first within its count and total-size bounds. It serves no
+//! artefact's bytes: every `artefact.get` is refused `unsupported` once the
+//! person asking is authorized, before the bridge resolves the id or opens,
+//! reads or hashes anything in the folder.
 //!
-//! Audience rule: list and fetch go to any person the bridge shows at least
-//! one agent of that sandbox to (`Hub::sees_agent`, the one rule
-//! `agents.list` uses; every paired person sees every served agent until
-//! sharing, ADR 0043 proposed, narrows it). The `artefacts` capability is
-//! advertised to every person, and a request is refused `not_allowed` when
+//! Audience rule: list goes to any person the bridge shows at least one
+//! agent of that sandbox to (`Hub::sees_agent`, the one rule `agents.list`
+//! uses; every paired person sees every served agent until sharing, ADR 0043
+//! proposed, narrows it), and a fetch is checked against the same rule
+//! before it is refused. The `artefacts` capability is advertised to every
+//! person and names the list alone; a request is refused `not_allowed` when
 //! the bridge shows no agent of that sandbox to the person asking.
 
 use std::collections::HashSet;
-use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use enclos_protocol::device::Artefact;
 use rustix::fs::{Dir, FileType, Mode, OFlags, Stat};
-use rustix::io::Errno;
 use sha2::{Digest, Sha256};
 
 use super::*;
 use crate::runtime::NotRead;
 use crate::runtime::home::{is_dot, wide};
 
-/// The largest artefact the bridge lists or serves: 25 MiB, as attachments.
+/// The largest artefact the bridge lists: 25 MiB, as attachments.
 pub(super) const MAX_ARTEFACT_BYTES: u64 = MAX_ATTACHMENT_BYTES;
 
 /// The most artefacts listed for one sandbox; older ones are left out.
@@ -52,8 +51,12 @@ const ARTEFACT_ID_LEN: usize = 22;
 /// The longest sandbox name accepted in an artefacts request.
 const MAX_SANDBOX_CHARS: usize = 128;
 
-/// Uniform refusal message for missing, unserved or ineligible artefacts.
+/// Refusal message for a sandbox the person asking is shown no agent of.
 const NO_SUCH_ARTEFACT: &str = "no such artefact";
+
+/// Refusal message for every authorized `artefact.get`: the same whatever
+/// the id, the offset or what the folder holds.
+pub(super) const FETCH_UNAVAILABLE: &str = "This bridge does not send artefacts' bytes.";
 
 /// One remembered refusal: the sandbox, the entry's name exactly as the
 /// folder holds it (its bytes, which need not be UTF-8; empty for the folder
@@ -70,45 +73,6 @@ pub(super) struct RefusalKey {
 /// `MAX_REFUSALS_REMEMBERED` of them.
 pub(super) type Refusals = Mutex<HashSet<RefusalKey>>;
 
-/// Identity of an opened file in the sandbox's artefacts folder, checked
-/// before every part is served from a fetch copy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FileIdentity {
-    dev: i128,
-    ino: i128,
-    size: i128,
-    mtime: i128,
-}
-
-impl FileIdentity {
-    fn from_stat(stat: &Stat) -> Self {
-        Self {
-            dev: wide(stat.st_dev),
-            ino: wide(stat.st_ino),
-            size: wide(stat.st_size),
-            mtime: wide(stat.st_mtime),
-        }
-    }
-}
-
-/// One per-fetch copy held in the bridge's `app-artefact-copies/` folder
-/// for the life of the device connection (or until a second fetch starts).
-pub(super) struct FetchCopy {
-    sandbox: String,
-    artefact: String,
-    name: String,
-    identity: FileIdentity,
-    path: PathBuf,
-    size: u64,
-    sha256: String,
-}
-
-impl Drop for FetchCopy {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
-}
-
 /// An eligible file found during a folder walk, before count/total limits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Candidate {
@@ -120,8 +84,22 @@ pub(super) struct Candidate {
 /// Why an eligible file was left out of the listing by a sandbox limit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ExcludedReason {
-    CountLimit { limit: usize },
-    TotalLimit { used: u64, limit: u64 },
+    CountLimit {
+        limit: usize,
+    },
+    /// The file's `size` added to the `used` bytes already listed would
+    /// pass `limit`.
+    TotalLimit {
+        used: u64,
+        size: u64,
+        limit: u64,
+    },
+    /// A newer file already did not fit within `limit` (with `used` bytes
+    /// listed), and every file older than it is left out too.
+    OlderThanTotal {
+        used: u64,
+        limit: u64,
+    },
 }
 
 /// An eligible file excluded from the listing by a sandbox limit.
@@ -214,12 +192,23 @@ pub(super) fn apply_limits(mut candidates: Vec<Candidate>) -> (Vec<Candidate>, V
             });
             continue;
         }
-        if over_total || total.saturating_add(candidate.size) > MAX_ARTEFACT_TOTAL {
+        if over_total {
+            excluded.push(Excluded {
+                name: candidate.name,
+                reason: ExcludedReason::OlderThanTotal {
+                    used: total,
+                    limit: MAX_ARTEFACT_TOTAL,
+                },
+            });
+            continue;
+        }
+        if total.saturating_add(candidate.size) > MAX_ARTEFACT_TOTAL {
             over_total = true;
             excluded.push(Excluded {
                 name: candidate.name,
                 reason: ExcludedReason::TotalLimit {
                     used: total,
+                    size: candidate.size,
                     limit: MAX_ARTEFACT_TOTAL,
                 },
             });
@@ -263,11 +252,14 @@ pub(super) fn exclusion_line(sandbox: &str, excluded: &Excluded) -> String {
         ExcludedReason::CountLimit { limit } => {
             format!("enclos app: {sandbox}: {path} is left out: more than {limit} artefacts")
         }
-        ExcludedReason::TotalLimit { used, .. } => {
-            format!(
-                "enclos app: {sandbox}: {path} is left out: total in use ({used} bytes) exceeds 1 GiB"
-            )
-        }
+        ExcludedReason::TotalLimit { used, size, .. } => format!(
+            "enclos app: {sandbox}: {path} is left out: its {size} bytes would take the \
+             artefacts listed from {used} bytes past 1 GiB"
+        ),
+        ExcludedReason::OlderThanTotal { used, .. } => format!(
+            "enclos app: {sandbox}: {path} is left out: it is older than an artefact that \
+             did not fit within 1 GiB ({used} bytes listed)"
+        ),
     }
 }
 
@@ -335,22 +327,10 @@ pub(super) fn list_frames(of: &MessageId, sandbox: &str, files: Vec<Artefact>) -
     frames
 }
 
-/// Removes every leftover per-fetch artefact copy when the bridge starts.
-pub(super) fn sweep_copies(copies_dir: &Path) {
-    let Ok(entries) = std::fs::read_dir(copies_dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if let Err(e) = std::fs::remove_file(&path) {
-            eprintln!("enclos app: {}: {e}", path.display());
-        }
-    }
-}
-
 /// Resolves `sandbox`'s home from enclos's own socket path of an agent of
 /// that sandbox shown to `person` (`Hub::sees_agent`), never by joining the
-/// device's text onto a path.
+/// device's text onto a path. Reads the bridge's agent list and computes a
+/// path; it makes no filesystem call.
 fn served_sandbox_home(hub: &Hub, person: &str, sandbox: &str) -> Option<PathBuf> {
     let agents = hub.agents();
     let endpoint = agents
@@ -416,18 +396,16 @@ fn arrived_from_stat(stat: &Stat) -> u64 {
 
 /// Opens one entry of `dir` without following a link or blocking, and
 /// checks that it is a regular file with `st_nlink == 1` and size within
-/// `MAX_ARTEFACT_BYTES`. Returns the reason string on refusal.
-fn open_eligible_file(dir: &OwnedFd, name: &str) -> Result<(OwnedFd, Stat), &'static str> {
-    let fd = match rustix::fs::openat(
+/// `MAX_ARTEFACT_BYTES`. Returns its `fstat`, or the reason string on
+/// refusal; the file is closed again without being read.
+fn eligible_file(dir: &OwnedFd, name: &str) -> Result<Stat, &'static str> {
+    let fd = rustix::fs::openat(
         dir,
         name,
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::empty(),
-    ) {
-        Ok(fd) => fd,
-        Err(Errno::LOOP) => return Err("is not a file"),
-        Err(_) => return Err("is not a file"),
-    };
+    )
+    .map_err(|_| "is not a file")?;
     let stat = rustix::fs::fstat(&fd).map_err(|_| "is not a file")?;
     if !FileType::from_raw_mode(stat.st_mode).is_file() {
         return Err("is not a file");
@@ -439,38 +417,18 @@ fn open_eligible_file(dir: &OwnedFd, name: &str) -> Result<(OwnedFd, Stat), &'st
     if stat.st_size < 0 || stat.st_size as u64 > MAX_ARTEFACT_BYTES {
         return Err("is larger than 25 MiB");
     }
-    Ok((fd, stat))
+    Ok(stat)
 }
 
 /// Walks `<home>/.enclos-app/artefacts/` for `sandbox`, applying name,
 /// file-kind, link-count, size, entry-count, count and total-size rules.
-/// Returns the ordered list of artefacts and any new refusal lines written
-/// to stderr during this walk.
+/// Returns the artefacts the limits keep, newest first, and any new refusal
+/// lines written to stderr during this walk. Only `list` walks the folder.
 pub(super) fn walk_sandbox(
     sandbox: &str,
     home: &Path,
     seen: &Refusals,
 ) -> (Vec<Artefact>, Vec<String>) {
-    let (kept, logged) = walk_kept(sandbox, home, seen);
-    let artefacts = kept
-        .into_iter()
-        .map(|c| Artefact {
-            id: artefact_id(sandbox, &c.name),
-            mime: artefact_mime(&c.name),
-            name: c.name,
-            size: c.size,
-            arrived: c.arrived,
-        })
-        .collect();
-    (artefacts, logged)
-}
-
-/// Walks `<home>/.enclos-app/artefacts/` for `sandbox`: the files the
-/// count and total-size limits keep, newest first, and any new refusal
-/// lines written to stderr. A fetch resolves its id in this same set, so
-/// what the bridge serves is exactly what it lists, and the size limits
-/// cannot be worked around by asking for an id directly.
-fn walk_kept(sandbox: &str, home: &Path, seen: &Refusals) -> (Vec<Candidate>, Vec<String>) {
     let mut logged = Vec::new();
     let dir = match open_artefacts(home) {
         Ok(Some(dir)) => dir,
@@ -533,8 +491,8 @@ fn walk_kept(sandbox: &str, home: &Path, seen: &Refusals) -> (Vec<Candidate>, Ve
             }
             continue;
         };
-        match open_eligible_file(&dir, name) {
-            Ok((_fd, stat)) => {
+        match eligible_file(&dir, name) {
+            Ok(stat) => {
                 candidates.push(Candidate {
                     name: name.to_owned(),
                     size: stat.st_size as u64,
@@ -555,7 +513,9 @@ fn walk_kept(sandbox: &str, home: &Path, seen: &Refusals) -> (Vec<Candidate>, Ve
     for ex in &excluded {
         let reason_key = match ex.reason {
             ExcludedReason::CountLimit { .. } => "count_limit",
-            ExcludedReason::TotalLimit { .. } => "total_limit",
+            ExcludedReason::TotalLimit { .. } | ExcludedReason::OlderThanTotal { .. } => {
+                "total_limit"
+            }
         };
         let line = exclusion_line(sandbox, ex);
         if let Some(l) = log_once(seen, sandbox, ex.name.as_bytes(), reason_key, line) {
@@ -563,70 +523,17 @@ fn walk_kept(sandbox: &str, home: &Path, seen: &Refusals) -> (Vec<Candidate>, Ve
         }
     }
 
-    (kept, logged)
-}
-
-/// Resolves an artefact id in `<home>/.enclos-app/artefacts/` by walking
-/// the folder and comparing derived ids, never by joining a path from the
-/// device's text, and only among the files the listing would publish.
-/// Returns the matched file's name, open descriptor and `fstat` when
-/// eligible.
-fn resolve_id(
-    sandbox: &str,
-    home: &Path,
-    seen: &Refusals,
-    target_id: &str,
-) -> Option<(String, OwnedFd, Stat)> {
-    let (kept, _) = walk_kept(sandbox, home, seen);
-    let name = kept
-        .iter()
-        .find(|c| artefact_id(sandbox, &c.name) == target_id)?
-        .name
-        .clone();
-    let dir = open_artefacts(home).ok()??;
-    let (fd, stat) = open_eligible_file(&dir, &name).ok()?;
-    Some((name, fd, stat))
-}
-
-/// Copies `source` into the new file `to`, hashing it with SHA-256 as it
-/// copies, bounded at `max` bytes. Refuses a file that grows past `max`
-/// while copying, removing the partial copy on any error.
-fn copy_and_hash(mut source: impl Read, to: &Path, max: u64) -> Result<(u64, String), CopyError> {
-    let mut target = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(to)
-        .map_err(|e| CopyError::Internal(e.to_string()))?;
-    let mut hasher = Sha256::new();
-    let mut buffer = vec![0u8; 64 * 1024];
-    let mut size = 0u64;
-    let result = loop {
-        let read = match source.read(&mut buffer) {
-            Ok(0) => break Ok((size, encode(&hasher.finalize()))),
-            Ok(read) => read,
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(_) => break Err(CopyError::Refused),
-        };
-        size += read as u64;
-        if size > max {
-            break Err(CopyError::Refused);
-        }
-        hasher.update(&buffer[..read]);
-        if let Err(e) = target.write_all(&buffer[..read]) {
-            break Err(CopyError::Internal(e.to_string()));
-        }
-    };
-    drop(target);
-    if result.is_err() {
-        let _ = std::fs::remove_file(to);
-    }
-    result
-}
-
-enum CopyError {
-    Refused,
-    Internal(String),
+    let artefacts = kept
+        .into_iter()
+        .map(|c| Artefact {
+            id: artefact_id(sandbox, &c.name),
+            mime: artefact_mime(&c.name),
+            name: c.name,
+            size: c.size,
+            arrived: c.arrived,
+        })
+        .collect();
+    (artefacts, logged)
 }
 
 fn send_error(
@@ -669,160 +576,42 @@ pub(super) fn list(
     Ok(())
 }
 
-/// Handles `FromDevice::ArtefactGet`: serves one `ATTACHMENT_CHUNK` part
-/// from a per-fetch copy in `app-artefact-copies/`, re-checking the
-/// folder's file identity on every request.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn get(
-    hub: &Arc<Hub>,
-    link: &mut Link,
-    fetch: &mut Option<FetchCopy>,
+/// The refusal the bridge answers an `artefact.get` with: `bad_message`
+/// for a malformed sandbox name or id, `not_allowed` when the bridge shows
+/// `person` no agent of `sandbox` (the rule `list` applies, read afresh on
+/// every request), and otherwise `unsupported` with [`FETCH_UNAVAILABLE`],
+/// whatever the id, the offset or the folder.
+///
+/// It decides from the request's text and the bridge's agent list alone:
+/// it does not resolve the id, and opens, stats, reads or hashes nothing in
+/// the sandbox, so its answer cannot depend on whether or what a file is
+/// there. No bridge sends an artefact's bytes (`docs/protocol.md`,
+/// Artefacts).
+pub(super) fn fetch_refusal(
+    hub: &Hub,
     person: &str,
     sandbox: &str,
     artefact: &str,
-    offset: u64,
+) -> (ErrorCode, &'static str) {
+    if !valid_sandbox(sandbox) || !valid_artefact_id(artefact) {
+        return (ErrorCode::BadMessage, "Invalid sandbox or artefact id.");
+    }
+    if served_sandbox_home(hub, person, sandbox).is_none() {
+        return (ErrorCode::NotAllowed, NO_SUCH_ARTEFACT);
+    }
+    (ErrorCode::Unsupported, FETCH_UNAVAILABLE)
+}
+
+/// Handles `FromDevice::ArtefactGet`: answers the request's refusal
+/// ([`fetch_refusal`]). It never sends `artefact.data`.
+pub(super) fn get(
+    hub: &Arc<Hub>,
+    link: &mut Link,
+    person: &str,
+    sandbox: &str,
+    artefact: &str,
     asked: MessageId,
 ) -> Result<(), String> {
-    if !valid_sandbox(sandbox) || !valid_artefact_id(artefact) {
-        return send_error(
-            link,
-            asked,
-            ErrorCode::BadMessage,
-            "Invalid sandbox or artefact id.",
-        );
-    }
-    let Some(home) = served_sandbox_home(hub, person, sandbox) else {
-        return send_error(link, asked, ErrorCode::NotAllowed, NO_SUCH_ARTEFACT);
-    };
-
-    let Some((name, fd, stat)) = resolve_id(sandbox, &home, &hub.artefact_refusals, artefact)
-    else {
-        if fetch
-            .as_ref()
-            .is_some_and(|f| f.sandbox == sandbox && f.artefact == artefact)
-        {
-            *fetch = None;
-        }
-        return send_error(link, asked, ErrorCode::NotAllowed, NO_SUCH_ARTEFACT);
-    };
-    let current_identity = FileIdentity::from_stat(&stat);
-
-    let reuse_existing = if fetch
-        .as_ref()
-        .is_some_and(|f| f.sandbox == sandbox && f.artefact == artefact)
-    {
-        let same_file = fetch
-            .as_ref()
-            .is_some_and(|f| f.name == name && f.identity == current_identity);
-        if same_file {
-            true
-        } else {
-            *fetch = None;
-            if offset > 0 {
-                return send_error(link, asked, ErrorCode::NotAllowed, NO_SUCH_ARTEFACT);
-            }
-            false
-        }
-    } else {
-        false
-    };
-
-    if reuse_existing {
-        // We already have a valid copy for this exact file identity.
-        drop(fd);
-    } else {
-        // Drop any previous fetch copy on this connection before starting a new one.
-        *fetch = None;
-        let copies_dir = hub.artefact_copies();
-        if let Err(e) = std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&copies_dir)
-        {
-            eprintln!("enclos app: {}: {e}", copies_dir.display());
-            return send_error(
-                link,
-                asked,
-                ErrorCode::Internal,
-                "The bridge could not copy the artefact.",
-            );
-        }
-        let copy_id = match new_id() {
-            Ok(id) => id,
-            Err(e) => {
-                eprintln!("enclos app: cannot make artefact copy id: {e}");
-                return send_error(
-                    link,
-                    asked,
-                    ErrorCode::Internal,
-                    "The bridge could not copy the artefact.",
-                );
-            }
-        };
-        let copy_path = copies_dir.join(copy_id);
-        let source = std::fs::File::from(fd);
-        let (size, sha256) = match copy_and_hash(source, &copy_path, MAX_ARTEFACT_BYTES) {
-            Ok(ok) => ok,
-            Err(CopyError::Refused) => {
-                return send_error(link, asked, ErrorCode::NotAllowed, NO_SUCH_ARTEFACT);
-            }
-            Err(CopyError::Internal(e)) => {
-                eprintln!("enclos app: cannot copy artefact: {e}");
-                return send_error(
-                    link,
-                    asked,
-                    ErrorCode::Internal,
-                    "The bridge could not copy the artefact.",
-                );
-            }
-        };
-        *fetch = Some(FetchCopy {
-            sandbox: sandbox.to_owned(),
-            artefact: artefact.to_owned(),
-            name,
-            identity: current_identity,
-            path: copy_path,
-            size,
-            sha256,
-        });
-    }
-
-    let active = fetch.as_ref().expect("just set or verified");
-    let mut file = match std::fs::File::open(&active.path) {
-        Ok(file) => file,
-        Err(e) => {
-            eprintln!("enclos app: cannot read artefact copy: {e}");
-            *fetch = None;
-            return send_error(
-                link,
-                asked,
-                ErrorCode::Internal,
-                "The bridge could not read the artefact copy.",
-            );
-        }
-    };
-    let len = ATTACHMENT_CHUNK.min(active.size.saturating_sub(offset) as usize);
-    let mut chunk = vec![0u8; len];
-    if len > 0
-        && let Err(e) = file
-            .seek(SeekFrom::Start(offset))
-            .and_then(|_| file.read_exact(&mut chunk))
-    {
-        eprintln!("enclos app: cannot read artefact copy: {e}");
-        *fetch = None;
-        return send_error(
-            link,
-            asked,
-            ErrorCode::Internal,
-            "The bridge could not read the artefact copy.",
-        );
-    }
-    link.send(ToDevice::ArtefactData {
-        of: asked,
-        artefact: active.artefact.clone(),
-        offset,
-        size: active.size,
-        sha256: active.sha256.clone(),
-        data: encode(&chunk),
-    })
+    let (code, message) = fetch_refusal(hub, person, sandbox, artefact);
+    send_error(link, asked, code, message)
 }

@@ -2,16 +2,15 @@
 
 use super::*;
 use crate::bridge::server::artefacts::{
-    Candidate, Excluded, ExcludedReason, MAX_ARTEFACT_BYTES, MAX_ARTEFACT_TOTAL, MAX_ARTEFACTS,
-    MAX_REFUSALS_REMEMBERED, apply_limits, artefact_id, artefact_mime, exclusion_line, log_name,
-    log_once, walk_sandbox,
+    Candidate, Excluded, ExcludedReason, FETCH_UNAVAILABLE, MAX_ARTEFACT_BYTES, MAX_ARTEFACT_TOTAL,
+    MAX_ARTEFACTS, MAX_REFUSALS_REMEMBERED, apply_limits, artefact_id, artefact_mime,
+    exclusion_line, log_name, log_once, walk_sandbox,
 };
 use enclos_protocol::device::{
     ARTEFACTS as ARTEFACTS_CAP, Artefact, FROM_DEVICE_TYPES, TO_DEVICE_TYPES, decode_from_device,
     decode_to_device,
 };
 use enclos_protocol::pairing::{decode, encode};
-use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::os::unix::fs::symlink;
 use std::sync::Mutex;
@@ -345,15 +344,34 @@ fn count_and_total_limits_are_exclusions_named_in_the_log() {
         excluded[0].reason,
         ExcludedReason::TotalLimit {
             used: expected_used,
+            size: MAX_ARTEFACT_BYTES,
             limit: MAX_ARTEFACT_TOTAL,
         }
     );
+    // The total listed is below the limit: the line says that adding the
+    // file would pass it, naming the total listed and the file's size, and
+    // never that the total listed exceeds it.
+    assert!(expected_used < MAX_ARTEFACT_TOTAL);
     let total_line = exclusion_line("lab", &excluded[0]);
-    assert!(
-        total_line.contains("enclos app: lab: ~/.enclos-app/artefacts/chunk-04.bin")
-            && total_line.contains("left out")
-            && total_line.contains(&expected_used.to_string()),
-        "unexpected total exclusion line: {total_line}"
+    assert_eq!(
+        total_line,
+        "enclos app: lab: ~/.enclos-app/artefacts/chunk-04.bin is left out: its 26214400 \
+         bytes would take the artefacts listed from 1048576000 bytes past 1 GiB"
+    );
+    assert!(!total_line.contains("exceeds"), "{total_line}");
+    // A file older than the one that did not fit is left out on its own
+    // grounds, even though it alone would fit.
+    assert_eq!(
+        excluded[5].reason,
+        ExcludedReason::OlderThanTotal {
+            used: expected_used,
+            limit: MAX_ARTEFACT_TOTAL,
+        }
+    );
+    assert_eq!(
+        exclusion_line("lab", &excluded[5]),
+        "enclos app: lab: ~/.enclos-app/artefacts/tiny-oldest.txt is left out: it is older \
+         than an artefact that did not fit within 1 GiB (1048576000 bytes listed)"
     );
 }
 
@@ -415,6 +433,11 @@ fn a_file_name_with_a_line_break_stays_on_one_log_line() {
             limit: MAX_ARTEFACTS,
         },
         ExcludedReason::TotalLimit {
+            used: MAX_ARTEFACT_TOTAL,
+            size: 1,
+            limit: MAX_ARTEFACT_TOTAL,
+        },
+        ExcludedReason::OlderThanTotal {
             used: MAX_ARTEFACT_TOTAL,
             limit: MAX_ARTEFACT_TOTAL,
         },
@@ -511,8 +534,54 @@ fn byte_budget_splits_256_long_names_across_frames_with_exact_count() {
     assert_eq!(unique_ids.len(), MAX_ARTEFACTS);
 }
 
+/// The one answer every authorized `artefact.get` gets.
+const UNAVAILABLE: (ErrorCode, &str) = (ErrorCode::Unsupported, FETCH_UNAVAILABLE);
+
+/// Asks part `offset` of `artefact` in `sandbox` as request `req` and
+/// returns the refusal. Panics on anything but an `error` naming `req`: in
+/// particular on any `artefact.data`, since no bridge sends one.
+fn fetch(
+    device: &mut PhoneLink,
+    req: &str,
+    sandbox: &str,
+    artefact: &str,
+    offset: u64,
+) -> (ErrorCode, String) {
+    device.send(
+        req,
+        FromDevice::ArtefactGet {
+            sandbox: sandbox.to_owned(),
+            artefact: artefact.to_owned(),
+            offset,
+        },
+    );
+    match device.receive().expect("an answer") {
+        ToDevice::Error(err) => {
+            assert_eq!(err.of.as_ref().map(MessageId::as_str), Some(req));
+            (err.code, err.message)
+        }
+        other => panic!("expected a refusal of {req}, got {other:?}"),
+    }
+}
+
+/// Asserts that `got` is the one refusal an authorized fetch gets.
+fn assert_unavailable(got: (ErrorCode, String), what: &str) {
+    assert_eq!(
+        (got.0, got.1.as_str()),
+        UNAVAILABLE,
+        "{what}: not the uniform refusal"
+    );
+}
+
+/// How many refusals of the folder walk the bridge remembers. The walk
+/// writes one for each ineligible entry it opens or names, so a request
+/// that walks a folder holding such an entry leaves this above zero.
+fn walk_refusals(b: &Bridge) -> usize {
+    b.hub.artefact_refusals.lock().unwrap().len()
+}
+
 #[test]
-fn fetch_serves_chunks_with_whole_file_digest_past_eof_and_resume() {
+fn every_fetch_is_refused_alike_whatever_the_offset_and_no_bytes_are_sent() {
     let dir = tempfile::tempdir().unwrap();
     let (ep, artefacts_dir) = sandbox_endpoint(dir.path(), "lab", "main");
     std::fs::create_dir_all(&artefacts_dir).unwrap();
@@ -521,27 +590,9 @@ fn fetch_serves_chunks_with_whole_file_digest_past_eof_and_resume() {
     let payload: Vec<u8> = (0..(ATTACHMENT_CHUNK * 2 + 1234))
         .map(|i| (i % 251) as u8)
         .collect();
-    let expected_digest = encode(&Sha256::digest(&payload));
     std::fs::write(artefacts_dir.join("app.apk"), &payload).unwrap();
 
-    // Plant a leftover copy in the bridge's own copies directory before starting
-    // the bridge so serve_on's startup sweep is exercised end-to-end.
-    let copies_dir = dir.path().join(crate::layout::APP_ARTEFACT_COPIES_DIR);
-    std::fs::create_dir_all(&copies_dir).unwrap();
-    let stale = copies_dir.join("leftover-copy");
-    std::fs::write(&stale, b"stale").unwrap();
-
     let b = bridge_for(dir.path(), vec![ep]);
-    assert_eq!(b.hub.artefact_copies(), copies_dir);
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while stale.exists() && std::time::Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    assert!(
-        !stale.exists(),
-        "bridge startup sweep should remove leftover copies from {}",
-        copies_dir.display()
-    );
     let phone = paired(&b, "n-pixel");
     let (mut device, _) = connect(&b, &phone);
 
@@ -553,107 +604,60 @@ fn fetch_serves_chunks_with_whole_file_digest_past_eof_and_resume() {
     );
     let (_, files, _) = receive_list(&mut device, "l-1");
     assert_eq!(files.len(), 1);
+    assert_eq!(files[0].size, payload.len() as u64);
     let id = files[0].id.clone();
 
-    // Fetch cumulatively from offset 0.
-    let mut assembled = Vec::new();
-    let mut offset = 0u64;
-    let mut req_idx = 0usize;
-    while (offset as usize) < payload.len() {
-        req_idx += 1;
-        let req_id = format!("g-{req_idx}");
-        device.send(
-            &req_id,
-            FromDevice::ArtefactGet {
-                sandbox: "lab".into(),
-                artefact: id.clone(),
-                offset,
-            },
+    let size = payload.len() as u64;
+    for (i, offset) in [
+        0,
+        1,
+        ATTACHMENT_CHUNK as u64,
+        2 * ATTACHMENT_CHUNK as u64,
+        size - 1,
+        size,
+        size + 100,
+        u64::MAX,
+        0,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_unavailable(
+            fetch(&mut device, &format!("g-{i}"), "lab", &id, offset),
+            &format!("offset {offset}"),
         );
-        match device.receive().expect("artefact.data") {
-            ToDevice::ArtefactData {
-                of,
-                artefact,
-                offset: got_off,
-                size,
-                sha256,
-                data,
-            } => {
-                assert_eq!(of.as_str(), req_id);
-                assert_eq!(artefact, id);
-                assert_eq!(got_off, offset);
-                assert_eq!(size, payload.len() as u64);
-                assert_eq!(sha256, expected_digest);
-                let chunk = decode("data", &data).unwrap();
-                assert!(!chunk.is_empty());
-                assert!(chunk.len() <= ATTACHMENT_CHUNK);
-                assembled.extend_from_slice(&chunk);
-                offset += chunk.len() as u64;
-            }
-            other => panic!("expected artefact.data, got {other:?}"),
-        }
-    }
-    assert_eq!(assembled, payload);
-
-    // Offset past size answers an empty part, not an error.
-    device.send(
-        "g-eof",
-        FromDevice::ArtefactGet {
-            sandbox: "lab".into(),
-            artefact: id.clone(),
-            offset: payload.len() as u64 + 100,
-        },
-    );
-    match device.receive().expect("empty artefact.data") {
-        ToDevice::ArtefactData {
-            of,
-            size,
-            sha256,
-            data,
-            ..
-        } => {
-            assert_eq!(of.as_str(), "g-eof");
-            assert_eq!(size, payload.len() as u64);
-            assert_eq!(sha256, expected_digest);
-            assert!(decode("data", &data).unwrap().is_empty());
-        }
-        other => panic!("expected empty artefact.data, got {other:?}"),
     }
 
-    // Close first connection; resume on a fresh connection from offset > 0.
+    // A fresh connection, continuing past the start: the same.
     drop(device);
-    let (mut resumed, _) = connect(&b, &phone);
-    let resume_offset = ATTACHMENT_CHUNK as u64;
-    resumed.send(
-        "g-resume",
-        FromDevice::ArtefactGet {
-            sandbox: "lab".into(),
-            artefact: id.clone(),
-            offset: resume_offset,
-        },
+    let (mut again, _) = connect(&b, &phone);
+    assert_unavailable(
+        fetch(&mut again, "g-resume", "lab", &id, ATTACHMENT_CHUNK as u64),
+        "a resumed fetch",
     );
-    match resumed.receive().expect("resumed artefact.data") {
-        ToDevice::ArtefactData {
-            of,
-            offset: got_off,
-            size,
-            sha256,
-            data,
-            ..
-        } => {
-            assert_eq!(of.as_str(), "g-resume");
-            assert_eq!(got_off, resume_offset);
-            assert_eq!(size, payload.len() as u64);
-            assert_eq!(sha256, expected_digest);
-            let chunk = decode("data", &data).unwrap();
-            assert_eq!(chunk, &payload[ATTACHMENT_CHUNK..ATTACHMENT_CHUNK * 2]);
-        }
-        other => panic!("expected resumed artefact.data, got {other:?}"),
-    }
+
+    // Nothing was copied beside the bridge's database.
+    assert!(!dir.path().join("app-artefact-copies").exists());
+}
+
+/// A full part of a file, of `attachment.data` (or of a later artefact
+/// fetch), is 45,000 bytes, written as 60,000 unpadded base64url
+/// characters: the decoded and encoded limits `docs/protocol.md` gives.
+#[test]
+fn a_full_part_is_45000_bytes_and_60000_characters() {
+    assert_eq!(ATTACHMENT_CHUNK, 45_000);
+    let full = encode(&vec![0xFF; ATTACHMENT_CHUNK]);
+    assert_eq!(full.len(), 60_000);
+    assert!(
+        full.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')),
+        "not unpadded base64url"
+    );
+    assert_eq!(decode("data", &full).unwrap().len(), ATTACHMENT_CHUNK);
 }
 
 #[test]
-fn id_validation_and_unknown_ids_are_refused_without_serving_bytes() {
+fn malformed_requests_are_bad_message_and_every_well_formed_id_is_refused_alike() {
     let dir = tempfile::tempdir().unwrap();
     let (ep, artefacts_dir) = sandbox_endpoint(dir.path(), "lab", "main");
     std::fs::create_dir_all(&artefacts_dir).unwrap();
@@ -710,22 +714,27 @@ fn id_validation_and_unknown_ids_are_refused_without_serving_bytes() {
         other => panic!("expected bad_message, got {other:?}"),
     }
 
-    // Well-formed 22-char base64url id that matches no file -> not_allowed.
-    let missing_id = artefact_id("lab", "does-not-exist.txt");
-    device.send(
-        "missing-1",
-        FromDevice::ArtefactGet {
-            sandbox: "lab".into(),
-            artefact: missing_id,
-            offset: 0,
-        },
+    // A malformed sandbox name on a fetch is bad_message too.
+    assert_eq!(
+        fetch(
+            &mut device,
+            "bad-sb-get",
+            "",
+            &artefact_id("lab", "ok.txt"),
+            0
+        )
+        .0,
+        ErrorCode::BadMessage
     );
-    match device.receive().expect("error") {
-        ToDevice::Error(err) => {
-            assert_eq!(err.of.as_ref().map(MessageId::as_str), Some("missing-1"));
-            assert_eq!(err.code, ErrorCode::NotAllowed);
-        }
-        other => panic!("expected not_allowed, got {other:?}"),
+
+    // The id of a file the folder holds, of a name it does not hold, and a
+    // well-formed id that is no file's at all are refused alike: the answer
+    // tells nothing about the folder.
+    let listed = artefact_id("lab", "ok.txt");
+    let missing = artefact_id("lab", "does-not-exist.txt");
+    let arbitrary = "AAAAAAAAAAAAAAAAAAAAAA".to_owned();
+    for (req, id) in [("held", listed), ("missing", missing), ("any", arbitrary)] {
+        assert_unavailable(fetch(&mut device, req, "lab", &id, 0), req);
     }
 }
 
@@ -764,19 +773,15 @@ fn per_sandbox_ids_are_isolated_and_unserved_sandbox_is_refused() {
     assert_eq!(files_b[0].name, "same.txt");
     assert_ne!(files_a[0].id, files_b[0].id);
 
-    // Using alpha's id under beta is refused.
-    device.send(
-        "cross",
-        FromDevice::ArtefactGet {
-            sandbox: "beta".into(),
-            artefact: files_a[0].id.clone(),
-            offset: 0,
-        },
+    // Alpha's id under beta gets the refusal beta's own id gets.
+    assert_unavailable(
+        fetch(&mut device, "cross", "beta", &files_a[0].id, 0),
+        "alpha's id under beta",
     );
-    match device.receive().expect("error") {
-        ToDevice::Error(err) => assert_eq!(err.code, ErrorCode::NotAllowed),
-        other => panic!("expected not_allowed, got {other:?}"),
-    }
+    assert_unavailable(
+        fetch(&mut device, "own", "beta", &files_b[0].id, 0),
+        "beta's id",
+    );
 
     // A sandbox the bridge serves no agent of is refused on both list and get.
     device.send(
@@ -789,18 +794,9 @@ fn per_sandbox_ids_are_isolated_and_unserved_sandbox_is_refused() {
         ToDevice::Error(err) => assert_eq!(err.code, ErrorCode::NotAllowed),
         other => panic!("expected not_allowed, got {other:?}"),
     }
-    device.send(
-        "unserved-g",
-        FromDevice::ArtefactGet {
-            sandbox: "ghost".into(),
-            artefact: files_a[0].id.clone(),
-            offset: 0,
-        },
-    );
-    match device.receive().expect("error") {
-        ToDevice::Error(err) => assert_eq!(err.code, ErrorCode::NotAllowed),
-        other => panic!("expected not_allowed, got {other:?}"),
-    }
+    let (code, message) = fetch(&mut device, "unserved-g", "ghost", &files_a[0].id, 0);
+    assert_eq!(code, ErrorCode::NotAllowed);
+    assert_eq!(message, "no such artefact");
 }
 
 #[test]
@@ -824,20 +820,7 @@ fn folder_is_the_truth_when_file_is_removed() {
     let (_, files, _) = receive_list(&mut device, "l-1");
     assert_eq!(files.len(), 1);
     let id = files[0].id.clone();
-
-    // Start fetching part 0 (takes a copy), then remove the file from the folder.
-    device.send(
-        "g-0",
-        FromDevice::ArtefactGet {
-            sandbox: "lab".into(),
-            artefact: id.clone(),
-            offset: 0,
-        },
-    );
-    assert!(matches!(
-        device.receive(),
-        Some(ToDevice::ArtefactData { .. })
-    ));
+    assert_unavailable(fetch(&mut device, "g-0", "lab", &id, 0), "before removal");
 
     std::fs::remove_file(&path).unwrap();
 
@@ -852,19 +835,8 @@ fn folder_is_the_truth_when_file_is_removed() {
     assert_eq!(count, 0);
     assert!(files.is_empty());
 
-    // Subsequent fetch of the same id is refused (even though a copy was taken).
-    device.send(
-        "g-1",
-        FromDevice::ArtefactGet {
-            sandbox: "lab".into(),
-            artefact: id,
-            offset: 0,
-        },
-    );
-    match device.receive().expect("error") {
-        ToDevice::Error(err) => assert_eq!(err.code, ErrorCode::NotAllowed),
-        other => panic!("expected not_allowed after removal, got {other:?}"),
-    }
+    // A fetch of the same id gets the same answer as before.
+    assert_unavailable(fetch(&mut device, "g-1", "lab", &id, 0), "after removal");
 }
 
 #[test]
@@ -879,15 +851,22 @@ fn capability_is_offered_to_every_person_and_protocol_types_round_trip() {
     let (_device, first) = connect_as(&b, &guest, "guest@example.com");
     match first {
         Some(ToDevice::Authenticated { capabilities, .. }) => {
-            assert!(
-                capabilities.iter().any(|c| c == ARTEFACTS_CAP),
-                "expected {ARTEFACTS_CAP} in {capabilities:?}"
+            // `artefacts` names the list; no capability names a fetch.
+            assert_eq!(
+                capabilities
+                    .iter()
+                    .filter(|c| c.contains("artefact"))
+                    .collect::<Vec<_>>(),
+                [ARTEFACTS_CAP],
+                "{capabilities:?}"
             );
         }
         other => panic!("expected authenticated, got {other:?}"),
     }
 
-    // Wire round-trip for FromDevice and ToDevice types and type lists.
+    // Wire round-trip for FromDevice and ToDevice types and type lists:
+    // `artefact.get` and `artefact.data` stay readable, though no bridge
+    // sends `artefact.data`.
     assert!(FROM_DEVICE_TYPES.contains(&"artefacts"));
     assert!(FROM_DEVICE_TYPES.contains(&"artefact.get"));
     assert!(TO_DEVICE_TYPES.contains(&"artefacts.list"));
@@ -952,7 +931,7 @@ fn capability_is_offered_to_every_person_and_protocol_types_round_trip() {
 }
 
 #[test]
-fn a_file_the_limits_exclude_is_not_served_by_its_id() {
+fn a_file_the_limits_exclude_is_refused_as_a_listed_one_is() {
     let dir = tempfile::tempdir().unwrap();
     let (ep, artefacts_dir) = sandbox_endpoint(dir.path(), "lab", "main");
     std::fs::create_dir_all(&artefacts_dir).unwrap();
@@ -979,50 +958,50 @@ fn a_file_the_limits_exclude_is_not_served_by_its_id() {
     let oldest = "f-000.txt";
     assert!(files.iter().all(|f| f.name != oldest));
 
-    // The id is well formed and names a file the folder holds, and is
-    // still refused: the bridge serves what it lists.
-    device.send(
-        "g-excluded",
-        FromDevice::ArtefactGet {
-            sandbox: "lab".into(),
-            artefact: artefact_id("lab", oldest),
-            offset: 0,
-        },
+    // An id the list left out and one it holds get the same refusal, so a
+    // fetch tells nothing the list does not.
+    assert_unavailable(
+        fetch(
+            &mut device,
+            "g-excluded",
+            "lab",
+            &artefact_id("lab", oldest),
+            0,
+        ),
+        "an excluded file",
     );
-    match device.receive().expect("error") {
-        ToDevice::Error(err) => assert_eq!(err.code, ErrorCode::NotAllowed),
-        other => panic!("expected not_allowed for an excluded file, got {other:?}"),
-    }
+    assert_unavailable(
+        fetch(&mut device, "g-listed", "lab", &files[0].id, 0),
+        "a listed file",
+    );
 
-    // Room appears and the same id is served: the limit is a live sum.
+    // Room appears and the list holds it: the limit is a live sum. Its
+    // fetch is refused as before.
     std::fs::remove_file(artefacts_dir.join("f-256.txt")).unwrap();
     device.send(
-        "g-again",
-        FromDevice::ArtefactGet {
+        "l-2",
+        FromDevice::Artefacts {
             sandbox: "lab".into(),
-            artefact: artefact_id("lab", oldest),
-            offset: 0,
         },
     );
-    match device.receive().expect("artefact.data") {
-        ToDevice::ArtefactData {
-            artefact,
-            size,
-            data,
-            ..
-        } => {
-            assert_eq!(artefact, artefact_id("lab", oldest));
-            assert_eq!(size, 1);
-            assert_eq!(decode("data", &data).unwrap(), b"x");
-        }
-        other => panic!("expected artefact.data once room appears, got {other:?}"),
-    }
+    let (_, files, _) = receive_list(&mut device, "l-2");
+    assert!(files.iter().any(|f| f.name == oldest));
+    assert_unavailable(
+        fetch(
+            &mut device,
+            "g-again",
+            "lab",
+            &artefact_id("lab", oldest),
+            0,
+        ),
+        "once room appears",
+    );
 }
 
-/// Pins that the artefacts read path follows `Hub::sees_agent`, not
+/// Pins that list and the fetch refusal follow `Hub::sees_agent`, not
 /// `Hub::serves`: fails if the `sees_agent` filter in `served_sandbox_home`
-/// is removed or if `person` stops being threaded through `list`/`get`. This
-/// test is the only reader of `Hub::show_to`.
+/// is removed or if `person` stops being threaded through `list`/`get`.
+/// Together with the next test, the only reader of `Hub::show_to`.
 #[test]
 fn the_folder_a_person_is_shown_follows_the_audience_rule_not_what_the_bridge_serves() {
     let dir = tempfile::tempdir().unwrap();
@@ -1058,20 +1037,10 @@ fn the_folder_a_person_is_shown_follows_the_audience_rule_not_what_the_bridge_se
     assert_eq!(lab_files.len(), 1);
     assert_eq!(lab_files[0].name, "lab.txt");
 
-    device.send(
-        "v-lab-get",
-        FromDevice::ArtefactGet {
-            sandbox: "lab".into(),
-            artefact: lab_files[0].id.clone(),
-            offset: 0,
-        },
+    assert_unavailable(
+        fetch(&mut device, "v-lab-get", "lab", &lab_files[0].id, 0),
+        "lab, shown",
     );
-    match device.receive().expect("artefact.data") {
-        ToDevice::ArtefactData { data, .. } => {
-            assert_eq!(decode("data", &data).unwrap(), b"from-lab");
-        }
-        other => panic!("expected artefact.data for lab, got {other:?}"),
-    }
 
     device.send(
         "v-beta-list",
@@ -1120,20 +1089,16 @@ fn the_folder_a_person_is_shown_follows_the_audience_rule_not_what_the_bridge_se
     assert_eq!(beta_files.len(), 1);
     assert_eq!(beta_files[0].name, "beta.txt");
 
-    guest_device.send(
-        "g-beta-get",
-        FromDevice::ArtefactGet {
-            sandbox: "beta".into(),
-            artefact: beta_files[0].id.clone(),
-            offset: 0,
-        },
+    assert_unavailable(
+        fetch(
+            &mut guest_device,
+            "g-beta-get",
+            "beta",
+            &beta_files[0].id,
+            0,
+        ),
+        "beta, shown",
     );
-    match guest_device.receive().expect("artefact.data") {
-        ToDevice::ArtefactData { data, .. } => {
-            assert_eq!(decode("data", &data).unwrap(), b"from-beta");
-        }
-        other => panic!("expected artefact.data for beta, got {other:?}"),
-    }
 
     guest_device.send(
         "g-lab-list",
@@ -1164,6 +1129,43 @@ fn the_folder_a_person_is_shown_follows_the_audience_rule_not_what_the_bridge_se
         }
         other => panic!("expected not_allowed for lab get, got {other:?}"),
     }
+}
+
+/// Each fetch reads the audience rule afresh: on one connection, a fetch is
+/// refused `unsupported` while the person is shown an agent of the sandbox,
+/// `not_allowed` once they are not, and `unsupported` again once they are.
+#[test]
+fn each_fetch_checks_the_audience_rule_again_on_one_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ep_lab, dir_lab) = sandbox_endpoint(dir.path(), "lab", "main");
+    let (ep_beta, _) = sandbox_endpoint(dir.path(), "beta", "main");
+    std::fs::create_dir_all(&dir_lab).unwrap();
+    std::fs::write(dir_lab.join("lab.txt"), b"from-lab").unwrap();
+    let id = artefact_id("lab", "lab.txt");
+
+    let b = bridge_for(dir.path(), vec![ep_lab, ep_beta]);
+    let phone = paired(&b, "n-pixel");
+    let (mut device, _) = connect(&b, &phone);
+
+    assert_unavailable(fetch(&mut device, "shown-1", "lab", &id, 0), "shown");
+
+    b.hub.show_to("victor@example.com", ["beta/main"]);
+    let (code, message) = fetch(&mut device, "hidden", "lab", &id, 0);
+    assert_eq!(code, ErrorCode::NotAllowed);
+    assert_eq!(message, "no such artefact");
+    device.send(
+        "hidden-list",
+        FromDevice::Artefacts {
+            sandbox: "lab".into(),
+        },
+    );
+    match device.receive().expect("error") {
+        ToDevice::Error(err) => assert_eq!(err.code, ErrorCode::NotAllowed),
+        other => panic!("expected not_allowed for the list, got {other:?}"),
+    }
+
+    b.hub.show_to("victor@example.com", ["lab/main"]);
+    assert_unavailable(fetch(&mut device, "shown-2", "lab", &id, 0), "shown again");
 }
 
 #[test]
@@ -1200,148 +1202,97 @@ fn refusal_memory_is_bounded_at_max_refusals_remembered() {
     assert!(seen.lock().unwrap().len() <= MAX_REFUSALS_REMEMBERED);
 }
 
+/// A file that changes between and around fetches, in place within one
+/// second at the same size, to another size, to a link, to a FIFO, and
+/// away, never changes the answer; and no fetch walks the folder. The
+/// folder holds an entry the walk refuses (and so remembers) from the
+/// start: the remembered refusals stay empty through every fetch, and the
+/// first list fills them, which shows the probe would see a walk.
 #[test]
-fn replacing_a_file_serves_new_bytes_at_offset_zero_and_refuses_mid_fetch_continuation() {
+fn a_changing_file_never_changes_the_answer_and_a_fetch_never_reads_the_folder() {
     let dir = tempfile::tempdir().unwrap();
     let (ep, artefacts_dir) = sandbox_endpoint(dir.path(), "lab", "main");
     std::fs::create_dir_all(&artefacts_dir).unwrap();
-
-    // Case 1: replace file, then re-fetch at offset 0 on the same connection.
-    let path = artefacts_dir.join("report.txt");
-    let v1 = b"version-one".to_vec();
+    std::fs::write(artefacts_dir.join(".hidden"), b"dot").unwrap();
+    let path = artefacts_dir.join("report.bin");
+    let second = 1_700_000_500;
+    let v1: Vec<u8> = (0..ATTACHMENT_CHUNK * 2).map(|i| (i % 251) as u8).collect();
     std::fs::write(&path, &v1).unwrap();
-    set_mtime(&path, 1_700_000_100);
+    set_mtime(&path, second);
+    let id = artefact_id("lab", "report.bin");
 
     let b = bridge_for(dir.path(), vec![ep]);
     let phone = paired(&b, "n-pixel");
     let (mut device, _) = connect(&b, &phone);
+    assert_eq!(walk_refusals(&b), 0);
 
-    let id = artefact_id("lab", "report.txt");
+    let mut n = 0usize;
+    let mut fetch_both = |device: &mut PhoneLink, what: &str| {
+        for offset in [0, ATTACHMENT_CHUNK as u64] {
+            n += 1;
+            assert_unavailable(
+                fetch(device, &format!("g-{n}"), "lab", &id, offset),
+                &format!("{what}, offset {offset}"),
+            );
+        }
+    };
+    fetch_both(&mut device, "first version");
+
+    // The same size, the same whole second: inode, size and st_mtime stay.
+    let before = rustix::fs::stat(&path).unwrap();
+    let v2: Vec<u8> = v1.iter().map(|b| b ^ 0xA5).collect();
+    let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    std::io::Write::write_all(&mut file, &v2).unwrap();
+    drop(file);
+    set_mtime(&path, second);
+    let after = rustix::fs::stat(&path).unwrap();
+    assert_eq!(
+        (before.st_ino, before.st_size, before.st_mtime),
+        (after.st_ino, after.st_size, after.st_mtime)
+    );
+    fetch_both(&mut device, "rewritten in place");
+
+    std::fs::write(&path, b"short").unwrap();
+    fetch_both(&mut device, "another size");
+
+    std::fs::remove_file(&path).unwrap();
+    let outside = dir.path().join("outside.bin");
+    std::fs::write(&outside, b"not the sandbox's").unwrap();
+    symlink(&outside, &path).unwrap();
+    fetch_both(&mut device, "a link");
+
+    std::fs::remove_file(&path).unwrap();
+    assert!(
+        std::process::Command::new("/usr/bin/mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    fetch_both(&mut device, "a FIFO");
+
+    std::fs::remove_file(&path).unwrap();
+    fetch_both(&mut device, "removed");
+
+    // With no sandbox home at all, a shown sandbox's fetch is still the
+    // same refusal: it never needed the folder.
+    let home = artefacts_dir.parent().unwrap().parent().unwrap().to_owned();
+    std::fs::rename(&home, dir.path().join("lab").join("moved")).unwrap();
+    fetch_both(&mut device, "no home");
+    std::fs::rename(dir.path().join("lab").join("moved"), &home).unwrap();
+
+    assert_eq!(walk_refusals(&b), 0, "a fetch walked the folder");
+
+    // The probe sees a walk: a list writes the refusal of `.hidden`.
     device.send(
-        "g-v1",
-        FromDevice::ArtefactGet {
+        "l-1",
+        FromDevice::Artefacts {
             sandbox: "lab".into(),
-            artefact: id.clone(),
-            offset: 0,
         },
     );
-    match device.receive().expect("v1 artefact.data") {
-        ToDevice::ArtefactData {
-            size, sha256, data, ..
-        } => {
-            assert_eq!(size, v1.len() as u64);
-            assert_eq!(sha256, encode(&Sha256::digest(&v1)));
-            assert_eq!(decode("data", &data).unwrap(), v1);
-        }
-        other => panic!("expected v1 artefact.data, got {other:?}"),
-    }
-
-    let v2 = b"version-two-with-different-bytes-and-size".to_vec();
-    let v2_digest = encode(&Sha256::digest(&v2));
-    std::fs::write(&path, &v2).unwrap();
-    set_mtime(&path, 1_700_000_200);
-
-    device.send(
-        "g-v2-zero",
-        FromDevice::ArtefactGet {
-            sandbox: "lab".into(),
-            artefact: id,
-            offset: 0,
-        },
-    );
-    match device.receive().expect("v2 artefact.data on first attempt") {
-        ToDevice::ArtefactData {
-            of,
-            offset,
-            size,
-            sha256,
-            data,
-            ..
-        } => {
-            assert_eq!(of.as_str(), "g-v2-zero");
-            assert_eq!(offset, 0);
-            assert_eq!(size, v2.len() as u64);
-            assert_eq!(sha256, v2_digest);
-            assert_eq!(decode("data", &data).unwrap(), v2);
-        }
-        other => panic!("expected v2 artefact.data at offset 0, got {other:?}"),
-    }
-
-    // Case 2: replace multi-part file, then continue at offset > 0 -> not_allowed,
-    // followed by offset 0 -> serves new bytes.
-    let multi_path = artefacts_dir.join("bundle.bin");
-    let old_big: Vec<u8> = (0..(ATTACHMENT_CHUNK + 512))
-        .map(|i| (i % 251) as u8)
-        .collect();
-    std::fs::write(&multi_path, &old_big).unwrap();
-    set_mtime(&multi_path, 1_700_000_300);
-
-    let multi_id = artefact_id("lab", "bundle.bin");
-    device.send(
-        "g-big-0",
-        FromDevice::ArtefactGet {
-            sandbox: "lab".into(),
-            artefact: multi_id.clone(),
-            offset: 0,
-        },
-    );
-    match device.receive().expect("first part of old_big") {
-        ToDevice::ArtefactData { size, data, .. } => {
-            assert_eq!(size, old_big.len() as u64);
-            assert_eq!(decode("data", &data).unwrap(), &old_big[..ATTACHMENT_CHUNK]);
-        }
-        other => panic!("expected first part of old_big, got {other:?}"),
-    }
-
-    let new_small = b"replaced-bundle-bytes".to_vec();
-    let new_small_digest = encode(&Sha256::digest(&new_small));
-    std::fs::write(&multi_path, &new_small).unwrap();
-    set_mtime(&multi_path, 1_700_000_400);
-
-    device.send(
-        "g-big-cont",
-        FromDevice::ArtefactGet {
-            sandbox: "lab".into(),
-            artefact: multi_id.clone(),
-            offset: ATTACHMENT_CHUNK as u64,
-        },
-    );
-    match device
-        .receive()
-        .expect("not_allowed for changed continuation")
-    {
-        ToDevice::Error(err) => {
-            assert_eq!(err.of.as_ref().map(MessageId::as_str), Some("g-big-cont"));
-            assert_eq!(err.code, ErrorCode::NotAllowed);
-        }
-        other => panic!("expected not_allowed at offset > 0, got {other:?}"),
-    }
-
-    device.send(
-        "g-big-restart",
-        FromDevice::ArtefactGet {
-            sandbox: "lab".into(),
-            artefact: multi_id,
-            offset: 0,
-        },
-    );
-    match device.receive().expect("new_small artefact.data") {
-        ToDevice::ArtefactData {
-            of,
-            offset,
-            size,
-            sha256,
-            data,
-            ..
-        } => {
-            assert_eq!(of.as_str(), "g-big-restart");
-            assert_eq!(offset, 0);
-            assert_eq!(size, new_small.len() as u64);
-            assert_eq!(sha256, new_small_digest);
-            assert_eq!(decode("data", &data).unwrap(), new_small);
-        }
-        other => panic!("expected new_small artefact.data at offset 0, got {other:?}"),
-    }
+    let (count, _, _) = receive_list(&mut device, "l-1");
+    assert_eq!(count, 0);
+    assert_eq!(walk_refusals(&b), 1);
 }
 
 const NOT_A_NAME: &str = "is not a name of the folder";

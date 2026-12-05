@@ -1085,13 +1085,6 @@ impl Hub {
         }
     }
 
-    /// Where the bridge keeps per-fetch copies of sandbox artefacts: beside
-    /// its database, removed with the fetch and swept when the bridge starts.
-    fn artefact_copies(&self) -> std::path::PathBuf {
-        self.store_path
-            .with_file_name(crate::layout::APP_ARTEFACT_COPIES_DIR)
-    }
-
     /// Sends `message` to every connected device of `person`.
     fn deliver(&self, person: &str, message: ToDevice) {
         let devices = self.devices.lock().expect("not poisoned");
@@ -2638,7 +2631,6 @@ fn serve_on(listener: TcpListener, hub: Arc<Hub>, retry: Duration) {
     if let Ok(store) = hub.store() {
         sweep_incoming(&store, &hub.media());
     }
-    artefacts::sweep_copies(&hub.artefact_copies());
     // Which channels answer already: a runtime restarting before the first
     // message is still a restart, and a channel that never answered in this
     // run is not (#376).
@@ -3510,9 +3502,6 @@ fn run_session(
     // The message with files being sent on this connection: dropped, with
     // its files, when the connection ends first.
     let mut upload: Option<incoming::Upload> = None;
-    // The artefact copy being fetched on this connection: dropped, removing
-    // its file, when the connection ends or another fetch starts.
-    let mut artefact_fetch: Option<artefacts::FetchCopy> = None;
     loop {
         if link.heard.elapsed() > hub.silence {
             return Err(SILENT.to_owned());
@@ -4417,21 +4406,13 @@ fn run_session(
             FromDevice::Artefacts { sandbox } => {
                 artefacts::list(hub, link, person, &sandbox, message.id)?;
             }
+            // No bridge fetches artefacts yet: the offset is never read.
             FromDevice::ArtefactGet {
                 sandbox,
                 artefact,
-                offset,
+                offset: _,
             } => {
-                artefacts::get(
-                    hub,
-                    link,
-                    &mut artefact_fetch,
-                    person,
-                    &sandbox,
-                    &artefact,
-                    offset,
-                    message.id,
-                )?;
+                artefacts::get(hub, link, person, &sandbox, &artefact, message.id)?;
             }
             FromDevice::PushTokenUpdate(push) => {
                 if let Some(token) = kept_token(store, &device.id, person, push) {
@@ -4601,9 +4582,9 @@ const INCOMING: &str = ".incoming";
 /// (`Layout::agent_app_socket`).
 const INBOX: [&str; 2] = [".enclos-app", "media"];
 
-/// Where any process of a sandbox may drop files for the bridge to publish
-/// to paired devices (ADR 0078, proposed): `.enclos-app/artefacts`, beside
-/// the plugin's `media` folder.
+/// Where any process of a sandbox may drop files for the bridge to list to
+/// paired devices (ADR 0078, proposed): `.enclos-app/artefacts`, beside the
+/// plugin's `media` folder.
 const ARTEFACTS: [&str; 2] = [".enclos-app", "artefacts"];
 
 /// The sandbox home of an agent's app socket, which is

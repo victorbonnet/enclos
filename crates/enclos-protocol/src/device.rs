@@ -292,8 +292,10 @@ pub enum FromDevice {
     /// `authenticated` names [`ARTEFACTS`].
     #[serde(rename = "artefacts")]
     Artefacts { sandbox: String },
-    /// The bytes of a file in a sandbox's artefacts folder, from `offset`:
-    /// answered with one `artefact.data`.
+    /// Asks for the bytes of a file in a sandbox's artefacts folder, from
+    /// `offset`. No bridge fetches artefacts: it is always answered with an
+    /// `error` (`unsupported` once the person is authorized), never with
+    /// `artefact.data`.
     #[serde(rename = "artefact.get")]
     ArtefactGet {
         sandbox: String,
@@ -359,8 +361,9 @@ pub const PAUSE: &str = "pause";
 /// The bridge accepts `pause`/`resume` with a `sandboxes` subset field,
 /// offered to the host's person only.
 pub const PAUSE_SUBSET: &str = "pause.subset";
-/// The bridge lists and serves a sandbox's artefacts folder (`artefacts`,
-/// `artefact.get`, ADR 0078, proposed).
+/// The bridge lists a sandbox's artefacts folder (`artefacts`, ADR 0078,
+/// proposed). It names the list alone, not a fetch: every bridge refuses
+/// `artefact.get`.
 pub const ARTEFACTS: &str = "artefacts";
 
 pub const FROM_DEVICE_TYPES: &[&str] = &[
@@ -708,9 +711,8 @@ pub enum ToDevice {
         count: u32,
         files: Vec<Artefact>,
     },
-    /// Bytes of an artefact from `offset`, at most [`ATTACHMENT_CHUNK`]:
-    /// `size` is the whole file's size and `sha256` its whole-file digest
-    /// (base64url), the same on every part of one fetch.
+    /// Reserved for a later artefact fetch: no bridge sends it, and its
+    /// fields are not a contract yet. Kept so the type stays readable.
     #[serde(rename = "artefact.data")]
     ArtefactData {
         of: MessageId,
@@ -1111,8 +1113,8 @@ pub struct Attachment {
     pub size: u64,
 }
 
-/// A file in a sandbox's artefacts folder, as a device sees it before
-/// fetching it (ADR 0078, proposed).
+/// A file in a sandbox's artefacts folder, as `artefacts.list` shows it
+/// (ADR 0078, proposed).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Artefact {
     /// The bridge's id for the file's name.
