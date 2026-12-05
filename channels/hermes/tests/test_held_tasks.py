@@ -21,6 +21,7 @@ import threading
 import time
 import types
 import unittest
+from types import SimpleNamespace
 from pathlib import Path
 from typing import Optional
 from unittest.mock import patch
@@ -330,6 +331,7 @@ class Reading(FakeBoardCase):
         self.assertEqual(self.board.read("main"), [{
             "task": "t_mine", "title": "Write the weekly report", "reason": "Which client is it for?",
             "since": 5_000, "revision": self.revision("t_mine"), "resume": held_tasks.RESUME, "resumable": True,
+            "waits_on": "person", "decision_owner": "unknown",
         }])
         self.assertEqual([t["task"] for t in self.board.read("research")], ["t_theirs"])
 
@@ -350,6 +352,7 @@ class Reading(FakeBoardCase):
         expected = json.loads((Path(__file__).resolve().parents[3] / "crates" / "enclos-protocol" / "tests"
                                / "fixtures" / "plugin" / "from_plugin_held_tasks.json").read_text())["tasks"][0]
         expected["revision"] = self.revision("t_a1b2")
+        expected["decision_owner"] = "team"
         self.assertEqual(self.board.read("main"), [expected])
 
     def test_the_gave_up_event_s_error_stands_in_for_a_cleared_one_and_one_failure_is_singular(self):
@@ -509,6 +512,135 @@ class Reading(FakeBoardCase):
         with self.assertRaises(RuntimeError):
             self.board.read("main")
 
+    def test_waits_on_needs_input_without_and_with_ask(self):
+        self.kb.create("t_plain")
+        self.kb.hold("t_plain", payload={"reason": "Which client?", "kind": "needs_input"}, at=2_000)
+        self.kb.create("t_asked")
+        self.kb.hold("t_asked", payload={"reason": "Pick one", "kind": "needs_input"}, at=3_000)
+        entries = self.board.read("main")
+        store = asks.Asks(str(Path(self.temporary.name) / "main.sock.held-asks.json"))
+        store.put("t_asked", 3_000, {"decision": "Proceed?", "blocked": "Waiting", "choices": ["Yes", "No"]})
+        attached = {entry["task"]: entry for entry in held_tasks.for_the_person(store.attach(entries, 4_000))}
+        self.assertEqual(attached["t_plain"]["waits_on"], "person")
+        self.assertEqual(attached["t_asked"]["waits_on"], "person")
+        self.assertIn("ask", attached["t_asked"])
+
+    def test_waits_on_team_kinds_with_ask_read_person(self):
+        for kind in ("transient", "capability", "dependency"):
+            with self.subTest(kind=kind):
+                task_id = f"t_{kind}_asked"
+                self.kb.create(task_id)
+                self.kb.hold(task_id, payload={"reason": f"Blocked on {kind}", "kind": kind}, at=3_000)
+                entries = self.board.read("main")
+                before = {entry["task"]: entry for entry in entries}[task_id]
+                self.assertEqual(before["waits_on"], "team")
+                store = asks.Asks(str(Path(self.temporary.name) / f"{kind}.held-asks.json"))
+                store.put(task_id, 3_000, {"decision": "Retry now?", "blocked": "Waiting", "choices": ["Yes", "No"]})
+                after = {entry["task"]: entry for entry in held_tasks.for_the_person(store.attach(entries, 4_000))}[task_id]
+                self.assertEqual(after["waits_on"], "person")
+                self.assertIn("ask", after)
+
+    def test_waits_on_an_ask_wins_before_the_kind_is_read(self):
+        # `for_the_person` admits an entry because of its ask and passes no
+        # kind with it, so what reaches the app cannot tell that shortcut from
+        # the "no bound event" one: pin the order where a kind is known, so a
+        # caller that later passes one keeps the ask the person's.
+        for kind in ("transient", "capability", "dependency"):
+            with self.subTest(kind=kind):
+                self.assertEqual(held_tasks._waits_on("blocked", {"kind": kind}, asked=True), "person")
+                self.assertEqual(held_tasks._waits_on("blocked", {"kind": kind}), "team")
+        self.assertEqual(held_tasks._waits_on("blocked", {"kind": "needs_input"}, asked=True), "person")
+        self.assertEqual(held_tasks._waits_on("gave_up", {}, asked=True), "person")
+
+    def test_waits_on_gave_up_with_ask_stays_person(self):
+        self.kb.create("t_gu_asked")
+        self.kb.hold("t_gu_asked", "gave_up", {"failures": 3, "error": "boom"}, at=3_000)
+        entries = self.board.read("main")
+        store = asks.Asks(str(Path(self.temporary.name) / "gave_up.held-asks.json"))
+        store.put("t_gu_asked", 3_000, {"decision": "Keep trying?", "blocked": "Failed 3 times", "choices": ["Yes", "No"]})
+        [entry] = held_tasks.for_the_person(store.attach(entries, 4_000))
+        self.assertEqual(entry["waits_on"], "person")
+        self.assertIn("ask", entry)
+
+    def test_waits_on_capability(self):
+        self.kb.create("t_cap")
+        self.kb.hold("t_cap", payload={"reason": "No network", "kind": "capability"})
+        [entry] = self.board.read("main")
+        self.assertEqual(entry["waits_on"], "team")
+
+    def test_waits_on_dependency(self):
+        self.kb.create("t_dep")
+        self.kb.hold("t_dep", payload={"reason": "Waiting on upstream", "kind": "dependency"})
+        [entry] = self.board.read("main")
+        self.assertEqual(entry["waits_on"], "team")
+
+    def test_waits_on_transient(self):
+        self.kb.create("t_tr")
+        self.kb.hold("t_tr", payload={"reason": "Rate limited", "kind": "transient"})
+        [entry] = self.board.read("main")
+        self.assertEqual(entry["waits_on"], "team")
+
+    def test_waits_on_missing_kind_key(self):
+        self.kb.create("t_nokind")
+        self.kb.hold("t_nokind", payload={"reason": "Stopped"})
+        [entry] = self.board.read("main")
+        self.assertEqual(entry["waits_on"], "person")
+
+    def test_waits_on_empty_or_non_string_kind(self):
+        for name, value in (("t_null", None), ("t_empty", ""), ("t_int", 3)):
+            self.kb.create(name)
+            self.kb.hold(name, payload={"reason": "Stopped", "kind": value})
+        got = {entry["task"]: entry["waits_on"] for entry in self.board.read("main")}
+        self.assertEqual(got, {"t_null": "person", "t_empty": "person", "t_int": "person"})
+
+    def test_waits_on_unknown_kind(self):
+        self.kb.create("t_unk")
+        self.kb.hold("t_unk", payload={"reason": "Stopped", "kind": "future_kind"})
+        [entry] = self.board.read("main")
+        self.assertEqual(entry["waits_on"], "person")
+
+    def test_waits_on_strips_and_lowercases_kind(self):
+        self.kb.create("t_padded")
+        self.kb.hold("t_padded", payload={"reason": "Waiting", "kind": " Dependency "})
+        [entry] = self.board.read("main")
+        self.assertEqual(entry["waits_on"], "team")
+
+    def test_waits_on_gave_up_with_and_without_carried_kind(self):
+        self.kb.create("t_gu1")
+        self.kb.hold("t_gu1", "gave_up", {"failures": 3, "error": "boom"})
+        self.kb.create("t_gu2")
+        self.kb.hold("t_gu2", "gave_up", {"failures": 3, "error": "boom", "kind": "transient"})
+        got = {entry["task"]: entry["waits_on"] for entry in self.board.read("main")}
+        self.assertEqual(got, {"t_gu1": "person", "t_gu2": "person"})
+
+    def test_waits_on_loop_triaged_card(self):
+        self.kb.create("t_loop_team")
+        self.kb.loop("t_loop_team", payload={"reason": "Looped", "kind": "transient", "recurrences": 2, "limit": 2})
+        [entry] = self.board.read("main")
+        self.assertEqual(entry["waits_on"], "person")
+
+    def test_waits_on_blocked_with_no_bound_event(self):
+        self.kb.create("t_nobound", status="blocked", at=4_000)
+        [entry] = self.board.read("main")
+        self.assertEqual(entry["waits_on"], "person")
+
+    def test_waits_on_report_every_entry_carries_person_or_team_and_unparseable_payload_reads_person(self):
+        self.kb.create("t_team")
+        self.kb.hold("t_team", payload={"reason": "Dep", "kind": "dependency"})
+        self.kb.create("t_person")
+        self.kb.hold("t_person", payload={"reason": "Ask", "kind": "needs_input"})
+        self.kb.create("t_badjson")
+        with self.kb.db() as conn, conn:
+            conn.execute("UPDATE tasks SET status = 'blocked' WHERE id = 't_badjson'")
+            conn.execute("INSERT INTO task_events (task_id, kind, payload, created_at) "
+                         "VALUES ('t_badjson', 'blocked', '{not valid json', 3000)")
+        entries = self.board.read("main")
+        self.assertEqual(len(entries), 3)
+        for entry in entries:
+            self.assertIn(entry["waits_on"], ("person", "team"))
+        by_task = {entry["task"]: entry["waits_on"] for entry in entries}
+        self.assertEqual(by_task["t_badjson"], "person")
+
     def test_a_triage_task_is_held_only_while_the_loop_breaker_s_event_is_its_latest_move(self):
         self.kb.create("t_loop")
         self.kb.loop("t_loop", at=5_000)
@@ -538,7 +670,8 @@ class Reading(FakeBoardCase):
         self.kb.create("t_proposal", status="triage")
         self.assertEqual(self.board.read("main"), [{
             "task": "t_loop", "title": "Write the weekly report", "reason": "Which client?", "since": 5_000,
-            "revision": self.revision("t_loop"), "resume": "Decide on the agent's task board.", "resumable": False}])
+            "revision": self.revision("t_loop"), "resume": "Decide on the agent's task board.", "resumable": False,
+            "waits_on": "person", "decision_owner": "unknown"}])
 
     def test_a_hermes_with_no_triage_status_still_reports_its_blocked_tasks(self):
         self.kb.create("t_1")
@@ -778,6 +911,63 @@ class Sent(FakeBoardCase, unittest.IsolatedAsyncioTestCase):
         await self.manager().refresh()
         self.assertEqual(self.lists(), [[]])
 
+    async def test_negotiated_snapshots_do_not_infer_recipient_or_episode(self):
+        self.kb.create("t_unknown")
+        self.kb.hold("t_unknown", payload={"kind": "needs_input"})
+        self.kb.create("t_team")
+        self.kb.hold("t_team", payload={"kind": "dependency"})
+        manager = self.manager()
+        await manager.refresh()
+        self.assertEqual(self.sent[-1]["type"], "held_tasks")
+        self.assertTrue(all("decision_owner" not in t for t in self.sent[-1]["tasks"]))
+
+        manager.decision_snapshots = True
+        with patch.object(held_tasks.time, "time", return_value=1_763_000_000):
+            await manager.refresh()
+            await manager.refresh()
+        self.assertEqual(self.sent[-1]["type"], "held_tasks.snapshot")
+        self.assertEqual(self.sent[-1]["revision"], 2)
+        self.assertEqual(self.sent[-1]["observed_at"], 1_763_000_000)
+        self.assertEqual({t["task"]: t["decision_owner"] for t in self.sent[-1]["tasks"]},
+                         {"t_team": "team", "t_unknown": "unknown"})
+        self.assertTrue(all("episode" not in t for t in self.sent[-1]["tasks"]))
+
+        self.kb.listing_error = RuntimeError("unavailable")
+        with self.assertLogs("enclos.held_tasks", "ERROR"):
+            await manager.refresh()
+        self.assertEqual(self.sent[-1]["revision"], 2)
+
+    async def test_snapshot_overflow_prioritizes_possible_decisions_and_recovers(self):
+        for index in range(32):
+            task = f"t_team{index}"
+            self.kb.create(task)
+            self.kb.hold(task, at=3000 + index, payload={"kind": "dependency"})
+        self.kb.create("t_person")
+        self.kb.hold("t_person", at=2000, payload={"kind": "dependency"})
+        manager = self.manager()
+        manager.decision_snapshots = True
+        manager.asks = SimpleNamespace(attach=lambda held, _: [
+            dict(entry, ask={"asked": 2000, "decision": "Synthetic question"})
+            if entry["task"] == "t_person" else entry for entry in held
+        ])
+        await manager.refresh()
+        self.assertEqual(self.sent, [])
+        manager.snapshot_limits = True
+        with self.assertLogs("enclos.held_tasks", "WARNING"):
+            await manager.refresh()
+        snapshot = self.sent[-1]
+        self.assertTrue(snapshot["truncated"])
+        self.assertEqual(len(snapshot["tasks"]), 32)
+        self.assertEqual(snapshot["tasks"][0]["task"], "t_person")
+        self.assertEqual(snapshot["tasks"][0]["decision_owner"], "person")
+        self.assertNotIn("episode", snapshot["tasks"][0])
+        self.kb.move("t_team0", "ready", "unblocked")
+        await manager.refresh()
+        self.assertEqual(self.sent[-1]["revision"], snapshot["revision"] + 1)
+        self.assertEqual(len(self.sent[-1]["tasks"]), 32)
+        self.assertNotIn("truncated", self.sent[-1])
+
+
     async def test_the_timer_reads_the_board_again(self):
         manager = self.manager(refresh_seconds=0.02)
         manager.start()
@@ -975,6 +1165,19 @@ class Sent(FakeBoardCase, unittest.IsolatedAsyncioTestCase):
                 await task
             await asyncio.sleep(0)
         self.assertEqual(manager.tasks, set())
+
+    async def test_a_transient_hold_with_an_ask_is_sent_waiting_on_the_person(self):
+        self.kb.create("t_1")
+        self.kb.hold("t_1", payload={"reason": "Rate limited", "kind": "transient"}, at=3_000)
+        manager = self.manager()
+        manager.asks = asks.Asks(str(Path(self.temporary.name) / "main.sock.held-asks.json"))
+        manager.asks.put("t_1", 3_000, {"decision": "Retry now?", "blocked": "Rate limited", "choices": ["Yes", "No"]})
+        await manager.refresh(force=True)
+        [entry] = self.sent[-1]["tasks"]
+        self.assertEqual(entry["task"], "t_1")
+        self.assertEqual(entry["waits_on"], "person")
+        self.assertIn("ask", entry)
+        self.assertEqual(entry["ask"]["decision"], "Retry now?")
 
 
 ASK = {"task": "t_1", "decision": "Which client is the report for?",

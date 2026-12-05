@@ -164,6 +164,16 @@ pub enum HeldTaskAnswer {
     Agent,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HoldAnswerForm {
+    Choice,
+    Text,
+    Agent,
+    #[serde(other)]
+    Unknown,
+}
+
 /// What an answer becomes: the person's message to the agent, and what
 /// the answered card says the person answered.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -233,6 +243,51 @@ impl HeldTaskAnswer {
     }
 }
 
+/// Who a hold waits for: the person, or the team's own schedule.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitsOn {
+    /// The person decides; the hold belongs under "Needs you".
+    #[default]
+    Person,
+    /// The team's own schedule resolves it; the app keeps it out of "Needs you".
+    Team,
+    /// The source has not established who can act.
+    Unknown,
+}
+
+impl<'de> Deserialize<'de> for WaitsOn {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // Lenient by design: refusing a task's `waits_on` would release every
+        // held card of that agent, which is far worse than one extra row.
+        match serde_json::Value::deserialize(deserializer)? {
+            serde_json::Value::String(value) if value == "team" => Ok(Self::Team),
+            serde_json::Value::String(value) if value == "unknown" => Ok(Self::Unknown),
+            _ => Ok(Self::Person),
+        }
+    }
+}
+
+/// Evidence from a source that can prove continuity across reconnects.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HoldEpisode {
+    pub id: HeldTaskRevision,
+    pub started_at: i64,
+    #[serde(default)]
+    pub reminder_eligible: bool,
+}
+
+/// One bounded report of current holds for the sending agent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HoldSnapshot {
+    pub revision: u64,
+    pub observed_at: i64,
+    /// A complete read exceeded the projection limit. Omission does not prove release.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+    pub tasks: Vec<HeldTask>,
+}
+
 /// One held task, as the plugin reads it from its runtime's own state
 /// (never from the text of the runtime's notifications).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -264,12 +319,52 @@ pub struct HeldTask {
     /// as from an older plugin, it reads as true.
     #[serde(default = "resumable")]
     pub resumable: bool,
+    /// Who this hold waits for: the person, or the team's own schedule.
+    /// Absent or any value other than `"team"` reads as [`WaitsOn::Person`]
+    /// and never refuses the message (unlike `resumable`, which gates an
+    /// action and refuses a non-boolean).
+    #[serde(default)]
+    pub waits_on: WaitsOn,
+    /// Explicit classification from a source that negotiated decision snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_owner: Option<DecisionOwner>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "read_episode"
+    )]
+    pub episode: Option<HoldEpisode>,
     /// What the agent wrote for the person when it handed this hold to
     /// them (ADR 0073), if it did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ask: Option<HeldTaskAsk>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecisionOwner {
+    Person,
+    Team,
+    Unknown,
+}
+
+impl<'de> Deserialize<'de> for DecisionOwner {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        Ok(match value.as_str() {
+            Some("person") => Self::Person,
+            Some("team") => Self::Team,
+            _ => Self::Unknown,
+        })
+    }
+}
+
+fn read_episode<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<HoldEpisode>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).ok())
+}
 /// `resumable` where a plugin, bridge or card did not say.
 fn resumable() -> bool {
     true
@@ -431,6 +526,36 @@ pub struct HeldTaskInfo {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn decision_snapshots_and_status_fail_closed_on_unrecognized_values() {
+        use crate::device::ToDevice;
+        use crate::feature_progress::Availability;
+        let snapshot: HoldSnapshot = serde_json::from_value(serde_json::json!({
+            "revision": 1, "observed_at": 2000, "tasks": [{
+                "task": "held", "title": "Synthetic hold", "reason": "Waiting",
+                "since": 1000, "revision": "source-revision", "resume": "",
+                "decision_owner": {"invalid": true},
+                "episode": {"id": "episode", "started_at": "yesterday", "reminder_eligible": true}
+            }]
+        }))
+        .unwrap();
+        assert!(!snapshot.truncated);
+        assert_eq!(
+            snapshot.tasks[0].decision_owner,
+            Some(DecisionOwner::Unknown)
+        );
+        assert_eq!(snapshot.tasks[0].episode, None);
+        let response: ToDevice = serde_json::from_value(serde_json::json!({
+            "type": "held_tasks.status", "of": "request", "agent": "lab/main",
+            "availability": "future", "episodes": true, "reminders": false,
+            "answer_forms": ["text", "future"]
+        }))
+        .unwrap();
+        assert!(matches!(response, ToDevice::HeldTaskStatus {
+            availability: Availability::Unknown, resume: false, answer_forms, ..
+        } if answer_forms == [HoldAnswerForm::Text, HoldAnswerForm::Unknown]));
+    }
+
     use super::*;
     use crate::device::{FromDevice, ToDevice, decode_from_device, decode_to_device};
     use crate::plugin::{FromBridge, FromPlugin, decode_from_bridge, decode_from_plugin};
@@ -447,6 +572,9 @@ mod tests {
             revision: HeldTaskRevision::new("e:42").unwrap(),
             resume: "Runs it again with a fresh retry budget.".into(),
             resumable: true,
+            waits_on: WaitsOn::Person,
+            decision_owner: None,
+            episode: None,
             ask: None,
         }
     }
@@ -630,6 +758,45 @@ mod tests {
                     "{line}"
                 );
             }
+        }
+    }
+
+    /// `waits_on` on the plugin leg: absent or anything other than `"team"`
+    /// reads as `Person` without refusing the message, and encoding always
+    /// writes `"person"` or `"team"`.
+    #[test]
+    fn waits_on_reads_leniently_and_always_encodes() {
+        let with = |waits_on: Option<serde_json::Value>| {
+            let mut task = serde_json::json!({"task":"t_1","title":"t","reason":"r","since":1,
+                "revision":"e:42","resume":""});
+            if let Some(value) = waits_on {
+                task["waits_on"] = value;
+            }
+            serde_json::json!({"v":1,"id":"h","type":"held_tasks","tasks":[task]})
+        };
+        let cases: &[(Option<serde_json::Value>, WaitsOn, &str)] = &[
+            (None, WaitsOn::Person, "person"),
+            (Some("person".into()), WaitsOn::Person, "person"),
+            (Some("team".into()), WaitsOn::Team, "team"),
+            (Some("TEAM".into()), WaitsOn::Person, "person"),
+            (Some("other".into()), WaitsOn::Person, "person"),
+            (Some(serde_json::Value::Null), WaitsOn::Person, "person"),
+            (Some(3.into()), WaitsOn::Person, "person"),
+            (Some(true.into()), WaitsOn::Person, "person"),
+            (Some(serde_json::json!([])), WaitsOn::Person, "person"),
+            (Some(serde_json::json!({})), WaitsOn::Person, "person"),
+        ];
+        for (given, expected, wire) in cases {
+            let line = with(given.clone());
+            let decoded = decode_from_plugin(line.to_string().as_bytes())
+                .unwrap_or_else(|e| panic!("given {given:?}: {e}"));
+            let FromPlugin::HeldTasks { ref tasks } = decoded.body else {
+                panic!("a held_tasks snapshot");
+            };
+            assert_eq!(tasks.len(), 1, "given {given:?}");
+            assert_eq!(tasks[0].waits_on, *expected, "given {given:?}");
+            let again: serde_json::Value = serde_json::to_value(&decoded).unwrap();
+            assert_eq!(again["tasks"][0]["waits_on"], *wire, "given {given:?}");
         }
     }
 

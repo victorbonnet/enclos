@@ -119,6 +119,26 @@ _Avoid_: run, job, instance
 A session whose end is not recorded though none of its members runs any more, because nothing was left to record it, as after a crash or a restart of the Mac.
 _Avoid_: stale session, zombie session
 
+**Pause**:
+A record on the host that the runtime services of all its sandboxes, or of named ones, were stopped by the user, and what is needed to start them again. A pause is not a lifecycle state of a sandbox, and it does not touch a sandbox's home, policy or secrets.
+_Avoid_: freeze, suspend, hibernate
+
+**Resume**:
+Starting again what a pause stopped, as the pause recorded it. A sandbox that was already stopped when the pause ran stays stopped.
+_Avoid_: unpause, wake
+
+**Pause member**:
+A sandbox a pause names. It is paused when the pause stopped its runtime service, and covered but not paused when it had none to stop.
+_Avoid_: paused sandbox (for one that was already stopped)
+
+**Covered sandbox**:
+A sandbox a pause in force holds: a member not yet resumed, a member whose resume did not complete, and, under a pause of the whole host, any sandbox of the host, including one created after the pause.
+_Avoid_: locked, frozen
+
+**Partly paused**:
+What a host with a pause in force is called while some sandbox still runs or still owes a restart. It names them and is never called paused.
+_Avoid_: half paused
+
 **Native chat**:
 The runtime's own record of one exchange with an agent, whatever started it: a conversation in the app, a talk in the sandbox, a routine's run. Hermes calls it a session.
 _Avoid_: session (a sandbox's word), thread
@@ -253,8 +273,14 @@ A question, runtime approval, held task or policy request still waiting for a pe
 An agent's proposed literal response to an ordinary message, which a person can choose to send as their own message.
 
 **Held task**:
-Background work an agent's runtime started that has stopped and waits for a person before it runs again. The runtime keeps it; the app shows it and may resume it.
+Background work an agent's runtime stopped pending a decision or another prerequisite. The runtime keeps the hold and determines how work continues.
 _Avoid_: blocked task, stuck task, job, ticket (except when naming a runtime's own feature, such as a blocked task on Hermes's kanban board)
+
+**Hold episode**:
+One continuous hold for the same recipient, from its authoritative start to release or a change of recipient.
+
+**Feature progress**:
+Stages, owners, status and waits that a runtime explicitly reports for work it associates with a feature.
 
 **Service**:
 A background process of a sandbox that the host's service manager runs while the user is logged in: the sandbox's proxy, on Linux its namespace holder, or one its runtime declares under a stable name. Services belong to the sandbox, not to its agents.

@@ -1,4 +1,13 @@
-"""Public Hermes capture/retention resource proof, isolated from adapter stand-ins."""
+"""Public Hermes capture/retention resource proof, isolated from adapter stand-ins.
+
+Shared checks use the optional installed Hermes when no source is named.
+ENCLOS_HERMES_SOURCE also selects the muted-idle regression, as in latest CI.
+Set ENCLOS_HERMES_CAPTURE_CONTRACT=pre-muted-idle for a named source known to
+predate that routing (Hermes before /mute, e.g. v0.23.3): the regression then checks
+that the source never asks whether a chat is muted and takes the ordinary native
+write, and fails on a source that routes muted chats. Shared capture and admission
+checks still run in that mode.
+"""
 import os
 from pathlib import Path
 import subprocess
@@ -8,11 +17,7 @@ import unittest
 
 class PublicCapture(unittest.TestCase):
     def test_queued_bytes_outlive_plugin_staging_and_terminal_release(self):
-        source = Path(os.environ.get("ENCLOS_HERMES_SOURCE", Path.home() / ".hermes/hermes-agent"))
-        if not (source / "gateway/session_ingress_media.py").is_file():
-            if "ENCLOS_HERMES_SOURCE" in os.environ:
-                self.fail(f"Named Hermes source is missing: {source}")
-            self.skipTest("Optional installed Hermes source absent")
+        source = self._require_source("gateway/session_ingress_media.py")
         script = r'''
 import os, tempfile, faulthandler, sys, types
 sys.modules["gateway.run"] = types.ModuleType("gateway.run")
@@ -57,23 +62,38 @@ with tempfile.TemporaryDirectory() as temporary:
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_actual_adapter_producer_authority(self):
-        source = Path(os.environ.get("ENCLOS_HERMES_SOURCE", Path.home() / ".hermes/hermes-agent"))
-        if not (source / "gateway/session_authority.py").is_file():
-            if "ENCLOS_HERMES_SOURCE" in os.environ:
-                self.fail(f"Named Hermes source is missing: {source}")
-            self.skipTest("Optional installed Hermes source absent")
+        source = self._require_source("gateway/session_authority.py")
         env = dict(os.environ, PYTHONPATH=os.pathsep.join([str(source), str(Path(__file__).resolve().parents[1])]))
         result = subprocess.run([sys.executable, str(Path(__file__).with_name("native_ingress_fixture.py"))], env=env,
                                 text=True, capture_output=True, timeout=25)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_actual_admission_preserves_prepared_write_uncertainty(self):
-        source = Path(os.environ.get("ENCLOS_HERMES_SOURCE", Path.home() / ".hermes/hermes-agent"))
-        if not (source / "gateway/session_authority.py").is_file():
-            if "ENCLOS_HERMES_SOURCE" in os.environ:
+        source = self._require_source("gateway/session_authority.py")
+        self._run_admission_fixture(source, "classification")
+
+    def test_actual_admission_consumes_muted_idle_delivery(self):
+        contract = os.environ.get("ENCLOS_HERMES_CAPTURE_CONTRACT", "muted-idle")
+        self.assertIn(contract, ("muted-idle", "pre-muted-idle"), "Unknown ENCLOS_HERMES_CAPTURE_CONTRACT")
+        if "ENCLOS_HERMES_SOURCE" not in os.environ:
+            self.skipTest("Muted-idle regression requires a named Hermes source")
+        source = self._require_source("gateway/session_authority.py")
+        # A source named as before mute is checked to be so, not skipped: its idle
+        # delivery must take the ordinary native write, and one that routes muted chats
+        # fails there. The default still requires the muted-idle routing.
+        self._run_admission_fixture(source, contract)
+
+    def _require_source(self, module):
+        named = os.environ.get("ENCLOS_HERMES_SOURCE")
+        source = Path(named) if named is not None else Path.home() / ".hermes/hermes-agent"
+        if named == "" or not (source / module).is_file():
+            if named is not None:
                 self.fail(f"Named Hermes source is missing: {source}")
             self.skipTest("Optional installed Hermes source absent")
+        return source
+
+    def _run_admission_fixture(self, source, scenario):
         env = dict(os.environ, PYTHONPATH=os.pathsep.join([str(source), str(Path(__file__).resolve().parents[1])]))
-        result = subprocess.run([sys.executable, str(Path(__file__).with_name("native_admission_fixture.py"))],
+        result = subprocess.run([sys.executable, str(Path(__file__).with_name("native_admission_fixture.py")), scenario],
                                 env=env, text=True, capture_output=True, timeout=25)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

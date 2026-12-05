@@ -3,6 +3,8 @@
 //! opened with the agent's token.
 
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::fd::OwnedFd;
+use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -18,7 +20,7 @@ use enclos_protocol::{
 use super::ids::new_id;
 
 /// How long the plugin has, in all, to answer the bridge's `hello`.
-const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 /// The longest `hello` the bridge reads: a few names and capabilities.
 const MAX_HELLO_BYTES: usize = 64 * 1024;
 /// How long one write to the plugin may wait for it to read: a plugin that
@@ -32,6 +34,20 @@ pub enum PluginError {
         "cannot reach the agent's app channel at {path}: {source} (is the sandbox started, and the channel set up?)"
     )]
     Connect {
+        path: String,
+        source: std::io::Error,
+    },
+    /// The path is not the channel's own socket: the socket, or the folder it
+    /// is in, is a link (`refuse_linked_folder`), or it is a file that is not
+    /// a socket, a folder, or a path this bridge cannot read
+    /// (`connect_within`, `not_a_channel`). A link is nothing a restart
+    /// explains, and neither is a path that is not a socket, so this failure
+    /// is never called one (#376). It says what `Connect` says: the person's
+    /// diagnostic does not change.
+    #[error(
+        "cannot reach the agent's app channel at {path}: {source} (is the sandbox started, and the channel set up?)"
+    )]
+    Linked {
         path: String,
         source: std::io::Error,
     },
@@ -49,6 +65,63 @@ pub enum PluginError {
     TooLong,
     #[error("the agent's app channel speaks protocol version {0}, which this bridge does not")]
     Version(u64),
+}
+
+impl PluginError {
+    /// Whether this failure is one that a runtime restart explains: the
+    /// connection could not be made, or the peer went away on it
+    /// (`BrokenPipe`, `ConnectionReset`, `ConnectionAborted`, `NotConnected`,
+    /// `UnexpectedEof`). A connect, hello, read or write timeout is not one of
+    /// these and falls back through the existing diagnostic text (a connect
+    /// timeout is routed to `Protocol` rather than `Connect`). A send only
+    /// reaches the restart notice for a channel that answered in this bridge
+    /// run and whose sandbox is running (`Hub::hold_for_restart` asks both), so
+    /// the notice is said of an agent that answered and then went away, never
+    /// of one that refused. A plugin that answered and refused the token, that
+    /// does not speak this protocol, or that sent something unreadable says
+    /// something else about the agent, and is never called a restart.
+    /// `PermissionDenied` on connect is routed to `Linked` by `not_a_channel`
+    /// before it can become `Connect`, so it never reaches the `Connect` arm
+    /// here.
+    ///
+    /// Known remainder: the attachment-file read error in
+    /// `incoming.rs::send_with_files` (`opened.read_exact`, a bridge-side file)
+    /// also arrives as `Io`; only these kinds are restart-eligible, any other
+    /// kind of it falls back, and a bridge-side `UnexpectedEof`/similar there
+    /// still reads as a restart. That is documented behaviour, not fixed here.
+    pub(super) fn may_be_restarting(&self) -> bool {
+        use std::io::ErrorKind::{
+            BrokenPipe, ConnectionAborted, ConnectionReset, NotConnected, UnexpectedEof,
+        };
+        match self {
+            PluginError::Connect { .. } => true,
+            PluginError::Io(e) => matches!(
+                e.kind(),
+                BrokenPipe | ConnectionReset | ConnectionAborted | NotConnected | UnexpectedEof
+            ),
+            _ => false,
+        }
+    }
+
+    /// A `hello` write that failed because the plugin had already closed the
+    /// connection: the plugin refused this bridge without reading it — the
+    /// Hermes plugin closes the connection before the `hello` when its one
+    /// bridge slot is taken. The read side says the same of a reset before a
+    /// line (`connect_within`); this is the write side of that race, and a
+    /// restart is not its explanation (#376).
+    fn closed_before_hello(self) -> PluginError {
+        match self {
+            PluginError::Io(ref e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                ) =>
+            {
+                PluginError::Refused
+            }
+            other => other,
+        }
+    }
 }
 
 /// What the plugin said of itself in its `hello`.
@@ -83,46 +156,149 @@ pub fn connect(
     connect_within(socket, token, home, HELLO_TIMEOUT)
 }
 
-/// [`connect`], with `wait` for the whole of the plugin's `hello`: a plugin
-/// that sends it a byte at a time, or never ends its line, is given up on
-/// once `wait` is over.
-fn connect_within(
+/// How long to pause between non-blocking connect attempts when the
+/// listener's accept queue is full.
+const CONNECT_RETRY: Duration = Duration::from_millis(10);
+
+/// [`connect`], with `wait` for the connect and the whole of the plugin's
+/// `hello`: a listener with a full accept queue, or a plugin that sends its
+/// `hello` a byte at a time or never ends its line, is given up on once
+/// `wait` is over.
+pub(super) fn connect_within(
     socket: &Path,
     token: &str,
     home: &str,
     wait: Duration,
 ) -> Result<(PluginHello, PluginReader, PluginWriter), PluginError> {
     let deadline = Instant::now() + wait;
-    // The folder is in the sandbox home, which the sandbox writes: a link
-    // there would send the agent's token to another socket of the host
-    refuse_linked_folder(socket)?;
-    let stream = UnixStream::connect(socket).map_err(|source| PluginError::Connect {
-        path: socket.display().to_string(),
-        source,
-    })?;
-    stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
+    let stream = connect_until(socket, deadline, wait)?;
+    open_on(stream, token, home, wait, deadline)
+}
+
+#[cfg(not(target_vendor = "apple"))]
+fn nonblocking_unix_socket() -> std::io::Result<OwnedFd> {
+    Ok(rustix::net::socket_with(
+        rustix::net::AddressFamily::UNIX,
+        rustix::net::SocketType::STREAM,
+        rustix::net::SocketFlags::CLOEXEC | rustix::net::SocketFlags::NONBLOCK,
+        None,
+    )?)
+}
+
+#[cfg(target_vendor = "apple")]
+fn nonblocking_unix_socket() -> std::io::Result<OwnedFd> {
+    let fd = rustix::net::socket(
+        rustix::net::AddressFamily::UNIX,
+        rustix::net::SocketType::STREAM,
+        None,
+    )?;
+    rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC)?;
+    let flags = rustix::fs::fcntl_getfl(&fd)?;
+    rustix::fs::fcntl_setfl(&fd, flags | rustix::fs::OFlags::NONBLOCK)?;
+    Ok(fd)
+}
+
+/// Connects to the Unix stream socket at `socket`, giving up at `deadline`
+/// if the listener's accept queue stays full instead of blocking without
+/// limit (`wait` is how long it was given).
+///
+/// On Linux a non-blocking Unix connect reports a full accept queue as
+/// `EAGAIN`; macOS reports a full queue differently (not tested here), so
+/// this bound matters most where it is `EAGAIN`.
+fn connect_until(
+    socket: &Path,
+    deadline: Instant,
+    wait: Duration,
+) -> Result<UnixStream, PluginError> {
+    let map_connect_err = |source: std::io::Error| {
+        // A failure of the path itself — a file that is not a socket, a
+        // folder, a folder this bridge cannot read — is nothing a restart
+        // explains: it is refused as `Linked` is, and says what `Connect`
+        // says (#376).
+        if not_a_channel(socket, &source) {
+            PluginError::Linked {
+                path: socket.display().to_string(),
+                source,
+            }
+        } else {
+            PluginError::Connect {
+                path: socket.display().to_string(),
+                source,
+            }
+        }
+    };
+    let address =
+        rustix::net::SocketAddrUnix::new(socket).map_err(|e| map_connect_err(e.into()))?;
+    let fd = nonblocking_unix_socket().map_err(map_connect_err)?;
+    loop {
+        // The folder is in the sandbox home, which the sandbox writes: a link
+        // there would send the agent's token to another socket of the host.
+        // Re-check before every attempt so a swap during EAGAIN retries is
+        // refused on the next iteration.
+        refuse_linked_folder(socket)?;
+        match rustix::net::connect(&fd, &address) {
+            Ok(()) => break,
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(e) if std::io::Error::from(e).kind() == std::io::ErrorKind::WouldBlock => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(PluginError::Io(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!(
+                            "it did not accept a connection within {} ms",
+                            wait.as_millis()
+                        ),
+                    )));
+                }
+                std::thread::sleep(left.min(CONNECT_RETRY));
+            }
+            Err(e) => return Err(map_connect_err(e.into())),
+        }
+    }
+    let flags = rustix::fs::fcntl_getfl(&fd).map_err(|e| map_connect_err(e.into()))?;
+    rustix::fs::fcntl_setfl(&fd, flags.difference(rustix::fs::OFlags::NONBLOCK))
+        .map_err(|e| map_connect_err(e.into()))?;
+    Ok(UnixStream::from(fd))
+}
+
+/// Runs the plugin `hello` exchange on an already-connected `stream`.
+fn open_on(
+    stream: UnixStream,
+    token: &str,
+    home: &str,
+    wait: Duration,
+    deadline: Instant,
+) -> Result<(PluginHello, PluginReader, PluginWriter), PluginError> {
+    write_wait(&stream, Some(WRITE_TIMEOUT))?;
     let mut writer = PluginWriter {
         stream: stream.try_clone()?,
         lock: Arc::new(Mutex::new(())),
     };
-    writer.send(FromBridge::Hello {
-        token: token.to_owned(),
-        capabilities: vec![
-            Capability::Questions,
-            Capability::RuntimeApprovals,
-            Capability::RuntimeApprovalScopes,
-            Capability::Abort,
-            Capability::Activity,
-            Capability::Tasks,
-            Capability::HeldTaskDetails,
-            Capability::TaskDetails,
-            Capability::Usage,
-            Capability::HeldTasks,
-            Capability::AgentUsage,
-            Capability::TaskEvents,
-        ],
-        home: ConversationId::new(home).ok(),
-    })?;
+    writer
+        .send(FromBridge::Hello {
+            token: token.to_owned(),
+            capabilities: vec![
+                Capability::Questions,
+                Capability::RuntimeApprovals,
+                Capability::RuntimeApprovalScopes,
+                Capability::Abort,
+                Capability::Activity,
+                Capability::Tasks,
+                Capability::HeldTaskDetails,
+                Capability::TaskDetails,
+                Capability::Usage,
+                Capability::HeldTasks,
+                Capability::HeldTaskDecisions,
+                Capability::HoldSnapshotLimits,
+                Capability::HoldEpisodes,
+                Capability::HoldReminders,
+                Capability::FeatureProgress,
+                Capability::AgentUsage,
+                Capability::TaskEvents,
+            ],
+            home: ConversationId::new(home).ok(),
+        })
+        .map_err(PluginError::closed_before_hello)?;
     let mut reader = PluginReader {
         lines: BufReader::new(stream),
         answers: writer.try_clone()?,
@@ -276,8 +452,27 @@ impl PluginCloser {
 
 /// Refuses a socket whose folder, or which itself, is a link
 /// (`docs/protocol.md`, the plugin leg: the bridge sends the agent's token
-/// to whatever listens there). Checked just before connecting: a link put
-/// in place between this check and the connection is not caught.
+/// to whatever listens there).
+///
+/// The check runs before each `connect` attempt inside [`connect_until`]
+/// (including across retries when the accept queue is full), so the race
+/// window is the gap between check and connect on each attempt, and this
+/// holds across retries. A sandbox that rewrites its own folder or socket
+/// link between them can still win on one attempt. A security review of
+/// commit `a59cb1c9` won about one attempt in three on Linux with a
+/// full-rate swap loop in a native program that repeats the same
+/// check-then-connect sequence; it did not measure this Rust code or macOS.
+/// The number of attempts is not what bounds the exposure.
+///
+/// The race is accepted, not closed. If a sandbox wins it, the exposure is
+/// one fixed `hello` (the agent's own token, which the sandbox already holds,
+/// plus the bridge's capabilities) written to a socket the sandbox could not
+/// reach itself; the person's messages follow only if that listener answers
+/// with a well-formed plugin `hello`, and the bridge checks no token or
+/// agent name in it (the peer check is its own card). A directory descriptor
+/// alone would not close the race: the leaf `main.sock` stays followable, so
+/// closing it needs the peer checked after connect (its own card), not only
+/// a descriptor.
 fn refuse_linked_folder(socket: &Path) -> Result<(), PluginError> {
     let Some(folder) = socket.parent() else {
         return Ok(());
@@ -289,7 +484,7 @@ fn refuse_linked_folder(socket: &Path) -> Result<(), PluginError> {
         if let Ok(meta) = std::fs::symlink_metadata(path)
             && meta.file_type().is_symlink()
         {
-            return Err(PluginError::Connect {
+            return Err(PluginError::Linked {
                 path: socket.display().to_string(),
                 source: std::io::Error::other(format!("{} is a link, not {what}", path.display())),
             });
@@ -298,20 +493,53 @@ fn refuse_linked_folder(socket: &Path) -> Result<(), PluginError> {
     Ok(())
 }
 
+/// Whether a failed connection to `socket` failed because the path is not the
+/// channel's own socket — a file that is not one, a folder, or something this
+/// bridge cannot look at — rather than because no channel is listening there.
+/// A restart explains the second, never the first (`refuse_linked_folder`
+/// refuses the link, [`not_a_channel`] the rest), so the first says what
+/// `Connect` says and is never called one (#376).
+fn not_a_channel(socket: &Path, source: &std::io::Error) -> bool {
+    if source.kind() == std::io::ErrorKind::PermissionDenied {
+        return true;
+    }
+    match std::fs::symlink_metadata(socket) {
+        Ok(meta) => !meta.file_type().is_socket(),
+        // A socket taken away as the bridge asks for it is a channel going
+        // away, which a restart explains; anything else is a path this bridge
+        // cannot look at.
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
+/// Tolerates macOS's `EINVAL` from `set_{read,write}_timeout` once the peer
+/// has closed the connection; Rust's own zero-duration refusal is
+/// `InvalidInput` too, but carries no OS error and stays an error.
+fn tolerate_closed_timeout(result: std::io::Result<()>) -> std::io::Result<()> {
+    match result {
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput && e.raw_os_error().is_some() => {
+            Ok(())
+        }
+        other => other,
+    }
+}
+
 /// Sets how long a read on `stream` may wait. macOS refuses to change it
 /// (`EINVAL`) once the connection is shut both ways, which it is as soon
 /// as the plugin has closed its end: a plugin may send its `hello` and
 /// close before the bridge has read it. A read there never waits, it gets
 /// what is left and then the end, so that refusal is no failure.
 fn read_wait(stream: &UnixStream, wait: Option<Duration>) -> std::io::Result<()> {
-    match stream.set_read_timeout(wait) {
-        // Rust's own refusal (a zero wait) is `InvalidInput` too, but
-        // carries no OS error.
-        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput && e.raw_os_error().is_some() => {
-            Ok(())
-        }
-        other => other,
-    }
+    tolerate_closed_timeout(stream.set_read_timeout(wait))
+}
+
+/// Sets how long a write on `stream` may wait. macOS refuses to change it
+/// (`EINVAL`) once the peer has closed its end (for instance, a plugin that
+/// accepts and drops the connection because its one bridge slot is taken).
+/// The write that follows then fails with `BrokenPipe`/`ConnectionReset` and
+/// `closed_before_hello` turns it into `Refused`.
+fn write_wait(stream: &UnixStream, wait: Option<Duration>) -> std::io::Result<()> {
+    tolerate_closed_timeout(stream.set_write_timeout(wait))
 }
 
 impl PluginReader {
@@ -723,7 +951,7 @@ mod tests {
         let plugin = echo_plugin(UnixListener::bind(real.join("main.sock")).unwrap(), "t0ken");
         let linked = folder.path().join(".enclos-app");
         std::os::unix::fs::symlink(&real, &linked).unwrap();
-        let Err(PluginError::Connect { source, .. }) =
+        let Err(PluginError::Linked { source, .. }) =
             connect(&linked.join("main.sock"), "t0ken", "home.lab.main")
         else {
             panic!("connected through a link");
@@ -741,7 +969,7 @@ mod tests {
         let own = folder.path().join(".enclos-app");
         std::fs::create_dir(&own).unwrap();
         std::os::unix::fs::symlink(&elsewhere, own.join("main.sock")).unwrap();
-        let Err(PluginError::Connect { source, .. }) =
+        let Err(PluginError::Linked { source, .. }) =
             connect(&own.join("main.sock"), "t0ken", "home.lab.main")
         else {
             panic!("connected through a link");
@@ -763,6 +991,138 @@ mod tests {
             Err(PluginError::Refused)
         ));
         plugin.join().unwrap();
+    }
+
+    #[test]
+    fn a_hello_write_that_found_the_connection_closed_is_a_refusal() {
+        use std::io::{Error, ErrorKind};
+        // The plugin closed the connection before reading the hello: the read
+        // side says `Refused` of the same close, so does the write side.
+        for kind in [ErrorKind::BrokenPipe, ErrorKind::ConnectionReset] {
+            let err = PluginError::Io(Error::from(kind)).closed_before_hello();
+            assert!(matches!(err, PluginError::Refused), "{err:?}");
+            assert!(!err.may_be_restarting(), "{err}");
+            let said = err.to_string();
+            assert!(
+                said.contains("closed the connection without answering"),
+                "{said}"
+            );
+            assert!(!said.contains("restart"), "{said}");
+        }
+        // Anything else is left as it was: a timeout is not a restart either.
+        let timed_out = PluginError::Io(Error::from(ErrorKind::TimedOut)).closed_before_hello();
+        assert!(matches!(timed_out, PluginError::Io(_)));
+        assert!(!timed_out.may_be_restarting());
+    }
+
+    /// Deterministic companion to the racy end-to-end
+    /// `restart_tests::an_accept_and_drop_channel_is_never_called_a_restart`:
+    /// dropping the peer before `open_on` guarantees the `hello` write hits a
+    /// closed socket (`BrokenPipe`) and exercises `write_wait` +
+    /// `closed_before_hello` -> `Refused` on every run.
+    #[test]
+    fn a_hello_write_to_an_already_closed_stream_is_refused() {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        drop(theirs);
+        let wait = Duration::from_secs(1);
+        let Err(err) = open_on(ours, "t0ken", "home.lab.main", wait, Instant::now() + wait) else {
+            panic!("opened on a closed stream");
+        };
+        assert!(matches!(err, PluginError::Refused), "{err:?}");
+        assert!(!err.may_be_restarting(), "{err}");
+        let said = err.to_string();
+        assert!(
+            said.contains("closed the connection without answering"),
+            "{said}"
+        );
+        assert!(!said.contains("restart"), "{said}");
+    }
+
+    #[test]
+    fn only_a_connection_that_failed_before_the_hello_may_be_a_restart() {
+        use std::io::{Error, ErrorKind};
+        let at = |kind| PluginError::Connect {
+            path: "/home/alice/.enclos-app/main.sock".into(),
+            source: Error::from(kind),
+        };
+        // The channel is not there, or is going away: a restart explains both.
+        assert!(at(ErrorKind::ConnectionRefused).may_be_restarting());
+        assert!(at(ErrorKind::NotFound).may_be_restarting());
+        // Only the I/O kinds a peer going away produces may be a restart;
+        // timeouts and other I/O failures fall back.
+        for (kind, expected) in [
+            (ErrorKind::BrokenPipe, true),
+            (ErrorKind::ConnectionReset, true),
+            (ErrorKind::ConnectionAborted, true),
+            (ErrorKind::NotConnected, true),
+            (ErrorKind::UnexpectedEof, true),
+            (ErrorKind::TimedOut, false),
+            (ErrorKind::InvalidInput, false),
+            (ErrorKind::PermissionDenied, false),
+            (ErrorKind::Other, false),
+        ] {
+            assert_eq!(
+                PluginError::Io(Error::from(kind)).may_be_restarting(),
+                expected,
+                "Io({kind:?})"
+            );
+        }
+        // What the plugin answered, or failed to say, is its own answer.
+        assert!(
+            !PluginError::Linked {
+                path: "p".into(),
+                source: Error::other("a link"),
+            }
+            .may_be_restarting()
+        );
+        assert!(!PluginError::Refused.may_be_restarting());
+        assert!(!PluginError::Protocol("spoke oddly".into()).may_be_restarting());
+        assert!(!PluginError::TooLong.may_be_restarting());
+        assert!(!PluginError::Version(2).may_be_restarting());
+    }
+
+    #[test]
+    fn a_file_where_the_socket_belongs_is_refused_not_called_a_restart() {
+        let folder = tempfile::tempdir().unwrap();
+        let socket = folder.path().join("main.sock");
+        std::fs::write(&socket, b"not a socket").unwrap();
+        let Err(failed) = connect(&socket, "t0ken", "home.lab.main") else {
+            panic!("connected to a file");
+        };
+        assert!(matches!(failed, PluginError::Linked { .. }), "{failed:?}");
+        assert!(!failed.may_be_restarting(), "{failed}");
+        // The person's diagnostic is the one `Connect` gives: unchanged.
+        let said = failed.to_string();
+        assert!(
+            said.contains("cannot reach the agent's app channel at"),
+            "{said}"
+        );
+        assert!(
+            said.contains("(is the sandbox started, and the channel set up?)"),
+            "{said}"
+        );
+    }
+
+    #[test]
+    fn a_folder_this_bridge_cannot_read_is_refused_not_called_a_restart() {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = tempfile::tempdir().unwrap();
+        let own = folder.path().join(".enclos-app");
+        std::fs::create_dir(&own).unwrap();
+        let _plugin = UnixListener::bind(own.join("main.sock")).unwrap();
+        std::fs::set_permissions(&own, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read_dir(&own).is_ok() {
+            // Run as root, which reads everything.
+            std::fs::set_permissions(&own, std::fs::Permissions::from_mode(0o700)).unwrap();
+            return;
+        }
+        let failed = connect(&own.join("main.sock"), "t0ken", "home.lab.main");
+        std::fs::set_permissions(&own, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let Err(failed) = failed else {
+            panic!("connected into a folder this bridge cannot read");
+        };
+        assert!(matches!(failed, PluginError::Linked { .. }), "{failed:?}");
+        assert!(!failed.may_be_restarting(), "{failed}");
     }
 
     #[test]
@@ -860,6 +1220,18 @@ mod tests {
     }
 
     #[test]
+    fn a_write_wait_on_a_closed_connection_is_no_failure() {
+        let (stream, other) = UnixStream::pair().unwrap();
+        drop(other);
+        write_wait(&stream, Some(Duration::from_secs(5))).unwrap();
+        write_wait(&stream, None).unwrap();
+        // A zero wait is still refused, as Rust refuses it (no OS error).
+        let zero = write_wait(&stream, Some(Duration::ZERO)).unwrap_err();
+        assert_eq!(zero.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(zero.raw_os_error().is_none());
+    }
+
+    #[test]
     fn no_plugin_says_where_it_looked() {
         let folder = tempfile::tempdir().unwrap();
         let socket = folder.path().join("main.sock");
@@ -868,5 +1240,133 @@ mod tests {
             panic!("connected to nothing");
         };
         assert!(path.ends_with("main.sock"));
+    }
+
+    #[test]
+    fn connect_until_returns_a_blocking_stream() {
+        let folder = tempfile::tempdir().unwrap();
+        let socket = folder.path().join("main.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let wait = Duration::from_secs(1);
+        let stream = connect_until(&socket, Instant::now() + wait, wait).unwrap();
+        let flags = rustix::fs::fcntl_getfl(&stream).unwrap();
+        assert!(
+            !flags.contains(rustix::fs::OFlags::NONBLOCK),
+            "expected blocking stream, got flags: {flags:?}"
+        );
+        let (_peer, _) = listener.accept().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn full_queue_listener(socket: &Path) -> (OwnedFd, Vec<OwnedFd>) {
+        let addr = rustix::net::SocketAddrUnix::new(socket).unwrap();
+        let listener = rustix::net::socket_with(
+            rustix::net::AddressFamily::UNIX,
+            rustix::net::SocketType::STREAM,
+            rustix::net::SocketFlags::CLOEXEC,
+            None,
+        )
+        .unwrap();
+        rustix::net::bind(&listener, &addr).unwrap();
+        rustix::net::listen(&listener, 0).unwrap();
+
+        let mut held = Vec::new();
+        loop {
+            let client = nonblocking_unix_socket().unwrap();
+            match rustix::net::connect(&client, &addr) {
+                Ok(()) => {
+                    held.push(client);
+                    assert!(held.len() < 1024, "accept queue never filled");
+                }
+                Err(e) if std::io::Error::from(e).kind() == std::io::ErrorKind::WouldBlock => {
+                    break;
+                }
+                Err(e) => panic!("unexpected connect error while filling queue: {e}"),
+            }
+        }
+        (listener, held)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_listener_with_a_full_accept_queue_is_given_up_on_in_time() {
+        let folder = tempfile::tempdir().unwrap();
+        let socket = folder.path().join("main.sock");
+        let (listener, held) = full_queue_listener(&socket);
+
+        let started = Instant::now();
+        let failed = connect_within(
+            &socket,
+            "t0ken",
+            "home.lab.main",
+            Duration::from_millis(400),
+        );
+        let elapsed = started.elapsed();
+        let Err(err) = failed else {
+            panic!("expected Protocol error on full queue, got Ok");
+        };
+        assert!(!err.may_be_restarting(), "{err}");
+        let PluginError::Io(source) = &err else {
+            panic!("expected a timed-out Io error on full queue, got {err:?}");
+        };
+        assert_eq!(source.kind(), std::io::ErrorKind::TimedOut, "{source}");
+        assert!(
+            source.to_string().contains("did not accept a connection"),
+            "{source}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(300) && elapsed < Duration::from_millis(1_500),
+            "elapsed: {elapsed:?}"
+        );
+        drop(held);
+        drop(listener);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_socket_replaced_with_a_link_during_queue_retry_is_refused() {
+        let folder = tempfile::tempdir().unwrap();
+        let own = folder.path().join(".enclos-app");
+        std::fs::create_dir(&own).unwrap();
+        // Nothing listens behind the link: if a connect ever follows it, the
+        // attempt fails at once instead of waiting out the hello.
+        let elsewhere = folder.path().join("elsewhere.sock");
+        let socket = own.join("main.sock");
+        let (listener, held) = full_queue_listener(&socket);
+
+        let (entered, ready) = std::sync::mpsc::channel();
+        let socket_for_thread = socket.clone();
+        let started = Instant::now();
+        let connecting = std::thread::spawn(move || {
+            entered.send(()).unwrap();
+            connect_within(
+                &socket_for_thread,
+                "t0ken",
+                "home.lab.main",
+                Duration::from_secs(1),
+            )
+        });
+
+        ready.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(80));
+        let staged = own.join("main.sock.link");
+        std::os::unix::fs::symlink(&elsewhere, &staged).unwrap();
+        std::fs::rename(&staged, &socket).unwrap();
+
+        let result = connecting.join().unwrap();
+        let elapsed = started.elapsed();
+        let Err(PluginError::Linked { source, .. }) = result else {
+            panic!(
+                "expected Linked error after swap during retry, got {:?}",
+                result.map(|(hello, ..)| hello)
+            );
+        };
+        assert!(source.to_string().contains("is a link"), "{source}");
+        assert!(
+            elapsed < Duration::from_millis(800),
+            "expected refusal before wait ended, elapsed: {elapsed:?}"
+        );
+        drop(held);
+        drop(listener);
     }
 }

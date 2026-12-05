@@ -12,7 +12,6 @@ all-features = true
 [advisories]
 # Vulnerabilities and unmaintained crates are denied by default
 yanked = "deny"
-ignore = []
 
 [licenses]
 # Permissive licenses compatible with MIT. Ask before adding to this list.

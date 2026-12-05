@@ -1408,6 +1408,8 @@ fn encrypted_device_sync_refreshes_pending_past_since_and_joins_current_terminal
             heard: std::time::Instant::now(),
             scoped_approvals: false,
             task_events: false,
+            pause_state: false,
+            pause_subset: false,
         };
         let store = server_hub.store().unwrap();
         run_session(&server_hub, &store, &mut link, &device, OWNER, &rx)
@@ -2290,6 +2292,8 @@ fn device_session(
             heard: std::time::Instant::now(),
             scoped_approvals: false,
             task_events: false,
+            pause_state: false,
+            pause_subset: false,
         };
         let store = server_hub.store().unwrap();
         run_session(&server_hub, &store, &mut link, &device, person, &rx)
@@ -2868,6 +2872,150 @@ fn the_index_combines_canonical_requests_without_sharing_host_person_authority()
     // Changing the host's person removes host-wide controls, while owned ordinary questions remain.
     set_host(&hub, Some("guest@example.com"));
     assert_eq!(kinds(OWNER), [OpenItemKind::Question]);
+}
+
+#[test]
+fn open_items_carry_waits_on_for_held_tasks_and_omit_it_for_questions() {
+    use enclos_protocol::held_task::{HeldTask, WaitsOn};
+    let (_dir, hub, store, _device, _rx) = fixture();
+    set_host(&hub, Some(OWNER));
+    let q = definition("q-no-waits-on");
+    store
+        .ask_question(
+            AGENT,
+            &ConversationId::new("owned").unwrap(),
+            &q,
+            "m-no-waits-on",
+            None,
+        )
+        .unwrap();
+    let team_task: HeldTask = serde_json::from_value(serde_json::json!({
+        "task": "t_team",
+        "title": "Waiting on dep",
+        "reason": "Blocked by dependency",
+        "since": 2,
+        "revision": "e:1",
+        "resume": "Resume",
+        "waits_on": "team"
+    }))
+    .unwrap();
+    let person_task: HeldTask = serde_json::from_value(serde_json::json!({
+        "task": "t_person",
+        "title": "Needs input",
+        "reason": "Which client?",
+        "since": 3,
+        "revision": "e:2",
+        "resume": "Resume",
+        "waits_on": "person"
+    }))
+    .unwrap();
+    store
+        .report_held_tasks(AGENT, "owned", &[team_task, person_task])
+        .unwrap();
+    let frames = hub.open_item_frames(&store, OWNER).unwrap();
+    let items: Vec<_> = frames
+        .iter()
+        .flat_map(|frame| match frame {
+            ToDevice::OpenItems { items, .. } => items.clone(),
+            _ => panic!("expected OpenItems"),
+        })
+        .collect();
+    let team_item = items.iter().find(|i| i.id == "t_team").unwrap();
+    assert_eq!(team_item.waits_on, Some(WaitsOn::Team));
+    let person_item = items.iter().find(|i| i.id == "t_person").unwrap();
+    assert_eq!(person_item.waits_on, Some(WaitsOn::Person));
+    let question_item = items.iter().find(|i| i.id == "q-no-waits-on").unwrap();
+    assert_eq!(question_item.waits_on, None);
+    let question_json = serde_json::to_value(question_item).unwrap();
+    assert!(
+        question_json.as_object().unwrap().get("waits_on").is_none(),
+        "question item must omit waits_on: {question_json}"
+    );
+}
+
+#[test]
+fn open_items_read_an_asked_hold_as_waiting_on_the_person_whatever_its_kind() {
+    use enclos_protocol::held_task::{HeldTask, WaitsOn};
+    let (_dir, hub, store, _device, _rx) = fixture();
+    set_host(&hub, Some(OWNER));
+    let asked_team: HeldTask = serde_json::from_value(serde_json::json!({
+        "task": "t_asked_team",
+        "title": "Waiting on decision",
+        "reason": "Blocked on target choice",
+        "since": 2,
+        "revision": "e:1",
+        "resume": "Resume",
+        "waits_on": "team",
+        "ask": {
+            "decision": "Which client should I target?",
+            "blocked": "The deploy waits on this."
+        }
+    }))
+    .unwrap();
+    let plain_team: HeldTask = serde_json::from_value(serde_json::json!({
+        "task": "t_plain_team",
+        "title": "Waiting on dep",
+        "reason": "Blocked by dependency",
+        "since": 3,
+        "revision": "e:2",
+        "resume": "Resume",
+        "waits_on": "team"
+    }))
+    .unwrap();
+    let asked_absent: HeldTask = serde_json::from_value(serde_json::json!({
+        "task": "t_asked_absent",
+        "title": "Waiting on decision without waits_on",
+        "reason": "Blocked on approval",
+        "since": 4,
+        "revision": "e:3",
+        "resume": "Resume",
+        "ask": {
+            "decision": "Ship with the fallback?",
+            "blocked": "The release waits on this."
+        }
+    }))
+    .unwrap();
+    let asked_unknown: HeldTask = serde_json::from_value(serde_json::json!({
+        "task": "t_asked_unknown",
+        "title": "Waiting on decision with unknown waits_on",
+        "reason": "Blocked on choice",
+        "since": 5,
+        "revision": "e:4",
+        "resume": "Resume",
+        "waits_on": "bogus",
+        "ask": {
+            "decision": "Keep the legacy route?",
+            "blocked": "The cutover waits on this."
+        }
+    }))
+    .unwrap();
+    store
+        .report_held_tasks(
+            AGENT,
+            "owned",
+            &[asked_team, plain_team, asked_absent, asked_unknown],
+        )
+        .unwrap();
+    let frames = hub.open_item_frames(&store, OWNER).unwrap();
+    let items: Vec<_> = frames
+        .iter()
+        .flat_map(|frame| match frame {
+            ToDevice::OpenItems { items, .. } => items.clone(),
+            _ => panic!("expected OpenItems"),
+        })
+        .collect();
+    let asked_team_item = items.iter().find(|i| i.id == "t_asked_team").unwrap();
+    assert_eq!(asked_team_item.waits_on, Some(WaitsOn::Person));
+    assert_eq!(
+        serde_json::to_value(asked_team_item).unwrap()["waits_on"],
+        "person"
+    );
+    let plain_team_item = items.iter().find(|i| i.id == "t_plain_team").unwrap();
+    assert_eq!(plain_team_item.waits_on, Some(WaitsOn::Team));
+    let asked_absent_item = items.iter().find(|i| i.id == "t_asked_absent").unwrap();
+    assert_eq!(asked_absent_item.waits_on, Some(WaitsOn::Person));
+    let asked_unknown_item = items.iter().find(|i| i.id == "t_asked_unknown").unwrap();
+    assert_eq!(asked_unknown_item.waits_on, Some(WaitsOn::Person));
 }
 
 #[test]
@@ -3565,6 +3713,8 @@ fn encrypted_session_subscribes_before_synced_and_delivers_dismissal_receipts() 
             heard: std::time::Instant::now(),
             scoped_approvals: false,
             task_events: false,
+            pause_state: false,
+            pause_subset: false,
         };
         run_session(
             &server_hub,

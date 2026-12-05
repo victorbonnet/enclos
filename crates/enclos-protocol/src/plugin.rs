@@ -214,9 +214,16 @@ pub enum FromPlugin {
     HeldTasks {
         tasks: Vec<crate::held_task::HeldTask>,
     },
+    #[serde(rename = "held_tasks.snapshot")]
+    HeldTaskSnapshot(crate::held_task::HoldSnapshot),
+    #[serde(rename = "feature_progress")]
+    FeatureProgress(crate::feature_progress::Snapshot),
     /// The runtime resumed the task a `held_task.resume` named.
     #[serde(rename = "held_task.resumed")]
     HeldTaskResumed { of: MessageId },
+    /// Compatibility with earlier development builds. Ignored by the bridge.
+    #[serde(rename = "held_task.answered")]
+    HeldTaskAnswered { of: MessageId },
     /// The plugin's answer to the bridge's `hello`.
     #[serde(rename = "hello")]
     Hello {
@@ -316,6 +323,9 @@ pub enum FromPlugin {
 
 /// The `type`s of [`FromPlugin`].
 pub const FROM_PLUGIN_TYPES: &[&str] = &[
+    "held_tasks.snapshot",
+    "held_task.answered",
+    "feature_progress",
     "question.ask",
     "question.update",
     "routine.response",
@@ -443,6 +453,19 @@ pub enum Capability {
     /// It reports its runtime's held tasks and resumes one (`held_tasks`,
     /// `held_task.resume`); requires the bridge's matching hello capability.
     HeldTasks,
+    /// Full, current hold snapshots with explicit person/team/unknown ownership.
+    HeldTaskDecisions,
+    HoldSnapshotLimits,
+    /// Stable source episode identity and trusted start time.
+    HoldEpisodes,
+    /// Fresh snapshots explicitly mark episodes eligible for a reminder.
+    HoldReminders,
+    /// Reserved wire names from earlier development builds.
+    HoldAnswerChoice,
+    HoldAnswerText,
+    HoldAnswerAgent,
+    /// Explicit feature associations and stage observations.
+    FeatureProgress,
     /// It reports what the agent is doing (`agent.activity`).
     Activity,
     /// It reports the agent's tasks (`task.update`, `tasks`).
@@ -472,6 +495,14 @@ pub enum Capability {
     /// device that draws them in its `auth`, and each gets them as `notify`
     /// otherwise (ADR 0071, proposed).
     TaskEvents,
+    /// A device that renders the host's paused state (`pause.state`) names
+    /// this in its `auth.capabilities`.
+    Pause,
+    /// A device that may send `pause`/`resume` with a `sandboxes` subset
+    /// names this in its `auth.capabilities` (and checks that the bridge
+    /// advertised it in `authenticated.capabilities`).
+    #[serde(rename = "pause.subset")]
+    PauseSubset,
     #[serde(other)]
     Unknown,
 }

@@ -34,6 +34,8 @@ mod authority;
 #[path = "avatars.rs"]
 mod avatars;
 pub(crate) use avatars::normalize as normalize_photo;
+#[path = "decision_projection.rs"]
+mod decision_projection;
 #[path = "deletions.rs"]
 mod deletions;
 #[path = "forget.rs"]
@@ -74,7 +76,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use enclos_protocol::device::{
     ATTACHMENT_CHUNK, AgentInfo, Attachment, ConversationInfo, ConversationMessage, FromDevice,
@@ -100,7 +102,8 @@ use super::groups::{
 };
 use super::ids::{new_id, random_bytes};
 use super::pace::Pace;
-use super::plugin::{PluginCloser, PluginWriter, connect};
+use super::pausing::Pausing;
+use super::plugin::{self, PluginCloser, PluginError, PluginWriter, connect_within};
 use super::provisioning::{Completed, Host, Operation};
 #[cfg(test)]
 use super::store::home_id;
@@ -145,6 +148,69 @@ const REFUSALS_PER_MINUTE: u32 = 10;
 
 /// The longest device name the bridge keeps.
 const NAME_CHARS: usize = 64;
+
+/// How long a conversation message waits for the channel of an agent whose
+/// runtime is being restarted, before it is answered at all (#376).
+const RESTART_WAIT: Duration = Duration::from_secs(15);
+/// How often that wait asks the channel again.
+const RESTART_POLL: Duration = Duration::from_millis(250);
+/// What a device is told when the wait ends and the channel is still away.
+pub(super) const RESTARTING: &str =
+    "The agent is restarting. Your message is kept and will be sent when it is back.";
+/// What a device is told when the sandbox is stopped, or was created and
+/// never started.
+pub(super) const STOPPED: &str = "The sandbox is stopped — start it and your message goes.";
+
+/// A failure to reach an agent's channel, with what it presumes about the
+/// agent (#376).
+pub(super) struct Unreachable {
+    /// A failure a restart explains (§1).
+    pub(super) may_be_restarting: bool,
+    /// The text the bridge answered before #376, unchanged.
+    pub(super) why: String,
+}
+
+impl std::convert::From<String> for Unreachable {
+    fn from(why: String) -> Unreachable {
+        Unreachable {
+            may_be_restarting: false,
+            why,
+        }
+    }
+}
+
+impl std::convert::From<PluginError> for Unreachable {
+    fn from(e: PluginError) -> Unreachable {
+        Unreachable {
+            may_be_restarting: e.may_be_restarting(),
+            why: e.to_string(),
+        }
+    }
+}
+
+/// Which of the two message paths is waiting (#376).
+pub(super) enum Attempt {
+    /// A chat message: stored and echoed, then given to the agent.
+    Message,
+    /// A message with files: not stored yet, only the channel is opened.
+    Files,
+}
+
+/// What a message path does after its first attempt to reach the agent
+/// failed (#376).
+pub(super) enum Hold {
+    /// The channel answered inside the wait: the message can go now.
+    Answered,
+    /// The sandbox is stopped, or was created and never started.
+    Stopped,
+    /// A running sandbox whose channel had answered in this bridge run, and
+    /// is still away when the wait ends.
+    Restarting,
+    /// Anything else: answer with this failure's own text, as before #376.
+    /// A retry can fail for a reason of its own — a wrong token, an agent
+    /// given up in the app — and that reason is what is said.
+    Fallback(String),
+}
 
 /// Who is at an address, as the transport says.
 type Whois = Arc<dyn Fn(&str) -> Result<Caller, String> + Send + Sync>;
@@ -212,8 +278,21 @@ struct Hub {
     watch: Option<AgentWatch>,
     provisioning: Option<Host>,
     provisioning_busy: Mutex<HashSet<String>>,
+    /// Host pause/resume seam (slice A wire).
+    pausing: Option<Arc<dyn Pausing>>,
+    /// Single-flight guard for pause/resume operations per bridge.
+    pausing_busy: AtomicBool,
+    /// Connected devices whose `auth.capabilities` declared `pause`,
+    /// keyed by device id and connection generation.
+    pause_devices: Mutex<HashMap<String, u64>>,
     /// Open plugin connections, by agent.
     plugins: Mutex<HashMap<String, Plugin>>,
+    /// The agents whose channel answered in this bridge run, by `sandbox/name`:
+    /// a channel that answered and then went away is a runtime being started
+    /// again, not one that was never there (#376).
+    answered: Mutex<HashSet<String>>,
+    /// How long a message waits for the channel of a restarting agent.
+    restart_wait: Duration,
     routines: Mutex<routines::RoutineRequests>,
     models: Mutex<models::ModelRequests>,
     deletions: Mutex<HashMap<String, deletions::PendingDelete>>,
@@ -224,6 +303,7 @@ struct Hub {
     open_item_devices: Mutex<HashSet<String>>,
     /// Resumes of held tasks sent to plugins, and each agent's connection.
     held_tasks: Mutex<held_tasks::HeldTaskRequests>,
+    decision_projection: Mutex<decision_projection::Projection>,
     task_boards: task_boards::TaskBoards,
     /// The last read of what the agents' runtimes recorded of their usage
     /// (issue #366).
@@ -453,6 +533,207 @@ impl Hub {
         }
     }
 
+    fn with_pausing(self, pausing: Arc<dyn Pausing>) -> Hub {
+        Hub {
+            pausing: Some(pausing),
+            ..self
+        }
+    }
+
+    /// Validates and runs a `pause` or `resume` request off the socket thread.
+    ///
+    /// Failure order (each answers one correlated `error` and changes nothing):
+    /// (a) seam absent → `not_allowed`
+    /// (b) `host_authority` → `not_allowed` (rechecked every request)
+    /// (c) `sandboxes` present: undeclared `pause.subset`, empty, >64, or invalid name → `bad_message`
+    /// (d) single-flight per bridge → `conflict`
+    /// (e) unknown sandbox name → `not_found` (checked before calling engine pause/resume)
+    /// (f) stale `revision` → `conflict`
+    #[allow(clippy::too_many_arguments)]
+    fn begin_pause(
+        self: &Arc<Self>,
+        store: &Store,
+        is_resume: bool,
+        revision: Option<u64>,
+        sandboxes: Option<Vec<String>>,
+        pause_subset_declared: bool,
+        of: MessageId,
+        device: &Device,
+        person: &str,
+    ) -> Result<(), ErrorBody> {
+        // (a) seam absent
+        if self.pausing.is_none() {
+            return Err(ErrorBody {
+                of: Some(of),
+                code: ErrorCode::NotAllowed,
+                message: "This bridge does not offer pause.".to_owned(),
+            });
+        }
+        // (b) host_authority (person and pairing, rechecked on every request)
+        self.host_authority(store, device, person)
+            .map_err(|(code, message)| ErrorBody {
+                of: Some(of.clone()),
+                code,
+                message,
+            })?;
+        // (c) `sandboxes` present validation + `pause.subset` capability guard
+        let is_subset = sandboxes.is_some();
+        if is_subset && !pause_subset_declared {
+            return Err(ErrorBody {
+                of: Some(of),
+                code: ErrorCode::BadMessage,
+                message: "This device did not declare pause.subset.".to_owned(),
+            });
+        }
+        let scope = super::pausing::parse_scope(sandboxes).map_err(|message| ErrorBody {
+            of: Some(of.clone()),
+            code: ErrorCode::BadMessage,
+            message,
+        })?;
+        // Single-flight per bridge
+        if self.pausing_busy.swap(true, Ordering::SeqCst) {
+            return Err(ErrorBody {
+                of: Some(of),
+                code: ErrorCode::Conflict,
+                message: "Another pause or resume operation is already running on this host."
+                    .to_owned(),
+            });
+        }
+        let hub = Arc::clone(self);
+        let by = authority::device_actor(person, &device.id, Some(of.as_str()));
+        let person = person.to_owned();
+        let device_id = device.id.clone();
+        let verb = if is_resume { "resume" } else { "pause" };
+        std::thread::spawn(move || {
+            struct BusyGuard<'a>(&'a AtomicBool);
+            impl Drop for BusyGuard<'_> {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::SeqCst);
+                }
+            }
+            let _guard = BusyGuard(&hub.pausing_busy);
+            let Some(pausing) = hub.pausing.as_ref() else {
+                hub.deliver_device(
+                    &device_id,
+                    ToDevice::Error(ErrorBody {
+                        of: Some(of),
+                        code: ErrorCode::NotAllowed,
+                        message: "This bridge does not offer pause.".to_owned(),
+                    }),
+                );
+                return;
+            };
+            // Pre-check names (d) and revision (e) against current state before
+            // invoking pause/resume so a missing name or stale revision refuses
+            // the whole request without touching any sandbox. The engine also
+            // rechecks both under its state lock.
+            match pausing.state() {
+                Ok(current) => {
+                    if let crate::engine::PauseScope::Names(ref names) = scope {
+                        for name in names {
+                            if !current.sandboxes.iter().any(|s| s.sandbox == name.as_str()) {
+                                hub.deliver_device(
+                                    &device_id,
+                                    ToDevice::Error(ErrorBody {
+                                        of: Some(of),
+                                        code: ErrorCode::NotFound,
+                                        message: format!(
+                                            "no sandbox named `{}` on this host",
+                                            name.as_str()
+                                        ),
+                                    }),
+                                );
+                                return;
+                            }
+                        }
+                    }
+                    if let Some(expected) = revision
+                        && expected != current.revision
+                    {
+                        hub.deliver_device(
+                            &device_id,
+                            ToDevice::Error(ErrorBody {
+                                of: Some(of),
+                                code: ErrorCode::Conflict,
+                                message: format!(
+                                    "pause state changed since revision {expected} (now {})",
+                                    current.revision
+                                ),
+                            }),
+                        );
+                        return;
+                    }
+                }
+                Err(err) => {
+                    hub.deliver_device(
+                        &device_id,
+                        ToDevice::Error(ErrorBody {
+                            of: Some(of),
+                            code: err.code(),
+                            message: err.message().to_owned(),
+                        }),
+                    );
+                    return;
+                }
+            }
+            if let Ok(store) = hub.store() {
+                let _ = store.log(
+                    Some(&device_id),
+                    Some(&person),
+                    &format!("{verb} started"),
+                    None,
+                );
+            }
+            let result = if is_resume {
+                pausing.resume(&by, scope, revision)
+            } else {
+                pausing.pause(&by, scope, revision)
+            };
+            match result {
+                Ok(done) => {
+                    if let Ok(store) = hub.store() {
+                        let _ = store.log(
+                            Some(&device_id),
+                            Some(&person),
+                            &format!("{verb} completed"),
+                            None,
+                        );
+                    }
+                    hub.deliver_device(
+                        &device_id,
+                        ToDevice::PauseResult {
+                            of,
+                            paused: done.paused,
+                            partly: done.partly,
+                            revision: done.revision,
+                            sandboxes: if is_subset { Some(done.outcomes) } else { None },
+                        },
+                    );
+                    hub.broadcast_pause_state();
+                }
+                Err(err) => {
+                    if let Ok(store) = hub.store() {
+                        let _ = store.log(
+                            Some(&device_id),
+                            Some(&person),
+                            &format!("{verb} failed"),
+                            Some(err.message()),
+                        );
+                    }
+                    hub.deliver_device(
+                        &device_id,
+                        ToDevice::Error(ErrorBody {
+                            of: Some(of),
+                            code: err.code(),
+                            message: err.message().to_owned(),
+                        }),
+                    );
+                }
+            }
+        });
+        Ok(())
+    }
+
     /// Returns once `agent` may have one more message stored ([`Pace`]):
     /// at once in a burst, else after a wait, in which its plugin's
     /// connection is not read.
@@ -524,7 +805,12 @@ impl Hub {
             watch: None,
             provisioning: None,
             provisioning_busy: Mutex::new(HashSet::new()),
+            pausing: None,
+            pausing_busy: AtomicBool::new(false),
+            pause_devices: Mutex::new(HashMap::new()),
             plugins: Mutex::new(HashMap::new()),
+            answered: Mutex::new(HashSet::new()),
+            restart_wait: RESTART_WAIT,
             routines: Mutex::new(Default::default()),
             models: Mutex::new(Default::default()),
             deletions: Mutex::new(HashMap::new()),
@@ -538,6 +824,7 @@ impl Hub {
             open_items: Mutex::new(HashMap::new()),
             open_item_devices: Mutex::new(HashSet::new()),
             held_tasks: Mutex::new(Default::default()),
+            decision_projection: Mutex::new(Default::default()),
             task_boards: task_boards::TaskBoards::default(),
             runtime_usage: Default::default(),
             task_details: Mutex::new(Default::default()),
@@ -565,6 +852,14 @@ impl Hub {
             approval_key: Some(key),
             ..self
         }
+    }
+
+    /// As this, waiting `wait` for the channel of a restarting agent, so that
+    /// a test need not wait the whole [`RESTART_WAIT`] (#376).
+    #[cfg(test)]
+    fn with_restart_wait(mut self, wait: Duration) -> Hub {
+        self.restart_wait = wait;
+        self
     }
 
     /// The agents served now: a snapshot, which a change of enclos's
@@ -609,6 +904,19 @@ impl Hub {
         seq: i64,
         text: &str,
     ) {
+        self.push_conversation_if_away(store, person, agent, conversation, (seq, text), false);
+    }
+
+    fn push_conversation_if_away(
+        &self,
+        store: &Store,
+        person: &str,
+        agent: &str,
+        conversation: &str,
+        message: (i64, &str),
+        legacy_decisions_only: bool,
+    ) {
+        let (seq, text) = message;
         let Some((pusher, _)) = &self.push else {
             return;
         };
@@ -639,6 +947,10 @@ impl Hub {
             if device.person != person {
                 continue;
             }
+            if legacy_decisions_only && !store.quiet_decisions(&device.id).is_ok_and(|quiet| !quiet)
+            {
+                continue;
+            }
             let Some(token) = device.push_token else {
                 continue;
             };
@@ -649,6 +961,7 @@ impl Hub {
                 push_key: device.push_key,
                 seq,
                 preview: preview.clone(),
+                decision_is_current: None,
             });
         }
     }
@@ -686,6 +999,64 @@ impl Hub {
     /// beside its database.
     fn media(&self) -> std::path::PathBuf {
         self.store_path.with_file_name(crate::layout::APP_MEDIA_DIR)
+    }
+
+    /// Sends `message` to one connected device by id, if still connected.
+    fn deliver_device(&self, device_id: &str, message: ToDevice) {
+        let devices = self.devices.lock().expect("not poisoned");
+        if let Some((_, sender, _)) = devices.get(device_id) {
+            let _ = sender.send(message);
+        }
+    }
+
+    /// Reads the canonical pause state and broadcasts it to every connected
+    /// device that declared `pause`. The host's person gets every sandbox row;
+    /// other persons get only the rows covered by the pause. If the state
+    /// cannot be read, logs and sends nothing.
+    fn broadcast_pause_state(&self) {
+        let Some(pausing) = self.pausing.as_ref() else {
+            return;
+        };
+        let view = match pausing.state() {
+            Ok(view) => view,
+            Err(err) => {
+                eprintln!(
+                    "enclos app: pause state could not be read: {}",
+                    err.message()
+                );
+                return;
+            }
+        };
+        let host_person = self.known_host();
+        let host_msg = view.to_device_message(true);
+        let other_msg = view.to_device_message(false);
+        let host_fits = fits_device(&host_msg);
+        let other_fits = fits_device(&other_msg);
+        if !host_fits {
+            eprintln!(
+                "enclos app: pause.state for host person does not fit one device message; skipped"
+            );
+        }
+        if !other_fits {
+            eprintln!(
+                "enclos app: pause.state for shared person does not fit one device message; skipped"
+            );
+        }
+        let devices = self.devices.lock().expect("not poisoned");
+        let pause_devices = self.pause_devices.lock().expect("not poisoned");
+        for (device_id, (owner, sender, generation)) in devices.iter() {
+            if pause_devices.get(device_id) != Some(generation) {
+                continue;
+            }
+            let is_host = host_person.as_deref() == Some(owner.as_str());
+            if is_host {
+                if host_fits {
+                    let _ = sender.send(host_msg.clone());
+                }
+            } else if other_fits {
+                let _ = sender.send(other_msg.clone());
+            }
+        }
     }
 
     /// Sends `message` to every connected device of `person`.
@@ -799,10 +1170,21 @@ impl Hub {
         Ok(true)
     }
 
-    /// The agent's plugin connection, opened if it is not; its reader runs
-    /// in a thread of its own, storing what the agent says and passing it
-    /// on to the conversation's owner.
+    /// [`Hub::open_plugin`], with the text the bridge answered before #376.
     fn plugin(self: &Arc<Hub>, agent: &str) -> Result<(), String> {
+        self.open_plugin(agent, plugin::HELLO_TIMEOUT)
+            .map_err(|failure| failure.why)
+    }
+
+    /// The agent's plugin connection, opened if it is not, waiting up to
+    /// `wait` for its `hello` and reporting what a failure presumes about the
+    /// agent (#376); its reader runs in a thread of its own, storing what the
+    /// agent says and passing it on to the conversation's owner.
+    pub(super) fn open_plugin(
+        self: &Arc<Hub>,
+        agent: &str,
+        wait: Duration,
+    ) -> Result<(), Unreachable> {
         let open = |hub: &Hub| {
             hub.plugins
                 .lock()
@@ -844,14 +1226,12 @@ impl Hub {
                 )
             })?;
         let (hello, mut reader, mut writer) =
-            connect(&endpoint.socket, &endpoint.token, &home).map_err(|e| e.to_string())?;
+            connect_within(&endpoint.socket, &endpoint.token, &home, wait)?;
         // Changed while it connected: given up before anything is told of
         // this connection. Checked again below, where it counts.
         if !self.agents().contains(&endpoint) {
             writer.shutdown();
-            return Err(format!(
-                "{agent}'s app channel changed while it was being opened"
-            ));
+            return Err(format!("{agent}'s app channel changed while it was being opened").into());
         }
         if hello.capabilities.contains(&Capability::Approval)
             && let Some((sandbox, _)) = agent.split_once('/')
@@ -907,9 +1287,9 @@ impl Hub {
             // connection and ends it, or this sees the change.
             if !self.agents().contains(&endpoint) {
                 writer.shutdown();
-                return Err(format!(
-                    "{agent}'s app channel changed while it was being opened"
-                ));
+                return Err(
+                    format!("{agent}'s app channel changed while it was being opened").into(),
+                );
             }
             plugins.insert(
                 agent.to_owned(),
@@ -923,6 +1303,14 @@ impl Hub {
                     closer,
                 },
             );
+            // It answered in this bridge run: if its channel goes away now,
+            // a runtime being started again is what that means (#376). Done
+            // while `plugins` is held, so a change of the served agents cannot
+            // be undone by this insert.
+            self.answered
+                .lock()
+                .expect("not poisoned")
+                .insert(agent.to_owned());
         }
         // A plugin that no longer lists its commands: the ones it listed
         // before are offered no more.
@@ -1047,6 +1435,30 @@ impl Hub {
                     }
                     FromPlugin::HeldTaskResumed { of } => {
                         hub.held_task_resumed(&store, &agent, &routine_connection, &of);
+                    }
+                    FromPlugin::HeldTaskAnswered { .. } => {}
+                    FromPlugin::HeldTaskSnapshot(snapshot) => {
+                        if !hub.agents().contains(&endpoint) {
+                            break;
+                        }
+                        let result = hub.held_task_snapshot(
+                            &store,
+                            &agent,
+                            &routine_connection,
+                            generation,
+                            snapshot,
+                        );
+                        if result.is_ok() && hub.remind_held(&store, &agent).is_err() {
+                            eprintln!("enclos app: could not evaluate delayed decision reminders");
+                        }
+                        held_tasks::acknowledge_report(&mut acks, &message.id, result);
+                    }
+                    FromPlugin::FeatureProgress(snapshot) => {
+                        if !hub.agents().contains(&endpoint) {
+                            break;
+                        }
+                        let result = hub.report_feature_progress(&agent, generation, snapshot);
+                        held_tasks::acknowledge_report(&mut acks, &message.id, result);
                     }
                     FromPlugin::QuestionAsk {
                         conversation,
@@ -1606,6 +2018,16 @@ impl Hub {
     /// its connection if it is not open, each with the id it was stored
     /// with: the plugin drops one it has had already.
     fn forward(self: &Arc<Hub>, store: &Store, agent: &str) -> Result<(), String> {
+        self.forward_within(store, agent, plugin::HELLO_TIMEOUT)
+            .map_err(|failure| failure.why)
+    }
+
+    fn forward_within(
+        self: &Arc<Hub>,
+        store: &Store,
+        agent: &str,
+        wait: Duration,
+    ) -> Result<(), Unreachable> {
         let (sandbox, name) = agent
             .split_once('/')
             .ok_or_else(|| format!("no agent {agent}"))?;
@@ -1613,13 +2035,13 @@ impl Hub {
         if pending.is_empty() {
             return Ok(());
         }
-        self.plugin(agent)?;
+        self.open_plugin(agent, wait)?;
         // The plugins lock is let go before writing: a write waits for the
         // plugin to read, up to the plugin leg's write timeout
         let (out, generation, takes_files, takes_images) = {
             let plugins = self.plugins.lock().expect("not poisoned");
             let Some(plugin) = plugins.get(agent) else {
-                return Err(format!("{agent}'s app channel closed"));
+                return Err(format!("{agent}'s app channel closed").into());
             };
             (
                 Arc::clone(&plugin.out),
@@ -1713,11 +2135,91 @@ impl Hub {
                 if plugins.get(agent).map(|p| p.generation) == Some(generation) {
                     plugins.remove(agent);
                 }
-                return Err(e.to_string());
+                return Err(e.into());
             }
             plugin.sent.insert(message.id);
         }
         Ok(())
+    }
+
+    /// Whether a message that could not reach its agent is a restart to wait
+    /// through, a stopped sandbox, or neither (#376). Only a connection-level
+    /// failure of a served agent whose channel answered in this bridge run,
+    /// with `Running` recorded for its sandbox, counts as a restart: a record
+    /// that cannot be read, an unknown sandbox, or a lock that does not come
+    /// free, falls back to what the bridge answered before. Nothing here
+    /// writes, and nothing here probes the sandbox.
+    pub(super) fn hold_for_restart(
+        self: &Arc<Hub>,
+        store: &Store,
+        agent: &str,
+        failure: &Unreachable,
+        attempt: Attempt,
+    ) -> Hold {
+        use crate::model::sandbox::SandboxState;
+        // The budget starts at the failed attempt itself, not after the read
+        // that follows it: the state read and every retry start inside the
+        // same 15 s (§4, A9). It bounds when a retry starts, not what that
+        // retry waits on: it can hold the per-agent `opening` lock, the
+        // plugin's write lock, or a write of `WRITE_TIMEOUT` (10 s), none of
+        // which is capped by what is left, so under contention the answer can
+        // come later. `docs/protocol.md` says so plainly.
+        let deadline = Instant::now() + self.restart_wait;
+        if !failure.may_be_restarting {
+            return Hold::Fallback(failure.why.clone());
+        }
+        let Some((sandbox, _)) = agent.split_once('/') else {
+            return Hold::Fallback(failure.why.clone());
+        };
+        let Ok(name) = sandbox.parse() else {
+            return Hold::Fallback(failure.why.clone());
+        };
+        // Read before `answered` is asked: a stopped or created sandbox is
+        // said so whether or not its channel ever answered (A3, A4), and only
+        // this read tells. A channel that never answered pays the read and
+        // then answers without waiting (A5).
+        let state =
+            match crate::engine::Engine::open(self.layout.clone(), crate::state::Wait::Command)
+                .sandbox_state(&name)
+            {
+                Ok(state) => state,
+                Err(_) => return Hold::Fallback(failure.why.clone()),
+            };
+        match state {
+            SandboxState::Stopped | SandboxState::Created => Hold::Stopped,
+            SandboxState::Running => {
+                // The guard is released here, before a retry takes the plugin
+                // locks: `open_plugin` inserts into this set while it holds
+                // `plugins`, so the two are never taken the other way round.
+                let answered = self.answered.lock().expect("not poisoned").contains(agent);
+                if !answered {
+                    return Hold::Fallback(failure.why.clone());
+                }
+                while deadline > Instant::now() {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    let tried = match &attempt {
+                        Attempt::Message => {
+                            self.forward_within(store, agent, left.min(plugin::HELLO_TIMEOUT))
+                        }
+                        Attempt::Files => self.open_plugin(agent, left.min(plugin::HELLO_TIMEOUT)),
+                    };
+                    match tried {
+                        Ok(()) => return Hold::Answered,
+                        // A restart does not explain this failure, so the
+                        // retry is not called one and its own text is said at
+                        // once (§3a).
+                        Err(failed) if !failed.may_be_restarting => {
+                            return Hold::Fallback(failed.why);
+                        }
+                        Err(_) => {}
+                    }
+                    let sleep = deadline.saturating_duration_since(Instant::now());
+                    std::thread::sleep(sleep.min(RESTART_POLL));
+                }
+                Hold::Restarting
+            }
+            SandboxState::Failed { .. } => Hold::Fallback(failure.why.clone()),
+        }
     }
 
     /// The bridge's signature of `message` as it now goes to `agent`'s
@@ -2050,6 +2552,7 @@ pub fn serve(
     approval_key: enclos_protocol::decision::DecisionKey,
     watch: AgentWatch,
     provisioning: Host,
+    pausing: Arc<dyn Pausing>,
     push: Push,
 ) -> std::io::Result<()> {
     let listener = TcpListener::bind(("127.0.0.1", port))?;
@@ -2079,6 +2582,7 @@ pub fn serve(
         .with_approval_key(approval_key)
         .with_agent_watch(watch)
         .with_provisioning(provisioning)
+        .with_pausing(pausing)
         .with_push(pusher, push.host),
     );
     serve_on(listener, hub, RETRY);
@@ -2101,6 +2605,10 @@ fn serve_on(listener: TcpListener, hub: Arc<Hub>, retry: Duration) {
     if let Ok(store) = hub.store() {
         sweep_incoming(&store, &hub.media());
     }
+    // Which channels answer already: a runtime restarting before the first
+    // message is still a restart, and a channel that never answered in this
+    // run is not (#376).
+    hub.open_plugins();
     let retrying = Arc::clone(&hub);
     std::thread::spawn(move || {
         loop {
@@ -2328,6 +2836,10 @@ struct Link {
     /// Whether the device draws task events (`task_events` in its `auth`);
     /// one that does not gets each as a `notify`, its text alone.
     task_events: bool,
+    /// Whether the device declared `pause` in its `auth` (receives `pause.state`).
+    pause_state: bool,
+    /// Whether the device declared `pause.subset` in its `auth`.
+    pause_subset: bool,
 }
 
 impl Link {
@@ -2611,6 +3123,8 @@ fn connection(
         heard: std::time::Instant::now(),
         scoped_approvals: false,
         task_events: false,
+        pause_state: false,
+        pause_subset: false,
     };
     let known = store
         .device_by_noise_key(&noise_key)
@@ -2731,6 +3245,12 @@ fn connection(
         .lock()
         .expect("not poisoned")
         .remove(&device.id);
+    store
+        .set_quiet_decisions(
+            &device.id,
+            device_capabilities.contains(&Capability::HeldTaskDecisions),
+        )
+        .map_err(|error| error.to_string())?;
     link.send(ToDevice::Authenticated {
         person: person.clone(),
         capabilities: hub.capabilities(&person),
@@ -2743,11 +3263,19 @@ fn connection(
     let (sender, outbox) = channel();
     link.scoped_approvals = device_capabilities.contains(&Capability::RuntimeApprovalScopes);
     link.task_events = device_capabilities.contains(&Capability::TaskEvents);
+    link.pause_state = device_capabilities.contains(&Capability::Pause);
+    link.pause_subset = device_capabilities.contains(&Capability::PauseSubset);
     let this = hub.generations.fetch_add(1, Ordering::Relaxed);
     {
         let mut devices = hub.devices.lock().expect("not poisoned");
         hub.question_device_capabilities(&device.id, &device_capabilities);
         devices.insert(device.id.clone(), (person.clone(), sender, this));
+        let mut pause_devices = hub.pause_devices.lock().expect("not poisoned");
+        if link.pause_state {
+            pause_devices.insert(device.id.clone(), this);
+        } else {
+            pause_devices.remove(&device.id);
+        }
     }
     link.socket
         .get_ref()
@@ -2760,6 +3288,10 @@ fn connection(
         if devices.get(&device.id).map(|d| d.2) == Some(this) {
             devices.remove(&device.id);
             hub.question_device_capabilities(&device.id, &[]);
+            let mut pause_devices = hub.pause_devices.lock().expect("not poisoned");
+            if pause_devices.get(&device.id) == Some(&this) {
+                pause_devices.remove(&device.id);
+            }
         }
     }
     let _ = store.device_seen(&device.id);
@@ -3246,6 +3778,12 @@ fn run_session(
                     link.send(ToDevice::Error(error))?;
                 }
             }
+            FromDevice::FeatureProgressGet { agent } => {
+                link.send(hub.feature_progress(store, device, person, message.id, agent))?;
+            }
+            FromDevice::HeldTaskStatusGet { agent } => {
+                link.send(hub.held_task_status(store, device, person, message.id, agent))?;
+            }
             FromDevice::HeldTaskResume {
                 agent,
                 task,
@@ -3276,7 +3814,9 @@ fn run_session(
                     Err(error) => link.send(ToDevice::Error(error))?,
                     Ok((conversation, said, card)) => {
                         // The person's message, as a `message.send` of theirs:
-                        // kept for an agent that cannot be reached yet.
+                        // kept for an agent that cannot be reached yet. The
+                        // answer is not held, and the reply is not errored, as
+                        // before #376.
                         let given = send(
                             hub,
                             store,
@@ -3284,6 +3824,7 @@ fn run_session(
                             &conversation,
                             message.id.clone(),
                             said.text,
+                            SendWait::Never,
                         );
                         let refused = match &given {
                             Ok(Some(ToDevice::Error(error)))
@@ -3525,6 +4066,40 @@ fn run_session(
                     }))?,
                 }
             }
+            FromDevice::Pause {
+                revision,
+                sandboxes,
+            } => {
+                if let Err(error) = hub.begin_pause(
+                    store,
+                    false,
+                    revision,
+                    sandboxes,
+                    link.pause_subset,
+                    message.id,
+                    device,
+                    person,
+                ) {
+                    link.send(ToDevice::Error(error))?;
+                }
+            }
+            FromDevice::Resume {
+                revision,
+                sandboxes,
+            } => {
+                if let Err(error) = hub.begin_pause(
+                    store,
+                    true,
+                    revision,
+                    sandboxes,
+                    link.pause_subset,
+                    message.id,
+                    device,
+                    person,
+                ) {
+                    link.send(ToDevice::Error(error))?;
+                }
+            }
             FromDevice::ApprovalClose { request } => {
                 match hub.close_access(store, device, person, &request) {
                     Ok(()) => link.send(ToDevice::Ack { of: message.id })?,
@@ -3598,7 +4173,15 @@ fn run_session(
                 group_turns::stop_group(hub, store, person, conversation.as_str())?;
             }
             FromDevice::MessageSend { conversation, text } => {
-                if let Some(answer) = send(hub, store, device, &conversation, message.id, text)? {
+                if let Some(answer) = send(
+                    hub,
+                    store,
+                    device,
+                    &conversation,
+                    message.id,
+                    text,
+                    SendWait::ForRestart,
+                )? {
                     // After the echo, which the outbox holds
                     drain(hub, store, link, &device.id, person, outbox, &mut sent)?;
                     link.send(answer)?;
@@ -3756,6 +4339,27 @@ fn run_session(
                 if open_items {
                     for frame in hub.open_item_frames(store, person)? {
                         link.send(frame)?;
+                    }
+                }
+                if link.pause_state
+                    && let Some(pausing) = hub.pausing.as_ref()
+                {
+                    match pausing.state() {
+                        Ok(view) => {
+                            let is_host = hub.known_host().as_deref() == Some(person);
+                            let body = view.to_device_message(is_host);
+                            if fits_device(&body) {
+                                link.send(body)?;
+                            } else {
+                                log_too_large(store, &device.id, person, "pause state", &body);
+                            }
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "enclos app: pause state could not be read: {}",
+                                err.message()
+                            );
+                        }
                     }
                 }
                 link.send(ToDevice::Synced { seq: last })?;
@@ -4606,6 +5210,24 @@ fn rename(
     Ok(())
 }
 
+/// Whether a message's send waits for a restarting agent's channel (#376).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SendWait {
+    /// A conversation message: up to [`RESTART_WAIT`] for the channel of an
+    /// agent whose sandbox is recorded running and whose channel answered in
+    /// this bridge run (D1).
+    ForRestart,
+    /// Not at all: a held task's answer goes as it did before #376 (A10), and
+    /// its own silence is the person's answer.
+    Never,
+}
+
+/// What the bridge answered before #376 for a message it kept but could not
+/// give to the agent: byte-identical, whatever the failure.
+fn kept(why: &str) -> String {
+    format!("{why}: the message is kept, and goes to the agent once it can be reached")
+}
+
 /// A person's message: stored once, echoed to the person's devices with
 /// its place in the order, and given to the agent's plugin, now or once it
 /// can be reached. What to answer the device, if anything.
@@ -4616,6 +5238,7 @@ fn send(
     conversation: &ConversationId,
     id: MessageId,
     text: String,
+    waits: SendWait,
 ) -> Result<Option<ToDevice>, String> {
     let person = device.person.as_str();
     if store
@@ -4734,15 +5357,25 @@ fn send(
             }),
         );
     }
-    Ok(hub.forward(store, &name).err().map(|e| {
-        ToDevice::Error(ErrorBody {
-            of: Some(id),
-            code: ErrorCode::AgentUnavailable,
-            message: format!(
-                "{e}: the message is kept, and goes to the agent once it can be reached"
-            ),
-        })
-    }))
+    let failure = match hub.forward_within(store, &name, plugin::HELLO_TIMEOUT) {
+        Ok(()) => return Ok(None),
+        Err(failure) => failure,
+    };
+    let message = if waits == SendWait::Never {
+        kept(&failure.why)
+    } else {
+        match hub.hold_for_restart(store, &name, &failure, Attempt::Message) {
+            Hold::Answered => return Ok(None),
+            Hold::Stopped => STOPPED.to_owned(),
+            Hold::Restarting => RESTARTING.to_owned(),
+            Hold::Fallback(why) => kept(&why),
+        }
+    };
+    Ok(Some(ToDevice::Error(ErrorBody {
+        of: Some(id),
+        code: ErrorCode::AgentUnavailable,
+        message,
+    })))
 }
 
 #[cfg(test)]
@@ -4759,24 +5392,70 @@ mod connection_end_tests {
     use std::path::{Path, PathBuf};
     use tungstenite::client::IntoClientRequest;
 
-    const PERSON: &str = "victor@example.com";
+    pub(super) const PERSON: &str = "victor@example.com";
     const TOKEN: &str = "t0ken";
 
     mod incoming_tests;
+    mod restart_tests;
 
     /// A bridge on a free port of the loopback, serving `lab/main`, whose
     /// plugin listens at `<folder>/main.sock`, with the transport's WhoIs
     /// answering `node`.
-    struct Bridge {
-        hub: Arc<Hub>,
+    pub(super) struct Bridge {
+        pub(super) hub: Arc<Hub>,
         port: u16,
         public: Vec<u8>,
-        store: PathBuf,
+        pub(super) store: PathBuf,
         socket: PathBuf,
         /// The node `whois` names.
         node: Arc<Mutex<String>>,
         /// The login `whois` names.
-        whois_login: Arc<Mutex<String>>,
+        pub(super) whois_login: Arc<Mutex<String>>,
+    }
+
+    /// A bridge configured with an optional pausing seam for wire tests.
+    pub(super) fn bridge_with_pausing(folder: &Path, pausing: Option<Arc<dyn Pausing>>) -> Bridge {
+        let keys = generate_keypair().unwrap();
+        let node = Arc::new(Mutex::new("n-pixel".to_owned()));
+        let whois_login = Arc::new(Mutex::new(PERSON.to_owned()));
+        let (answer, login) = (Arc::clone(&node), Arc::clone(&whois_login));
+        let whois: Whois = Arc::new(move |address: &str| {
+            assert_eq!(address, "100.64.0.9");
+            Ok(Caller {
+                login: login.lock().unwrap().clone(),
+                node_id: answer.lock().unwrap().clone(),
+                node: "pixel".to_owned(),
+            })
+        });
+        let socket = folder.join("main.sock");
+        let store = folder.join("app.db");
+        let mut hub = Hub::new(
+            Transport::Tailscale,
+            whois,
+            store.clone(),
+            crate::layout::Layout::at(folder.join("enclos")),
+            keys.private.to_vec(),
+            Vec::new(),
+            None,
+            SILENCE,
+        );
+        if let Some(pausing) = pausing {
+            hub = hub.with_pausing(pausing);
+        }
+        let hub = Arc::new(hub);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let served = Arc::clone(&hub);
+        std::thread::spawn(move || serve_on(listener, served, Duration::from_secs(60)));
+        Bridge {
+            hub,
+            port,
+            public: keys.public,
+            store,
+            socket,
+            node,
+            whois_login,
+        }
     }
 
     fn bridge(folder: &Path) -> Bridge {
@@ -4791,6 +5470,30 @@ mod connection_end_tests {
                 crate::layout::Layout::at(folder.join("enclos")),
                 "/unused/enclos".into(),
             ),
+        )
+    }
+
+    /// As [`bridge`], with `restart_wait` for the channel of a restarting
+    /// agent (#376), so that a test need not wait the whole [`RESTART_WAIT`].
+    fn bridge_restarting(folder: &Path, restart_wait: Duration) -> Bridge {
+        let main = vec![AgentEndpoint {
+            name: "lab/main".to_owned(),
+            runtime: "hermes".to_owned(),
+            socket: folder.join("main.sock"),
+            token: TOKEN.to_owned(),
+        }];
+        let provisioning = Host::new(
+            crate::layout::Layout::at(folder.join("enclos")),
+            "/unused/enclos".into(),
+        );
+        bridge_keyed_with_wait(
+            folder,
+            SILENCE,
+            provisioning,
+            main,
+            None,
+            None,
+            restart_wait,
         )
     }
 
@@ -4825,6 +5528,26 @@ mod connection_end_tests {
         watch: Option<AgentWatch>,
         approval_key: Option<enclos_protocol::decision::DecisionKey>,
     ) -> Bridge {
+        bridge_keyed_with_wait(
+            folder,
+            silence,
+            provisioning,
+            agents,
+            watch,
+            approval_key,
+            RESTART_WAIT,
+        )
+    }
+
+    fn bridge_keyed_with_wait(
+        folder: &Path,
+        silence: Duration,
+        provisioning: Host,
+        agents: Vec<AgentEndpoint>,
+        watch: Option<AgentWatch>,
+        approval_key: Option<enclos_protocol::decision::DecisionKey>,
+        restart_wait: Duration,
+    ) -> Bridge {
         let keys = generate_keypair().unwrap();
         let node = Arc::new(Mutex::new("n-pixel".to_owned()));
         let whois_login = Arc::new(Mutex::new(PERSON.to_owned()));
@@ -4849,7 +5572,8 @@ mod connection_end_tests {
             None,
             silence,
         )
-        .with_provisioning(provisioning);
+        .with_provisioning(provisioning)
+        .with_restart_wait(restart_wait);
         if let Some(watch) = watch {
             hub = hub.with_agent_watch(watch);
         }
@@ -4873,18 +5597,18 @@ mod connection_end_tests {
     }
 
     /// A paired device, as the store keeps it, and its private keys.
-    struct Phone {
-        id: String,
+    pub(super) struct Phone {
+        pub(super) id: String,
         noise_private: Vec<u8>,
         signing: SigningKey,
     }
 
-    fn paired(bridge: &Bridge, node: &str) -> Phone {
+    pub(super) fn paired(bridge: &Bridge, node: &str) -> Phone {
         paired_as(bridge, node, PERSON)
     }
 
     /// A device paired for `person`.
-    fn paired_as(bridge: &Bridge, node: &str, person: &str) -> Phone {
+    pub(super) fn paired_as(bridge: &Bridge, node: &str, person: &str) -> Phone {
         let noise = generate_keypair().unwrap();
         let signing = SigningKey::from_slice(&[7u8; 32]).unwrap();
         let id = new_id().unwrap();
@@ -4915,13 +5639,13 @@ mod connection_end_tests {
     }
 
     /// The device's side of one connection.
-    struct PhoneLink {
+    pub(super) struct PhoneLink {
         socket: WebSocket<TcpStream>,
         session: Session,
     }
 
     impl PhoneLink {
-        fn send(&mut self, id: &str, body: FromDevice) {
+        pub(super) fn send(&mut self, id: &str, body: FromDevice) {
             let plain = encode_line(&Envelope::new(MessageId::new(id).unwrap(), body));
             let sealed = self.session.encrypt(&plain).unwrap();
             self.socket.send(Message::Binary(sealed.into())).unwrap();
@@ -4929,7 +5653,7 @@ mod connection_end_tests {
 
         /// `bytes`, sealed as they are: a message the bridge may not be
         /// able to read.
-        fn send_raw(&mut self, bytes: &[u8]) {
+        pub(super) fn send_raw(&mut self, bytes: &[u8]) {
             let sealed = self.session.encrypt(bytes).unwrap();
             self.socket.send(Message::Binary(sealed.into())).unwrap();
         }
@@ -4937,7 +5661,7 @@ mod connection_end_tests {
         /// The next message, `None` once the bridge closed the connection.
         /// A conversation's details (`conversation`, sent when one starts
         /// or is named) are passed over: these tests are about messages.
-        fn receive(&mut self) -> Option<ToDevice> {
+        pub(super) fn receive(&mut self) -> Option<ToDevice> {
             loop {
                 match self.receive_any()? {
                     ToDevice::Conversation(_) => continue,
@@ -5019,7 +5743,7 @@ mod connection_end_tests {
     }
 
     /// As [`connect_as`], the device's `auth` naming `capabilities`.
-    fn connect_with(
+    pub(super) fn connect_with(
         bridge: &Bridge,
         phone: &Phone,
         login: &str,
@@ -7990,7 +8714,7 @@ printf '%s\n' '{"sandbox":"lab","runtime":"hermes","installed":true,"login":"enc
         assert_ne!(other, CLOSED);
     }
     /// The code and `of` of an `error`, or a panic naming what came.
-    fn error_of(message: Option<ToDevice>) -> (ErrorCode, Option<String>) {
+    pub(super) fn error_of(message: Option<ToDevice>) -> (ErrorCode, Option<String>) {
         match message {
             Some(ToDevice::Error(error)) => (error.code, error.of.map(|of| of.as_str().to_owned())),
             other => panic!("not an error: {other:?}"),

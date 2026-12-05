@@ -35,6 +35,10 @@ pub(super) struct ResumeRequest {
 struct Pending {
     device: String,
     person: String,
+    /// The asking device's pairing keys when it asked: its answer goes to
+    /// that pairing alone.
+    noise_key: Vec<u8>,
+    device_key: Vec<u8>,
     connection: String,
     original: MessageId,
     request: ResumeRequest,
@@ -43,12 +47,47 @@ struct Pending {
     started: Instant,
 }
 
+/// The device that asked for a resume, as it was paired when it asked.
+#[derive(Clone, Copy)]
+struct Asker<'a> {
+    device: &'a str,
+    person: &'a str,
+    noise_key: &'a [u8],
+    device_key: &'a [u8],
+}
+
+impl<'a> Asker<'a> {
+    fn of(device: &'a Device, person: &'a str) -> Self {
+        Asker {
+            device: &device.id,
+            person,
+            noise_key: &device.noise_key,
+            device_key: &device.device_key,
+        }
+    }
+}
+
+impl Pending {
+    fn asker(&self) -> Asker<'_> {
+        Asker {
+            device: &self.device,
+            person: &self.person,
+            noise_key: &self.noise_key,
+            device_key: &self.device_key,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct HeldTaskRequests {
     #[cfg(test)]
     before_open: Option<std::sync::Arc<(std::sync::Barrier, std::sync::Barrier)>>,
+    #[cfg(test)]
+    before_send_failure_finish: Option<std::sync::Arc<(std::sync::Barrier, std::sync::Barrier)>>,
     /// Each agent's current plugin connection, as `held_task_connected` saw it.
     connections: HashMap<String, String>,
+    observations: HashMap<String, HoldObservation>,
+    reminder_candidates: HashMap<String, HashMap<String, ReminderCandidate>>,
     pending: HashMap<String, Pending>,
     /// Answered resumes, unconfirmed ones included: a device that sends the
     /// same request again gets the same answer, and the runtime is not
@@ -63,6 +102,73 @@ pub(super) struct HeldTaskRequests {
     /// Agents whose channel connected without `held_tasks` and whose cards
     /// could not be expired then: tried again.
     expiring: HashSet<String>,
+}
+
+#[derive(Clone)]
+struct ReminderCandidate {
+    episode: enclos_protocol::held_task::HoldEpisode,
+    first_seen: std::time::Instant,
+    recipient: String,
+}
+
+const REMINDER_GRACE: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+const MAX_REMINDER_DEVICES: usize = 16;
+const DECISION_PREVIEW: &[u8] =
+    br#"{"kind":"held_decision_reminder","text":"A decision is waiting. Open enclos to refresh."}"#;
+
+#[derive(Clone, Copy)]
+pub(super) struct HoldObservation {
+    revision: u64,
+    observed_at: i64,
+    received_at: std::time::Instant,
+    invalidated: bool,
+    truncated: bool,
+}
+
+impl HoldObservation {
+    fn current(self) -> bool {
+        self.current_at(now())
+    }
+
+    fn current_at(self, host_now: i64) -> bool {
+        let fresh_for = super::decision_projection::FRESH_FOR;
+        self.observed_at > 0
+            && !self.invalidated
+            && self.received_at.elapsed() < fresh_for
+            && host_now
+                .checked_sub(self.observed_at)
+                .is_some_and(|age| (0..fresh_for.as_secs() as i64).contains(&age))
+    }
+}
+
+fn continuous(before: HoldObservation, now: HoldObservation) -> bool {
+    let Some(elapsed) = now.received_at.checked_duration_since(before.received_at) else {
+        return false;
+    };
+    let Some(source_elapsed) = now
+        .observed_at
+        .checked_sub(before.observed_at)
+        .and_then(|seconds| u64::try_from(seconds).ok())
+    else {
+        return false;
+    };
+    !before.invalidated
+        && elapsed < super::decision_projection::FRESH_FOR
+        && elapsed
+            .abs_diff(std::time::Duration::from_secs(source_elapsed))
+            .as_secs()
+            < 3
+}
+
+fn reminder_due(candidate: &ReminderCandidate, observation: HoldObservation) -> bool {
+    observation
+        .received_at
+        .checked_duration_since(candidate.first_seen)
+        .is_some_and(|elapsed| elapsed >= REMINDER_GRACE)
+        && observation
+            .observed_at
+            .checked_sub(candidate.episode.started_at)
+            .is_some_and(|seconds| seconds >= REMINDER_GRACE.as_secs() as i64)
 }
 
 fn failure(of: MessageId, code: ErrorCode, message: impl Into<String>) -> ErrorBody {
@@ -127,13 +233,11 @@ fn code_name(code: ErrorCode) -> String {
         .unwrap_or_default()
 }
 
-/// The `of` of a resume's answer.
-fn answer_of(answer: &ToDevice) -> Option<MessageId> {
-    match answer {
-        ToDevice::HeldTaskResult { of, .. } => Some(of.clone()),
-        ToDevice::Error(error) => error.of.clone(),
-        _ => None,
-    }
+/// The whole answer to request `of` of a device that may not read what
+/// became of the resume: fixed, with nothing of the card, the runtime or
+/// whoever owns the card now.
+fn notice(of: &MessageId) -> ToDevice {
+    ToDevice::Error(failure(of.clone(), ErrorCode::Unconfirmed, UNCONFIRMED))
 }
 
 /// The current card owned by this person, regardless of changes to its revision.
@@ -152,7 +256,7 @@ pub(super) fn current_held_task(
             (ErrorCode::Internal, NOT_READ.to_owned())
         })?
         // Another person's and an unknown card read the same.
-        .filter(|card| card.owner == person)
+        .filter(|card| card.visible_to(person))
         .ok_or_else(|| (ErrorCode::NotFound, "No such held task.".to_owned()))?;
     // An answered card's task is still held by the runtime: its board and
     // details stay open to the person (ADR 0073). A resume or an answer
@@ -170,6 +274,12 @@ const CHANGED: &str = "The task changed since its card was shown. Refresh before
 
 /// `card`, when it still waits on the person: `held`, not answered.
 fn waiting(card: StoredHeldTask) -> Result<StoredHeldTask, (ErrorCode, String)> {
+    if card.prior_answer_unresolved {
+        return Err((
+            ErrorCode::Unconfirmed,
+            "The outcome of an earlier answer is unknown. Nothing new was sent.".into(),
+        ));
+    }
     if card.info.state == HeldTaskState::Held {
         Ok(card)
     } else {
@@ -192,6 +302,7 @@ impl Hub {
         {
             let mut requests = self.held_tasks.lock().expect("not poisoned");
             requests.connections.insert(agent.into(), connection.into());
+            self.stale_hold_snapshot(&mut requests, agent);
             if reports {
                 requests.expiring.remove(agent);
             } else {
@@ -234,17 +345,106 @@ impl Hub {
         agent: &str,
         tasks: Vec<HeldTask>,
     ) -> Result<(), (ErrorCode, String)> {
+        self.store_held_report(store, agent, tasks, None)
+    }
+
+    pub(super) fn held_task_snapshot(
+        &self,
+        store: &Store,
+        agent: &str,
+        connection: &str,
+        generation: u64,
+        snapshot: enclos_protocol::held_task::HoldSnapshot,
+    ) -> Result<(), (ErrorCode, String)> {
+        use enclos_protocol::held_task::{DecisionOwner, HoldSnapshot, WaitsOn};
+        let HoldSnapshot {
+            revision,
+            observed_at,
+            truncated,
+            mut tasks,
+        } = snapshot;
+        let (episodes, reminders) = {
+            let plugins = self.plugins.lock().expect("not poisoned");
+            let plugin = plugins
+                .get(agent)
+                .filter(|plugin| {
+                    plugin.generation == generation
+                        && plugin.capabilities.contains(&Capability::HeldTaskDecisions)
+                        && (!truncated
+                            || plugin
+                                .capabilities
+                                .contains(&Capability::HoldSnapshotLimits))
+                })
+                .ok_or((
+                    ErrorCode::Unsupported,
+                    "Decision snapshots are unavailable.".into(),
+                ))?;
+            (
+                plugin.capabilities.contains(&Capability::HoldEpisodes),
+                plugin.capabilities.contains(&Capability::HoldReminders),
+            )
+        };
+        for task in &mut tasks {
+            let owner = task.decision_owner.unwrap_or(DecisionOwner::Unknown);
+            task.decision_owner = Some(owner);
+            task.waits_on = match owner {
+                DecisionOwner::Person => WaitsOn::Person,
+                DecisionOwner::Team => WaitsOn::Team,
+                DecisionOwner::Unknown => WaitsOn::Unknown,
+            };
+            task.episode = task
+                .episode
+                .take()
+                .filter(|episode| episodes && (1..=observed_at).contains(&episode.started_at))
+                .map(|mut episode| {
+                    episode.reminder_eligible &= reminders && owner == DecisionOwner::Person;
+                    episode
+                });
+        }
+        let observation = HoldObservation {
+            revision,
+            observed_at,
+            received_at: std::time::Instant::now(),
+            invalidated: false,
+            truncated,
+        };
+        if revision == 0 || !observation.current() {
+            return Err((
+                ErrorCode::BadMessage,
+                "Decision snapshot is out of date.".into(),
+            ));
+        }
+        self.store_held_report(store, agent, tasks, Some((connection, observation)))
+    }
+
+    fn store_held_report(
+        &self,
+        store: &Store,
+        agent: &str,
+        mut tasks: Vec<HeldTask>,
+        source: Option<(&str, HoldObservation)>,
+    ) -> Result<(), (ErrorCode, String)> {
         let announced = self
             .plugins
             .lock()
             .expect("not poisoned")
             .get(agent)
-            .is_some_and(|plugin| plugin.capabilities.contains(&Capability::HeldTasks));
+            .is_some_and(|plugin| {
+                plugin.capabilities.contains(&Capability::HeldTasks)
+                    && plugin.capabilities.contains(&Capability::HeldTaskDecisions)
+                        == source.is_some()
+            });
         if !announced {
             return Err((
                 ErrorCode::Unsupported,
                 "Held tasks need the held_tasks capability in the plugin's hello.".into(),
             ));
+        }
+        if source.is_none() {
+            for task in &mut tasks {
+                task.decision_owner = None;
+                task.episode = None;
+            }
         }
         let tasks = accept(tasks).map_err(|why| (ErrorCode::BadMessage, why))?;
         let internal = |e: rusqlite::Error| {
@@ -268,13 +468,301 @@ impl Hub {
             .map_err(internal)?;
         self.record_unrecorded(store, Some(agent));
         // The same lock linearizes capability updates with resume admission and dispatch.
-        let admission = self.held_tasks.lock().expect("not poisoned");
+        let mut admission = self.held_tasks.lock().expect("not poisoned");
+        if let Some((connection, observation)) = source
+            && (!observation.current()
+                || admission
+                    .connections
+                    .get(agent)
+                    .is_none_or(|current| current != connection)
+                || admission.observations.get(agent).is_some_and(|prior| {
+                    observation.revision <= prior.revision
+                        || observation.observed_at < prior.observed_at
+                }))
+        {
+            return Err((
+                ErrorCode::Conflict,
+                "Decision snapshot was superseded.".into(),
+            ));
+        }
         let changes = store
-            .report_held_tasks(agent, &home, &tasks)
+            .project_held_tasks(
+                agent,
+                &home,
+                &tasks,
+                source.is_some_and(|(_, observation)| observation.truncated),
+            )
             .map_err(internal)?;
+        let mut refreshed = false;
+        if let Some((_, observation)) = source {
+            let previous = admission.observations.get(agent).copied();
+            refreshed = !previous
+                .is_some_and(|prior| prior.current() && prior.truncated == observation.truncated);
+            let mut candidates = admission
+                .reminder_candidates
+                .remove(agent)
+                .unwrap_or_default();
+            if !previous.is_some_and(|prior| continuous(prior, observation)) {
+                candidates.clear();
+            }
+            let candidates = tasks
+                .iter()
+                .filter_map(|task| {
+                    let recipient = host.as_ref()?;
+                    let episode = task
+                        .episode
+                        .as_ref()
+                        .filter(|episode| episode.reminder_eligible)?;
+                    let task = task.task.as_str();
+                    let first_seen = candidates
+                        .remove(task)
+                        .filter(|candidate| {
+                            candidate.episode == *episode && candidate.recipient == *recipient
+                        })
+                        .map_or(observation.received_at, |candidate| candidate.first_seen);
+                    Some((
+                        task.to_owned(),
+                        ReminderCandidate {
+                            episode: episode.clone(),
+                            first_seen,
+                            recipient: recipient.clone(),
+                        },
+                    ))
+                })
+                .collect();
+            admission
+                .reminder_candidates
+                .insert(agent.to_owned(), candidates);
+            admission.observations.insert(agent.to_owned(), observation);
+            if let Some(person) = &host {
+                self.decision_projection
+                    .lock()
+                    .expect("not poisoned")
+                    .hold_observations
+                    .insert(agent.to_owned(), (person.clone(), observation));
+            }
+        }
         drop(admission);
+        if refreshed
+            && changes.is_empty()
+            && let Some(person) = host
+        {
+            self.publish_open_items(store, &person);
+        }
         self.publish_held(store, changes);
         Ok(())
+    }
+
+    pub(super) fn hold_snapshot_status(
+        &self,
+        agent: &str,
+        person: &str,
+    ) -> (
+        enclos_protocol::feature_progress::Availability,
+        Option<i64>,
+        bool,
+    ) {
+        use enclos_protocol::feature_progress::Availability;
+        match self
+            .decision_projection
+            .lock()
+            .expect("not poisoned")
+            .hold_observations
+            .get(agent)
+            .filter(|(owner, _)| owner == person)
+            .map(|(_, observation)| *observation)
+        {
+            Some(observation) if observation.current() => (
+                Availability::Current,
+                Some(observation.observed_at),
+                observation.truncated,
+            ),
+            Some(observation) => (
+                Availability::Stale,
+                Some(observation.observed_at),
+                observation.truncated,
+            ),
+            None => (Availability::Unknown, None, false),
+        }
+    }
+
+    fn stale_hold_snapshot(&self, requests: &mut HeldTaskRequests, agent: &str) {
+        requests.observations.remove(agent);
+        requests.reminder_candidates.remove(agent);
+        if let Some((_, observation)) = self
+            .decision_projection
+            .lock()
+            .expect("not poisoned")
+            .hold_observations
+            .get_mut(agent)
+        {
+            observation.invalidated = true;
+        }
+    }
+
+    /// Full fresh reports are the scheduler tick. A resumed connection must
+    /// re-establish continuous observation before it can claim anything.
+    pub(super) fn remind_held(
+        self: &Arc<Self>,
+        store: &Store,
+        agent: &str,
+    ) -> rusqlite::Result<()> {
+        let Some((pusher, _)) = &self.push else {
+            return Ok(());
+        };
+        let Some(person) = store.host_person()? else {
+            return Ok(());
+        };
+        if self.person_connected(&person) || !self.serves(agent) {
+            return Ok(());
+        }
+        let mut devices = Vec::new();
+        for device in store.devices()? {
+            if device.person == person
+                && device.push_token.is_some()
+                && store.quiet_decisions(&device.id)?
+            {
+                devices.push(device);
+                if devices.len() == MAX_REMINDER_DEVICES {
+                    break;
+                }
+            }
+        }
+        if devices.is_empty() {
+            return Ok(());
+        }
+        let requests = self.held_tasks.lock().expect("not poisoned");
+        let host_now = now();
+        let Some(observation) = requests
+            .observations
+            .get(agent)
+            .copied()
+            .filter(|o| o.current_at(host_now))
+        else {
+            return Ok(());
+        };
+        let Some(candidates) = requests.reminder_candidates.get(agent) else {
+            return Ok(());
+        };
+        for (task, candidate) in candidates {
+            if !reminder_due(candidate, observation) {
+                continue;
+            }
+            let Some(card) = store.held_task(agent, task)? else {
+                continue;
+            };
+            if !reminder_matches(&card, &person, candidate) {
+                continue;
+            }
+            let conversation = card.info.conversation.as_str();
+            let Some(seq) = store.held_notice_seq(conversation, task)? else {
+                continue;
+            };
+            if !store.claim_hold_reminder(
+                &person,
+                agent,
+                task,
+                &candidate.episode,
+                card.info.revision,
+                host_now,
+            )? {
+                continue;
+            }
+            for device in &devices {
+                let Some(token) = device.push_token.clone() else {
+                    continue;
+                };
+                let hub = Arc::downgrade(self);
+                let agent = agent.to_owned();
+                let task = task.clone();
+                let expected_device = device.clone();
+                let candidate = candidate.clone();
+                let revision = card.info.revision;
+                let check = move || {
+                    let Some(hub) = hub.upgrade() else {
+                        return false;
+                    };
+                    hub.reminder_still_current(
+                        &agent,
+                        &task,
+                        &expected_device,
+                        revision,
+                        &candidate,
+                    )
+                };
+                pusher.push(crate::bridge::push::Job {
+                    device: device.id.clone(),
+                    person: device.person.clone(),
+                    token,
+                    push_key: device.push_key.clone(),
+                    seq,
+                    preview: DECISION_PREVIEW.to_vec(),
+                    decision_is_current: Some(Box::new(check)),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn person_connected(&self, person: &str) -> bool {
+        self.devices
+            .lock()
+            .expect("not poisoned")
+            .values()
+            .any(|(owner, _, _)| owner == person)
+    }
+
+    fn reminder_still_current(
+        &self,
+        agent: &str,
+        task: &str,
+        device: &Device,
+        revision: u64,
+        candidate: &ReminderCandidate,
+    ) -> bool {
+        let person = device.person.as_str();
+        if self.person_connected(person) || !self.serves(agent) {
+            return false;
+        }
+        let Ok(store) = self.store() else {
+            return false;
+        };
+        let requests = self.held_tasks.lock().expect("not poisoned");
+        let Some(observation) = requests
+            .observations
+            .get(agent)
+            .copied()
+            .filter(|o| o.current())
+        else {
+            return false;
+        };
+        requests
+            .reminder_candidates
+            .get(agent)
+            .and_then(|tasks| tasks.get(task))
+            .is_some_and(|now| {
+                now.episode == candidate.episode
+                    && now.first_seen == candidate.first_seen
+                    && reminder_due(now, observation)
+            })
+            && store
+                .host_person()
+                .is_ok_and(|owner| owner.as_deref() == Some(person))
+            && store.quiet_decisions(&device.id).is_ok_and(|quiet| quiet)
+            && store.device(&device.id).is_ok_and(|current| {
+                current.is_some_and(|current| {
+                    current.person == person
+                        && current.noise_key == device.noise_key
+                        && current.device_key == device.device_key
+                        && current.push_key == device.push_key
+                        && current.push_token == device.push_token
+                })
+            })
+            && store.held_task(agent, task).is_ok_and(|card| {
+                card.is_some_and(|card| {
+                    card.info.revision == revision && reminder_matches(&card, person, candidate)
+                })
+            })
     }
 
     /// Records the resumes the runtime confirmed and the bridge could not
@@ -327,17 +815,35 @@ impl Hub {
             changes.iter().map(|c| c.card.owner.clone()).collect();
         for change in changes {
             let owner = change.card.owner.clone();
+            if !change.card.visible_to(&owner) {
+                continue;
+            }
+            if change.card.decision_owner.is_some()
+                && (!self.serves(&change.card.info.agent)
+                    || !store
+                        .host_person()
+                        .is_ok_and(|person| person.as_deref() == Some(&owner)))
+            {
+                continue;
+            }
             if let Some(message) = &change.message
                 && message.kind == "notify"
                 && change.card.info.state == HeldTaskState::Held
+                && change
+                    .card
+                    .decision_owner
+                    .is_none_or(|owner| owner == enclos_protocol::held_task::DecisionOwner::Person)
             {
-                self.push_if_away(
+                self.push_conversation_if_away(
                     store,
                     &owner,
                     &change.card.info.agent,
                     change.card.info.conversation.as_str(),
-                    message.seq,
-                    &format!("Needs you: {}", change.card.info.title),
+                    (
+                        message.seq,
+                        &format!("Needs you: {}", change.card.info.title),
+                    ),
+                    change.card.decision_owner.is_some(),
                 );
             }
             let mut frames = vec![ToDevice::HeldTask {
@@ -407,6 +913,7 @@ impl Hub {
         answer: &HeldTaskAnswer,
     ) -> Result<(ConversationId, AnswerMessage, HeldTaskInfo), ErrorBody> {
         let refuse = |code, why: &str| failure(original.clone(), code, why);
+        let admission = self.held_tasks.lock().expect("not poisoned");
         let card = self
             .held_task_authority(store, device, person, request)
             .and_then(waiting)
@@ -416,17 +923,14 @@ impl Hub {
             .map_err(|why| refuse(ErrorCode::BadMessage, why.as_str()))?;
         // A resume of this card on its way to the runtime: the person's
         // answer could tell the agent the opposite of what is running.
-        let resuming = self
-            .held_tasks
-            .lock()
-            .expect("not poisoned")
+        let resuming = admission
             .pending
             .values()
             .any(|p| p.request.agent == request.agent && p.request.task == request.task);
         if resuming {
             return Err(refuse(
                 ErrorCode::Conflict,
-                "A resume of this task is in progress. Refresh before answering.",
+                "Another action on this task is in progress. Refresh before answering.",
             ));
         }
         // The answer goes in the card's conversation as the person's
@@ -473,6 +977,7 @@ impl Hub {
                 log_answer(store, &device.id, person, &format!("{entry} unknown"));
                 refuse(ErrorCode::Internal, NOT_READ)
             })?;
+        drop(admission);
         let Some(change) = taken else {
             log_answer(store, &device.id, person, &format!("{entry} conflict"));
             return Err(refuse(ErrorCode::Conflict, CHANGED));
@@ -523,23 +1028,32 @@ impl Hub {
         request: ResumeRequest,
     ) -> Result<(), ErrorBody> {
         let rpc = rpc_id(&device.id, person, &original);
-        {
+        let card = {
             let requests = self.held_tasks.lock().expect("not poisoned");
             if let Some(answer) = self.replayed(&requests, &rpc, &request, &original)? {
                 drop(requests);
-                self.deliver_held_device(store, &device.id, person, answer);
+                let asker = Asker::of(device, person);
+                self.deliver_held_device(store, &asker, &request, &original, answer);
                 return Ok(());
             }
             if requests.pending.contains_key(rpc.as_str()) {
                 return Ok(());
             }
-        }
-        let card = self
-            .held_task_authority(store, device, person, &request)
-            .and_then(waiting)
-            .map_err(|(code, why)| failure(original.clone(), code, why))?;
+            self.held_task_authority(store, device, person, &request)
+                .and_then(waiting)
+                .map_err(|(code, why)| failure(original.clone(), code, why))?
+        };
         // Said only to whoever may resume the card as it is, and before the
         // channel is opened: the runtime is not asked.
+        if card.decision_owner.is_some()
+            && !store.quiet_decisions(&device.id).is_ok_and(|quiet| !quiet)
+        {
+            return Err(failure(
+                original,
+                ErrorCode::Unsupported,
+                "Resume is unavailable for decision snapshots.",
+            ));
+        }
         if !card.info.resumable {
             return Err(failure(
                 original,
@@ -596,7 +1110,8 @@ impl Hub {
         // Another device thread may have claimed the same id meanwhile.
         if let Some(answer) = self.replayed(&requests, &rpc, &request, &original)? {
             drop(requests);
-            self.deliver_held_device(store, &device.id, person, answer);
+            let asker = Asker::of(device, person);
+            self.deliver_held_device(store, &asker, &request, &original, answer);
             return Ok(());
         }
         if requests.pending.contains_key(rpc.as_str()) {
@@ -627,6 +1142,15 @@ impl Hub {
             .held_task_authority(store, device, person, &request)
             .and_then(waiting)
             .map_err(|(code, why)| failure(original.clone(), code, why))?;
+        if card.decision_owner.is_some()
+            && !store.quiet_decisions(&device.id).is_ok_and(|quiet| !quiet)
+        {
+            return Err(failure(
+                original,
+                ErrorCode::Unsupported,
+                "Resume is unavailable for decision snapshots.",
+            ));
+        }
         if !card.info.resumable {
             return Err(failure(
                 original,
@@ -637,6 +1161,8 @@ impl Hub {
         let pending = Pending {
             device: device.id.clone(),
             person: person.into(),
+            noise_key: device.noise_key.clone(),
+            device_key: device.device_key.clone(),
             connection,
             original: original.clone(),
             request: request.clone(),
@@ -668,8 +1194,20 @@ impl Hub {
                     ErrorCode::Unconfirmed,
                     format!("{e}. {UNCONFIRMED}"),
                 ));
-                self.complete(key, &pending, &answer);
-                self.deliver_held_device(store, &pending.device, &pending.person, answer);
+                #[cfg(test)]
+                {
+                    let checkpoint = self
+                        .held_tasks
+                        .lock()
+                        .expect("not poisoned")
+                        .before_send_failure_finish
+                        .take();
+                    if let Some(checkpoint) = checkpoint {
+                        checkpoint.0.wait();
+                        checkpoint.1.wait();
+                    }
+                }
+                self.finish(store, key, &pending, answer);
             }
         }
         Ok(())
@@ -707,29 +1245,99 @@ impl Hub {
         }
     }
 
-    /// Sends a resume's answer to the device that asked, if it is still
-    /// paired to the same person. When the pairing cannot be read, the
-    /// connected device, which the bridge authenticated, is told only that
-    /// the outcome is not confirmed, never what the runtime answered.
-    fn deliver_held_device(&self, store: &Store, device: &str, person: &str, answer: ToDevice) {
-        let answer = match store.devices() {
-            Ok(devices) if devices.iter().any(|d| d.id == device && d.person == person) => answer,
-            Ok(_) => return,
+    /// What the device that asked may be sent of a resume's answer to its
+    /// request `original`: nothing when the device is no longer paired to
+    /// its person with the keys it asked with; all of it while its person
+    /// is the host's and the card still theirs; otherwise, or when any of
+    /// these cannot be read, only the fixed [`notice`].
+    fn vetted(
+        &self,
+        store: &Store,
+        asker: &Asker,
+        request: &ResumeRequest,
+        original: &MessageId,
+        answer: ToDevice,
+    ) -> Option<ToDevice> {
+        let Asker {
+            device,
+            person,
+            noise_key,
+            device_key,
+        } = *asker;
+        match store.device(device) {
+            Ok(paired) => {
+                if !paired.is_some_and(|d| {
+                    d.person == person && d.noise_key == noise_key && d.device_key == device_key
+                }) {
+                    return None;
+                }
+            }
+            // The connection it asked on, which the bridge authenticated and
+            // checks again before it sends anything, may still be told the
+            // outcome is not confirmed, never what it was.
             Err(e) => {
                 eprintln!("enclos app: cannot read the paired devices to answer {device}: {e}");
-                ToDevice::Error(ErrorBody {
-                    of: answer_of(&answer),
-                    code: ErrorCode::Unconfirmed,
-                    message: format!(
-                        "The bridge could not check this device's pairing. {UNCONFIRMED}"
-                    ),
-                })
+                return Some(notice(original));
+            }
+        }
+        let host = match store.host_person() {
+            Ok(host) => host.as_deref() == Some(person),
+            Err(e) => {
+                eprintln!("enclos app: cannot read the host's person to answer {device}: {e}");
+                false
             }
         };
+        let theirs = host
+            && match store.held_task(&request.agent, request.task.as_str()) {
+                Ok(card) => card.is_some_and(|card| card.owner == person),
+                Err(e) => {
+                    eprintln!(
+                        "enclos app: cannot read a held task of {} to answer {device}: {e}",
+                        request.agent
+                    );
+                    false
+                }
+            };
+        Some(if theirs { answer } else { notice(original) })
+    }
+
+    /// Sends what [`Self::vetted`] allows of a resume's answer to the
+    /// device that asked, on its live connection, if it has one.
+    fn deliver_held_device(
+        &self,
+        store: &Store,
+        asker: &Asker,
+        request: &ResumeRequest,
+        original: &MessageId,
+        answer: ToDevice,
+    ) {
+        if let Some(answer) = self.vetted(store, asker, request, original, answer) {
+            self.send_held_device(asker.device, asker.person, answer);
+        }
+    }
+
+    fn send_held_device(&self, device: &str, person: &str, answer: ToDevice) {
         if let Some((owner, sender, _)) = self.devices.lock().expect("not poisoned").get(device)
             && owner == person
         {
             let _ = sender.send(answer);
+        }
+    }
+
+    /// Ends `pending` with `answer`: what may be sent of it is kept as the
+    /// answer to a replay, the notice alone when nothing may, then sent.
+    fn finish(&self, store: &Store, key: String, pending: &Pending, answer: ToDevice) {
+        let vetted = self.vetted(
+            store,
+            &pending.asker(),
+            &pending.request,
+            &pending.original,
+            answer,
+        );
+        let kept = vetted.clone().unwrap_or_else(|| notice(&pending.original));
+        self.complete(key, pending, &kept);
+        if let Some(answer) = vetted {
+            self.send_held_device(&pending.device, &pending.person, answer);
         }
     }
 
@@ -770,13 +1378,21 @@ impl Hub {
     fn record_resume(&self, store: &Store, agent: &str, pending: &Pending) -> Option<HeldTaskInfo> {
         let task = pending.request.task.as_str();
         match store.resume_held_task(agent, task, &pending.sent) {
+            // Sent to its owner's devices, whoever that is now; the asking
+            // person reads it only if it is still theirs.
             Ok(Some(change)) => {
-                let card = change.card.info.clone();
+                let card = (change.card.owner == pending.person).then(|| change.card.info.clone());
                 self.publish_held(store, vec![change]);
-                Some(card)
+                card
             }
-            // Resumed already, or held again since: the card as it is.
-            Ok(None) => store.held_task(agent, task).ok().flatten().map(|c| c.info),
+            // Resumed already, or held again since: the card as it is, if
+            // it is still the asking person's.
+            Ok(None) => store
+                .held_task(agent, task)
+                .ok()
+                .flatten()
+                .filter(|c| c.owner == pending.person)
+                .map(|c| c.info),
             Err(e) => {
                 eprintln!(
                     "enclos app: {agent}'s resumed task {task} could not be recorded yet: {e}"
@@ -786,12 +1402,17 @@ impl Hub {
                     .expect("not poisoned")
                     .unrecorded
                     .insert((agent.into(), task.into(), pending.sent.clone()));
-                store.held_task(agent, task).ok().flatten().map(|c| {
-                    let mut info = c.info;
-                    info.state = HeldTaskState::Resumed;
-                    info.revision += 1;
-                    info
-                })
+                store
+                    .held_task(agent, task)
+                    .ok()
+                    .flatten()
+                    .filter(|c| c.owner == pending.person)
+                    .map(|c| {
+                        let mut info = c.info;
+                        info.state = HeldTaskState::Resumed;
+                        info.revision += 1;
+                        info
+                    })
             }
         }
     }
@@ -814,14 +1435,9 @@ impl Hub {
                 of: pending.original.clone(),
                 held_task,
             },
-            None => ToDevice::Error(failure(
-                pending.original.clone(),
-                ErrorCode::Unconfirmed,
-                "The agent resumed the task, but the bridge could not read its card.",
-            )),
+            None => notice(&pending.original),
         };
-        self.complete(key, &pending, &answer);
-        self.deliver_held_device(store, &pending.device, &pending.person, answer);
+        self.finish(store, key, &pending, answer);
     }
 
     /// A confirmation that came after the resume timed out: the device was
@@ -866,8 +1482,7 @@ impl Hub {
             code: error.code,
             message: error.message.chars().take(1000).collect(),
         });
-        self.complete(key, &pending, &answer);
-        self.deliver_held_device(store, &pending.device, &pending.person, answer);
+        self.finish(store, key, &pending, answer);
         true
     }
 
@@ -880,19 +1495,20 @@ impl Hub {
             ErrorCode::Unconfirmed,
             format!("{why} {UNCONFIRMED}"),
         ));
-        self.complete(key, pending, &answer);
-        self.deliver_held_device(store, &pending.device, &pending.person, answer);
+        self.finish(store, key, pending, answer);
     }
 
     /// The agent's channel closed: a resume sent on it may have run.
     pub(super) fn held_task_disconnected(&self, store: &Store, agent: &str, connection: &str) {
         let mut requests = self.held_tasks.lock().expect("not poisoned");
-        if requests
+        let disconnected = requests
             .connections
             .get(agent)
-            .is_some_and(|c| c == connection)
-        {
+            .is_some_and(|c| c == connection);
+        let had_snapshot = disconnected && requests.observations.contains_key(agent);
+        if disconnected {
             requests.connections.remove(agent);
+            self.stale_hold_snapshot(&mut requests, agent);
         }
         let keys: Vec<_> = requests
             .pending
@@ -905,6 +1521,9 @@ impl Hub {
             .filter_map(|k| requests.pending.remove(&k).map(|p| (k, p)))
             .collect();
         drop(requests);
+        if had_snapshot && let Ok(Some(person)) = store.host_person() {
+            self.publish_open_items(store, &person);
+        }
         for (key, p) in pending {
             self.unconfirmed(
                 store,
@@ -957,6 +1576,16 @@ impl Hub {
     }
 }
 
+fn reminder_matches(card: &StoredHeldTask, person: &str, candidate: &ReminderCandidate) -> bool {
+    use enclos_protocol::held_task::DecisionOwner;
+    !card.prior_answer_unresolved
+        && candidate.recipient == person
+        && card.visible_to(person)
+        && card.info.state == HeldTaskState::Held
+        && card.decision_owner == Some(DecisionOwner::Person)
+        && card.episode.as_ref() == Some(&candidate.episode)
+}
+
 /// Answers a plugin's `held_tasks`: `ack` once stored, or the `error` that
 /// says why not. The plugin keeps no copy; its next report replaces it.
 pub(super) fn acknowledge_report(
@@ -1002,6 +1631,24 @@ mod tests {
         }
     }
 
+    fn test_hub(dir: &std::path::Path) -> Arc<Hub> {
+        Arc::new(Hub::new(
+            Transport::Tailscale,
+            Arc::new(|_: &str| Err("no transport in this test".to_owned())),
+            dir.join("app.db"),
+            crate::layout::Layout::at(dir.join("enclos")),
+            vec![],
+            vec![AgentEndpoint {
+                name: AGENT.into(),
+                runtime: "hermes".into(),
+                socket: dir.join("plugin.sock"),
+                token: "secret".into(),
+            }],
+            Some(OWNER.into()),
+            SILENCE,
+        ))
+    }
+
     fn fixture() -> (
         tempfile::TempDir,
         Arc<Hub>,
@@ -1010,21 +1657,7 @@ mod tests {
         Receiver<ToDevice>,
     ) {
         let dir = tempfile::tempdir().unwrap();
-        let hub = Arc::new(Hub::new(
-            Transport::Tailscale,
-            Arc::new(|_: &str| Err("no transport in this test".to_owned())),
-            dir.path().join("app.db"),
-            crate::layout::Layout::at(dir.path().join("enclos")),
-            vec![],
-            vec![AgentEndpoint {
-                name: AGENT.into(),
-                runtime: "hermes".into(),
-                socket: dir.path().join("plugin.sock"),
-                token: "secret".into(),
-            }],
-            Some(OWNER.into()),
-            SILENCE,
-        ));
+        let hub = test_hub(dir.path());
         let store = hub.store().unwrap();
         let phone = device("phone", OWNER);
         store.add_device(&phone).unwrap();
@@ -1048,6 +1681,9 @@ mod tests {
             revision: HeldTaskRevision::new("e:7").unwrap(),
             resume: "Runs it again with a fresh retry budget.".into(),
             resumable: true,
+            waits_on: enclos_protocol::held_task::WaitsOn::Person,
+            decision_owner: None,
+            episode: None,
             ask: None,
         }
     }
@@ -1101,6 +1737,463 @@ mod tests {
                 body,
             )))
             .unwrap();
+    }
+
+    #[test]
+    fn quiet_decisions_split_legacy_pushes_and_refuse_resume() {
+        use enclos_protocol::held_task::{DecisionOwner, HoldSnapshot};
+        let (_dir, mut hub, store, legacy, _) = fixture();
+        let quiet = device("quiet", OWNER);
+        store.add_device(&quiet).unwrap();
+        for device in [&legacy, &quiet] {
+            store.set_push_token(&device.id, "synthetic-token").unwrap();
+        }
+        let (pusher, jobs) = crate::bridge::push::Pusher::queued();
+        Arc::get_mut(&mut hub).unwrap().push = Some((pusher, "synthetic-host".into()));
+        hub.devices.lock().unwrap().clear();
+        let (mut plugin, replies) = fake_plugin(
+            &hub,
+            vec![Capability::HeldTasks, Capability::HeldTaskDecisions],
+        );
+        let unknown = task("unknown");
+        say(
+            &mut plugin,
+            "unknown-snapshot",
+            FromPlugin::HeldTaskSnapshot(HoldSnapshot {
+                revision: 1,
+                observed_at: now(),
+                truncated: false,
+                tasks: vec![unknown.clone()],
+            }),
+        );
+        assert!(matches!(
+            plugin_frame(&replies).body,
+            FromBridge::Ack { .. }
+        ));
+        assert!(jobs.try_recv().is_err());
+        store.set_quiet_decisions(&quiet.id, true).unwrap();
+        let mut person = task("person");
+        person.decision_owner = Some(DecisionOwner::Person);
+        say(
+            &mut plugin,
+            "person-snapshot",
+            FromPlugin::HeldTaskSnapshot(HoldSnapshot {
+                revision: 2,
+                observed_at: now(),
+                truncated: false,
+                tasks: vec![person, unknown],
+            }),
+        );
+        assert!(matches!(
+            plugin_frame(&replies).body,
+            FromBridge::Ack { .. }
+        ));
+        assert_eq!(jobs.try_recv().unwrap().device, legacy.id);
+        assert!(jobs.try_recv().is_err());
+        let id = MessageId::new("request").unwrap();
+        assert!(matches!(
+            hub.held_task_status(&store, &quiet, OWNER, id.clone(), AGENT.into()),
+            ToDevice::HeldTaskStatus { resume: false, .. }
+        ));
+        assert_eq!(
+            hub.held_task_resume(&store, &quiet, OWNER, id.clone(), resume("person", 0))
+                .unwrap_err()
+                .code,
+            ErrorCode::Unsupported
+        );
+        assert!(replies.try_recv().is_err());
+        hub.held_task_resume(&store, &legacy, OWNER, id, resume("person", 0))
+            .unwrap();
+        assert!(matches!(
+            plugin_frame(&replies).body,
+            FromBridge::HeldTaskResume { .. }
+        ));
+    }
+
+    #[test]
+    fn quiet_decisions_project_person_and_unknown_and_reconcile_in_place() {
+        use enclos_protocol::held_task::{DecisionOwner, HoldSnapshot, WaitsOn};
+        let (_dir, hub, store, phone, _) = fixture();
+        let (mut plugin, replies) = fake_plugin(
+            &hub,
+            vec![
+                Capability::HeldTasks,
+                Capability::HeldTaskDecisions,
+                Capability::HoldSnapshotLimits,
+            ],
+        );
+        let mut person = task("person");
+        person.decision_owner = Some(DecisionOwner::Person);
+        let mut team = task("team");
+        team.decision_owner = Some(DecisionOwner::Team);
+        let unknown = task("unknown");
+        let observed_at = now();
+        let send = |plugin: &mut UnixStream, revision, truncated, tasks| {
+            say(
+                plugin,
+                "decision-snapshot",
+                FromPlugin::HeldTaskSnapshot(HoldSnapshot {
+                    revision,
+                    observed_at,
+                    truncated,
+                    tasks,
+                }),
+            );
+            plugin_frame(&replies).body
+        };
+        assert!(matches!(
+            send(
+                &mut plugin,
+                2,
+                false,
+                vec![person.clone(), team, unknown.clone()]
+            ),
+            FromBridge::Ack { .. }
+        ));
+        let items = || {
+            hub.open_item_frames(&store, OWNER)
+                .unwrap()
+                .into_iter()
+                .flat_map(|frame| match frame {
+                    ToDevice::OpenItems { items, .. } => items,
+                    _ => vec![],
+                })
+                .map(|item| (item.id, item.waits_on))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            items(),
+            [
+                ("person".into(), Some(WaitsOn::Person)),
+                ("unknown".into(), Some(WaitsOn::Unknown))
+            ]
+        );
+        store.set_quiet_decisions(&phone.id, true).unwrap();
+        assert!(matches!(
+            send(&mut plugin, 1, false, vec![]),
+            FromBridge::Error(ErrorBody {
+                code: ErrorCode::Conflict,
+                ..
+            })
+        ));
+        assert_eq!(items().len(), 2);
+        {
+            let _admission = hub.held_tasks.lock().unwrap();
+            assert_eq!(
+                hub.hold_snapshot_status(AGENT, OWNER),
+                (
+                    enclos_protocol::feature_progress::Availability::Current,
+                    Some(observed_at),
+                    false,
+                )
+            );
+        }
+        let messages = store.since(OWNER, 0).unwrap().len();
+        assert!(matches!(
+            send(&mut plugin, 3, true, vec![unknown]),
+            FromBridge::Ack { .. }
+        ));
+        assert_eq!(items(), [("unknown".into(), Some(WaitsOn::Unknown))]);
+        assert_eq!(store.since(OWNER, 0).unwrap().len(), messages);
+        assert!(matches!(
+            hub.held_task_status(
+                &store,
+                &phone,
+                OWNER,
+                MessageId::new("limited").unwrap(),
+                AGENT.into()
+            ),
+            ToDevice::HeldTaskStatus {
+                truncated: true,
+                ..
+            }
+        ));
+        let connection = hub.held_tasks.lock().unwrap().connections[AGENT].clone();
+        hub.held_task_disconnected(&store, AGENT, &connection);
+        assert!(matches!(
+            hub.held_task_status(&store, &phone, OWNER, MessageId::new("offline").unwrap(), AGENT.into()),
+            ToDevice::HeldTaskStatus { availability: enclos_protocol::feature_progress::Availability::Stale,
+                observed_at: Some(time), .. } if time == observed_at
+        ));
+        assert!(
+            !hub.held_tasks
+                .lock()
+                .unwrap()
+                .reminder_candidates
+                .contains_key(AGENT)
+        );
+        assert_eq!(items(), [("unknown".into(), Some(WaitsOn::Unknown))]);
+        let capabilities = [Capability::HeldTasks, Capability::HeldTaskDecisions];
+        let generation = hub.plugins.lock().unwrap()[AGENT].generation;
+        hub.held_task_connected(Some(&store), AGENT, "reconnected", &capabilities);
+        let fresh = |revision, tasks| HoldSnapshot {
+            revision,
+            observed_at: now(),
+            truncated: false,
+            tasks,
+        };
+        hub.held_task_snapshot(
+            &store,
+            AGENT,
+            "reconnected",
+            generation,
+            fresh(1, vec![task("unknown")]),
+        )
+        .unwrap();
+        assert_eq!(items(), [("unknown".into(), Some(WaitsOn::Unknown))]);
+        assert!(matches!(
+            hub.hold_snapshot_status(AGENT, OWNER),
+            (
+                enclos_protocol::feature_progress::Availability::Current,
+                Some(_),
+                false
+            )
+        ));
+        hub.held_task_snapshot(&store, AGENT, "reconnected", generation, fresh(2, vec![]))
+            .unwrap();
+        assert!(items().is_empty());
+        store.set_host(GUEST).unwrap();
+        assert!(store.held_tasks_for(GUEST).unwrap().is_empty());
+        assert!(store.held_task(AGENT, "unknown").unwrap().is_none());
+        assert_eq!(
+            hub.hold_snapshot_status(AGENT, GUEST),
+            (
+                enclos_protocol::feature_progress::Availability::Unknown,
+                None,
+                false
+            )
+        );
+    }
+
+    #[test]
+    fn quiet_decision_grace_uses_continuous_monotonic_and_source_time() {
+        use enclos_protocol::held_task::HoldEpisode;
+        let start = Instant::now();
+        let observation = |elapsed, reported: i64| HoldObservation {
+            revision: elapsed + 1,
+            observed_at: 1000 + reported,
+            received_at: start + Duration::from_secs(elapsed),
+            invalidated: false,
+            truncated: false,
+        };
+        assert!(observation(0, 0).current_at(1_000));
+        assert!(!observation(0, 0).current_at(999));
+        assert!(!observation(0, 0).current_at(1_045));
+        let candidate = ReminderCandidate {
+            episode: HoldEpisode {
+                id: HeldTaskRevision::new("source-episode-1").unwrap(),
+                started_at: 1000,
+                reminder_eligible: true,
+            },
+            first_seen: start,
+            recipient: OWNER.into(),
+        };
+        assert!(!reminder_due(&candidate, observation(899, 900)));
+        assert!(!reminder_due(&candidate, observation(900, 899)));
+        assert!(reminder_due(&candidate, observation(900, 900)));
+        assert!(continuous(observation(870, 870), observation(900, 900)));
+        assert!(!continuous(observation(870, 870), observation(900, 869)));
+        assert!(!continuous(observation(870, 870), observation(900, 910)));
+        assert!(!continuous(observation(800, 800), observation(900, 900)));
+    }
+
+    #[test]
+    fn feature_progress_preserves_reported_parallel_stages_and_rejects_replay() {
+        use enclos_protocol::feature_progress::{Availability, Feature, Snapshot, Stage, Wait};
+        let (_dir, hub, store, phone, _) = fixture();
+        let (mut plugin, replies) = fake_plugin(&hub, vec![Capability::FeatureProgress]);
+        let observed_at = now();
+        let snapshot = Snapshot {
+            revision: 2,
+            observed_at,
+            features: vec![Feature {
+                id: HeldTaskId::new("feature-1").unwrap(),
+                label: "Synthetic feature".into(),
+                stages: vec![
+                    Stage {
+                        label: "Trial\u{202e}".into(),
+                        owner: Some("worker".into()),
+                        status: Some("active".into()),
+                        wait: None,
+                        reason: None,
+                    },
+                    Stage {
+                        label: "Evaluation".into(),
+                        owner: None,
+                        status: None,
+                        wait: Some(Wait::Unknown),
+                        reason: None,
+                    },
+                ],
+            }],
+        };
+        say(
+            &mut plugin,
+            "feature-report",
+            FromPlugin::FeatureProgress(snapshot.clone()),
+        );
+        assert!(matches!(
+            plugin_frame(&replies).body,
+            FromBridge::Ack { .. }
+        ));
+        say(
+            &mut plugin,
+            "old-feature-report",
+            FromPlugin::FeatureProgress(Snapshot {
+                revision: 1,
+                observed_at,
+                features: vec![],
+            }),
+        );
+        assert!(matches!(
+            plugin_frame(&replies).body,
+            FromBridge::Error(ErrorBody {
+                code: ErrorCode::Conflict,
+                ..
+            })
+        ));
+        let request = MessageId::new("feature-get").unwrap();
+        let view = hub.feature_progress(&store, &phone, OWNER, request.clone(), AGENT.into());
+        assert!(
+            matches!(view, ToDevice::FeatureProgress { availability: Availability::Current, snapshot: Some(current), .. }
+            if Some(&current) == snapshot.normalized().as_ref())
+        );
+        assert!(matches!(
+            hub.feature_progress(&store, &phone, GUEST, request.clone(), AGENT.into()),
+            ToDevice::Error(ErrorBody {
+                code: ErrorCode::NotFound,
+                ..
+            })
+        ));
+        hub.plugins.lock().unwrap().remove(AGENT);
+        assert!(matches!(
+            hub.feature_progress(&store, &phone, OWNER, request, AGENT.into()),
+            ToDevice::FeatureProgress {
+                availability: Availability::Stale,
+                snapshot: Some(_),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn feature_progress_and_decisions_distinguish_unknown_from_unsupported() {
+        use enclos_protocol::feature_progress::Availability;
+        let (_dir, hub, store, phone, _) = fixture();
+        let request = MessageId::new("projection-status").unwrap();
+        let progress =
+            || hub.feature_progress(&store, &phone, OWNER, request.clone(), AGENT.into());
+        assert!(matches!(
+            progress(),
+            ToDevice::FeatureProgress {
+                availability: Availability::Unknown,
+                snapshot: None,
+                ..
+            }
+        ));
+        let (_legacy, _replies) = fake_plugin(&hub, vec![Capability::HeldTasks]);
+        assert!(matches!(
+            progress(),
+            ToDevice::FeatureProgress {
+                availability: Availability::Unsupported,
+                snapshot: None,
+                ..
+            }
+        ));
+        assert!(matches!(
+            hub.held_task_status(&store, &phone, OWNER, request, AGENT.into()),
+            ToDevice::HeldTaskStatus {
+                availability: Availability::Unsupported,
+                episodes: false,
+                reminders: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn quiet_decision_claim_survives_restart_and_final_check_cancels_revoked_push() {
+        use enclos_protocol::held_task::{DecisionOwner, HoldEpisode};
+        let (dir, mut hub, store, phone, _) = fixture();
+        let (pusher, jobs) = crate::bridge::push::Pusher::queued();
+        Arc::get_mut(&mut hub).unwrap().push = Some((pusher, "synthetic-host".into()));
+        hub.devices.lock().unwrap().clear();
+        store.set_quiet_decisions(&phone.id, true).unwrap();
+        store.set_push_token(&phone.id, "synthetic-token").unwrap();
+        let episode = HoldEpisode {
+            id: HeldTaskRevision::new("source-episode-1").unwrap(),
+            started_at: now() - 901,
+            reminder_eligible: true,
+        };
+        let mut held = task("remind");
+        held.decision_owner = Some(DecisionOwner::Person);
+        held.episode = Some(episode.clone());
+        let home = store.home_of(AGENT).unwrap().unwrap();
+        store
+            .report_held_tasks(AGENT, &home, std::slice::from_ref(&held))
+            .unwrap();
+        let establish_grace = |hub: &Hub| {
+            let received_at = Instant::now();
+            let mut requests = hub.held_tasks.lock().unwrap();
+            requests.observations.insert(
+                AGENT.into(),
+                HoldObservation {
+                    revision: 1,
+                    observed_at: now(),
+                    received_at,
+                    invalidated: false,
+                    truncated: false,
+                },
+            );
+            requests.reminder_candidates.insert(
+                AGENT.into(),
+                HashMap::from([(
+                    "remind".into(),
+                    ReminderCandidate {
+                        episode: episode.clone(),
+                        first_seen: received_at - REMINDER_GRACE,
+                        recipient: OWNER.into(),
+                    },
+                )]),
+            );
+        };
+        establish_grace(&hub);
+        hub.remind_held(&store, AGENT).unwrap();
+        let job = jobs.try_recv().unwrap();
+        assert_eq!(job.preview, DECISION_PREVIEW);
+        let recheck = job.decision_is_current.unwrap();
+        assert!(recheck());
+        let mut restarted = test_hub(dir.path());
+        let (pusher, after_restart) = crate::bridge::push::Pusher::queued();
+        Arc::get_mut(&mut restarted).unwrap().push = Some((pusher, "synthetic-host".into()));
+        let reopened = restarted.store().unwrap();
+        assert!(restarted.held_tasks.lock().unwrap().observations.is_empty());
+        restarted.remind_held(&reopened, AGENT).unwrap();
+        assert!(after_restart.try_recv().is_err());
+        // A newly established grace on the restarted hub still cannot claim
+        // the same episode a second time.
+        establish_grace(&restarted);
+        restarted.remind_held(&reopened, AGENT).unwrap();
+        assert!(after_restart.try_recv().is_err());
+        store.set_quiet_decisions(&phone.id, false).unwrap();
+        assert!(!recheck());
+        store.set_quiet_decisions(&phone.id, true).unwrap();
+        store
+            .set_push_token(&phone.id, "new-synthetic-token")
+            .unwrap();
+        assert!(!recheck());
+        store.set_push_token(&phone.id, "synthetic-token").unwrap();
+        store.report_held_tasks(AGENT, &home, &[]).unwrap();
+        assert!(!recheck());
+        held.episode = Some(HoldEpisode {
+            id: HeldTaskRevision::new("source-episode-2").unwrap(),
+            started_at: now(),
+            reminder_eligible: true,
+        });
+        store.report_held_tasks(AGENT, &home, &[held]).unwrap();
+        assert!(!recheck());
+        hub.remind_held(&store, AGENT).unwrap();
+        assert!(jobs.try_recv().is_err());
     }
 
     fn next(rx: &Receiver<ToDevice>) -> ToDevice {
@@ -1462,6 +2555,8 @@ mod tests {
             Pending {
                 device: phone.id.clone(),
                 person: OWNER.into(),
+                noise_key: phone.noise_key.clone(),
+                device_key: phone.device_key.clone(),
                 connection: "c".into(),
                 original: MessageId::new("tap-r").unwrap(),
                 request: resume("t1", again.info.revision),
@@ -2162,32 +3257,26 @@ mod tests {
         assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
     }
 
-    #[test]
-    fn a_sync_sends_held_cards_past_since_and_each_cards_state_before_its_lines() {
-        use enclos_protocol::device::decode_to_device;
+    fn held_task_device_session(
+        hub: &Arc<Hub>,
+        phone: Device,
+        rx: Receiver<ToDevice>,
+    ) -> (
+        tungstenite::WebSocket<std::net::TcpStream>,
+        enclos_protocol::noise::Session,
+        std::thread::JoinHandle<Result<(), String>>,
+    ) {
         use enclos_protocol::noise::{Initiator, Responder, generate_keypair};
-        let (_dir, hub, store, phone, rx) = fixture();
-        let home = home_id(AGENT);
-        // t2 is not resumable from the app: its card says so at every sync.
-        store
-            .report_held_tasks(AGENT, &home, &[task("t1"), not_resumable("t2")])
-            .unwrap();
-        let introduced = store.newest_seq().unwrap();
-        // t1 is no longer held: its quiet line comes after `introduced`.
-        store
-            .report_held_tasks(AGENT, &home, &[not_resumable("t2")])
-            .unwrap();
-        let newest = store.newest_seq().unwrap();
         let bridge_key = generate_keypair().unwrap();
         let device_key = generate_keypair().unwrap();
         let mut initiator = Initiator::new(&device_key.private, &bridge_key.public).unwrap();
         let mut responder = Responder::new(&bridge_key.private).unwrap();
         responder.read_hello(&initiator.hello().unwrap()).unwrap();
         let (answer, bridge_session) = responder.answer().unwrap();
-        let mut device_session = initiator.finish(&answer).unwrap();
+        let device_session = initiator.finish(&answer).unwrap();
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let address = listener.local_addr().unwrap();
-        let server_hub = Arc::clone(&hub);
+        let server_hub = Arc::clone(hub);
         let thread = std::thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
             stream
@@ -2200,6 +3289,8 @@ mod tests {
                 heard: std::time::Instant::now(),
                 scoped_approvals: false,
                 task_events: false,
+                pause_state: false,
+                pause_subset: false,
             };
             let store = server_hub.store().unwrap();
             run_session(&server_hub, &store, &mut link, &phone, OWNER, &rx)
@@ -2208,7 +3299,305 @@ mod tests {
         stream
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
-        let (mut socket, _) = tungstenite::client(format!("ws://{address}"), stream).unwrap();
+        let (socket, _) = tungstenite::client(format!("ws://{address}"), stream).unwrap();
+        (socket, device_session, thread)
+    }
+
+    #[test]
+    fn held_task_answers_use_conversation_messages_despite_source_advertisements() {
+        use enclos_protocol::device::decode_to_device;
+        use enclos_protocol::feature_progress::Availability;
+        use enclos_protocol::held_task::{DecisionOwner, HoldEpisode, HoldSnapshot};
+
+        let (_dir, hub, store, phone, rx) = fixture();
+        store.set_quiet_decisions(&phone.id, true).unwrap();
+        let (mut plugin, replies) = fake_plugin(
+            &hub,
+            vec![
+                Capability::HeldTasks,
+                Capability::HeldTaskDecisions,
+                Capability::HoldEpisodes,
+                Capability::HoldAnswerChoice,
+                Capability::HoldAnswerText,
+                Capability::HoldAnswerAgent,
+            ],
+        );
+        let mut held = task("decision");
+        held.decision_owner = Some(DecisionOwner::Person);
+        held.episode = Some(HoldEpisode {
+            id: HeldTaskRevision::new("source-episode").unwrap(),
+            started_at: now(),
+            reminder_eligible: false,
+        });
+        say(
+            &mut plugin,
+            "snapshot",
+            FromPlugin::HeldTaskSnapshot(HoldSnapshot {
+                revision: 1,
+                observed_at: now(),
+                truncated: false,
+                tasks: vec![held],
+            }),
+        );
+        assert!(matches!(
+            plugin_frame(&replies).body,
+            FromBridge::Ack { .. }
+        ));
+        assert!(matches!(
+            hub.held_task_status(&store, &phone, OWNER, MessageId::new("status").unwrap(), AGENT.into()),
+            ToDevice::HeldTaskStatus { availability: Availability::Current, episodes: true, answer_forms, .. }
+                if answer_forms.is_empty()
+        ));
+
+        let (mut socket, mut session, thread) = held_task_device_session(&hub, phone, rx);
+        let id = MessageId::new("answer").unwrap();
+        let message = encode_line(&Envelope::new(
+            id.clone(),
+            FromDevice::HeldTaskAnswer {
+                agent: AGENT.into(),
+                task: HeldTaskId::new("decision").unwrap(),
+                revision: 0,
+                answer: HeldTaskAnswer::Text {
+                    text: "Proceed with the draft".into(),
+                },
+            },
+        ));
+        socket
+            .send(Message::Binary(session.encrypt(&message).unwrap().into()))
+            .unwrap();
+        let result = loop {
+            let Message::Binary(encoded) = socket.read().unwrap() else {
+                panic!("expected an encrypted device message");
+            };
+            let frame = decode_to_device(&session.decrypt(&encoded).unwrap())
+                .unwrap()
+                .body;
+            if matches!(
+                frame,
+                ToDevice::HeldTaskResult { .. } | ToDevice::Error(_) | ToDevice::Ack { .. }
+            ) {
+                break frame;
+            }
+        };
+        assert!(matches!(result, ToDevice::HeldTaskResult { of, held_task }
+            if of == id && held_task.state == HeldTaskState::Answered));
+        let frame = plugin_frame(&replies);
+        assert!(
+            matches!(&frame.body, FromBridge::MessageIn { conversation, text, .. }
+            if conversation.as_str() == home_id(AGENT)
+                && text == "About held task decision \"Task decision\"\nMy answer: Proceed with the draft"),
+            "unexpected plugin frame: {:?}",
+            frame.body
+        );
+        assert!(
+            !store
+                .held_task(AGENT, "decision")
+                .unwrap()
+                .unwrap()
+                .prior_answer_unresolved
+        );
+        assert!(replies.try_recv().is_err());
+        socket.close(None).unwrap();
+        assert_eq!(thread.join().unwrap(), Err("closed".into()));
+    }
+
+    #[test]
+    fn held_task_guard_keeps_immediate_push_and_blocks_reminders() {
+        use enclos_protocol::held_task::{DecisionOwner, HoldEpisode, HoldSnapshot};
+
+        let (_dir, mut hub, store, legacy, _) = fixture();
+        let quiet = device("quiet", OWNER);
+        store.add_device(&quiet).unwrap();
+        store.set_quiet_decisions(&quiet.id, true).unwrap();
+        for device in [&legacy, &quiet] {
+            store.set_push_token(&device.id, "synthetic-token").unwrap();
+        }
+        let (pusher, jobs) = crate::bridge::push::Pusher::queued();
+        Arc::get_mut(&mut hub).unwrap().push = Some((pusher, "synthetic-host".into()));
+        hub.devices.lock().unwrap().clear();
+        let (mut plugin, replies) = fake_plugin(
+            &hub,
+            vec![
+                Capability::HeldTasks,
+                Capability::HeldTaskDecisions,
+                Capability::HoldEpisodes,
+                Capability::HoldReminders,
+            ],
+        );
+
+        let home = home_id(AGENT);
+        let mut guarded = task("guarded");
+        store
+            .report_held_tasks(AGENT, &home, std::slice::from_ref(&guarded))
+            .unwrap();
+        store.db.execute(
+            "UPDATE held_tasks SET conditional_answer_revision='e:7', conditional_answer_episode='old-episode' WHERE agent=?1 AND task='guarded'",
+            [AGENT],
+        ).unwrap();
+        store.report_held_tasks(AGENT, &home, &[]).unwrap();
+
+        let observed_at = now();
+        let mut control = task("control");
+        for held in [&mut guarded, &mut control] {
+            held.decision_owner = Some(DecisionOwner::Person);
+            held.episode = Some(HoldEpisode {
+                id: HeldTaskRevision::new("new-episode").unwrap(),
+                started_at: observed_at - REMINDER_GRACE.as_secs() as i64,
+                reminder_eligible: true,
+            });
+        }
+        guarded.revision = HeldTaskRevision::new("e:8").unwrap();
+        say(
+            &mut plugin,
+            "new-holds",
+            FromPlugin::HeldTaskSnapshot(HoldSnapshot {
+                revision: 1,
+                observed_at,
+                truncated: false,
+                tasks: vec![guarded, control],
+            }),
+        );
+        assert!(matches!(
+            plugin_frame(&replies).body,
+            FromBridge::Ack { .. }
+        ));
+        assert!(
+            store
+                .held_task(AGENT, "guarded")
+                .unwrap()
+                .unwrap()
+                .prior_answer_unresolved
+        );
+
+        let guarded_seq = store.held_notice_seq(&home, "guarded").unwrap().unwrap();
+        let control_seq = store.held_notice_seq(&home, "control").unwrap().unwrap();
+        let mut pushed = Vec::new();
+        for job in jobs.try_iter() {
+            assert_eq!(job.device, legacy.id);
+            assert!(job.decision_is_current.is_none());
+            pushed.push(job.seq);
+        }
+        pushed.sort_unstable();
+        assert_eq!(
+            pushed,
+            [guarded_seq.min(control_seq), guarded_seq.max(control_seq)]
+        );
+
+        // Make both snapshot candidates due without waiting for the grace period.
+        {
+            let mut requests = hub.held_tasks.lock().unwrap();
+            let observation = requests.observations[AGENT];
+            let candidates = requests.reminder_candidates.get_mut(AGENT).unwrap();
+            for task in ["guarded", "control"] {
+                let candidate = candidates.get_mut(task).unwrap();
+                candidate.first_seen = observation.received_at - REMINDER_GRACE;
+                assert!(reminder_due(candidate, observation));
+            }
+        }
+        hub.remind_held(&store, AGENT).unwrap();
+        let reminder = jobs.try_recv().unwrap();
+        assert_eq!(reminder.device, quiet.id);
+        assert_eq!(reminder.seq, control_seq);
+        assert_eq!(reminder.preview, DECISION_PREVIEW);
+        assert!(reminder.decision_is_current.unwrap()());
+        assert!(jobs.try_recv().is_err());
+    }
+
+    #[test]
+    fn held_task_guard_survives_projection_changes_and_restart() {
+        use enclos_protocol::held_task::{DecisionOwner, HoldEpisode};
+
+        let (dir, hub, store, phone, _) = fixture();
+        let home = home_id(AGENT);
+        let mut held = task("guarded");
+        held.decision_owner = Some(DecisionOwner::Person);
+        held.episode = Some(HoldEpisode {
+            id: HeldTaskRevision::new("old-episode").unwrap(),
+            started_at: now(),
+            reminder_eligible: false,
+        });
+        store
+            .project_held_tasks(AGENT, &home, &[held.clone()], false)
+            .unwrap();
+        store.db.execute(
+            "UPDATE held_tasks SET conditional_answer_revision='e:7', conditional_answer_episode='old-episode' WHERE agent=?1 AND task='guarded'",
+            [AGENT],
+        ).unwrap();
+
+        // Projection continues even while the earlier answer is unresolved.
+        held.revision = HeldTaskRevision::new("e:8").unwrap();
+        held.episode.as_mut().unwrap().id = HeldTaskRevision::new("new-episode").unwrap();
+        store
+            .project_held_tasks(AGENT, &home, &[held.clone()], false)
+            .unwrap();
+        store.project_held_tasks(AGENT, &home, &[], false).unwrap();
+        held.decision_owner = None;
+        held.episode = None;
+        store.report_held_tasks(AGENT, &home, &[held]).unwrap();
+        drop(store);
+        drop(hub);
+
+        let restarted = test_hub(dir.path());
+        let store = restarted.store().unwrap();
+        let (revision, episode): (String, String) = store.db.query_row(
+            "SELECT conditional_answer_revision, conditional_answer_episode FROM held_tasks WHERE agent=?1 AND task='guarded'",
+            [AGENT],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        assert_eq!(
+            (revision.as_str(), episode.as_str()),
+            ("e:7", "old-episode")
+        );
+        let card = store.held_task(AGENT, "guarded").unwrap().unwrap();
+        assert_eq!(card.info.state, HeldTaskState::Held);
+        let request = resume("guarded", card.info.revision);
+        let id = MessageId::new("replayed-answer").unwrap();
+        let guest = device("guest", GUEST);
+        store.add_device(&guest).unwrap();
+        assert_eq!(
+            restarted
+                .held_task_answer(&store, &guest, GUEST, &id, &request, &HeldTaskAnswer::Agent)
+                .unwrap_err()
+                .code,
+            ErrorCode::NotAllowed
+        );
+        let answer = restarted
+            .held_task_answer(&store, &phone, OWNER, &id, &request, &HeldTaskAnswer::Agent)
+            .unwrap_err();
+        let resume = restarted
+            .held_task_resume(&store, &phone, OWNER, id, request)
+            .unwrap_err();
+        assert_eq!(answer.code, ErrorCode::Unconfirmed);
+        assert_eq!(resume.code, ErrorCode::Unconfirmed);
+        assert_eq!(
+            answer.message,
+            "The outcome of an earlier answer is unknown. Nothing new was sent."
+        );
+        assert_eq!(answer.message, resume.message);
+        assert!(
+            store.log_lines(100).unwrap().iter().all(|line| !matches!(
+                line.event.as_str(),
+                "held_task.answer" | "held_task.resume"
+            ))
+        );
+    }
+
+    #[test]
+    fn a_sync_sends_held_cards_past_since_and_each_cards_state_before_its_lines() {
+        use enclos_protocol::device::decode_to_device;
+        let (_dir, hub, store, phone, rx) = fixture();
+        let home = home_id(AGENT);
+        // t2 is not resumable from the app: its card says so at every sync.
+        store
+            .report_held_tasks(AGENT, &home, &[task("t1"), not_resumable("t2")])
+            .unwrap();
+        let introduced = store.newest_seq().unwrap();
+        // t1 is no longer held: its quiet line comes after `introduced`.
+        store
+            .report_held_tasks(AGENT, &home, &[not_resumable("t2")])
+            .unwrap();
+        let newest = store.newest_seq().unwrap();
+        let (mut socket, mut device_session, thread) = held_task_device_session(&hub, phone, rx);
         let mut sync = |since| {
             let message = encode_line(&Envelope::new(
                 MessageId::new(format!("sync-{since}")).unwrap(),
@@ -2703,5 +4092,1121 @@ mod tests {
         };
         assert_eq!(error.code, ErrorCode::NotAllowed);
         assert!(store.held_task(AGENT, "t1").unwrap().is_none());
+    }
+
+    // A resume's answer once the host's person, the card's owner or the
+    // asking device's pairing changed: only the fixed notice, or nothing.
+
+    const NEW_OWNER: &str = "new-owner@example.com";
+    const MARKER: &str = "SYNTHETIC-B-ONLY-MARKER";
+
+    /// The one answer a device that may no longer read the card is sent.
+    fn notice(of: &str) -> ToDevice {
+        ToDevice::Error(ErrorBody {
+            of: Some(MessageId::new(of).unwrap()),
+            code: ErrorCode::Unconfirmed,
+            message: UNCONFIRMED.into(),
+        })
+    }
+
+    /// Every frame `rx` gets, until none comes for `ms`.
+    fn drain(rx: &Receiver<ToDevice>, ms: u64) -> Vec<ToDevice> {
+        std::iter::from_fn(|| rx.recv_timeout(Duration::from_millis(ms)).ok()).collect()
+    }
+
+    /// The phone's resume `tap` of t1, sent to the runtime: the plugin, the
+    /// frames it was sent, its connection and the plugin request's id.
+    fn sent_resume(
+        hub: &Arc<Hub>,
+        store: &Store,
+        phone: &Device,
+        rx: &Receiver<ToDevice>,
+    ) -> (
+        UnixStream,
+        Receiver<Envelope<FromBridge>>,
+        String,
+        MessageId,
+    ) {
+        let (plugin, from_bridge) = reported(hub, rx);
+        hub.held_task_resume(
+            store,
+            phone,
+            OWNER,
+            MessageId::new("tap").unwrap(),
+            resume("t1", 0),
+        )
+        .unwrap();
+        let sent = plugin_frame(&from_bridge).id;
+        let connection = hub.held_tasks.lock().unwrap().connections[AGENT].clone();
+        (plugin, from_bridge, connection, sent)
+    }
+
+    /// A paired and connected device of the next host's person.
+    fn new_owners_device(hub: &Hub, store: &Store) -> Receiver<ToDevice> {
+        store.add_device(&device("b-phone", NEW_OWNER)).unwrap();
+        let (tx, rx) = channel();
+        hub.devices
+            .lock()
+            .unwrap()
+            .insert("b-phone".into(), (NEW_OWNER.into(), tx, 9));
+        rx
+    }
+
+    /// The host's person becomes NEW_OWNER, then the runtime reports t1
+    /// again with text that is theirs alone to read.
+    fn transfer_with_new_text(hub: &Hub, store: &Store) {
+        store.set_host(NEW_OWNER).unwrap();
+        hub.held_tasks_report(
+            store,
+            AGENT,
+            vec![HeldTask {
+                title: format!("{MARKER} title"),
+                reason: MARKER.into(),
+                revision: HeldTaskRevision::new("e:99").unwrap(),
+                ..task("t1")
+            }],
+        )
+        .unwrap();
+        assert_eq!(
+            store.held_task(AGENT, "t1").unwrap().unwrap().owner,
+            NEW_OWNER
+        );
+    }
+
+    /// Whether any of `frames` carries the next owner's text.
+    fn carries_marker(frames: &[ToDevice]) -> bool {
+        frames.iter().any(|f| format!("{f:?}").contains(MARKER))
+    }
+
+    /// Unchanged host, owner and pairing: the result reaches the asking
+    /// device, is kept, and a replay gets it again without the runtime.
+    #[test]
+    fn an_unchanged_owner_and_pairing_get_the_result_and_its_replay() {
+        let (_dir, hub, store, phone, rx) = fixture();
+        let (_plugin, from_bridge, connection, sent) = sent_resume(&hub, &store, &phone, &rx);
+        hub.held_task_resumed(&store, AGENT, &connection, &sent);
+        let frames = drain(&rx, 300);
+        let result = frames.last().unwrap().clone();
+        assert!(matches!(
+            &result,
+            ToDevice::HeldTaskResult { of, held_task }
+                if of.as_str() == "tap" && held_task.state == HeldTaskState::Resumed
+                    && held_task.title == "Task t1"
+        ));
+        hub.held_task_resume(
+            &store,
+            &phone,
+            OWNER,
+            MessageId::new("tap").unwrap(),
+            resume("t1", 0),
+        )
+        .unwrap();
+        assert_eq!(drain(&rx, 300), [result]);
+        assert!(
+            from_bridge
+                .recv_timeout(Duration::from_millis(200))
+                .is_err()
+        );
+        assert_eq!(
+            resume_lines(&store),
+            ["lab/main t1 requested", "lab/main t1 confirmed"]
+        );
+    }
+
+    /// The host's person changed, then the runtime confirmed: the former
+    /// one's device gets the fixed notice alone, never the new owner's card.
+    #[test]
+    fn a_result_after_the_hosts_person_changed_is_only_the_fixed_notice() {
+        let (_dir, hub, store, phone, rx) = fixture();
+        let (_plugin, from_bridge, connection, sent) = sent_resume(&hub, &store, &phone, &rx);
+        let b = new_owners_device(&hub, &store);
+        transfer_with_new_text(&hub, &store);
+        assert!(carries_marker(&drain(&b, 100)), "the new owner's card");
+        hub.held_task_resumed(&store, AGENT, &connection, &sent);
+        assert_eq!(drain(&rx, 300), [notice("tap")]);
+        assert!(
+            from_bridge
+                .recv_timeout(Duration::from_millis(200))
+                .is_err()
+        );
+        assert_eq!(
+            resume_lines(&store),
+            ["lab/main t1 requested", "lab/main t1 confirmed"]
+        );
+    }
+
+    /// The answer kept for a replay of plugin request `sent`.
+    fn kept(hub: &Hub, sent: &MessageId) -> ToDevice {
+        hub.held_tasks
+            .lock()
+            .unwrap()
+            .completed
+            .iter()
+            .find(|(key, _, _)| key == sent.as_str())
+            .map(|(_, _, answer)| answer.clone())
+            .expect("a kept answer")
+    }
+
+    /// Held again since, by the new owner's runtime revision (`Ok(None)`):
+    /// the answer kept for a replay holds no card of theirs.
+    #[test]
+    fn the_answer_kept_after_the_hosts_person_changed_holds_no_card_of_theirs() {
+        let (_dir, hub, store, phone, rx) = fixture();
+        let (_plugin, _from_bridge, connection, sent) = sent_resume(&hub, &store, &phone, &rx);
+        transfer_with_new_text(&hub, &store);
+        hub.held_task_resumed(&store, AGENT, &connection, &sent);
+        assert_eq!(drain(&rx, 300), [notice("tap")]);
+        assert_eq!(kept(&hub, &sent), notice("tap"));
+    }
+
+    /// Released since with the new owner's text, then confirmed
+    /// (`Ok(Some)`): the card is resumed and sent to the new owner's
+    /// devices; the former one's device gets, and keeps, only the notice.
+    #[test]
+    fn a_released_card_resumed_after_the_hosts_person_changed_goes_to_the_new_owner_alone() {
+        let (_dir, hub, store, phone, rx) = fixture();
+        let (_plugin, from_bridge, connection, sent) = sent_resume(&hub, &store, &phone, &rx);
+        let b = new_owners_device(&hub, &store);
+        transfer_with_new_text(&hub, &store);
+        hub.held_tasks_report(&store, AGENT, vec![]).unwrap();
+        assert_eq!(state(&store, "t1"), HeldTaskState::Released);
+        drain(&b, 100);
+        hub.held_task_resumed(&store, AGENT, &connection, &sent);
+        assert_eq!(drain(&rx, 300), [notice("tap")]);
+        assert_eq!(kept(&hub, &sent), notice("tap"));
+        let theirs = drain(&b, 300);
+        assert!(theirs.iter().any(|f| matches!(
+            f,
+            ToDevice::HeldTask { held_task }
+                if held_task.state == HeldTaskState::Resumed && held_task.reason == MARKER
+        )));
+        assert!(
+            !theirs
+                .iter()
+                .any(|f| matches!(f, ToDevice::HeldTaskResult { .. } | ToDevice::Error(_))),
+            "the receipt is the asking device's alone"
+        );
+        assert!(
+            from_bridge
+                .recv_timeout(Duration::from_millis(200))
+                .is_err()
+        );
+        assert_eq!(
+            resume_lines(&store),
+            ["lab/main t1 requested", "lab/main t1 confirmed"]
+        );
+    }
+
+    /// The host's person changed at the same runtime revision, and the
+    /// confirmation cannot be written: the former one's device gets, and
+    /// keeps, only the notice; the resume is recorded later, for the new
+    /// owner's devices.
+    #[test]
+    fn a_resume_that_cannot_be_recorded_after_the_hosts_person_changed_is_only_the_notice() {
+        let (_dir, hub, store, phone, rx) = fixture();
+        let (_plugin, from_bridge, connection, sent) = sent_resume(&hub, &store, &phone, &rx);
+        let b = new_owners_device(&hub, &store);
+        store.set_host(NEW_OWNER).unwrap();
+        // The new owner's text, at the runtime revision the resume was sent at.
+        rusqlite::Connection::open(&hub.store_path)
+            .unwrap()
+            .execute(
+                "UPDATE held_tasks SET body = replace(body, 'Task t1', ?1)",
+                [MARKER],
+            )
+            .unwrap();
+        assert_eq!(
+            store.held_task(AGENT, "t1").unwrap().unwrap().info.title,
+            MARKER
+        );
+        block_writes(&hub);
+        hub.held_task_resumed(&store, AGENT, &connection, &sent);
+        assert_eq!(drain(&rx, 300), [notice("tap")]);
+        assert_eq!(kept(&hub, &sent), notice("tap"));
+        assert_eq!(state(&store, "t1"), HeldTaskState::Held, "not written yet");
+        assert_eq!(hub.held_tasks.lock().unwrap().unrecorded.len(), 1);
+        unblock_writes(&hub);
+        hub.expire_held_resumes(&store);
+        assert_eq!(state(&store, "t1"), HeldTaskState::Resumed);
+        assert!(drain(&b, 300).iter().any(|f| matches!(
+            f,
+            ToDevice::HeldTask { held_task }
+                if held_task.state == HeldTaskState::Resumed && held_task.title == MARKER
+        )));
+        assert!(drain(&rx, 200).is_empty());
+        assert!(
+            from_bridge
+                .recv_timeout(Duration::from_millis(200))
+                .is_err()
+        );
+        assert_eq!(
+            resume_lines(&store),
+            ["lab/main t1 requested", "lab/main t1 confirmed"]
+        );
+    }
+
+    /// The runtime's refusal, written after the host's person changed:
+    /// its text reaches neither the former one's device nor its replay.
+    #[test]
+    fn a_runtime_error_after_the_hosts_person_changed_is_only_the_notice() {
+        let (_dir, hub, store, phone, rx) = fixture();
+        let (_plugin, from_bridge, connection, sent) = sent_resume(&hub, &store, &phone, &rx);
+        store.set_host(NEW_OWNER).unwrap();
+        assert!(hub.held_task_error(
+            &store,
+            AGENT,
+            &connection,
+            &ErrorBody {
+                of: Some(sent.clone()),
+                code: ErrorCode::Conflict,
+                message: format!("{MARKER}: written after the change"),
+            },
+        ));
+        assert_eq!(drain(&rx, 300), [notice("tap")]);
+        assert_eq!(kept(&hub, &sent), notice("tap"));
+        hub.held_task_resume(
+            &store,
+            &phone,
+            OWNER,
+            MessageId::new("tap").unwrap(),
+            resume("t1", 0),
+        )
+        .unwrap();
+        assert_eq!(drain(&rx, 300), [notice("tap")]);
+        assert!(
+            from_bridge
+                .recv_timeout(Duration::from_millis(200))
+                .is_err()
+        );
+        assert_eq!(
+            resume_lines(&store),
+            ["lab/main t1 requested", "lab/main t1 answered conflict"]
+        );
+    }
+
+    /// The card is no longer the asking person's, though they are still the
+    /// host's: the runtime's refusal of the resume reaches their device only
+    /// as the notice.
+    #[test]
+    fn a_runtime_error_for_a_card_now_anothers_is_only_the_notice() {
+        let (_dir, hub, store, phone, rx) = fixture();
+        let (_plugin, _from_bridge, connection, sent) = sent_resume(&hub, &store, &phone, &rx);
+        rusqlite::Connection::open(&hub.store_path)
+            .unwrap()
+            .execute(
+                "UPDATE conversations SET owner = ?1 WHERE id = ?2",
+                [NEW_OWNER, home_id(AGENT).as_str()],
+            )
+            .unwrap();
+        assert_eq!(store.host_person().unwrap().as_deref(), Some(OWNER));
+        assert_eq!(
+            store.held_task(AGENT, "t1").unwrap().unwrap().owner,
+            NEW_OWNER
+        );
+        assert!(hub.held_task_error(
+            &store,
+            AGENT,
+            &connection,
+            &ErrorBody {
+                of: Some(sent.clone()),
+                code: ErrorCode::Internal,
+                message: format!("{MARKER}: the runtime failed"),
+            },
+        ));
+        assert_eq!(drain(&rx, 300), [notice("tap")]);
+        assert_eq!(kept(&hub, &sent), notice("tap"));
+    }
+
+    /// While its resume is pending, the host's person changes to NEW_OWNER,
+    /// whose text the card now holds, and the asking device's pairing is
+    /// replaced, under the same id and person, by one `rekey` changes. The
+    /// change of host alone would earn the notice; the old keys earn
+    /// nothing for the pending answer: no frame at all is sent, and the
+    /// card is NEW_OWNER's so no ordinary publication reaches the device
+    /// either. A synthetic replay with the old keys also gets nothing,
+    /// while a replay from the live re-keyed row gets only the notice
+    /// (because the host moved to NEW_OWNER), never NEW_OWNER's text, and
+    /// the runtime is not asked again.
+    fn a_rekeyed_pairing_is_sent_no_answer(rekey: fn(&mut Device)) {
+        let (_dir, hub, store, phone, rx) = fixture();
+        let (_plugin, from_bridge, connection, sent) = sent_resume(&hub, &store, &phone, &rx);
+        // Whatever the device was sent while the card was its person's.
+        drain(&rx, 100);
+        transfer_with_new_text(&hub, &store);
+        let mut again = phone.clone();
+        rekey(&mut again);
+        assert!(store.remove_device(&phone.id).unwrap());
+        store.add_device(&again).unwrap();
+        let paired = store.device(&phone.id).unwrap().unwrap();
+        assert_eq!(paired.person, OWNER);
+        assert!(paired.noise_key != phone.noise_key || paired.device_key != phone.device_key);
+        hub.held_task_resumed(&store, AGENT, &connection, &sent);
+        assert_eq!(drain(&rx, 300), []);
+        assert_eq!(kept(&hub, &sent), notice("tap"));
+        // Replay carrying the pairing's old keys: exercises `vetted`'s key
+        // comparison on the replay leg, but cannot occur in production because
+        // the `Device` passed to `held_task_resume` always comes from the live row.
+        hub.held_task_resume(
+            &store,
+            &phone,
+            OWNER,
+            MessageId::new("tap").unwrap(),
+            resume("t1", 0),
+        )
+        .unwrap();
+        assert_eq!(drain(&rx, 300), []);
+        // Replay by the re-keyed live row. In this fixture the host has moved
+        // to NEW_OWNER, so the device gets the notice for that reason alone,
+        // whatever the replay leg does with keys: this assertion cannot tell a
+        // replay that compares keys from one that does not. It only shows that
+        // a re-keyed device is never sent the new owner's text.
+        hub.held_task_resume(
+            &store,
+            &again,
+            OWNER,
+            MessageId::new("tap").unwrap(),
+            resume("t1", 0),
+        )
+        .unwrap();
+        let replayed = drain(&rx, 300);
+        assert_eq!(replayed, [notice("tap")]);
+        assert!(!carries_marker(&replayed));
+        assert!(
+            from_bridge
+                .recv_timeout(Duration::from_millis(200))
+                .is_err()
+        );
+        assert_eq!(
+            resume_lines(&store),
+            ["lab/main t1 requested", "lab/main t1 confirmed"]
+        );
+    }
+
+    #[test]
+    fn a_pairing_whose_noise_key_changed_is_sent_no_answer() {
+        a_rekeyed_pairing_is_sent_no_answer(|d| d.noise_key = vec![77; 32]);
+    }
+
+    #[test]
+    fn a_pairing_whose_device_key_changed_is_sent_no_answer() {
+        a_rekeyed_pairing_is_sent_no_answer(|d| d.device_key = vec![88; 32]);
+    }
+
+    /// With the host and card unchanged, the kept answer is the full result.
+    /// After re-keying the pairing under the same id and person, a stale
+    /// `Device` carrying the old keys is sent nothing (pinning `vetted`'s key
+    /// check on the replay leg), while the live re-keyed row gets the kept
+    /// full answer again. That second half pins what `docs/protocol.md` says
+    /// of a kept answer: it goes to the asking device while it is still paired
+    /// to its person, and the replay leg takes the pairing from the live row,
+    /// not from the keys the device asked with (only an answer still waiting
+    /// is held to those). Making the replay leg stricter would change the
+    /// sentence and this test together. Device ids cannot survive a re-key in
+    /// production, so neither half is reachable there today.
+    #[test]
+    fn a_replay_vouches_for_the_live_pairing_and_a_stale_one_is_sent_nothing() {
+        let (_dir, hub, store, phone, rx) = fixture();
+        let (_plugin, from_bridge, connection, sent) = sent_resume(&hub, &store, &phone, &rx);
+        hub.held_task_resumed(&store, AGENT, &connection, &sent);
+        let results: Vec<_> = drain(&rx, 300)
+            .into_iter()
+            .filter(|f| matches!(f, ToDevice::HeldTaskResult { .. }))
+            .collect();
+        assert_eq!(results.len(), 1);
+        let result = results.into_iter().next().unwrap();
+        assert_ne!(result, notice("tap"));
+        assert_eq!(kept(&hub, &sent), result);
+
+        let mut again = phone.clone();
+        again.noise_key = vec![77; 32];
+        assert!(store.remove_device(&phone.id).unwrap());
+        store.add_device(&again).unwrap();
+        let paired = store.device(&phone.id).unwrap().unwrap();
+        assert_eq!(paired.person, OWNER);
+        assert_eq!(paired.noise_key, again.noise_key);
+        assert_eq!(paired.device_key, again.device_key);
+        assert_ne!(paired.noise_key, phone.noise_key);
+
+        // Stale `Device` with the old keys: fails if `vetted` stops comparing
+        // keys on the replay leg.
+        hub.held_task_resume(
+            &store,
+            &phone,
+            OWNER,
+            MessageId::new("tap").unwrap(),
+            resume("t1", 0),
+        )
+        .unwrap();
+        assert_eq!(drain(&rx, 300), []);
+
+        // Live re-keyed row: the replay leg takes its pairing from this row,
+        // so it is sent the kept answer. Fails if the replay leg is made to
+        // hold a device to the keys it asked with.
+        hub.held_task_resume(
+            &store,
+            &again,
+            OWNER,
+            MessageId::new("tap").unwrap(),
+            resume("t1", 0),
+        )
+        .unwrap();
+        assert_eq!(drain(&rx, 300), [result]);
+        assert!(
+            from_bridge
+                .recv_timeout(Duration::from_millis(200))
+                .is_err()
+        );
+        assert_eq!(
+            resume_lines(&store),
+            ["lab/main t1 requested", "lab/main t1 confirmed"]
+        );
+    }
+
+    /// Whether any of `frames` answers a resume.
+    fn answers(frames: &[ToDevice]) -> bool {
+        frames
+            .iter()
+            .any(|f| matches!(f, ToDevice::HeldTaskResult { .. } | ToDevice::Error(_)))
+    }
+
+    /// `table` cannot be read once the resume was sent: whether the runtime
+    /// confirmed (`refused` false) or refused it, the asking device is sent
+    /// the notice alone, and it is what a replay gets.
+    fn an_unreadable_table_answers_only_the_notice(table: &str, refused: bool) {
+        let (_dir, hub, store, phone, rx) = fixture();
+        let (_plugin, _from_bridge, connection, sent) = sent_resume(&hub, &store, &phone, &rx);
+        break_table(&hub, table);
+        if refused {
+            assert!(hub.held_task_error(
+                &store,
+                AGENT,
+                &connection,
+                &ErrorBody {
+                    of: Some(sent.clone()),
+                    code: ErrorCode::Conflict,
+                    message: format!("{MARKER}: the runtime refused"),
+                },
+            ));
+        } else {
+            hub.held_task_resumed(&store, AGENT, &connection, &sent);
+        }
+        let frames = drain(&rx, 300);
+        assert_eq!(
+            frames
+                .iter()
+                .filter(|f| answers(std::slice::from_ref(f)))
+                .collect::<Vec<_>>(),
+            [&notice("tap")],
+            "{table}: {frames:?}"
+        );
+        assert_eq!(kept(&hub, &sent), notice("tap"), "{table}");
+    }
+
+    #[test]
+    fn a_result_when_the_paired_devices_cannot_be_read_is_only_the_notice() {
+        an_unreadable_table_answers_only_the_notice("devices", false);
+    }
+
+    #[test]
+    fn a_runtime_error_when_the_paired_devices_cannot_be_read_is_only_the_notice() {
+        an_unreadable_table_answers_only_the_notice("devices", true);
+    }
+
+    #[test]
+    fn a_result_when_the_hosts_person_cannot_be_read_is_only_the_notice() {
+        an_unreadable_table_answers_only_the_notice("settings", false);
+    }
+
+    #[test]
+    fn a_runtime_error_when_the_hosts_person_cannot_be_read_is_only_the_notice() {
+        an_unreadable_table_answers_only_the_notice("settings", true);
+    }
+
+    #[test]
+    fn a_result_when_the_card_cannot_be_read_is_only_the_notice() {
+        an_unreadable_table_answers_only_the_notice("held_tasks", false);
+    }
+
+    #[test]
+    fn a_runtime_error_when_the_card_cannot_be_read_is_only_the_notice() {
+        an_unreadable_table_answers_only_the_notice("held_tasks", true);
+    }
+
+    /// Answered while the asking person was the host's, then the host's
+    /// person changed: the same request again gets only the notice, and the
+    /// runtime is not asked again.
+    #[test]
+    fn a_replay_after_the_hosts_person_changed_is_only_the_notice() {
+        let (_dir, hub, store, phone, rx) = fixture();
+        let (_plugin, from_bridge, connection, sent) = sent_resume(&hub, &store, &phone, &rx);
+        hub.held_task_resumed(&store, AGENT, &connection, &sent);
+        assert!(matches!(
+            drain(&rx, 300).last(),
+            Some(ToDevice::HeldTaskResult { .. })
+        ));
+        transfer_with_new_text(&hub, &store);
+        hub.held_task_resume(
+            &store,
+            &phone,
+            OWNER,
+            MessageId::new("tap").unwrap(),
+            resume("t1", 0),
+        )
+        .unwrap();
+        assert_eq!(drain(&rx, 300), [notice("tap")]);
+        assert!(
+            from_bridge
+                .recv_timeout(Duration::from_millis(200))
+                .is_err()
+        );
+        assert_eq!(
+            resume_lines(&store),
+            ["lab/main t1 requested", "lab/main t1 confirmed"]
+        );
+    }
+
+    /// No answer in time, the host's person changed: the former one's
+    /// device gets only the notice; the confirmation that comes late
+    /// resumes the card for the new owner's devices and sends the former
+    /// one's nothing; nothing reaches the runtime again.
+    #[test]
+    fn a_timeout_and_a_late_confirmation_after_the_hosts_person_changed() {
+        let (_dir, hub, store, phone, rx) = fixture();
+        let (_plugin, from_bridge, connection, sent) = sent_resume(&hub, &store, &phone, &rx);
+        let b = new_owners_device(&hub, &store);
+        store.set_host(NEW_OWNER).unwrap();
+        for pending in hub.held_tasks.lock().unwrap().pending.values_mut() {
+            pending.started -= TIMEOUT;
+        }
+        hub.expire_held_resumes(&store);
+        assert_eq!(drain(&rx, 300), [notice("tap")]);
+        assert_eq!(kept(&hub, &sent), notice("tap"));
+        hub.held_task_resumed(&store, AGENT, &connection, &sent);
+        assert_eq!(state(&store, "t1"), HeldTaskState::Resumed);
+        assert!(drain(&b, 300).iter().any(|f| matches!(
+            f,
+            ToDevice::HeldTask { held_task } if held_task.state == HeldTaskState::Resumed
+        )));
+        assert!(drain(&rx, 200).is_empty());
+        hub.held_task_resume(
+            &store,
+            &phone,
+            OWNER,
+            MessageId::new("tap").unwrap(),
+            resume("t1", 0),
+        )
+        .unwrap();
+        assert_eq!(drain(&rx, 300), [notice("tap")]);
+        assert!(
+            from_bridge
+                .recv_timeout(Duration::from_millis(200))
+                .is_err()
+        );
+        assert_eq!(
+            resume_lines(&store),
+            [
+                "lab/main t1 requested",
+                "lab/main t1 unknown: timed out",
+                "lab/main t1 confirmed late"
+            ]
+        );
+    }
+
+    /// The agent's channel closed after the host's person changed: the
+    /// former one's device gets only the notice.
+    #[test]
+    fn a_plugin_disconnect_after_the_hosts_person_changed_is_only_the_notice() {
+        let (_dir, hub, store, phone, rx) = fixture();
+        let (_plugin, _from_bridge, connection, sent) = sent_resume(&hub, &store, &phone, &rx);
+        transfer_with_new_text(&hub, &store);
+        hub.held_task_disconnected(&store, AGENT, &connection);
+        assert_eq!(drain(&rx, 300), [notice("tap")]);
+        assert_eq!(kept(&hub, &sent), notice("tap"));
+        assert_eq!(
+            resume_lines(&store),
+            ["lab/main t1 requested", "lab/main t1 unknown: disconnected"]
+        );
+    }
+
+    /// The asking device was not connected when the answer came, after the
+    /// host's person changed: nothing is sent when it connects again, and
+    /// the same request then gets only the notice, without the runtime.
+    #[test]
+    fn a_device_away_when_its_answer_came_gets_only_the_notice_when_it_asks_again() {
+        let (_dir, hub, store, phone, rx) = fixture();
+        let (_plugin, from_bridge, connection, sent) = sent_resume(&hub, &store, &phone, &rx);
+        transfer_with_new_text(&hub, &store);
+        hub.devices.lock().unwrap().remove(&phone.id);
+        hub.held_task_resumed(&store, AGENT, &connection, &sent);
+        assert!(drain(&rx, 200).is_empty());
+        let (tx, back) = channel();
+        hub.devices
+            .lock()
+            .unwrap()
+            .insert(phone.id.clone(), (OWNER.into(), tx, 2));
+        assert!(drain(&back, 300).is_empty(), "nothing on its own");
+        hub.held_task_resume(
+            &store,
+            &phone,
+            OWNER,
+            MessageId::new("tap").unwrap(),
+            resume("t1", 0),
+        )
+        .unwrap();
+        assert_eq!(drain(&back, 300), [notice("tap")]);
+        assert!(
+            from_bridge
+                .recv_timeout(Duration::from_millis(200))
+                .is_err()
+        );
+    }
+
+    /// Writes `settings.host_person` directly without touching
+    /// `conversations.owner`, isolating the host-person check in `vetted`.
+    fn set_host_person_only(hub: &Hub, person: &str) {
+        rusqlite::Connection::open(&hub.store_path)
+            .unwrap()
+            .execute(
+                "UPDATE settings SET value = ?1 WHERE name = 'host_person'",
+                [person],
+            )
+            .unwrap();
+    }
+
+    /// Writes `conversations.owner` directly without touching
+    /// `settings.host_person`, isolating the card-owner check in `vetted`.
+    fn set_conversation_owner_only(hub: &Hub, owner: &str) {
+        rusqlite::Connection::open(&hub.store_path)
+            .unwrap()
+            .execute(
+                "UPDATE conversations SET owner = ?1 WHERE id = ?2",
+                [owner, home_id(AGENT).as_str()],
+            )
+            .unwrap();
+    }
+
+    /// Only `settings.host_person` changed while the card's conversation owner
+    /// remained the asking person: the confirmed result is replaced with the
+    /// fixed notice, kept as the notice, and replayed as the notice.
+    #[test]
+    fn a_result_when_only_the_hosts_person_changed_is_only_the_notice() {
+        let (_dir, hub, store, phone, rx) = fixture();
+        let (_plugin, from_bridge, connection, sent) = sent_resume(&hub, &store, &phone, &rx);
+        set_host_person_only(&hub, NEW_OWNER);
+        assert_eq!(store.host_person().unwrap().as_deref(), Some(NEW_OWNER));
+        assert_eq!(store.held_task(AGENT, "t1").unwrap().unwrap().owner, OWNER);
+        hub.held_task_resumed(&store, AGENT, &connection, &sent);
+        let frames = drain(&rx, 300);
+        assert_eq!(
+            frames
+                .iter()
+                .filter(|f| answers(std::slice::from_ref(f)))
+                .collect::<Vec<_>>(),
+            [&notice("tap")],
+            "unexpected resume answer: {frames:?}"
+        );
+        assert_eq!(kept(&hub, &sent), notice("tap"));
+        hub.held_task_resume(
+            &store,
+            &phone,
+            OWNER,
+            MessageId::new("tap").unwrap(),
+            resume("t1", 0),
+        )
+        .unwrap();
+        assert_eq!(drain(&rx, 300), [notice("tap")]);
+        assert!(
+            from_bridge
+                .recv_timeout(Duration::from_millis(200))
+                .is_err()
+        );
+    }
+
+    /// Only `settings.host_person` changed while the card's conversation owner
+    /// remained the asking person: a runtime error is replaced with the fixed
+    /// notice, kept as the notice, and replayed as the notice.
+    #[test]
+    fn a_runtime_error_when_only_the_hosts_person_changed_is_only_the_notice() {
+        let (_dir, hub, store, phone, rx) = fixture();
+        let (_plugin, from_bridge, connection, sent) = sent_resume(&hub, &store, &phone, &rx);
+        set_host_person_only(&hub, NEW_OWNER);
+        assert_eq!(store.host_person().unwrap().as_deref(), Some(NEW_OWNER));
+        assert_eq!(store.held_task(AGENT, "t1").unwrap().unwrap().owner, OWNER);
+        assert!(hub.held_task_error(
+            &store,
+            AGENT,
+            &connection,
+            &ErrorBody {
+                of: Some(sent.clone()),
+                code: ErrorCode::Internal,
+                message: format!("{MARKER}: the runtime failed"),
+            },
+        ));
+        assert_eq!(drain(&rx, 300), [notice("tap")]);
+        assert_eq!(kept(&hub, &sent), notice("tap"));
+        hub.held_task_resume(
+            &store,
+            &phone,
+            OWNER,
+            MessageId::new("tap").unwrap(),
+            resume("t1", 0),
+        )
+        .unwrap();
+        assert_eq!(drain(&rx, 300), [notice("tap")]);
+        assert!(
+            from_bridge
+                .recv_timeout(Duration::from_millis(200))
+                .is_err()
+        );
+    }
+
+    /// Answered while both host and card owner were the asking person, then
+    /// only `settings.host_person` changed while `conversations.owner` stayed
+    /// the original owner: replaying the request replaces the kept result with
+    /// the fixed notice.
+    #[test]
+    fn a_replay_when_only_the_hosts_person_changed_is_only_the_notice() {
+        let (_dir, hub, store, phone, rx) = fixture();
+        let (_plugin, from_bridge, connection, sent) = sent_resume(&hub, &store, &phone, &rx);
+        hub.held_task_resumed(&store, AGENT, &connection, &sent);
+        assert!(matches!(
+            drain(&rx, 300).last(),
+            Some(ToDevice::HeldTaskResult { .. })
+        ));
+        set_host_person_only(&hub, NEW_OWNER);
+        assert_eq!(store.host_person().unwrap().as_deref(), Some(NEW_OWNER));
+        assert_eq!(store.held_task(AGENT, "t1").unwrap().unwrap().owner, OWNER);
+        hub.held_task_resume(
+            &store,
+            &phone,
+            OWNER,
+            MessageId::new("tap").unwrap(),
+            resume("t1", 0),
+        )
+        .unwrap();
+        assert_eq!(drain(&rx, 300), [notice("tap")]);
+        assert!(
+            from_bridge
+                .recv_timeout(Duration::from_millis(200))
+                .is_err()
+        );
+    }
+
+    /// Converse of `a_replay_when_only_the_hosts_person_changed_is_only_the_notice`:
+    /// answered while both host and card owner were the asking person, then
+    /// only `conversations.owner` changed while `settings.host_person` stayed
+    /// the original owner: replaying the request replaces the kept result with
+    /// the fixed notice.
+    #[test]
+    fn a_replay_when_only_the_card_owner_changed_is_only_the_notice() {
+        let (_dir, hub, store, phone, rx) = fixture();
+        let (_plugin, from_bridge, connection, sent) = sent_resume(&hub, &store, &phone, &rx);
+        hub.held_task_resumed(&store, AGENT, &connection, &sent);
+        assert!(matches!(
+            drain(&rx, 300).last(),
+            Some(ToDevice::HeldTaskResult { .. })
+        ));
+        set_conversation_owner_only(&hub, NEW_OWNER);
+        assert_eq!(store.host_person().unwrap().as_deref(), Some(OWNER));
+        assert_eq!(
+            store.held_task(AGENT, "t1").unwrap().unwrap().owner,
+            NEW_OWNER
+        );
+        hub.held_task_resume(
+            &store,
+            &phone,
+            OWNER,
+            MessageId::new("tap").unwrap(),
+            resume("t1", 0),
+        )
+        .unwrap();
+        assert_eq!(drain(&rx, 300), [notice("tap")]);
+        assert!(
+            from_bridge
+                .recv_timeout(Duration::from_millis(200))
+                .is_err()
+        );
+    }
+
+    /// A resume passes the pre-open replay check and pauses before opening the
+    /// channel; meanwhile the same request id is sent and confirmed while the
+    /// original owner still holds the host, then the host's person changes.
+    /// When the first call resumes and hits the post-open replay check, it
+    /// delivers only the fixed notice, never the kept result or new text.
+    #[test]
+    fn a_post_open_replay_after_the_hosts_person_changed_is_only_the_notice() {
+        let (_dir, hub, store, phone, rx) = fixture();
+        let (_plugin, from_bridge) = reported(&hub, &rx);
+        let connection = hub.held_tasks.lock().unwrap().connections[AGENT].clone();
+        let checkpoint = Arc::new((std::sync::Barrier::new(2), std::sync::Barrier::new(2)));
+        hub.held_tasks.lock().unwrap().before_open = Some(Arc::clone(&checkpoint));
+        let worker_hub = Arc::clone(&hub);
+        let worker_phone = phone.clone();
+        let worker = std::thread::spawn(move || {
+            let store = worker_hub.store().unwrap();
+            worker_hub.held_task_resume(
+                &store,
+                &worker_phone,
+                OWNER,
+                MessageId::new("tap").unwrap(),
+                resume("t1", 0),
+            )
+        });
+        checkpoint.0.wait();
+        hub.held_task_resume(
+            &store,
+            &phone,
+            OWNER,
+            MessageId::new("tap").unwrap(),
+            resume("t1", 0),
+        )
+        .unwrap();
+        let sent = plugin_frame(&from_bridge).id;
+        hub.held_task_resumed(&store, AGENT, &connection, &sent);
+        assert!(matches!(
+            drain(&rx, 300).last(),
+            Some(ToDevice::HeldTaskResult { .. })
+        ));
+        assert!(matches!(kept(&hub, &sent), ToDevice::HeldTaskResult { .. }));
+        transfer_with_new_text(&hub, &store);
+        checkpoint.1.wait();
+        worker.join().unwrap().unwrap();
+        assert_eq!(drain(&rx, 300), [notice("tap")]);
+        assert!(
+            from_bridge
+                .recv_timeout(Duration::from_millis(200))
+                .is_err()
+        );
+        assert_eq!(
+            resume_lines(&store),
+            ["lab/main t1 requested", "lab/main t1 confirmed"]
+        );
+    }
+
+    /// Registers a `HeldTasks`-capable plugin whose peer socket is already
+    /// closed, with no reader thread to race `held_task_disconnected` against
+    /// `held_task_resume`'s own send-failure cleanup.
+    fn broken_plugin(hub: &Arc<Hub>, store: &Store, rx: &Receiver<ToDevice>) {
+        let endpoint = &hub.agents()[0];
+        let listener = UnixListener::bind(&endpoint.socket).unwrap();
+        let peer = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut writer = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut line = Vec::new();
+            reader.read_until(b'\n', &mut line).unwrap();
+            writer
+                .write_all(&encode_line(&Envelope::new(
+                    MessageId::new("hello").unwrap(),
+                    FromPlugin::Hello {
+                        runtime: "hermes".into(),
+                        agent: "main".into(),
+                        capabilities: vec![Capability::HeldTasks],
+                    },
+                )))
+                .unwrap();
+        });
+        let (_, _reader, writer) =
+            plugin::connect(&endpoint.socket, &endpoint.token, &home_id(AGENT)).unwrap();
+        peer.join().unwrap();
+        let closer = writer.closer().unwrap();
+        hub.plugins.lock().unwrap().insert(
+            AGENT.into(),
+            Plugin {
+                capabilities: vec![Capability::HeldTasks],
+                generation: 1,
+                out: Arc::new(Mutex::new(PluginOut {
+                    writer,
+                    sent: HashSet::new(),
+                })),
+                closer,
+            },
+        );
+        hub.held_task_connected(Some(store), AGENT, "broken-conn", &[Capability::HeldTasks]);
+        hub.held_tasks_report(store, AGENT, vec![task("t1")])
+            .unwrap();
+        assert_eq!(card(next(rx)).task.as_str(), "t1");
+        assert!(matches!(next(rx), ToDevice::Message(_)));
+    }
+
+    /// Writing the resume frame to the plugin fails, and the host's person
+    /// changes before `finish` vets the send-failure answer: the I/O error
+    /// text is replaced by the fixed notice, kept as the notice, and replayed
+    /// as the notice.
+    #[test]
+    fn a_send_failure_after_the_hosts_person_changed_is_only_the_notice() {
+        let (_dir, hub, store, phone, rx) = fixture();
+        broken_plugin(&hub, &store, &rx);
+        let checkpoint = Arc::new((std::sync::Barrier::new(2), std::sync::Barrier::new(2)));
+        hub.held_tasks.lock().unwrap().before_send_failure_finish = Some(Arc::clone(&checkpoint));
+        let worker_hub = Arc::clone(&hub);
+        let worker_phone = phone.clone();
+        let worker = std::thread::spawn(move || {
+            let store = worker_hub.store().unwrap();
+            worker_hub.held_task_resume(
+                &store,
+                &worker_phone,
+                OWNER,
+                MessageId::new("tap").unwrap(),
+                resume("t1", 0),
+            )
+        });
+        checkpoint.0.wait();
+        transfer_with_new_text(&hub, &store);
+        checkpoint.1.wait();
+        worker.join().unwrap().unwrap();
+        let rpc = rpc_id(&phone.id, OWNER, &MessageId::new("tap").unwrap());
+        assert_eq!(drain(&rx, 300), [notice("tap")]);
+        assert_eq!(kept(&hub, &rpc), notice("tap"));
+        assert_eq!(
+            resume_lines(&store),
+            ["lab/main t1 requested", "lab/main t1 unknown: not sent"]
+        );
+        hub.held_task_resume(
+            &store,
+            &phone,
+            OWNER,
+            MessageId::new("tap").unwrap(),
+            resume("t1", 0),
+        )
+        .unwrap();
+        assert_eq!(drain(&rx, 300), [notice("tap")]);
+    }
+
+    /// Writing the resume frame to the plugin fails while authority is still
+    /// valid, so the original `Unconfirmed` send-failure error is delivered
+    /// and cached. Once the host's person changes, replaying the same request
+    /// id must vet the cached error down to the fixed notice alone, with no
+    /// extra send.
+    #[test]
+    fn a_replayed_send_failure_after_the_hosts_person_changed_is_only_the_notice() {
+        let (_dir, hub, store, phone, rx) = fixture();
+        broken_plugin(&hub, &store, &rx);
+        hub.held_task_resume(
+            &store,
+            &phone,
+            OWNER,
+            MessageId::new("tap").unwrap(),
+            resume("t1", 0),
+        )
+        .unwrap();
+        let rpc = rpc_id(&phone.id, OWNER, &MessageId::new("tap").unwrap());
+        let first = drain(&rx, 300);
+        assert_eq!(first.len(), 1);
+        let original_error = &first[0];
+        assert_ne!(*original_error, notice("tap"));
+        assert!(matches!(
+            original_error,
+            ToDevice::Error(ErrorBody {
+                of: Some(of),
+                code: ErrorCode::Unconfirmed,
+                message,
+            }) if of.as_str() == "tap"
+                && message.ends_with(UNCONFIRMED)
+                && message != UNCONFIRMED
+        ));
+        assert_eq!(kept(&hub, &rpc), *original_error);
+        assert_eq!(
+            resume_lines(&store),
+            ["lab/main t1 requested", "lab/main t1 unknown: not sent"]
+        );
+
+        transfer_with_new_text(&hub, &store);
+        hub.held_task_resume(
+            &store,
+            &phone,
+            OWNER,
+            MessageId::new("tap").unwrap(),
+            resume("t1", 0),
+        )
+        .unwrap();
+        assert_eq!(drain(&rx, 300), [notice("tap")]);
+        assert_eq!(kept(&hub, &rpc), *original_error);
+        assert_eq!(
+            resume_lines(&store),
+            ["lab/main t1 requested", "lab/main t1 unknown: not sent"]
+        );
+        assert!(hub.held_tasks.lock().unwrap().pending.is_empty());
+    }
+
+    /// Pins pre-existing `replayed` behavior when an already-used request id
+    /// is replayed with a different `ResumeRequest` after the device was
+    /// unpaired or rekeyed: `replayed` runs before vetting and returns a
+    /// static `Conflict` carrying no card or owner content.
+    fn a_replay_with_another_request_after_pairing_change_is_conflict(
+        change_pairing: fn(&Store, &Device),
+    ) {
+        let (_dir, hub, store, phone, rx) = fixture();
+        let (_plugin, from_bridge, connection, sent) = sent_resume(&hub, &store, &phone, &rx);
+        hub.held_task_resumed(&store, AGENT, &connection, &sent);
+        drain(&rx, 300);
+        transfer_with_new_text(&hub, &store);
+        change_pairing(&store, &phone);
+        let err = hub
+            .held_task_resume(
+                &store,
+                &phone,
+                OWNER,
+                MessageId::new("tap").unwrap(),
+                resume("t2", 0),
+            )
+            .unwrap_err();
+        assert_eq!(err.of, Some(MessageId::new("tap").unwrap()));
+        assert_eq!(err.code, ErrorCode::Conflict);
+        assert_eq!(err.message, "This request id names another resume.");
+        assert!(drain(&rx, 200).is_empty());
+        assert!(
+            from_bridge
+                .recv_timeout(Duration::from_millis(200))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_replay_with_another_request_after_unpairing_is_conflict() {
+        a_replay_with_another_request_after_pairing_change_is_conflict(|store, phone| {
+            assert!(store.remove_device(&phone.id).unwrap());
+        });
+    }
+
+    #[test]
+    fn a_replay_with_another_request_after_rekeying_is_conflict() {
+        a_replay_with_another_request_after_pairing_change_is_conflict(|store, phone| {
+            let mut again = phone.clone();
+            again.noise_key = vec![77; 32];
+            assert!(store.remove_device(&phone.id).unwrap());
+            store.add_device(&again).unwrap();
+        });
+    }
+
+    /// Answered while the device was paired, then the device's pairing row is
+    /// removed without changing the host's person or card owner: replaying the
+    /// same request reaches `vetted`'s absent-device-row branch and delivers
+    /// no frame on the device's live stream, and the runtime is not asked again.
+    #[test]
+    fn a_replay_after_unpairing_is_sent_no_answer() {
+        let (_dir, hub, store, phone, rx) = fixture();
+        let (_plugin, from_bridge, connection, sent) = sent_resume(&hub, &store, &phone, &rx);
+        hub.held_task_resumed(&store, AGENT, &connection, &sent);
+        assert!(matches!(
+            drain(&rx, 300).last(),
+            Some(ToDevice::HeldTaskResult { .. })
+        ));
+        assert!(store.remove_device(&phone.id).unwrap());
+        assert!(store.device(&phone.id).unwrap().is_none());
+        hub.held_task_resume(
+            &store,
+            &phone,
+            OWNER,
+            MessageId::new("tap").unwrap(),
+            resume("t1", 0),
+        )
+        .unwrap();
+        assert_eq!(drain(&rx, 300), []);
+        assert!(
+            from_bridge
+                .recv_timeout(Duration::from_millis(200))
+                .is_err()
+        );
     }
 }

@@ -75,6 +75,8 @@ MAX_SINCE = 2**63 - 1
 # block`), and the dispatcher giving up after its retry limit. The others
 # bound which of them holds it now.
 _HOLDS = ("blocked", "gave_up")
+# The block kinds that mean the team's own schedule resolves the hold, not the person's decision.
+_TEAM_KINDS = ("capability", "dependency", "transient")
 _BOUNDS = (*_HOLDS, "unblocked", "created")
 # Hermes's loop breaker: a task blocked again for the same kind after an
 # unblock, `BLOCK_RECURRENCE_LIMIT` times, goes to `triage` with this event,
@@ -261,6 +263,18 @@ def _reason(kind: str, payload: dict) -> str:
     return ""
 
 
+def _waits_on(kind: str, payload: dict, asked: bool = False) -> str:
+    """Who the hold waits for: the person, or the team's own schedule."""
+    if asked:
+        return "person"           # the agent put a question to the person: that is their decision
+    if kind != "blocked":
+        return "person"           # gave_up, block_loop_detected, no bound at all
+    block_kind = payload.get("kind")
+    if isinstance(block_kind, str) and block_kind.strip().lower() in _TEAM_KINDS:
+        return "team"
+    return "person"
+
+
 class Board:
     """Hermes's kanban boards, through its own `kanban_db` (`kb`), read
     read-only; `connect` is Hermes's writer, for a resume alone. Blocking:
@@ -298,10 +312,12 @@ class Board:
         said in the log; raises only when the boards cannot be listed: a list
         without a board's tasks would release their cards."""
         held: list[dict[str, Any]] = []
+        self.current = True
         for slug, path in self._databases():
             try:
                 entries = self._read_board(slug, path, profile)
             except Exception as error:
+                self.current = False
                 entries = self._last.get(slug, [])
                 self._cannot_read(slug, error, len(entries))
             else:
@@ -335,6 +351,8 @@ class Board:
         if "triage" in getattr(self.kb, "VALID_STATUSES", ()):
             statuses.append("triage")
         with contextlib.closing(self.read_only(path)) as conn:
+            # Keep task status and the events classifying it on one read view.
+            conn.execute("BEGIN")
             subscriptions = _has_subscriptions(conn)
             for status in statuses:
                 for task in self.kb.list_tasks(conn, status=status):
@@ -376,7 +394,13 @@ class Board:
             "revision": revision,
             "resume": NOT_RESUMABLE if looped else RESUME,
             "resumable": not looped,
+            "waits_on": _waits_on(kind, payload),
         }
+        # A block kind alone does not identify a person as the recipient.
+        if entry["waits_on"] == "team" or kind == "gave_up":
+            entry["decision_owner"] = "team"
+        else:
+            entry["decision_owner"] = "unknown"
         assignee = _line(getattr(task, "assignee", None), MAX_ASSIGNEE_CHARS)
         if assignee and assignee != profile:
             entry["assignee"] = assignee
@@ -471,8 +495,16 @@ def for_the_person(held: list[dict[str, Any]]) -> list[dict[str, Any]]:
         ask = entry.get("ask")
         return isinstance(ask, dict) and "asked" in ask
 
-    return [{key: value for key, value in entry.items() if key != WOKEN}
-            for entry in held if not entry.get(WOKEN) or asked(entry)]
+    def reported(entry: dict[str, Any]) -> dict[str, Any]:
+        out = {key: value for key, value in entry.items() if key != WOKEN}
+        if asked(entry):
+            # The ask is the person's decision: `_waits_on` returns before it
+            # reads the kind, and the kind is not carried on the entry here.
+            out["waits_on"] = _waits_on("", {}, asked=True)
+            out["decision_owner"] = "person"
+        return out
+
+    return [reported(entry) for entry in held if not entry.get(WOKEN) or asked(entry)]
 
 
 def _fresh(function: Callable[..., Any], *args: Any) -> Any:
@@ -500,6 +532,9 @@ class Manager:
         self.board = board
         # Whether the connected bridge's hello announced `held_tasks`.
         self.bridge_supports = False
+        self.decision_snapshots = False
+        self.snapshot_limits = False
+        self._snapshot_revision = 0
         # The list last sent on this connection, and its message's id.
         self._sent: Optional[list[dict[str, Any]]] = None
         self._sent_id: Optional[str] = None
@@ -543,6 +578,7 @@ class Manager:
             self._runner = None
         self._wake = None
         self._sent = self._sent_id = None
+        self._snapshot_revision = 0
 
     async def close(self) -> None:
         self.stop()
@@ -627,15 +663,31 @@ class Manager:
                 self._failed("The held tasks' asks could not be read")
                 return
         held = for_the_person(held)
+        if self.decision_snapshots and not getattr(self.board, "current", False):
+            # An incomplete snapshot must not authoritatively release a card.
+            return
+        if self.decision_snapshots and len(held) > MAX_TASKS and not self.snapshot_limits:
+            return
+        if self.decision_snapshots:
+            priority = {"person": 0, "unknown": 1, "team": 2}
+            held.sort(key=lambda entry: priority.get(entry.get("decision_owner"), 1))
         listed = held[:MAX_TASKS]
         cut = frozenset(entry["task"] for entry in held[MAX_TASKS:])
-        if cut and cut != self._cut:
+        if cut and cut != self._cut and self.decision_snapshots:
+            logger.warning("%d tasks are held; the app projection is limited to %d", len(held), MAX_TASKS)
+        elif cut and cut != self._cut:
             logger.warning("%d tasks are held; the app is sent the newest %d, and the older ones read there as "
                            "no longer held: %s", len(held), MAX_TASKS, ", ".join(sorted(cut)))
         self._cut = cut
-        if not force and listed == self._sent:
+        if not self.decision_snapshots:
+            listed = [{k: v for k, v in entry.items() if k != "decision_owner"} for entry in listed]
+        if not self.decision_snapshots and not force and listed == self._sent:
             return
-        message = protocol.held_tasks(listed)
+        if self.decision_snapshots:
+            self._snapshot_revision += 1
+            message = protocol.held_task_snapshot(self._snapshot_revision, int(read_at), listed, truncated=bool(cut))
+        else:
+            message = protocol.held_tasks(listed)
         reason = protocol.unsendable(message)
         if reason:
             logger.warning("The held tasks cannot be sent: %s", reason)

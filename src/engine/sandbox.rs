@@ -47,6 +47,9 @@ pub struct SandboxView {
     /// Sessions not ended yet, and the sandbox's proxy, which is recorded
     /// beside them.
     pub sessions: Vec<SessionView>,
+    /// Derived pause state (from `host_pause` + `sandbox_pauses` + runtime services),
+    /// or `Unreadable` when the record cannot be read.
+    pub pause: super::pause_state::SandboxPauseRead,
 }
 
 /// A session not ended yet, as `show` prints it.
@@ -293,15 +296,21 @@ impl Engine {
     /// The first port no sandbox here uses and nothing on this host listens
     /// on (other enclos installs or users included), seen twice so that a
     /// listener reopening its socket is not taken for none.
-    fn free_port(&self) -> Result<u16> {
+    pub(super) fn free_port(&self) -> Result<u16> {
+        self.free_port_except(&[])
+    }
+
+    /// The first port in [`PORT_FIRST`]..=[`PORT_LAST`] that no sandbox here
+    /// uses, is not in `skip`, and nothing on this host holds on either
+    /// loopback (other enclos installs or users included), seen twice so that
+    /// a listener reopening its socket is not taken for none.
+    pub(super) fn free_port_except(&self, skip: &[u16]) -> Result<u16> {
         let used: Vec<u16> = self.state.list()?.iter().map(|r| r.proxy_port).collect();
         let free = |port: u16| {
             let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
             super::loopback::free(addr, std::time::Duration::from_millis(100))
         };
-        (PORT_FIRST..=PORT_LAST)
-            .find(|port| !used.contains(port) && free(*port))
-            .ok_or(Error::NoFreePorts)
+        first_port_except(&used, skip, free).ok_or(Error::NoFreePorts)
     }
 
     pub fn list_sandboxes(&self) -> Result<Vec<SandboxView>> {
@@ -317,6 +326,22 @@ impl Engine {
             name: name.to_string(),
         })?;
         self.view(record)
+    }
+
+    /// The state recorded for sandbox `name`: one read of the record
+    /// `enclos` keeps, for telling a restart from a sandbox that is stopped
+    /// (#376). Not [`Engine::status`], which probes: this reads and writes
+    /// nothing, and says so when there is no record.
+    pub fn sandbox_state(&self, name: &SandboxName) -> Result<SandboxState> {
+        if !self.layout.state_db().exists() {
+            return Err(Error::NoSuchSandbox {
+                name: name.to_string(),
+            });
+        }
+        let record = self.state.get(name)?.ok_or_else(|| Error::NoSuchSandbox {
+            name: name.to_string(),
+        })?;
+        Ok(record.state)
     }
 
     /// The file the active policy compiles to: a session started under
@@ -356,6 +381,7 @@ impl Engine {
                 }
             })
             .collect();
+        let pause = self.read_sandbox_pause(&record);
         Ok(SandboxView {
             record,
             template,
@@ -363,6 +389,7 @@ impl Engine {
             pending,
             policy_refused: compile_refused(&compiled),
             sessions,
+            pause,
         })
     }
 
@@ -1105,6 +1132,18 @@ impl Engine {
             _ => Error::SandboxRunning { name },
         })
     }
+}
+
+/// The first port in [`PORT_FIRST`]..=[`PORT_LAST`] that is not in `used`,
+/// not in `skip`, and that `free` says nothing holds. Apart from the engine
+/// so a test can say which ports are free instead of asking the host.
+pub(super) fn first_port_except(
+    used: &[u16],
+    skip: &[u16],
+    free: impl Fn(u16) -> bool,
+) -> Option<u16> {
+    (PORT_FIRST..=PORT_LAST)
+        .find(|port| !used.contains(port) && !skip.contains(port) && free(*port))
 }
 
 /// What an audit summary adds for the sessions of which nothing ran any

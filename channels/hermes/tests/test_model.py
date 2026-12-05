@@ -8,6 +8,8 @@ import json
 import os
 import sys
 import tempfile
+import threading
+import time
 import types
 import unittest
 from pathlib import Path
@@ -214,7 +216,10 @@ class ModelTest(unittest.TestCase):
         # With a Hermes installed (CI's `hermes-latest`), the latest release
         # must still have every function the plugin uses; without one, the
         # capability is off and says why.
-        real = model.Manager("default", functions=None)
+        # Use a named temporary profile without changing the launch settings.
+        home = self.home / 'profiles' / 'coder'
+        home.mkdir(parents=True)
+        real = model.Manager("coder", home=home, functions=None)
         if HERMES:
             self.assertTrue(real.available, real.unavailable)
         else:
@@ -263,15 +268,36 @@ class RestartRules(unittest.TestCase):
 class WithTheInstalledHermes(unittest.TestCase):
     """Hermes's own inventory and save, in a temporary Hermes home."""
 
+    # How long Hermes's own background work started in a test may take to end.
+    THREAD_JOIN_SECONDS = 30.0
+
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
         self.home = Path(self.dir.name).resolve()
         import hermes_constants
         self.token = hermes_constants.set_hermes_home_override(str(self.home))
         self.addCleanup(hermes_constants.reset_hermes_home_override, self.token)
+        self.threads = set(threading.enumerate())
 
     def tearDown(self):
-        self.dir.cleanup()
+        # Hermes's inventory, asked not to wait for a model provider's catalog
+        # (`non_blocking_catalogs`), refreshes it in daemon threads of its own,
+        # in this test's home. Each ends here, before the home is removed: left
+        # running, one reads Hermes's settings in whatever test runs then, where
+        # they may be a stand-in that fails it (`AuthorityFixture`).
+        try:
+            self.assertEqual(self.started_threads_still_running(), [],
+                             "Hermes's background work outlived the test")
+        finally:
+            self.dir.cleanup()
+
+    def started_threads_still_running(self):
+        """The threads started during the test, each waited on up to the same bound."""
+        deadline = time.monotonic() + self.THREAD_JOIN_SECONDS
+        started = [thread for thread in threading.enumerate() if thread not in self.threads]
+        for thread in started:
+            thread.join(max(0.0, deadline - time.monotonic()))
+        return [thread.name for thread in started if thread.is_alive()]
 
     def test_with_no_login_hermes_lists_model_providers_the_agent_cannot_use(self):
         # A temporary home is no profile's: the check of the adapter's own

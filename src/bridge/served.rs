@@ -406,8 +406,21 @@ impl Hub {
         // `plugins`. A shutdown does not wait, so it is done locked.
         {
             let plugins = self.plugins.lock().expect("not poisoned");
+            self.decision_projection
+                .lock()
+                .expect("not poisoned")
+                .remove_sources(&changed);
             for plugin in changed.iter().filter_map(|agent| plugins.get(agent)) {
                 plugin.closer.shutdown();
+            }
+        }
+        // An agent no longer served is a stranger to this run again: if it
+        // comes back, a channel that answered before is not remembered as
+        // having answered in this run (#376).
+        if !removed.is_empty() {
+            let mut answered = self.answered.lock().expect("not poisoned");
+            for agent in &removed {
+                answered.remove(agent);
             }
         }
         for (agents, event) in [
