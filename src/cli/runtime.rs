@@ -123,12 +123,12 @@ pub fn run(engine: &Engine, by: &Actor, confirm: Confirm, args: RuntimeArgs) -> 
             end.policy
         ),
         None => format!(
-            "Nothing is recorded as installed, and policy v{} is without {shown}'s destinations",
+            "Nothing is recorded as installed, and policy v{} is in force, with nothing this install allowed for {shown}",
             end.policy
         ),
     };
-    // A failed fresh install may keep its record, which the next install
-    // refuses until the home is inspected: say so before "run it again".
+    // A failed fresh install keeps the settings enclos created, and their
+    // record, which the next install relies on: say so before "run it again".
     let left = end
         .record_left_note(&sandbox)
         .map(|note| format!(". {note}"))
@@ -139,19 +139,7 @@ pub fn run(engine: &Engine, by: &Actor, confirm: Confirm, args: RuntimeArgs) -> 
             false => exit::ERROR,
         };
         return Ok(output::conclude(
-            json!({
-                "sandbox": sandbox.to_string(),
-                "runtime": runtime.to_string(),
-                "installed": end.installed,
-                "session": output::session(&end.end),
-                "recorded": end.recorded.map(|k| k.to_string()),
-                "runtime_version": end.version.as_ref().and_then(|v| v.as_ref().ok()).map(|v| v.to_string()),
-                "runtime_version_unrecorded": end.version.as_ref().and_then(|v| v.as_ref().err()),
-                "policy_version": end.policy,
-                "login": format!("enclos connect {sandbox} -- {}", end.login),
-                "fresh_default_kept": end.kept,
-                "fresh_install_record_left": end.record_left.as_ref().map(|p| p.display().to_string()),
-            }),
+            install_json(&sandbox, runtime, &end),
             code,
             || {
                 format!(
@@ -180,9 +168,14 @@ pub fn run(engine: &Engine, by: &Actor, confirm: Confirm, args: RuntimeArgs) -> 
             "enclos: {shown}'s version is not recorded, so `enclos status` cannot say whether it is outdated until the next install records it: {why}."
         );
     }
-    if let Some(what) = &end.kept {
+    if let Some(what) = end.kept() {
         eprintln!(
-            "enclos: warning: {what} in sandbox {sandbox}, set before this install could set its fresh-install default, as after an earlier install failed: enclos kept it as it is. `enclos runtime configure` changes it."
+            "enclos: warning: {what} in sandbox {sandbox}: enclos created {shown}'s settings with its fresh-install default before the installer ran, and they no longer hold it. enclos does not write it back; `enclos runtime configure` changes it."
+        );
+    }
+    if let Some(why) = end.unread() {
+        eprintln!(
+            "enclos: warning: in sandbox {sandbox}, {why}: enclos created {shown}'s settings with its fresh-install default before the installer ran, and cannot say whether they still hold it. enclos does not write it back; `enclos runtime configure` sets it."
         );
     }
     Ok(exit::OK)
@@ -306,6 +299,37 @@ fn configure(
     Ok(exit::OK)
 }
 
+/// What `runtime install --json` prints once its installer session ended:
+/// also after an installer that failed, which is where the record of the
+/// settings enclos created is given as `fresh_install_record_left`, and
+/// after a success, where `fresh_default_kept` says what enclos read when
+/// those settings no longer hold their default, and
+/// `fresh_default_unreadable` why it could not read whether they do, which
+/// says nothing of whether they do. An install that fails before or after that
+/// (settings it could not create, a session that exited 0 without the
+/// attempt's receipt, a refused record) is an error, whose message names
+/// any record it kept.
+fn install_json(
+    sandbox: &SandboxName,
+    runtime: RuntimeKind,
+    end: &enclos::engine::InstallEnd,
+) -> serde_json::Value {
+    json!({
+        "sandbox": sandbox.to_string(),
+        "runtime": runtime.to_string(),
+        "installed": end.installed,
+        "session": output::session(&end.end),
+        "recorded": end.recorded.map(|k| k.to_string()),
+        "runtime_version": end.version.as_ref().and_then(|v| v.as_ref().ok()).map(|v| v.to_string()),
+        "runtime_version_unrecorded": end.version.as_ref().and_then(|v| v.as_ref().err()),
+        "policy_version": end.policy,
+        "login": format!("enclos connect {sandbox} -- {}", end.login),
+        "fresh_default_kept": end.kept(),
+        "fresh_default_unreadable": end.unread(),
+        "fresh_install_record_left": end.record_left.as_ref().map(|p| p.display().to_string()),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -371,6 +395,131 @@ mod tests {
         };
         assert_eq!(limit(&[]), None);
         assert_eq!(limit(&["--time-limit=3600"]), Some(3600));
+    }
+
+    #[test]
+    fn a_failed_install_gives_the_record_it_kept_and_a_kept_default_in_json() {
+        use enclos::engine::{FreshDefaultSeen, InstallEnd, Left, SessionEnd};
+        use enclos::model::session::SessionId;
+        let sandbox: SandboxName = "claw".parse().unwrap();
+        let record = std::path::PathBuf::from("/e/sandboxes/claw/fresh-install-init");
+        let mut end = InstallEnd {
+            kind: RuntimeKind::OpenClaw,
+            end: SessionEnd {
+                session: SessionId(7),
+                exit: 3,
+                signal: None,
+                left: Left::Nothing,
+                notes: Vec::new(),
+                restarting: false,
+            },
+            installed: false,
+            recorded: None,
+            policy: 4,
+            login: "openclaw login".into(),
+            stopped_after: None,
+            version: None,
+            fresh_default: None,
+            record_left: Some(record.clone()),
+        };
+        let shown = install_json(&sandbox, RuntimeKind::OpenClaw, &end);
+        assert_eq!(shown["installed"], json!(false));
+        assert_eq!(
+            shown["fresh_install_record_left"],
+            json!(record.display().to_string())
+        );
+        assert_eq!(shown["fresh_default_kept"], serde_json::Value::Null);
+        assert_eq!(shown["fresh_default_unreadable"], serde_json::Value::Null);
+        assert!(end.record_left_note(&sandbox).is_some_and(|note| {
+            note.contains(&record.display().to_string())
+                && note.contains("runs the installer again without creating or changing them")
+        }));
+
+        end.installed = true;
+        end.recorded = Some(RuntimeKind::OpenClaw);
+        end.end.exit = 0;
+        end.record_left = None;
+        end.fresh_default = Some(FreshDefaultSeen::NotInForce(
+            "browser.extensionRelay.allowLegacyAuth is true".into(),
+        ));
+        let shown = install_json(&sandbox, RuntimeKind::OpenClaw, &end);
+        assert_eq!(shown["fresh_install_record_left"], serde_json::Value::Null);
+        assert_eq!(
+            shown["fresh_default_kept"],
+            json!("browser.extensionRelay.allowLegacyAuth is true")
+        );
+        assert_eq!(shown["fresh_default_unreadable"], serde_json::Value::Null);
+
+        // Settings enclos cannot read are not said to have lost the
+        // default: only that it cannot tell.
+        end.fresh_default = Some(FreshDefaultSeen::Unreadable(
+            "enclos cannot read whether browser.extensionRelay.allowLegacyAuth is still false (~/.openclaw/openclaw.json: not text)".into(),
+        ));
+        let shown = install_json(&sandbox, RuntimeKind::OpenClaw, &end);
+        assert_eq!(shown["installed"], json!(true));
+        assert_eq!(shown["recorded"], json!("openclaw"));
+        assert_eq!(shown["fresh_default_kept"], serde_json::Value::Null);
+        assert!(
+            shown["fresh_default_unreadable"]
+                .as_str()
+                .is_some_and(|why| why.contains("cannot read whether"))
+        );
+    }
+
+    /// An install that fails after its installer session exited 0, whose
+    /// cleanup then fails too, is an error: `--json` gives its whole text as
+    /// `error.message`, the install's failure with the record it kept and
+    /// the cleanup's failure, shaped as the engine returns it
+    /// (`a_missing_receipt_and_a_failed_cleanup_are_both_said_with_the_record`).
+    #[test]
+    fn a_failed_install_whose_cleanup_failed_too_keeps_both_and_the_record_in_json() {
+        use enclos::error::Error;
+        let record = "/e/sandboxes/claw/fresh-install-init";
+        let failed = Error::WithContext {
+            what: format!(
+                "the openclaw installer session in sandbox claw exited 0, but its installer receipt is not there, so enclos cannot tell whether the installer ran. Nothing was recorded as installed. openclaw's initial settings, which enclos created in the sandbox home before the installer ran, stay as the installer left them, with the fresh-install record {record} that says enclos created them"
+            ),
+            error: Box::new(Error::Session {
+                what: "the receipt is not there".into(),
+            }),
+        };
+        let err = Error::CleanupFailed {
+            error: Box::new(failed),
+            left: "enclos could not finish ending the openclaw install in sandbox claw (disk full). A first install allows no destination before its runtime is recorded, so none was allowed for this one; a runtime recorded before keeps its own".into(),
+        };
+        let shown = output::error(&err, exit::ERROR);
+        let message = shown["error"]["message"].as_str().unwrap();
+        assert_eq!(message, err.to_string());
+        assert!(message.contains("cannot tell whether the installer ran"));
+        assert!(message.contains(record));
+        assert!(
+            message.contains(
+                "could not finish ending the openclaw install in sandbox claw (disk full)"
+            )
+        );
+    }
+
+    /// An install that refuses an `intent` record, left by an attempt that
+    /// began creating the settings and never recorded that it did, is an
+    /// error, not an install end: `--json` gives no
+    /// `fresh_install_record_left`, and its `error.message` names the record
+    /// and what a person does, shaped as the engine returns it
+    /// (`a_failure_or_another_writer_after_the_folder_is_made_leaves_the_intent_for_inspection`).
+    #[test]
+    fn a_refused_intent_record_is_named_with_what_to_do_in_json() {
+        use enclos::error::Error;
+        let record = "/e/sandboxes/claw/fresh-install-init";
+        let err = Error::Session {
+            what: format!(
+                "the fresh-install record {record} says an earlier install of openclaw in sandbox claw was about to create its initial settings, and enclos never recorded that it did, so it cannot tell what is at ~/.openclaw now, nor whose it is. It is kept as it is, and nothing was changed. Inspect ~/.openclaw with `enclos connect claw`, then remove {record} before installing again: an install that then finds ~/.openclaw treats it as openclaw's own and creates nothing there"
+            ),
+        };
+        let shown = output::error(&err, exit::ERROR);
+        let message = shown["error"]["message"].as_str().unwrap();
+        assert_eq!(message, err.to_string());
+        assert!(message.contains("was about to create its initial settings"));
+        assert!(message.contains(&format!("then remove {record}")));
+        assert!(shown.get("fresh_install_record_left").is_none());
     }
 
     #[test]

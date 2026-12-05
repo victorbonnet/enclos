@@ -456,10 +456,22 @@ fn a_dry_run_of_an_install_says_what_it_would_change_and_changes_nothing() {
         panic!("a dry run installed");
     };
     let plan = plan.changes.join("\n");
+    // A first install: the runtime's destinations come once it is recorded,
+    // and the installer runs under the policy as it is, which the plan says
+    // with what it does not allow.
     assert!(
-        plan.contains("allow the 14 destinations hermes needs"),
+        plan.contains("once hermes is recorded as installed, allow the 14 destinations it needs"),
         "{plan}"
     );
+    assert!(
+        plan.contains("run the installer in sandbox home under its policy v1 as it is"),
+        "{plan}"
+    );
+    assert!(
+        plan.contains("enclos allows no destination for an installer alone"),
+        "{plan}"
+    );
+    assert!(plan.contains("chatgpt.com"), "{plan}");
     // Listening is what the adapter brings, like its destinations: named,
     // and not an "also" change that would ask first (ADR 0028).
     assert!(
@@ -595,16 +607,16 @@ fn an_installer_that_fails_leaves_the_sandbox_as_before() {
     assert_eq!(end.end.exit, 3);
     assert_eq!(lab.runtime(), None);
     assert!(!lab.allows("chatgpt.com"));
-    // The destinations came and went: two versions, back to the first's content.
+    // The destinations never came: no version for the installer.
     let history = lab.engine.state.policy_history(&lab.name).unwrap();
-    assert_eq!(history.len(), 3);
-    assert_eq!(end.policy, 3);
+    assert_eq!(history.len(), 1);
+    assert_eq!(end.policy, 1);
     let audit = lab.audit();
     assert!(audit.contains("runtime install failed"), "{audit}");
     assert!(!audit.contains("runtime installed"), "{audit}");
     assert_eq!(
         lab.summary("runtime install failed"),
-        "the installer exited with 3; policy v3 without hermes's destinations"
+        "the installer exited with 3; policy v1 in force, with nothing this install allowed for hermes"
     );
     // The home file was put in place from inside the sandbox before.
     assert!(lab.home.join("bin/mktemp").is_file());
@@ -654,8 +666,10 @@ fn an_installer_past_its_time_limit_is_stopped_with_all_it_started_and_undone() 
         end.ended(),
         "did not finish within 3 seconds and was stopped"
     );
-    // It ignored TERM, so KILL ended it.
-    assert_eq!(end.end.signal, Some(9), "{end:?}");
+    // The install's own shell, which runs the installer as its child to
+    // write the receipt after it, ended on TERM; the installer beneath it
+    // ignored TERM and is stopped with what it started, below.
+    assert_eq!(end.end.signal, Some(15), "{end:?}");
     assert_eq!(end.end.left, Left::Nothing, "{end:?}");
     // The process in a group of its own is gone too.
     assert_gone(&pids_in(&lab.home.join("installer-pids")));
@@ -675,7 +689,7 @@ fn an_installer_past_its_time_limit_is_stopped_with_all_it_started_and_undone() 
     assert_eq!(
         lab.summary("runtime install failed"),
         format!(
-            "the installer did not finish within 3 seconds and was stopped; policy v{} without hermes's destinations",
+            "the installer did not finish within 3 seconds and was stopped; policy v{} in force, with nothing this install allowed for hermes",
             end.policy
         )
     );
@@ -5948,6 +5962,17 @@ if [ -f "$HOME/installer-wait-for-policy-edit" ]; then
         i=$((i+1))
     done
 fi
+if [ -f "$HOME/installer-copies-config" ]; then
+    if [ -e "$HOME/.openclaw/openclaw.json" ]; then
+        cp "$HOME/.openclaw/openclaw.json" "$HOME/config-seen-by-installer"
+    else
+        : > "$HOME/config-absent-for-installer"
+    fi
+fi
+if [ -f "$HOME/installer-writes-config-without-default" ]; then
+    mkdir -p "$HOME/.openclaw"
+    printf '{"gateway":{"mode":"local"}}' > "$HOME/.openclaw/openclaw.json"
+fi
 if [ -f "$HOME/installer-creates-config-then-fails" ]; then
     mkdir -p "$HOME/.openclaw/agents"
     printf '{}' > "$HOME/.openclaw/openclaw.json"
@@ -6022,6 +6047,13 @@ if len(args) >= 4 and args[0] == "config" and args[1] == "set":
     flags = args[4:]
     if (home / "openclaw-config-writes-empty-then-fails").exists():
         save_cfg({})
+        sys.exit(9)
+    if (home / "openclaw-config-writes-empty-leaves-child-then-fails").exists():
+        save_cfg({})
+        if os.fork() == 0:
+            import time
+            time.sleep(2)
+            os._exit(0)
         sys.exit(9)
     if (home / "openclaw-config-writes-corrupt-then-fails").exists():
         cfg_path.parent.mkdir(parents=True, exist_ok=True)
@@ -6135,17 +6167,14 @@ impl RuntimeAdapter for TestOpenClaw {
     fn create_agent(&self, name: &AgentName) -> SandboxCommand {
         crate::runtime::openclaw::OpenClaw.create_agent(name)
     }
-    fn is_fresh_home(&self, home: &Path) -> std::result::Result<bool, Unreadable> {
-        crate::runtime::openclaw::OpenClaw.is_fresh_home(home)
+    fn fresh_settings(&self) -> Option<crate::runtime::FreshSettings> {
+        crate::runtime::openclaw::OpenClaw.fresh_settings()
     }
     fn fresh_defaults(
         &self,
         home: &Path,
     ) -> std::result::Result<crate::runtime::FreshDefaults, Unreadable> {
         crate::runtime::openclaw::OpenClaw.fresh_defaults(home)
-    }
-    fn after_fresh_install(&self) -> Vec<SandboxCommand> {
-        crate::runtime::openclaw::OpenClaw.after_fresh_install()
     }
     fn after_create_agent(&self, name: &AgentName) -> Vec<SandboxCommand> {
         crate::runtime::openclaw::OpenClaw.after_create_agent(name)
@@ -6571,405 +6600,6 @@ fn openclaw_existing_sandbox_migrates_with_runtime_configure_around_a_stopped_ga
     assert_eq!(writes(&log), 1, "agent add writes the setting no more");
 }
 
-#[test]
-fn openclaw_fresh_install_init_failure_rolls_back_and_retry_applies_default() {
-    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
-
-    // 1. Installer creates `.openclaw/openclaw.json` (`{}`) and `.openclaw/agents/`
-    // before failing: `undo_install` keeps the sandbox home. A failed session
-    // does not show the installer ran (its wrapper may have failed first), so
-    // enclos cannot tell whose those files are: the retry refuses rather than
-    // set a default over them, and leaves the home as it is.
-    {
-        let lab = Lab::new();
-        let runtime = TestOpenClaw::new(lab._dir.path());
-        let record = lab.engine.fresh_install_record(&lab.name);
-        std::fs::write(lab.home.join("installer-creates-config-then-fails"), "").unwrap();
-        let end = done(
-            lab.engine
-                .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
-                .unwrap(),
-        );
-        assert!(!end.installed);
-        assert_eq!(end.record_left.as_deref(), Some(record.as_path()));
-        assert_eq!(lab.runtime(), None);
-        assert!(lab.home.join(".openclaw/openclaw.json").exists());
-        assert!(lab.home.join(".openclaw/agents").exists());
-        assert_eq!(read_openclaw_allow_legacy_auth(&lab.home), None);
-
-        std::fs::remove_file(lab.home.join("installer-creates-config-then-fails")).unwrap();
-        let left = std::fs::read(&record).unwrap();
-        let err = lab
-            .engine
-            .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
-            .unwrap_err();
-        assert!(
-            err.to_string().contains("never saw that installer succeed"),
-            "{err}"
-        );
-        assert_eq!(lab.runtime(), None);
-        assert_eq!(std::fs::read(&record).unwrap(), left);
-        assert_eq!(
-            std::fs::read_to_string(lab.home.join(".openclaw/openclaw.json")).unwrap(),
-            "{}"
-        );
-        assert!(!lab.home.join("openclaw-calls").exists());
-    }
-
-    // 2. Interrupted init that created `.openclaw/openclaw.json` without the key
-    // and failed: retry must still apply `false`.
-    {
-        let lab = Lab::new();
-        let runtime = TestOpenClaw::new(lab._dir.path());
-        let Planned::DryRun(fresh_plan) = lab
-            .engine
-            .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::DryRun)
-            .unwrap()
-        else {
-            panic!("dry run installed");
-        };
-        assert!(
-            fresh_plan.changes.iter().any(|c| c.contains(
-                "browser.extensionRelay.allowLegacyAuth false --strict-json --expect-current-absent"
-            )),
-            "{:?}",
-            fresh_plan.changes
-        );
-
-        std::fs::write(lab.home.join("openclaw-config-writes-empty-then-fails"), "").unwrap();
-        let err = lab
-            .engine
-            .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
-            .unwrap_err();
-        assert!(
-            err.to_string().contains("exited with 9")
-                && err
-                    .to_string()
-                    .contains("Nothing was recorded as installed"),
-            "{err}"
-        );
-        assert_eq!(lab.runtime(), None);
-        assert!(lab.home.join(".openclaw/openclaw.json").exists());
-        assert_eq!(read_openclaw_allow_legacy_auth(&lab.home), None);
-
-        std::fs::remove_file(lab.home.join("openclaw-config-writes-empty-then-fails")).unwrap();
-        let end = done(
-            lab.engine
-                .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
-                .unwrap(),
-        );
-        assert!(end.installed);
-        assert_eq!(lab.runtime(), Some(RuntimeKind::OpenClaw));
-        assert_eq!(
-            read_openclaw_allow_legacy_auth(&lab.home),
-            Some(serde_json::Value::Bool(false))
-        );
-
-        // Dry-run of a subsequent upgrade does NOT plan fresh-install initialization.
-        let Planned::DryRun(upgrade_plan) = lab
-            .engine
-            .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::DryRun)
-            .unwrap()
-        else {
-            panic!("dry run installed");
-        };
-        assert!(
-            !upgrade_plan
-                .changes
-                .iter()
-                .any(|c| c.contains("browser.extensionRelay.allowLegacyAuth")),
-            "{:?}",
-            upgrade_plan.changes
-        );
-    }
-
-    // 3. Interrupted init that committed `allowLegacyAuth: false` before failing/timing out:
-    // retry recognizes the default is already satisfied instead of failing on
-    // `--expect-current-absent`, and records OpenClaw installed with `false`.
-    {
-        let lab = Lab::new();
-        let runtime = TestOpenClaw::new(lab._dir.path());
-        std::fs::write(lab.home.join("openclaw-config-writes-false-then-fails"), "").unwrap();
-        let err = lab
-            .engine
-            .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
-            .unwrap_err();
-        assert!(err.to_string().contains("exited with 9"), "{err}");
-        assert_eq!(lab.runtime(), None);
-        assert_eq!(
-            read_openclaw_allow_legacy_auth(&lab.home),
-            Some(serde_json::Value::Bool(false))
-        );
-
-        std::fs::remove_file(lab.home.join("openclaw-config-writes-false-then-fails")).unwrap();
-        let end = done(
-            lab.engine
-                .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
-                .unwrap(),
-        );
-        assert!(end.installed);
-        assert_eq!(lab.runtime(), Some(RuntimeKind::OpenClaw));
-        assert_eq!(
-            read_openclaw_allow_legacy_auth(&lab.home),
-            Some(serde_json::Value::Bool(false))
-        );
-    }
-
-    // 4. Partially-written/corrupt `openclaw.json` from an interrupted init fails
-    // closed on retry instead of silently skipping initialization.
-    {
-        let lab = Lab::new();
-        let runtime = TestOpenClaw::new(lab._dir.path());
-        std::fs::write(
-            lab.home.join("openclaw-config-writes-corrupt-then-fails"),
-            "",
-        )
-        .unwrap();
-        let err = lab
-            .engine
-            .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
-            .unwrap_err();
-        assert!(err.to_string().contains("exited with 9"), "{err}");
-        assert_eq!(lab.runtime(), None);
-
-        std::fs::remove_file(lab.home.join("openclaw-config-writes-corrupt-then-fails")).unwrap();
-        let err = lab
-            .engine
-            .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
-            .unwrap_err();
-        assert!(
-            err.to_string().contains("invalid OpenClaw JSON5 settings")
-                && err
-                    .to_string()
-                    .contains("Nothing was recorded as installed"),
-            "{err}"
-        );
-        assert_eq!(lab.runtime(), None);
-    }
-
-    // 5. A person sets `true` by hand after a fresh install failed: the retry
-    // keeps it, runs no fresh-install write over it, installs, and says so in
-    // its end and its audit entry rather than refusing.
-    {
-        let lab = Lab::new();
-        let runtime = TestOpenClaw::new(lab._dir.path());
-        std::fs::write(lab.home.join("openclaw-config-writes-empty-then-fails"), "").unwrap();
-        let err = lab
-            .engine
-            .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
-            .unwrap_err();
-        assert!(err.to_string().contains("exited with 9"), "{err}");
-        assert!(lab.engine.fresh_install_record(&lab.name).exists());
-        std::fs::remove_file(lab.home.join("openclaw-config-writes-empty-then-fails")).unwrap();
-        std::fs::write(
-            lab.home.join(".openclaw/openclaw.json"),
-            r#"{"gateway":{"mode":"local"},"browser":{"extensionRelay":{"allowLegacyAuth":true}}}"#,
-        )
-        .unwrap();
-        let calls = || std::fs::read_to_string(lab.home.join("openclaw-calls")).unwrap();
-        let writes_before = calls().matches("config set").count();
-        let end = done(
-            lab.engine
-                .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
-                .unwrap(),
-        );
-        assert!(end.installed);
-        assert_eq!(lab.runtime(), Some(RuntimeKind::OpenClaw));
-        assert_eq!(
-            end.kept.as_deref(),
-            Some("browser.extensionRelay.allowLegacyAuth is true")
-        );
-        assert_eq!(
-            calls().matches("config set").count(),
-            writes_before,
-            "no fresh-install write runs over a value a person set"
-        );
-        assert_eq!(
-            read_openclaw_allow_legacy_auth(&lab.home),
-            Some(serde_json::Value::Bool(true)),
-            "retry must never overwrite an explicit true"
-        );
-        let cfg: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(lab.home.join(".openclaw/openclaw.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(cfg.pointer("/gateway/mode"), Some(&"local".into()));
-        assert_eq!(
-            lab.summary("runtime installed"),
-            "recorded; fresh-install default not set, as browser.extensionRelay.allowLegacyAuth is true: kept as it is"
-        );
-        assert!(!lab.engine.fresh_install_record(&lab.name).exists());
-
-        // An upgrade afterwards neither warns again nor touches it.
-        let end = done(
-            lab.engine
-                .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
-                .unwrap(),
-        );
-        assert!(end.installed);
-        assert_eq!(end.kept, None);
-        assert_eq!(
-            read_openclaw_allow_legacy_auth(&lab.home),
-            Some(serde_json::Value::Bool(true))
-        );
-    }
-}
-
-/// The record names the runtime whose fresh install began, whole, beside the
-/// home where the sandbox cannot write; a crash while writing it leaves at
-/// most a part beside it, which the next attempt writes over and removes.
-#[test]
-fn the_fresh_install_record_is_written_whole_and_an_interrupted_write_is_retried() {
-    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
-
-    // A failed attempt leaves the whole record, private to the host's user,
-    // outside the home, and no part beside it.
-    {
-        let lab = Lab::new();
-        let runtime = TestOpenClaw::new(lab._dir.path());
-        let record = lab.engine.fresh_install_record(&lab.name);
-        assert!(!record.starts_with(&lab.home));
-        std::fs::write(lab.home.join("installer-creates-config-then-fails"), "").unwrap();
-        let end = done(
-            lab.engine
-                .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
-                .unwrap(),
-        );
-        assert!(!end.installed);
-        let written = std::fs::read_to_string(&record).unwrap();
-        let instance_id = lab
-            .engine
-            .state
-            .get(&lab.name)
-            .unwrap()
-            .unwrap()
-            .instance_id;
-        assert!(written.starts_with("v2\nruntime=openclaw\n"), "{written}");
-        assert!(
-            written.contains(&format!("instance={instance_id}\n")),
-            "{written}"
-        );
-        assert!(written.contains("attempt="), "{written}");
-        // The installer session failed, which does not show the installer
-        // ran (its wrapper may have failed first): the record stays
-        // `started`, which a retry refuses, and the failed end says so.
-        assert!(written.contains("phase=started\n"), "{written}");
-        assert_eq!(end.record_left.as_deref(), Some(record.as_path()));
-        assert_eq!(
-            std::fs::metadata(&record).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-        assert!(!record.with_extension("new").exists());
-    }
-
-    // enclos stopped while writing the record, before the rename: the part
-    // is beside it and no record, and the installer has not run, so the home
-    // is still fresh. The retry treats it as fresh, sets `false`, and leaves
-    // neither file.
-    {
-        let lab = Lab::new();
-        let runtime = TestOpenClaw::new(lab._dir.path());
-        let record = lab.engine.fresh_install_record(&lab.name);
-        std::fs::write(record.with_extension("new"), "open").unwrap();
-        let end = done(
-            lab.engine
-                .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
-                .unwrap(),
-        );
-        assert!(end.installed);
-        assert_eq!(
-            read_openclaw_allow_legacy_auth(&lab.home),
-            Some(serde_json::Value::Bool(false))
-        );
-        assert!(!record.exists());
-        assert!(!record.with_extension("new").exists());
-    }
-
-    // enclos stopped after the installer exited 0 and wrote native files,
-    // the `succeeded` v2 record whole and bound to this sandbox instance (as
-    // a kill during the fresh-install default leaves it, with no undo): the
-    // retry still owes the default, and sets it.
-    {
-        let lab = Lab::new();
-        let runtime = TestOpenClaw::new(lab._dir.path());
-        let record = lab.engine.fresh_install_record(&lab.name);
-        let started = v2_fresh_install_record(
-            &lab,
-            RuntimeKind::OpenClaw,
-            crate::engine::runtime::FreshInstallPhase::Succeeded,
-            None,
-        );
-        std::fs::write(&record, &started).unwrap();
-        std::fs::create_dir_all(lab.home.join(".openclaw/agents")).unwrap();
-        std::fs::write(lab.home.join(".openclaw/openclaw.json"), "{}").unwrap();
-        let end = done(
-            lab.engine
-                .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
-                .unwrap(),
-        );
-        assert!(end.installed);
-        assert_eq!(end.kept, None);
-        assert_eq!(
-            read_openclaw_allow_legacy_auth(&lab.home),
-            Some(serde_json::Value::Bool(false))
-        );
-        assert!(!record.exists());
-    }
-}
-
-/// A record enclos did not write whole is refused, not guessed at: the
-/// install changes nothing. One naming another runtime is not OpenClaw's.
-#[test]
-fn an_invalid_fresh_install_record_is_refused_and_another_runtimes_is_not_this_ones() {
-    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
-    for invalid in ["", "openclaw", "open", "OpenClaw\n", "openclaw\nopenclaw\n"] {
-        let lab = Lab::new();
-        let runtime = TestOpenClaw::new(lab._dir.path());
-        let record = lab.engine.fresh_install_record(&lab.name);
-        std::fs::write(&record, invalid).unwrap();
-        std::fs::create_dir_all(lab.home.join(".openclaw")).unwrap();
-        std::fs::write(lab.home.join(".openclaw/openclaw.json"), "{}").unwrap();
-        let policy = lab.engine.policy(&lab.name).unwrap().version.version;
-        let entries = lab.engine.audit(None).unwrap().len();
-        for confirm in [Confirm::DryRun, Confirm::Yes] {
-            let err = lab
-                .engine
-                .install_runtime_with(&alice(), &lab.name, &runtime, confirm)
-                .unwrap_err();
-            assert!(
-                err.to_string().contains("does not name a runtime"),
-                "{invalid:?}: {err}"
-            );
-        }
-        assert_eq!(lab.runtime(), None);
-        assert_eq!(
-            lab.engine.policy(&lab.name).unwrap().version.version,
-            policy
-        );
-        assert_eq!(lab.engine.audit(None).unwrap().len(), entries);
-        assert!(!lab.home.join("openclaw-calls").exists(), "nothing ran");
-        assert_eq!(std::fs::read_to_string(&record).unwrap(), invalid);
-    }
-
-    // Hermes's record says nothing of OpenClaw's files: they predate this
-    // install, which keeps them as they are; recording OpenClaw then
-    // removes the record.
-    let lab = Lab::new();
-    let runtime = TestOpenClaw::new(lab._dir.path());
-    let record = lab.engine.fresh_install_record(&lab.name);
-    std::fs::write(&record, "hermes\n").unwrap();
-    std::fs::create_dir_all(lab.home.join(".openclaw")).unwrap();
-    std::fs::write(lab.home.join(".openclaw/openclaw.json"), "{}").unwrap();
-    let end = done(
-        lab.engine
-            .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
-            .unwrap(),
-    );
-    assert!(end.installed);
-    assert_eq!(read_openclaw_allow_legacy_auth(&lab.home), None);
-    assert!(!record.exists());
-}
-
 /// A fresh-install record that cannot be written fails the install before
 /// it changes anything: the active policy, its version, its history and
 /// `policy.toml` stay as they were, the installer never runs, and no audit
@@ -6981,16 +6611,23 @@ fn a_fresh_install_record_that_cannot_be_written_leaves_the_policy_as_it_was() {
     let lab = Lab::new();
     let runtime = TestOpenClaw::new(lab._dir.path());
     let record = lab.engine.fresh_install_record(&lab.name);
-    // The part cannot be opened as a file.
-    std::fs::create_dir(record.with_extension("new")).unwrap();
     let before = lab.engine.policy(&lab.name).unwrap();
     let toml = lab.engine.layout.read_policy("home").unwrap();
     let history = lab.engine.state.policy_history(&lab.name).unwrap().len();
 
+    // The record's file cannot be written.
+    let mut ops = crate::engine::runtime::FreshInstallOps::real();
+    ops.fresh_step = Some(Box::new(|at, _| match at {
+        crate::engine::runtime::FreshStep::RecordIntent => {
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+        }
+        _ => Ok(()),
+    }));
     let err = lab
         .engine
-        .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
+        .install_runtime_with_ops(&alice(), &lab.name, &runtime, Confirm::Yes, &mut ops)
         .unwrap_err();
+    drop(ops);
     assert!(
         err.to_string()
             .contains("cannot write the fresh-install record"),
@@ -7010,10 +6647,14 @@ fn a_fresh_install_record_that_cannot_be_written_leaves_the_policy_as_it_was() {
     assert!(!record.exists());
     assert!(!lab.home.join("openclaw-calls").exists(), "nothing ran");
 
+    assert!(
+        !lab.home.join(".openclaw").exists(),
+        "nothing was created in the home"
+    );
     let entries = lab.engine.audit(None).unwrap();
     let install = entries
         .iter()
-        .rfind(|e| e.intent.command == "runtime install")
+        .rfind(|e| e.intent.command == "runtime fresh settings")
         .expect("an audit entry for the attempt");
     let outcome = &install
         .finished
@@ -7035,38 +6676,32 @@ fn a_fresh_install_record_that_cannot_be_written_leaves_the_policy_as_it_was() {
     );
 }
 
-/// A directory-sync failure after the fresh-install record is renamed into
-/// place rolls back the newly published record so a later retry after native
-/// settings appear does not mistake it for genuine fresh-install provenance.
+/// The settings are created before the policy is saved. A policy that
+/// cannot be saved leaves them, with the `created` record, and says so; the
+/// retry creates nothing, runs the installer, and leaves the file as it is.
 #[test]
-fn post_rename_sync_failure_rolls_back_new_record_and_retry_preserves_appearing_settings() {
+fn a_policy_that_cannot_be_saved_keeps_the_settings_created_before_it() {
     let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
     let lab = Lab::new();
     let runtime = TestOpenClaw::new(lab._dir.path());
     let record = lab.engine.fresh_install_record(&lab.name);
+    // `policy.toml` cannot be replaced.
+    let policy_file = lab.engine.layout.policy_file("home");
+    std::fs::create_dir(policy_file.with_extension("toml.new")).unwrap();
     let before = lab.engine.policy(&lab.name).unwrap().version.version;
 
-    let mut ops = crate::engine::runtime::FreshInstallOps::real();
-    let mut syncs = 0u32;
-    ops.sync_dir = Box::new(move |dir| {
-        syncs += 1;
-        if syncs == 1 {
-            Err(std::io::Error::other("injected directory sync failure"))
-        } else {
-            dir.sync_all()
-        }
-    });
     let err = lab
         .engine
-        .install_runtime_with_ops(&alice(), &lab.name, &runtime, Confirm::Yes, &mut ops)
+        .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
         .unwrap_err();
+    let said = err.to_string();
+    assert!(said.contains("policy.toml.new"), "{said}");
     assert!(
-        !matches!(err, Error::CleanupFailed { .. }),
-        "clean rollback should not report CleanupFailed: {err}"
-    );
-    assert!(
-        err.to_string().contains("injected directory sync failure"),
-        "{err}"
+        said.contains(&format!(
+            "with the fresh-install record {} that says enclos created them",
+            record.display()
+        )),
+        "{said}"
     );
     assert_eq!(
         lab.engine.policy(&lab.name).unwrap().version.version,
@@ -7074,567 +6709,76 @@ fn post_rename_sync_failure_rolls_back_new_record_and_retry_preserves_appearing_
     );
     assert_eq!(lab.runtime(), None);
     assert!(!lab.home.join("openclaw-calls").exists(), "nothing ran");
+    assert!(!record.with_extension("new").exists());
     assert!(
-        !record.exists(),
-        "rolled back newly published record after post-rename sync failure"
+        std::fs::read_to_string(&record)
+            .unwrap()
+            .ends_with("phase=created\n")
     );
+    let created = std::fs::read(lab.home.join(".openclaw/openclaw.json")).unwrap();
 
-    // Native settings appear before the retry: the real retry must preserve
-    // them and not apply fresh-install defaults.
-    std::fs::create_dir_all(lab.home.join(".openclaw")).unwrap();
-    std::fs::write(lab.home.join(".openclaw/openclaw.json"), "{}").unwrap();
+    std::fs::remove_dir(policy_file.with_extension("toml.new")).unwrap();
+    std::fs::write(lab.home.join("installer-copies-config"), "").unwrap();
     let end = done(
         lab.engine
             .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
             .unwrap(),
     );
     assert!(end.installed);
-    assert_eq!(read_openclaw_allow_legacy_auth(&lab.home), None);
     assert_eq!(
-        std::fs::read_to_string(lab.home.join(".openclaw/openclaw.json")).unwrap(),
-        "{}"
+        std::fs::read(lab.home.join("config-seen-by-installer")).unwrap(),
+        created
     );
+    assert_eq!(
+        std::fs::read(lab.home.join(".openclaw/openclaw.json")).unwrap(),
+        created
+    );
+    assert!(!record.exists());
 }
 
-/// Genuine prior fresh-install provenance survives a post-rename sync failure:
-/// a matching record from an earlier attempt is not rewritten at all, and a
-/// different runtime's record is restored on rollback.
-#[test]
-fn post_rename_sync_failure_preserves_preexisting_same_and_different_runtime_records() {
-    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
-
-    // Same-runtime prior succeeded record: already recorded by an earlier
-    // attempt whose installer exited 0 on this sandbox instance, so it is
-    // kept untouched without rewriting during prepare/start/spawn; directory
-    // sync runs only after final removal once the runtime is recorded.
-    {
-        let lab = Lab::new();
-        let runtime = TestOpenClaw::new(lab._dir.path());
-        let record = lab.engine.fresh_install_record(&lab.name);
-        let started = v2_fresh_install_record(
-            &lab,
-            RuntimeKind::OpenClaw,
-            crate::engine::runtime::FreshInstallPhase::Succeeded,
-            None,
-        );
-        std::fs::write(&record, &started).unwrap();
-        std::fs::create_dir_all(lab.home.join(".openclaw")).unwrap();
-        std::fs::write(lab.home.join(".openclaw/openclaw.json"), "{}").unwrap();
-
-        let record_for_hook = record.clone();
-        let mut ops = crate::engine::runtime::FreshInstallOps::real();
-        ops.sync_dir = Box::new(move |dir| {
-            assert!(
-                !record_for_hook.exists(),
-                "pre-existing succeeded record must not be rewritten or dir-synced before final clear"
-            );
-            dir.sync_all()
-        });
-        let end = done(
-            lab.engine
-                .install_runtime_with_ops(&alice(), &lab.name, &runtime, Confirm::Yes, &mut ops)
-                .unwrap(),
-        );
-        assert!(end.installed);
-        assert_eq!(
-            read_openclaw_allow_legacy_auth(&lab.home),
-            Some(serde_json::Value::Bool(false))
-        );
-        assert!(!record.exists());
-    }
-
-    // Different-runtime prior record: post-rename sync failure restores the
-    // prior runtime's record instead of leaving OpenClaw's or deleting it.
-    {
-        let lab = Lab::new();
-        let runtime = TestOpenClaw::new(lab._dir.path());
-        let record = lab.engine.fresh_install_record(&lab.name);
-        std::fs::write(&record, "hermes\n").unwrap();
-        let before = lab.engine.policy(&lab.name).unwrap().version.version;
-
-        let mut ops = crate::engine::runtime::FreshInstallOps::real();
-        let mut syncs = 0u32;
-        ops.sync_dir = Box::new(move |dir| {
-            syncs += 1;
-            if syncs == 1 {
-                Err(std::io::Error::other("injected directory sync failure"))
-            } else {
-                dir.sync_all()
-            }
-        });
-        let err = lab
-            .engine
-            .install_runtime_with_ops(&alice(), &lab.name, &runtime, Confirm::Yes, &mut ops)
-            .unwrap_err();
-        assert!(
-            !matches!(err, Error::CleanupFailed { .. }),
-            "clean rollback should not report CleanupFailed: {err}"
-        );
-        assert!(
-            err.to_string().contains("injected directory sync failure"),
-            "{err}"
-        );
-        assert_eq!(
-            lab.engine.policy(&lab.name).unwrap().version.version,
-            before
-        );
-        assert_eq!(lab.runtime(), None);
-        assert!(!lab.home.join("openclaw-calls").exists(), "nothing ran");
-        assert_eq!(std::fs::read_to_string(&record).unwrap(), "hermes\n");
-
-        // Native settings appear before the retry: real retry sees Hermes's
-        // record (not OpenClaw's) and preserves the appearing settings.
-        std::fs::create_dir_all(lab.home.join(".openclaw")).unwrap();
-        std::fs::write(lab.home.join(".openclaw/openclaw.json"), "{}").unwrap();
-        let end = done(
-            lab.engine
-                .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
-                .unwrap(),
-        );
-        assert!(end.installed);
-        assert_eq!(read_openclaw_allow_legacy_auth(&lab.home), None);
-        assert_eq!(
-            std::fs::read_to_string(lab.home.join(".openclaw/openclaw.json")).unwrap(),
-            "{}"
-        );
-        assert!(!record.exists());
-    }
+/// Ops whose removal of a fresh-install record taken aside fails, as a
+/// folder that refuses the unlink would: the record is put back.
+fn record_removal_fails() -> crate::engine::runtime::FreshInstallOps {
+    let mut ops = crate::engine::runtime::FreshInstallOps::real();
+    ops.unlink = Box::new(|dir, name| match name.ends_with(".removing") {
+        true => Err(std::io::Error::other("injected record removal failure")),
+        false => rustix::fs::unlinkat(dir, name, rustix::fs::AtFlags::empty()).map_err(Into::into),
+    });
+    ops
 }
 
-/// When rolling back a newly published record after a post-rename sync failure
-/// also fails, the error reports the cleanup failure accurately and disarms
-/// the leftover record so a retry cannot silently mistake it for real
-/// fresh-install provenance.
-#[test]
-fn post_rename_sync_failure_with_rollback_failure_reports_cleanup_and_blocks_false_retry() {
-    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
-
-    // No prior record: remove fails during rollback.
-    {
-        let lab = Lab::new();
-        let runtime = TestOpenClaw::new(lab._dir.path());
-        let record = lab.engine.fresh_install_record(&lab.name);
-        let before = lab.engine.policy(&lab.name).unwrap().version.version;
-
-        let mut ops = crate::engine::runtime::FreshInstallOps::real();
-        ops.sync_dir = Box::new(|_| Err(std::io::Error::other("injected directory sync failure")));
-        ops.remove_file =
-            Box::new(|_| Err(std::io::Error::other("injected rollback unlink failure")));
-        let err = lab
-            .engine
-            .install_runtime_with_ops(&alice(), &lab.name, &runtime, Confirm::Yes, &mut ops)
-            .unwrap_err();
-        let Error::CleanupFailed { error, left } = &err else {
-            panic!("expected CleanupFailed, got: {err}");
-        };
-        assert!(
-            error
-                .to_string()
-                .contains("injected directory sync failure"),
-            "{err}"
-        );
-        assert!(left.contains("injected rollback unlink failure"), "{left}");
-        assert_eq!(
-            lab.engine.policy(&lab.name).unwrap().version.version,
-            before
-        );
-        assert_eq!(lab.runtime(), None);
-        assert!(!lab.home.join("openclaw-calls").exists(), "nothing ran");
-        assert!(record.exists(), "unlink failed so file remains");
-        assert_ne!(
-            std::fs::read_to_string(&record).unwrap(),
-            "openclaw\n",
-            "leftover record must be disarmed so retry cannot mistake it for real provenance"
-        );
-
-        // Native settings appear and the user retries without removing the
-        // leftover record: retry must refuse instead of silently applying
-        // fresh-install defaults.
-        std::fs::create_dir_all(lab.home.join(".openclaw")).unwrap();
-        std::fs::write(lab.home.join(".openclaw/openclaw.json"), "{}").unwrap();
-        let retry_err = lab
-            .engine
-            .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
-            .unwrap_err();
-        assert!(
-            retry_err.to_string().contains("fresh-install record"),
-            "{retry_err}"
-        );
-        assert_eq!(lab.runtime(), None);
-        assert!(!lab.home.join("openclaw-calls").exists(), "nothing ran");
-        assert_eq!(read_openclaw_allow_legacy_auth(&lab.home), None);
-
-        // Once the disarmed record is removed, retry succeeds and preserves
-        // the appearing settings without applying fresh defaults.
-        std::fs::remove_file(&record).unwrap();
-        let end = done(
-            lab.engine
-                .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
-                .unwrap(),
-        );
-        assert!(end.installed);
-        assert_eq!(read_openclaw_allow_legacy_auth(&lab.home), None);
-        assert_eq!(
-            std::fs::read_to_string(lab.home.join(".openclaw/openclaw.json")).unwrap(),
-            "{}"
-        );
-    }
-
-    // Pre-existing different-runtime record: restore rename fails during rollback.
-    {
-        let lab = Lab::new();
-        let runtime = TestOpenClaw::new(lab._dir.path());
-        let record = lab.engine.fresh_install_record(&lab.name);
-        std::fs::write(&record, "hermes\n").unwrap();
-        let before = lab.engine.policy(&lab.name).unwrap().version.version;
-
-        let mut ops = crate::engine::runtime::FreshInstallOps::real();
-        ops.sync_dir = Box::new(|_| Err(std::io::Error::other("injected directory sync failure")));
-        let mut renames = 0u32;
-        ops.rename_file = Box::new(move |from, to| {
-            renames += 1;
-            if renames == 1 {
-                std::fs::rename(from, to)
-            } else {
-                Err(std::io::Error::other("injected rollback restore failure"))
-            }
-        });
-        let err = lab
-            .engine
-            .install_runtime_with_ops(&alice(), &lab.name, &runtime, Confirm::Yes, &mut ops)
-            .unwrap_err();
-        let Error::CleanupFailed { error, left } = &err else {
-            panic!("expected CleanupFailed, got: {err}");
-        };
-        assert!(
-            error
-                .to_string()
-                .contains("injected directory sync failure"),
-            "{err}"
-        );
-        assert!(left.contains("injected rollback restore failure"), "{left}");
-        assert!(left.contains("hermes"), "{left}");
-        assert_eq!(
-            lab.engine.policy(&lab.name).unwrap().version.version,
-            before
-        );
-        assert_ne!(std::fs::read_to_string(&record).unwrap(), "openclaw\n");
-
-        std::fs::create_dir_all(lab.home.join(".openclaw")).unwrap();
-        std::fs::write(lab.home.join(".openclaw/openclaw.json"), "{}").unwrap();
-        let retry_err = lab
-            .engine
-            .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
-            .unwrap_err();
-        assert!(
-            retry_err.to_string().contains("fresh-install record"),
-            "{retry_err}"
-        );
-        assert_eq!(read_openclaw_allow_legacy_auth(&lab.home), None);
-    }
-}
-
-/// The record is written before the policy is saved. A policy that cannot be
-/// saved then takes back the record this attempt wrote, as nothing ran in the
-/// home, and keeps the one an earlier attempt left, whose installer did.
-#[test]
-fn a_policy_that_cannot_be_saved_keeps_the_fresh_install_record_as_it_was() {
-    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
-    for earlier in [false, true] {
-        let lab = Lab::new();
-        let runtime = TestOpenClaw::new(lab._dir.path());
-        let record = lab.engine.fresh_install_record(&lab.name);
-        let earlier_bytes = if earlier {
-            let text = v2_fresh_install_record(
-                &lab,
-                RuntimeKind::OpenClaw,
-                crate::engine::runtime::FreshInstallPhase::Succeeded,
-                None,
-            );
-            std::fs::write(&record, &text).unwrap();
-            std::fs::create_dir_all(lab.home.join(".openclaw")).unwrap();
-            std::fs::write(lab.home.join(".openclaw/openclaw.json"), "{}").unwrap();
-            Some(text)
-        } else {
-            None
-        };
-        // `policy.toml` cannot be replaced.
-        let policy_file = lab.engine.layout.policy_file("home");
-        std::fs::create_dir(policy_file.with_extension("toml.new")).unwrap();
-        let before = lab.engine.policy(&lab.name).unwrap().version.version;
-
-        let err = lab
-            .engine
-            .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
-            .unwrap_err();
-        assert!(err.to_string().contains("policy.toml.new"), "{err}");
-        assert_eq!(
-            lab.engine.policy(&lab.name).unwrap().version.version,
-            before
-        );
-        assert_eq!(lab.runtime(), None);
-        assert!(!lab.home.join("openclaw-calls").exists(), "nothing ran");
-        assert!(!record.with_extension("new").exists());
-        match earlier_bytes {
-            None => assert!(!record.exists(), "this attempt's record is taken back"),
-            Some(text) => assert_eq!(std::fs::read_to_string(&record).unwrap(), text),
-        }
-    }
-}
-
-/// When saving policy fails with a foreign prior fresh-install record on disk,
-/// rollback restores the prior record's exact bytes; if restoring fails, the
-/// error reports the cleanup failure and disarms the replacement record so a
-/// retry cannot mistake it for this runtime's fresh-install provenance.
-#[test]
-fn policy_save_failure_with_foreign_prior_record_restores_or_reports_cleanup_error() {
-    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
-
-    // Clean rollback: foreign prior record is restored verbatim.
-    {
-        let lab = Lab::new();
-        let runtime = TestOpenClaw::new(lab._dir.path());
-        let record = lab.engine.fresh_install_record(&lab.name);
-        let prior_bytes = b"hermes\n";
-        std::fs::write(&record, prior_bytes).unwrap();
-        let policy_file = lab.engine.layout.policy_file("home");
-        std::fs::create_dir(policy_file.with_extension("toml.new")).unwrap();
-        let before = lab.engine.policy(&lab.name).unwrap().version.version;
-
-        let err = lab
-            .engine
-            .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
-            .unwrap_err();
-        assert!(
-            !matches!(err, Error::CleanupFailed { .. }),
-            "clean rollback should not report CleanupFailed: {err}"
-        );
-        assert!(err.to_string().contains("policy.toml.new"), "{err}");
-        assert_eq!(
-            lab.engine.policy(&lab.name).unwrap().version.version,
-            before
-        );
-        assert_eq!(lab.runtime(), None);
-        assert!(!lab.home.join("openclaw-calls").exists(), "nothing ran");
-        assert!(!record.with_extension("new").exists());
-        assert_eq!(std::fs::read(&record).unwrap(), prior_bytes);
-
-        // Fix policy-save obstruction and populate native settings: retry sees
-        // Hermes's restored record (not OpenClaw's) and preserves settings.
-        std::fs::remove_dir(policy_file.with_extension("toml.new")).unwrap();
-        std::fs::create_dir_all(lab.home.join(".openclaw")).unwrap();
-        std::fs::write(lab.home.join(".openclaw/openclaw.json"), "{}").unwrap();
-        let end = done(
-            lab.engine
-                .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
-                .unwrap(),
-        );
-        assert!(end.installed);
-        assert_eq!(read_openclaw_allow_legacy_auth(&lab.home), None);
-        assert_eq!(
-            std::fs::read_to_string(lab.home.join(".openclaw/openclaw.json")).unwrap(),
-            "{}"
-        );
-        assert!(!record.exists());
-    }
-
-    // Rollback restore failure during policy-save failure: CleanupFailed is
-    // reported and the replacement record is disarmed.
-    {
-        let lab = Lab::new();
-        let runtime = TestOpenClaw::new(lab._dir.path());
-        let record = lab.engine.fresh_install_record(&lab.name);
-        std::fs::write(&record, "hermes\n").unwrap();
-        let policy_file = lab.engine.layout.policy_file("home");
-        std::fs::create_dir(policy_file.with_extension("toml.new")).unwrap();
-        let before = lab.engine.policy(&lab.name).unwrap().version.version;
-
-        let mut ops = crate::engine::runtime::FreshInstallOps::real();
-        let mut renames = 0u32;
-        ops.rename_file = Box::new(move |from, to| {
-            renames += 1;
-            if renames == 1 {
-                std::fs::rename(from, to)
-            } else {
-                Err(std::io::Error::other(
-                    "injected policy-save restore failure",
-                ))
-            }
-        });
-        let err = lab
-            .engine
-            .install_runtime_with_ops(&alice(), &lab.name, &runtime, Confirm::Yes, &mut ops)
-            .unwrap_err();
-        let Error::CleanupFailed { error, left } = &err else {
-            panic!("expected CleanupFailed, got: {err}");
-        };
-        assert!(error.to_string().contains("policy.toml.new"), "{err}");
-        assert!(
-            left.contains("injected policy-save restore failure"),
-            "{left}"
-        );
-        assert!(left.contains("hermes"), "{left}");
-        assert_eq!(
-            lab.engine.policy(&lab.name).unwrap().version.version,
-            before
-        );
-        assert_eq!(lab.runtime(), None);
-        assert!(!lab.home.join("openclaw-calls").exists(), "nothing ran");
-        assert_ne!(std::fs::read_to_string(&record).unwrap(), "openclaw\n");
-
-        std::fs::remove_dir(policy_file.with_extension("toml.new")).unwrap();
-        std::fs::create_dir_all(lab.home.join(".openclaw")).unwrap();
-        std::fs::write(lab.home.join(".openclaw/openclaw.json"), "{}").unwrap();
-        let retry_err = lab
-            .engine
-            .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
-            .unwrap_err();
-        assert!(
-            retry_err.to_string().contains("fresh-install record"),
-            "{retry_err}"
-        );
-        assert_eq!(read_openclaw_allow_legacy_auth(&lab.home), None);
-    }
-}
-
-/// Syncing the sandbox folder after unlinking a newly written record or
-/// restoring a foreign prior record during rollback must not silently discard
-/// errors: it reports CleanupFailed truthfully without claiming live state
-/// stayed unchanged.
-#[test]
-fn rollback_folder_sync_failure_reports_cleanup_failed_truthfully() {
-    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
-
-    // No prior record, policy save fails, rollback unlink succeeds, folder sync fails.
-    {
-        let lab = Lab::new();
-        let runtime = TestOpenClaw::new(lab._dir.path());
-        let record = lab.engine.fresh_install_record(&lab.name);
-        let policy_file = lab.engine.layout.policy_file("home");
-        std::fs::create_dir(policy_file.with_extension("toml.new")).unwrap();
-
-        let mut ops = crate::engine::runtime::FreshInstallOps::real();
-        let mut syncs = 0u32;
-        ops.sync_dir = Box::new(move |dir| {
-            syncs += 1;
-            if syncs == 1 {
-                dir.sync_all()
-            } else {
-                Err(std::io::Error::other("injected unlink folder sync failure"))
-            }
-        });
-        let err = lab
-            .engine
-            .install_runtime_with_ops(&alice(), &lab.name, &runtime, Confirm::Yes, &mut ops)
-            .unwrap_err();
-        let Error::CleanupFailed { error, left } = &err else {
-            panic!("expected CleanupFailed on rollback unlink folder sync failure, got: {err}");
-        };
-        assert!(error.to_string().contains("policy.toml.new"), "{err}");
-        assert!(
-            left.contains("injected unlink folder sync failure"),
-            "{left}"
-        );
-        assert!(
-            left.contains("removed"),
-            "must truthfully report the file was removed in live state: {left}"
-        );
-        assert!(!record.exists(), "unlink succeeded in live state");
-    }
-
-    // Foreign prior record, policy save fails, restore rename succeeds, folder sync fails.
-    {
-        let lab = Lab::new();
-        let runtime = TestOpenClaw::new(lab._dir.path());
-        let record = lab.engine.fresh_install_record(&lab.name);
-        std::fs::write(&record, "hermes\n").unwrap();
-        let policy_file = lab.engine.layout.policy_file("home");
-        std::fs::create_dir(policy_file.with_extension("toml.new")).unwrap();
-
-        let mut ops = crate::engine::runtime::FreshInstallOps::real();
-        let mut syncs = 0u32;
-        ops.sync_dir = Box::new(move |dir| {
-            syncs += 1;
-            if syncs == 1 {
-                dir.sync_all()
-            } else {
-                Err(std::io::Error::other(
-                    "injected restore folder sync failure",
-                ))
-            }
-        });
-        let err = lab
-            .engine
-            .install_runtime_with_ops(&alice(), &lab.name, &runtime, Confirm::Yes, &mut ops)
-            .unwrap_err();
-        let Error::CleanupFailed { error, left } = &err else {
-            panic!("expected CleanupFailed on rollback restore folder sync failure, got: {err}");
-        };
-        assert!(error.to_string().contains("policy.toml.new"), "{err}");
-        assert!(
-            left.contains("injected restore folder sync failure"),
-            "{left}"
-        );
-        assert!(left.contains("hermes"), "{left}");
-        assert!(
-            left.contains("put back"),
-            "must truthfully report the prior record was put back in live state: {left}"
-        );
-        assert_eq!(
-            std::fs::read_to_string(&record).unwrap(),
-            "hermes\n",
-            "restore rename succeeded in live state"
-        );
-    }
-
-    // Post-rename sync fails AND rollback folder sync fails (no prior record).
-    {
-        let lab = Lab::new();
-        let runtime = TestOpenClaw::new(lab._dir.path());
-        let record = lab.engine.fresh_install_record(&lab.name);
-
-        let mut ops = crate::engine::runtime::FreshInstallOps::real();
-        ops.sync_dir = Box::new(|_| Err(std::io::Error::other("injected persistent sync failure")));
-        let err = lab
-            .engine
-            .install_runtime_with_ops(&alice(), &lab.name, &runtime, Confirm::Yes, &mut ops)
-            .unwrap_err();
-        let Error::CleanupFailed { error, left } = &err else {
-            panic!("expected CleanupFailed when both syncs fail, got: {err}");
-        };
-        assert!(
-            error
-                .to_string()
-                .contains("injected persistent sync failure"),
-            "{err}"
-        );
-        assert!(left.contains("injected persistent sync failure"), "{left}");
-        assert!(!record.exists(), "unlink succeeded in live state");
-    }
+/// The `fresh-install-init.*` entries beside the record in `lab`'s
+/// sandbox folder.
+fn record_leftovers(lab: &Lab) -> Vec<String> {
+    let mut left: Vec<String> = std::fs::read_dir(lab.engine.layout.sandbox_dir("home"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("fresh-install-init."))
+        .collect();
+    left.sort();
+    left
 }
 
 /// The installer succeeded and the runtime is recorded, then the
 /// fresh-install record cannot be removed: the install fails saying what it
 /// did and how to recover, its policy is resolved with the runtime's
-/// destinations, and the settings already in the home stay as they were.
+/// destinations, the settings enclos created stay as they are, and the
+/// record is put back as it was, nothing left beside it.
 #[test]
 fn a_fresh_install_record_that_cannot_be_removed_fails_after_recording_the_runtime() {
     use crate::model::audit::AuditResult;
     let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
     let lab = Lab::new();
     let runtime = TestOpenClaw::new(lab._dir.path());
-    // Settings already in the home: not a fresh install.
-    std::fs::create_dir_all(lab.home.join(".openclaw")).unwrap();
-    std::fs::write(lab.home.join(".openclaw/openclaw.json"), "{}").unwrap();
     let record = lab.engine.fresh_install_record(&lab.name);
-    // A part that cannot be removed as a file.
-    std::fs::create_dir(record.with_extension("new")).unwrap();
     let before = lab.engine.policy(&lab.name).unwrap().version.version;
 
+    let mut ops = record_removal_fails();
     let err = lab
         .engine
-        .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
+        .install_runtime_with_ops(&alice(), &lab.name, &runtime, Confirm::Yes, &mut ops)
         .unwrap_err();
+    drop(ops);
     let Error::FailedAfter { error, done } = &err else {
         panic!("not said as done: {err}");
     };
@@ -7653,13 +6797,24 @@ fn a_fresh_install_record_that_cannot_be_removed_fails_after_recording_the_runti
         "{done}"
     );
 
+    assert!(
+        error
+            .to_string()
+            .contains("injected record removal failure")
+    );
     assert_eq!(lab.runtime(), Some(RuntimeKind::OpenClaw));
     assert!(lab.engine.policy(&lab.name).unwrap().version.version > before);
     assert!(lab.allows("registry.npmjs.org"));
-    assert_eq!(read_openclaw_allow_legacy_auth(&lab.home), None);
     assert_eq!(
-        std::fs::read_to_string(lab.home.join(".openclaw/openclaw.json")).unwrap(),
-        "{}"
+        read_openclaw_allow_legacy_auth(&lab.home),
+        Some(serde_json::Value::Bool(false))
+    );
+    let kept = std::fs::read_to_string(&record).unwrap();
+    assert!(kept.ends_with("phase=created\n"), "{kept}");
+    assert!(
+        record_leftovers(&lab).is_empty(),
+        "{:?}",
+        record_leftovers(&lab)
     );
 
     let entries = lab.engine.audit(None).unwrap();
@@ -7679,6 +6834,86 @@ fn a_fresh_install_record_that_cannot_be_removed_fails_after_recording_the_runti
             .contains("after recording openclaw as installed"),
         "{outcome:?}"
     );
+
+    // The reinstall the error advises runs the installer again, writes
+    // nothing into the settings, and removes that record, this instance's
+    // and OpenClaw's own.
+    let config = std::fs::read(lab.home.join(".openclaw/openclaw.json")).unwrap();
+    let end = super::done(
+        lab.engine
+            .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
+            .unwrap(),
+    );
+    assert!(end.installed);
+    assert!(!record.exists());
+    assert!(record_leftovers(&lab).is_empty());
+    assert_eq!(
+        std::fs::read(lab.home.join(".openclaw/openclaw.json")).unwrap(),
+        config
+    );
+}
+
+/// A reinstall never removes a fresh-install record it did not read as its
+/// own: one of another instance, another runtime, an `intent`, or anything
+/// enclos does not write, left in the sandbox's folder, stays byte for byte.
+#[test]
+fn a_reinstall_keeps_a_record_that_is_not_its_own() {
+    use crate::engine::runtime::{FreshInstallPhase, FreshInstallRecord};
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let lab = Lab::new();
+    let runtime = TestOpenClaw::new(lab._dir.path());
+    let record = lab.engine.fresh_install_record(&lab.name);
+    assert!(
+        done(
+            lab.engine
+                .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
+                .unwrap()
+        )
+        .installed
+    );
+    let foreign = [
+        "openclaw\n".to_owned(),
+        FreshInstallRecord {
+            runtime: RuntimeKind::OpenClaw,
+            instance_id: "another-instance".into(),
+            attempt_id: "a".into(),
+            phase: FreshInstallPhase::Created,
+        }
+        .format(),
+        fresh_record(&lab, RuntimeKind::Hermes, FreshInstallPhase::Created),
+        fresh_record(&lab, RuntimeKind::OpenClaw, FreshInstallPhase::Intent),
+    ];
+    for bytes in foreign {
+        std::fs::write(&record, &bytes).unwrap();
+        let end = done(
+            lab.engine
+                .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
+                .unwrap(),
+        );
+        assert!(end.installed);
+        assert_eq!(std::fs::read_to_string(&record).unwrap(), bytes);
+        assert!(record_leftovers(&lab).is_empty());
+    }
+    // A link at the record's name is not followed, and stays.
+    let outside = tempfile::tempdir().unwrap();
+    let target = outside.path().join("target");
+    std::fs::write(
+        &target,
+        fresh_record(&lab, RuntimeKind::OpenClaw, FreshInstallPhase::Created),
+    )
+    .unwrap();
+    std::fs::remove_file(&record).unwrap();
+    std::os::unix::fs::symlink(&target, &record).unwrap();
+    assert!(
+        done(
+            lab.engine
+                .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
+                .unwrap()
+        )
+        .installed
+    );
+    assert!(record.is_symlink());
+    assert!(target.exists());
 }
 
 /// A live policy edit made while the installer runs is resolved without the
@@ -7692,8 +6927,6 @@ fn mid_installer_live_policy_edit_is_reresolved_even_on_marker_clear_failure() {
     let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
     let lab = Lab::new();
     let runtime = TestOpenClaw::new(lab._dir.path());
-    std::fs::create_dir_all(lab.home.join(".openclaw")).unwrap();
-    std::fs::write(lab.home.join(".openclaw/openclaw.json"), "{}").unwrap();
     // Keep listening off so a live network edit during the install does not
     // differ in `listen` (which would require a restart / pending policy).
     let init_policy = lab.engine.layout.read_policy("home").unwrap();
@@ -7703,8 +6936,6 @@ fn mid_installer_live_policy_edit_is_reresolved_even_on_marker_clear_failure() {
     lab.engine
         .policy_edit(&alice(), &lab.name, &init_policy, &init_after, Confirm::Yes)
         .unwrap();
-    let record = lab.engine.fresh_install_record(&lab.name);
-    std::fs::create_dir(record.with_extension("new")).unwrap();
     std::fs::write(lab.home.join("installer-wait-for-policy-edit"), "").unwrap();
 
     let home = lab.home.clone();
@@ -7743,10 +6974,12 @@ fn mid_installer_live_policy_edit_is_reresolved_even_on_marker_clear_failure() {
         );
         std::fs::write(home.join("installer-resume"), "").unwrap();
     });
+    let mut ops = record_removal_fails();
     let err = lab
         .engine
-        .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
+        .install_runtime_with_ops(&alice(), &lab.name, &runtime, Confirm::Yes, &mut ops)
         .unwrap_err();
+    drop(ops);
     editor.join().unwrap();
 
     let Error::FailedAfter { error, done } = &err else {
@@ -7778,8 +7011,8 @@ fn mid_installer_live_policy_edit_is_reresolved_even_on_marker_clear_failure() {
         "final resolve_with_runtime must restore OpenClaw destinations"
     );
     assert_eq!(
-        std::fs::read_to_string(lab.home.join(".openclaw/openclaw.json")).unwrap(),
-        "{}"
+        read_openclaw_allow_legacy_auth(&lab.home),
+        Some(serde_json::Value::Bool(false))
     );
 }
 
@@ -7794,10 +7027,7 @@ fn mid_installer_pending_policy_edit_is_reresolved_and_guides_recovery_on_marker
     let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
     let lab = Lab::new();
     let runtime = TestOpenClaw::new(lab._dir.path());
-    std::fs::create_dir_all(lab.home.join(".openclaw")).unwrap();
-    std::fs::write(lab.home.join(".openclaw/openclaw.json"), "{}").unwrap();
     let record = lab.engine.fresh_install_record(&lab.name);
-    std::fs::create_dir(record.with_extension("new")).unwrap();
     std::fs::write(lab.home.join("installer-wait-for-policy-edit"), "").unwrap();
 
     let home = lab.home.clone();
@@ -7836,10 +7066,12 @@ fn mid_installer_pending_policy_edit_is_reresolved_and_guides_recovery_on_marker
         );
         std::fs::write(home.join("installer-resume"), "").unwrap();
     });
+    let mut ops = record_removal_fails();
     let err = lab
         .engine
-        .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
+        .install_runtime_with_ops(&alice(), &lab.name, &runtime, Confirm::Yes, &mut ops)
         .unwrap_err();
+    drop(ops);
     editor.join().unwrap();
 
     let Error::FailedAfter {
@@ -7888,7 +7120,7 @@ fn mid_installer_pending_policy_edit_is_reresolved_and_guides_recovery_on_marker
 
     // Fixing the marker-clear cause alone is not enough while policy is
     // pending: retry is rejected with PolicyPending.
-    std::fs::remove_dir(record.with_extension("new")).unwrap();
+    let created = std::fs::read(lab.home.join(".openclaw/openclaw.json")).unwrap();
     std::fs::remove_file(lab.home.join("installer-wait-for-policy-edit")).unwrap();
     let retry_blocked = lab
         .engine
@@ -7912,10 +7144,9 @@ fn mid_installer_pending_policy_edit_is_reresolved_and_guides_recovery_on_marker
     assert!(end.installed);
     assert!(end.version.is_some());
     assert!(!record.exists());
-    assert_eq!(read_openclaw_allow_legacy_auth(&lab.home), None);
     assert_eq!(
-        std::fs::read_to_string(lab.home.join(".openclaw/openclaw.json")).unwrap(),
-        "{}"
+        std::fs::read(lab.home.join(".openclaw/openclaw.json")).unwrap(),
+        created
     );
 }
 
@@ -7928,12 +7159,8 @@ fn marker_clear_failure_with_unreadable_pending_policy_gives_conditional_retry_g
     let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
     let lab = Lab::new();
     let runtime = TestOpenClaw::new(lab._dir.path());
-    std::fs::create_dir_all(lab.home.join(".openclaw")).unwrap();
-    std::fs::write(lab.home.join(".openclaw/openclaw.json"), "{}").unwrap();
-    let record = lab.engine.fresh_install_record(&lab.name);
-    std::fs::create_dir(record.with_extension("new")).unwrap();
 
-    let mut ops = crate::engine::runtime::FreshInstallOps::real();
+    let mut ops = record_removal_fails();
     ops.check_pending_policy = Some(Box::new(|_| {
         Err(Error::Session {
             what: "injected pending_policy read failure".into(),
@@ -7974,430 +7201,6 @@ fn marker_clear_failure_with_unreadable_pending_policy_gives_conditional_retry_g
     assert_eq!(lab.runtime(), Some(RuntimeKind::OpenClaw));
 }
 
-fn v2_fresh_install_record(
-    lab: &Lab,
-    kind: RuntimeKind,
-    phase: crate::engine::runtime::FreshInstallPhase,
-    prior_bytes: Option<Vec<u8>>,
-) -> String {
-    let instance_id = lab
-        .engine
-        .state
-        .get(&lab.name)
-        .unwrap()
-        .unwrap()
-        .instance_id;
-    crate::engine::runtime::FreshInstallV2 {
-        runtime: kind,
-        instance_id,
-        attempt_id: "attempt-fixture-1".to_owned(),
-        phase,
-        prior_bytes,
-    }
-    .format()
-}
-
-/// A legacy bare same-runtime marker (`openclaw\n`) lacks sandbox-instance and
-/// started-attempt ownership: enclos never infers that an installer ran from a
-/// marker alone and fails closed on both DryRun and Yes.
-#[test]
-fn legacy_unowned_same_runtime_marker_is_refused_fail_closed() {
-    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
-    let lab = Lab::new();
-    let runtime = TestOpenClaw::new(lab._dir.path());
-    let record = lab.engine.fresh_install_record(&lab.name);
-    std::fs::write(&record, "openclaw\n").unwrap();
-    std::fs::create_dir_all(lab.home.join(".openclaw")).unwrap();
-    std::fs::write(lab.home.join(".openclaw/openclaw.json"), "{}").unwrap();
-    let before_policy = lab.engine.policy(&lab.name).unwrap().version.version;
-
-    for confirm in [Confirm::DryRun, Confirm::Yes] {
-        let err = lab
-            .engine
-            .install_runtime_with(&alice(), &lab.name, &runtime, confirm)
-            .unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("does not establish sandbox-instance and started-attempt ownership"),
-            "{confirm:?}: {err}"
-        );
-    }
-    assert_eq!(lab.runtime(), None);
-    assert_eq!(
-        lab.engine.policy(&lab.name).unwrap().version.version,
-        before_policy
-    );
-    assert!(!lab.home.join("openclaw-calls").exists());
-    assert_eq!(std::fs::read_to_string(&record).unwrap(), "openclaw\n");
-}
-
-/// Process interruption after Phase 1 (`prepared` record + temporary policy
-/// saved) and before session start:
-/// - DryRun does not treat `prepared` as fresh-install provenance;
-/// - operator populates home with absent or explicit settings;
-/// - retry recovers the `prepared` record and revokes temporary destinations,
-///   then preserves both absent and explicit settings untouched.
-#[test]
-fn phase_interruption_after_prepare_recovers_temporary_policy_and_preserves_populated_home() {
-    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
-    for (config_json, expected_value) in [
-        ("{}", None),
-        (
-            r#"{"browser":{"extensionRelay":{"allowLegacyAuth":true}}}"#,
-            Some(serde_json::Value::Bool(true)),
-        ),
-    ] {
-        let lab = Lab::new();
-        let runtime = TestOpenClaw::new(lab._dir.path());
-        let record = lab.engine.fresh_install_record(&lab.name);
-
-        // Simulate process interruption right after Phase 1 (`prepared` record
-        // + temporary policy saved), before `start_session` runs.
-        let mut ops = crate::engine::runtime::FreshInstallOps::real();
-        ops.after_prepare = Some(Box::new(|engine, name| {
-            let text = std::fs::read_to_string(engine.fresh_install_record(name)).unwrap();
-            assert!(text.contains("phase=prepared\n"), "{text}");
-            assert!(
-                engine
-                    .state
-                    .active_policy(name)
-                    .unwrap()
-                    .unwrap()
-                    .1
-                    .inputs
-                    .adapter
-                    .is_some(),
-                "temporary runtime destinations are active right after prepare"
-            );
-            Err(Error::Session {
-                what: "simulated process interruption after prepare".into(),
-            })
-        }));
-        let err = lab
-            .engine
-            .install_runtime_with_ops(&alice(), &lab.name, &runtime, Confirm::Yes, &mut ops)
-            .unwrap_err();
-        assert!(err.to_string().contains("simulated process interruption"));
-        assert!(!lab.home.join("openclaw-calls").exists());
-        assert!(
-            std::fs::read_to_string(&record)
-                .unwrap()
-                .contains("phase=prepared\n")
-        );
-        assert!(lab.allows("registry.npmjs.org"));
-
-        // Operator populates the home while no runtime is recorded.
-        std::fs::create_dir_all(lab.home.join(".openclaw")).unwrap();
-        std::fs::write(lab.home.join(".openclaw/openclaw.json"), config_json).unwrap();
-
-        // DryRun must not plan fresh-install defaults from a `prepared` record.
-        let Planned::DryRun(plan) = lab
-            .engine
-            .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::DryRun)
-            .unwrap()
-        else {
-            panic!("expected DryRun");
-        };
-        assert!(
-            !plan
-                .changes
-                .iter()
-                .any(|c| c.contains("initialize fresh openclaw defaults")),
-            "prepared record must not bypass is_fresh_home in DryRun: {plan:?}"
-        );
-
-        // Retry recovers the `prepared` record and temporary policy, then sees
-        // the operator-populated home as pre-existing and leaves settings untouched.
-        let end = done(
-            lab.engine
-                .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
-                .unwrap(),
-        );
-        assert!(end.installed);
-        assert_eq!(end.kept, None);
-        assert!(!record.exists());
-        assert_eq!(read_openclaw_allow_legacy_auth(&lab.home), expected_value);
-        assert_eq!(
-            std::fs::read_to_string(lab.home.join(".openclaw/openclaw.json")).unwrap(),
-            config_json
-        );
-    }
-}
-
-/// Process interruption after Phase 1 when `prepared` replaced a foreign prior
-/// record (`hermes\n`): recovery restores the exact foreign bytes verbatim and
-/// revokes temporary runtime destinations even if the subsequent attempt fails
-/// before saving policy.
-#[test]
-fn phase_interruption_after_prepare_restores_foreign_prior_bytes_and_revokes_temp_destinations() {
-    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
-    let lab = Lab::new();
-    let runtime = TestOpenClaw::new(lab._dir.path());
-    let record = lab.engine.fresh_install_record(&lab.name);
-    let prior_bytes = b"hermes\n";
-    std::fs::write(&record, prior_bytes).unwrap();
-
-    // Simulate interruption right after Phase 1.
-    let mut ops = crate::engine::runtime::FreshInstallOps::real();
-    ops.after_prepare = Some(Box::new(|_, _| {
-        Err(Error::Session {
-            what: "simulated interruption after prepare".into(),
-        })
-    }));
-    let _ = lab
-        .engine
-        .install_runtime_with_ops(&alice(), &lab.name, &runtime, Confirm::Yes, &mut ops)
-        .unwrap_err();
-    assert!(lab.allows("registry.npmjs.org"));
-    assert!(
-        std::fs::read_to_string(&record)
-            .unwrap()
-            .contains("phase=prepared\n")
-    );
-
-    // Make the next attempt fail at `policy.toml` write so it never saves
-    // OpenClaw's policy: recovery must already have revoked temporary
-    // destinations and restored the exact foreign record bytes!
-    let policy_file = lab.engine.layout.policy_file("home");
-    std::fs::create_dir(policy_file.with_extension("toml.new")).unwrap();
-    let err = lab
-        .engine
-        .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
-        .unwrap_err();
-    assert!(err.to_string().contains("policy.toml.new"), "{err}");
-    assert!(
-        !lab.allows("registry.npmjs.org"),
-        "temporary runtime destinations must not remain indefinitely after recovery"
-    );
-    assert_eq!(
-        std::fs::read(&record).unwrap(),
-        prior_bytes,
-        "foreign prior record exact bytes must be restored"
-    );
-}
-
-/// Session-start failure before installer execution (pre-spawn hook failure and
-/// post-rename directory sync failure during `prepared -> started` transition)
-/// rolls back the record, restores any prior foreign bytes, revokes temporary
-/// policy destinations, and lets a retry preserve an operator-populated home.
-#[test]
-fn session_start_failure_and_pre_spawn_sync_failure_roll_back_provenance_and_preserve_populated_home()
- {
-    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
-
-    // Case 1: session-start fails before transitioning `prepared -> started`.
-    {
-        let lab = Lab::new();
-        let runtime = TestOpenClaw::new(lab._dir.path());
-        let record = lab.engine.fresh_install_record(&lab.name);
-        let mut ops = crate::engine::runtime::FreshInstallOps::real();
-        ops.before_spawn = Some(Box::new(|_, _| {
-            Err(Error::Session {
-                what: "injected pre-spawn session start failure".into(),
-            })
-        }));
-        let err = lab
-            .engine
-            .install_runtime_with_ops(&alice(), &lab.name, &runtime, Confirm::Yes, &mut ops)
-            .unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("injected pre-spawn session start failure")
-        );
-        assert!(!lab.home.join("openclaw-calls").exists());
-        assert!(!record.exists(), "prepared record must be rolled back");
-        assert!(
-            !lab.allows("registry.npmjs.org"),
-            "temporary destinations must be revoked"
-        );
-
-        // Operator populates home with absent allowLegacyAuth; retry keeps it absent.
-        std::fs::create_dir_all(lab.home.join(".openclaw")).unwrap();
-        std::fs::write(lab.home.join(".openclaw/openclaw.json"), "{}").unwrap();
-        let end = done(
-            lab.engine
-                .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
-                .unwrap(),
-        );
-        assert!(end.installed);
-        assert_eq!(read_openclaw_allow_legacy_auth(&lab.home), None);
-        assert_eq!(
-            std::fs::read_to_string(lab.home.join(".openclaw/openclaw.json")).unwrap(),
-            "{}"
-        );
-    }
-
-    // Case 2: post-rename directory sync fails during `prepared -> started`
-    // transition right before `spawn_with`: installer never spawns, foreign
-    // prior record bytes are restored verbatim, and temporary destinations are
-    // revoked.
-    {
-        let lab = Lab::new();
-        let runtime = TestOpenClaw::new(lab._dir.path());
-        let record = lab.engine.fresh_install_record(&lab.name);
-        let prior_bytes = b"hermes\n";
-        std::fs::write(&record, prior_bytes).unwrap();
-
-        let mut ops = crate::engine::runtime::FreshInstallOps::real();
-        let mut sync_calls = 0usize;
-        ops.sync_dir = Box::new(move |dir| {
-            sync_calls += 1;
-            // Call 1: Phase 1 `prepared` sync succeeds.
-            // Call 2: Phase 2 `started` post-rename sync fails!
-            // Call 3: Rollback restore sync succeeds.
-            if sync_calls == 2 {
-                Err(std::io::Error::other(
-                    "injected pre-spawn started dir sync failure",
-                ))
-            } else {
-                dir.sync_all()
-            }
-        });
-        let err = lab
-            .engine
-            .install_runtime_with_ops(&alice(), &lab.name, &runtime, Confirm::Yes, &mut ops)
-            .unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("injected pre-spawn started dir sync failure"),
-            "{err}"
-        );
-        assert!(
-            !lab.home.join("openclaw-calls").exists(),
-            "installer must not spawn if durable started state failed"
-        );
-        assert!(!lab.allows("registry.npmjs.org"));
-        assert_eq!(std::fs::read(&record).unwrap(), prior_bytes);
-    }
-}
-
-/// Process interruption after the `started` record is durable and before the
-/// installer is spawned: nothing ran, yet the record is on disk. The process
-/// dies there (a panic unwinds past every undo, as a kill would skip them),
-/// then the operator populates the home separately, with the setting absent
-/// or explicit. `started` proves no ownership of those files:
-/// - DryRun and the retry refuse it and ask for inspection, rather than
-///   treat the populated home as the installer's and set fresh defaults;
-/// - the record is kept byte for byte, with any prior foreign record it
-///   replaced still inside it;
-/// - the retry still revokes the temporary destinations the dead attempt left;
-/// - once the operator removes the record, the install treats the files as
-///   pre-existing and leaves the absent or explicit setting as it was.
-#[test]
-fn interruption_after_durable_started_before_spawn_refuses_populated_home() {
-    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
-    let hermes: &[u8] = b"hermes\n";
-    for (config_json, expected_value, prior) in [
-        ("{}", None, None),
-        (
-            r#"{"browser":{"extensionRelay":{"allowLegacyAuth":true}}}"#,
-            Some(serde_json::Value::Bool(true)),
-            None,
-        ),
-        ("{}", None, Some(hermes)),
-        (
-            r#"{"browser":{"extensionRelay":{"allowLegacyAuth":false}}}"#,
-            Some(serde_json::Value::Bool(false)),
-            Some(hermes),
-        ),
-    ] {
-        let lab = Lab::new();
-        let runtime = TestOpenClaw::new(lab._dir.path());
-        let record = lab.engine.fresh_install_record(&lab.name);
-        if let Some(prior) = prior {
-            std::fs::write(&record, prior).unwrap();
-        }
-
-        let mut ops = crate::engine::runtime::FreshInstallOps::real();
-        ops.after_started = Some(Box::new(|engine, name| {
-            let text = std::fs::read_to_string(engine.fresh_install_record(name)).unwrap();
-            assert!(text.contains("phase=started\n"), "{text}");
-            assert!(
-                !engine.sandbox_home(name).join("openclaw-calls").exists(),
-                "nothing was spawned yet"
-            );
-            panic!("simulated process death after durable started, before spawn");
-        }));
-        let died = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            lab.engine.install_runtime_with_ops(
-                &alice(),
-                &lab.name,
-                &runtime,
-                Confirm::Yes,
-                &mut ops,
-            )
-        }));
-        assert!(died.is_err(), "the attempt must die at the injected point");
-        drop(ops);
-
-        // As the dead process left it: `started` on disk, nothing ran,
-        // temporary destinations still active.
-        let left = std::fs::read(&record).unwrap();
-        let left_text = String::from_utf8(left.clone()).unwrap();
-        assert!(left_text.contains("phase=started\n"), "{left_text}");
-        match prior {
-            None => assert!(!left_text.contains("prior_hex="), "{left_text}"),
-            Some(_) => assert!(
-                left_text.contains("prior_hex=6865726d65730a\n"),
-                "the started record keeps the prior record's exact bytes: {left_text}"
-            ),
-        }
-        assert!(!lab.home.join("openclaw-calls").exists());
-        assert!(lab.allows("registry.npmjs.org"));
-        assert_eq!(lab.runtime(), None);
-
-        // The operator populates the home separately.
-        std::fs::create_dir_all(lab.home.join(".openclaw")).unwrap();
-        std::fs::write(lab.home.join(".openclaw/openclaw.json"), config_json).unwrap();
-
-        for confirm in [Confirm::DryRun, Confirm::Yes] {
-            let err = lab
-                .engine
-                .install_runtime_with(&alice(), &lab.name, &runtime, confirm)
-                .unwrap_err();
-            assert!(
-                err.to_string().contains("never saw that installer succeed"),
-                "{confirm:?}: {err}"
-            );
-            assert!(err.to_string().contains("enclos connect"), "{err}");
-        }
-        assert_eq!(
-            std::fs::read(&record).unwrap(),
-            left,
-            "the refused record is kept exactly"
-        );
-        assert!(!record.with_extension("new").exists());
-        assert!(!lab.home.join("openclaw-calls").exists(), "nothing ran");
-        assert_eq!(lab.runtime(), None);
-        assert!(
-            !lab.allows("registry.npmjs.org"),
-            "the retry revokes the dead attempt's temporary destinations"
-        );
-        assert_eq!(read_openclaw_allow_legacy_auth(&lab.home), expected_value);
-        assert_eq!(
-            std::fs::read_to_string(lab.home.join(".openclaw/openclaw.json")).unwrap(),
-            config_json
-        );
-
-        // After inspection the operator removes the record, as the message
-        // says: the files are pre-existing and keep their setting.
-        std::fs::remove_file(&record).unwrap();
-        let end = done(
-            lab.engine
-                .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
-                .unwrap(),
-        );
-        assert!(end.installed);
-        assert_eq!(end.kept, None);
-        assert_eq!(read_openclaw_allow_legacy_auth(&lab.home), expected_value);
-        assert_eq!(
-            std::fs::read_to_string(lab.home.join(".openclaw/openclaw.json")).unwrap(),
-            config_json
-        );
-        assert!(!record.exists());
-    }
-}
-
 /// Every file and folder under `home`, with each file's bytes (a link's
 /// target), so a test can show a home was left exactly as it was.
 fn home_snapshot(home: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
@@ -8423,148 +7226,85 @@ fn home_snapshot(home: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
     out
 }
 
-/// The backend's wrapper is spawned, but the installer never runs inside it
-/// (here: the staged installer is gone by the time the wrapper execs it, so
-/// the wrapper exits 127). A spawned wrapper is no proof that the installer
-/// ran, so the attempt keeps its `started` record and says so. The operator
-/// then populates the home separately, with the setting absent or explicit:
-/// - DryRun and the retry refuse the record rather than treat the populated
-///   home as the installer's and set fresh defaults;
-/// - the home is left exactly as it was, and the record byte for byte, with
-///   any prior foreign record it replaced still inside it;
-/// - once the operator removes the record, the install treats the files as
-///   pre-existing and leaves the absent or explicit setting as it was.
+/// The installer fails after enclos created the settings: they stay, with
+/// the `created` record, which the failed end names. A person then changes
+/// them on the host (removing the default, setting it `true`, or replacing
+/// the file with the same bytes): the retry creates nothing, runs the
+/// installer again, leaves the file byte for byte as the person left it, and
+/// says what the default is now; no OpenClaw command writes it.
 #[test]
-fn wrapper_spawned_without_installer_running_refuses_independently_populated_home() {
+fn a_failed_installer_keeps_the_created_settings_and_the_retry_writes_nothing_into_them() {
     let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
-    let hermes: &[u8] = b"hermes\n";
-    for (config_json, expected_value, prior) in [
-        ("{}", None, None),
+    for (person, said) in [
         (
-            r#"{"browser":{"extensionRelay":{"allowLegacyAuth":true}}}"#,
-            Some(serde_json::Value::Bool(true)),
-            None,
+            Some(r#"{"gateway":{"mode":"local"}}"#),
+            Some("browser.extensionRelay.allowLegacyAuth is not set"),
         ),
-        ("{}", None, Some(hermes)),
         (
-            r#"{"browser":{"extensionRelay":{"allowLegacyAuth":false}}}"#,
-            Some(serde_json::Value::Bool(false)),
-            Some(hermes),
+            Some(r#"{"browser":{"extensionRelay":{"allowLegacyAuth":true}}}"#),
+            Some("browser.extensionRelay.allowLegacyAuth is true"),
         ),
+        (None, None),
     ] {
         let lab = Lab::new();
         let runtime = TestOpenClaw::new(lab._dir.path());
         let record = lab.engine.fresh_install_record(&lab.name);
-        if let Some(prior) = prior {
-            std::fs::write(&record, prior).unwrap();
-        }
-
-        // Right before the wrapper is spawned, the staged installer goes:
-        // the spawn succeeds, and the wrapper cannot run the installer.
-        let mut ops = crate::engine::runtime::FreshInstallOps::real();
-        ops.after_started = Some(Box::new(|engine, name| {
-            let installers = engine.layout.sandbox_installers(name.as_str());
-            let mut removed = 0;
-            for entry in std::fs::read_dir(&installers).unwrap() {
-                let path = entry.unwrap().path();
-                let file = path.file_name().unwrap().to_string_lossy().into_owned();
-                if file.starts_with("openclaw-install-") && file.ends_with(".sh") {
-                    std::fs::remove_file(&path).unwrap();
-                    removed += 1;
-                }
-            }
-            assert_eq!(removed, 1, "exactly one staged installer");
-            Ok(())
-        }));
+        let config = lab.home.join(".openclaw/openclaw.json");
+        std::fs::write(lab.home.join("installer-creates-config-then-fails"), "").unwrap();
         let end = done(
             lab.engine
-                .install_runtime_with_ops(&alice(), &lab.name, &runtime, Confirm::Yes, &mut ops)
+                .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
                 .unwrap(),
         );
-        drop(ops);
         assert!(!end.installed);
-        assert_ne!(end.end.exit, 0, "the wrapper ran and failed");
-        assert!(
-            !lab.home.join(".local/share/openclaw").exists(),
-            "the installer never ran"
-        );
-        assert!(!lab.home.join(".openclaw").exists());
-        assert!(!lab.home.join("openclaw-calls").exists());
-        assert_eq!(lab.runtime(), None);
-        assert!(!lab.allows("registry.npmjs.org"));
-        let left = std::fs::read(&record).unwrap();
-
-        // The operator populates the home separately.
-        std::fs::create_dir_all(lab.home.join(".openclaw/agents")).unwrap();
-        std::fs::write(lab.home.join(".openclaw/openclaw.json"), config_json).unwrap();
-        let home_before = home_snapshot(&lab.home);
-
-        for confirm in [Confirm::DryRun, Confirm::Yes] {
-            let err = lab
-                .engine
-                .install_runtime_with(&alice(), &lab.name, &runtime, confirm)
-                .unwrap_err();
-            assert!(
-                err.to_string().contains("never saw that installer succeed"),
-                "{confirm:?}: {err}"
-            );
-            assert!(err.to_string().contains("enclos connect"), "{err}");
-        }
-        assert_eq!(
-            home_snapshot(&lab.home),
-            home_before,
-            "the refused retry leaves the home exactly as it was"
-        );
-        assert_eq!(
-            std::fs::read(&record).unwrap(),
-            left,
-            "the refused record is kept exactly"
-        );
-        assert!(!record.with_extension("new").exists());
-        assert_eq!(lab.runtime(), None);
-        assert!(!lab.allows("registry.npmjs.org"));
-        assert_eq!(read_openclaw_allow_legacy_auth(&lab.home), expected_value);
-
-        // What the failed attempt left and said: its own `started` record,
-        // holding the exact bytes of the record it replaced.
         assert_eq!(end.record_left.as_deref(), Some(record.as_path()));
         let note = end.record_left_note(&lab.name).unwrap();
-        assert!(note.contains("cannot tell whether it ran"), "{note}");
-        let left_text = String::from_utf8(left).unwrap();
-        assert!(left_text.contains("phase=started\n"), "{left_text}");
-        match prior {
-            None => assert!(!left_text.contains("prior_hex="), "{left_text}"),
-            Some(_) => assert!(
-                left_text.contains("prior_hex=6865726d65730a\n"),
-                "the started record keeps the prior record's exact bytes: {left_text}"
-            ),
-        }
+        assert!(
+            note.contains("runs the installer again without creating or changing them"),
+            "{note}"
+        );
+        assert_eq!(lab.runtime(), None);
+        assert!(!lab.allows("registry.npmjs.org"));
+        let left = std::fs::read_to_string(&record).unwrap();
+        assert!(left.ends_with("phase=created\n"), "{left}");
+        std::fs::remove_file(lab.home.join("installer-creates-config-then-fails")).unwrap();
 
-        // After inspection the operator removes the record, as the message
-        // says: the files are pre-existing and keep their setting.
-        std::fs::remove_file(&record).unwrap();
+        // The person's own bytes, or the very bytes enclos wrote written
+        // again by the person: enclos cannot tell these apart, and needs not.
+        let bytes = match person {
+            Some(text) => text.to_owned(),
+            None => crate::runtime::openclaw::OpenClaw
+                .fresh_settings()
+                .unwrap()
+                .contents
+                .to_owned(),
+        };
+        std::fs::remove_file(&config).unwrap();
+        std::fs::write(&config, &bytes).unwrap();
+
         let end = done(
             lab.engine
                 .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
                 .unwrap(),
         );
         assert!(end.installed);
-        assert_eq!(end.kept, None);
-        assert_eq!(read_openclaw_allow_legacy_auth(&lab.home), expected_value);
-        assert_eq!(
-            std::fs::read_to_string(lab.home.join(".openclaw/openclaw.json")).unwrap(),
-            config_json
-        );
+        assert_eq!(end.kept(), said);
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), bytes);
+        let calls = std::fs::read_to_string(lab.home.join("openclaw-calls")).unwrap_or_default();
+        assert!(!calls.contains("config set"), "no default ran: {calls}");
         assert!(!record.exists());
     }
 }
 
-/// Leftover installer receipts in `home`, by file name.
+/// Leftover receipts of an install's sessions in `home`, its installer's
+/// and its fresh-install defaults', by file name.
 fn installer_receipts(home: &Path) -> Vec<String> {
     let mut found: Vec<String> = std::fs::read_dir(home)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-        .filter(|file| file.starts_with(".enclos-installer-"))
+        .filter(|file| {
+            file.starts_with(".enclos-installer-") || file.starts_with(".enclos-default-")
+        })
         .collect();
     found.sort();
     found
@@ -8572,116 +7312,83 @@ fn installer_receipts(home: &Path) -> Vec<String> {
 
 /// The backend's wrapper exits 0, but the installer never ran inside it
 /// (here: the wrapper runs something other than enclos's install script).
-/// A zero exit is no proof that the installer ran, so the attempt must not
-/// write `succeeded`: it keeps its `started` record, with any prior foreign
-/// record's exact bytes inside it, sets no default and says so. The operator
-/// then populates the home separately, with the setting absent or explicit:
-/// - DryRun and the retry refuse the record and leave the home exactly as it
-///   was;
-/// - once the operator removes the record, the install treats the files as
-///   pre-existing and leaves the absent or explicit setting as it was.
+/// A zero exit is no proof that the installer ran: nothing is recorded as
+/// installed, the destinations are revoked, and the error, all `--json`
+/// gives, says the settings enclos created stay with their record. The retry
+/// runs the real installer, creates nothing, and installs.
 #[test]
-fn zero_wrapper_exit_without_installer_running_establishes_no_provenance() {
+fn a_zero_exit_without_the_installer_running_records_nothing_and_keeps_the_created_settings() {
     let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
-    let hermes: &[u8] = b"hermes\n";
-    for (config_json, expected_value, prior) in [
-        ("{}", None, None),
-        (
-            r#"{"browser":{"extensionRelay":{"allowLegacyAuth":true}}}"#,
-            Some(serde_json::Value::Bool(true)),
-            None,
-        ),
-        ("{}", None, Some(hermes)),
-        (
-            r#"{"browser":{"extensionRelay":{"allowLegacyAuth":false}}}"#,
-            Some(serde_json::Value::Bool(false)),
-            Some(hermes),
-        ),
-    ] {
-        let lab = Lab::new();
-        let runtime = TestOpenClaw::new(lab._dir.path());
-        let record = lab.engine.fresh_install_record(&lab.name);
-        if let Some(prior) = prior {
-            std::fs::write(&record, prior).unwrap();
-        }
+    let lab = Lab::new();
+    let runtime = TestOpenClaw::new(lab._dir.path());
+    let record = lab.engine.fresh_install_record(&lab.name);
+    let mut ops = crate::engine::runtime::FreshInstallOps::real();
+    ops.installer_command = Some(Box::new(|_| {
+        SandboxCommand::from_words(&["/bin/sh", "-c", "exit 0"])
+    }));
+    let err = lab
+        .engine
+        .install_runtime_with_ops(&alice(), &lab.name, &runtime, Confirm::Yes, &mut ops)
+        .unwrap_err();
+    drop(ops);
+    let said = err.to_string();
+    assert!(
+        said.contains("cannot tell whether the installer ran"),
+        "{said}"
+    );
+    assert!(said.contains("Nothing was recorded as installed"), "{said}");
+    assert!(
+        said.contains(&format!(
+            "with the fresh-install record {} that says enclos created them",
+            record.display()
+        )),
+        "{said}"
+    );
+    assert!(!lab.home.join(".local/share/openclaw").exists());
+    assert!(installer_receipts(&lab.home).is_empty());
+    assert_eq!(lab.runtime(), None);
+    assert!(!lab.allows("registry.npmjs.org"));
+    let created = std::fs::read(lab.home.join(".openclaw/openclaw.json")).unwrap();
+    let left = std::fs::read(&record).unwrap();
 
-        let mut ops = crate::engine::runtime::FreshInstallOps::real();
-        ops.installer_command = Some(Box::new(|_| {
-            SandboxCommand::from_words(&["/bin/sh", "-c", "exit 0"])
-        }));
-        let err = lab
-            .engine
-            .install_runtime_with_ops(&alice(), &lab.name, &runtime, Confirm::Yes, &mut ops)
-            .unwrap_err();
-        drop(ops);
-        let said = err.to_string();
-        assert!(
-            said.contains("cannot tell whether the installer ran"),
-            "{said}"
-        );
-        assert!(said.contains("Nothing was recorded as installed"), "{said}");
-        assert!(
-            said.contains("enclos kept the fresh-install record"),
-            "{said}"
-        );
-        assert!(!lab.home.join(".local/share/openclaw").exists());
-        assert!(!lab.home.join(".openclaw").exists());
-        assert!(!lab.home.join("openclaw-calls").exists(), "no default ran");
-        assert!(installer_receipts(&lab.home).is_empty());
-        assert_eq!(lab.runtime(), None);
-        assert!(!lab.allows("registry.npmjs.org"));
-        let left = std::fs::read(&record).unwrap();
-        let left_text = String::from_utf8(left.clone()).unwrap();
-        assert!(left_text.contains("phase=started\n"), "{left_text}");
-        match prior {
-            None => assert!(!left_text.contains("prior_hex="), "{left_text}"),
-            Some(_) => assert!(
-                left_text.contains("prior_hex=6865726d65730a\n"),
-                "the started record keeps the prior record's exact bytes: {left_text}"
-            ),
-        }
+    // DryRun says it leaves them, and changes nothing.
+    let Planned::DryRun(plan) = lab
+        .engine
+        .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::DryRun)
+        .unwrap()
+    else {
+        panic!("a dry run installed");
+    };
+    assert!(
+        plan.changes
+            .iter()
+            .any(|c| c
+                == "leave ~/.openclaw/openclaw.json, which an earlier install created, as it is"),
+        "{:?}",
+        plan.changes
+    );
+    assert_eq!(std::fs::read(&record).unwrap(), left);
 
-        // The operator populates the home separately.
-        std::fs::create_dir_all(lab.home.join(".openclaw/agents")).unwrap();
-        std::fs::write(lab.home.join(".openclaw/openclaw.json"), config_json).unwrap();
-        let home_before = home_snapshot(&lab.home);
-        for confirm in [Confirm::DryRun, Confirm::Yes] {
-            let err = lab
-                .engine
-                .install_runtime_with(&alice(), &lab.name, &runtime, confirm)
-                .unwrap_err();
-            assert!(
-                err.to_string().contains("never saw that installer succeed"),
-                "{confirm:?}: {err}"
-            );
-        }
-        assert_eq!(home_snapshot(&lab.home), home_before);
-        assert_eq!(std::fs::read(&record).unwrap(), left);
-        assert_eq!(lab.runtime(), None);
-        assert_eq!(read_openclaw_allow_legacy_auth(&lab.home), expected_value);
-
-        std::fs::remove_file(&record).unwrap();
-        let end = done(
-            lab.engine
-                .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
-                .unwrap(),
-        );
-        assert!(end.installed);
-        assert_eq!(end.kept, None);
-        assert_eq!(read_openclaw_allow_legacy_auth(&lab.home), expected_value);
-        assert_eq!(
-            std::fs::read_to_string(lab.home.join(".openclaw/openclaw.json")).unwrap(),
-            config_json
-        );
-        assert!(!record.exists());
-        assert!(installer_receipts(&lab.home).is_empty());
-    }
+    let end = done(
+        lab.engine
+            .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
+            .unwrap(),
+    );
+    assert!(end.installed);
+    assert_eq!(end.kept(), None);
+    assert_eq!(
+        std::fs::read(lab.home.join(".openclaw/openclaw.json")).unwrap(),
+        created
+    );
+    assert!(!record.exists());
+    assert!(installer_receipts(&lab.home).is_empty());
 }
 
 /// A zero exit with a receipt file at the attempt's name that does not hold
 /// the attempt's nonce (as something other than enclos's install script
-/// would leave it) is no evidence either: `started` stays, nothing is
-/// recorded, and the file is removed.
+/// would leave it) is no evidence either: nothing is recorded, the created
+/// settings stay with their record, and the file, which is not enclos's,
+/// is kept byte for byte.
 #[test]
 fn zero_exit_with_a_receipt_lacking_the_attempts_nonce_establishes_no_provenance() {
     let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
@@ -8716,198 +7423,72 @@ fn zero_exit_with_a_receipt_lacking_the_attempts_nonce_establishes_no_provenance
         said.contains("cannot tell whether the installer ran"),
         "{said}"
     );
-    assert!(installer_receipts(&lab.home).is_empty());
+    assert!(said.contains("is kept as it is"), "{said}");
+    let receipts = installer_receipts(&lab.home);
+    assert_eq!(receipts.len(), 1, "{receipts:?}");
+    assert_eq!(
+        std::fs::read_to_string(lab.home.join(&receipts[0])).unwrap(),
+        "forged\n"
+    );
     let left = std::fs::read_to_string(&record).unwrap();
-    assert!(left.contains("phase=started\n"), "{left}");
+    assert!(left.ends_with("phase=created\n"), "{left}");
     assert_eq!(lab.runtime(), None);
     assert!(!lab.allows("registry.npmjs.org"));
     assert!(!lab.home.join("openclaw-calls").exists());
 }
 
-/// Interrupted success: the installer ran and exited 0 and its receipt is in
-/// the home, but enclos dies before it checks the receipt and publishes
-/// `succeeded` (a panic here, which skips what a kill would skip; the
-/// receipt is removed by no guard). Nothing shows whose files are in the
-/// home now, so ownership is resolved conservatively:
-/// - DryRun and the retry refuse the `started` record, keep it byte for byte
-///   with any prior foreign record inside it, and leave the home, the
-///   operator's absent or explicit setting and the leftover receipt as they
-///   are;
-/// - the refusal names the leftover receipt, which no later attempt reads;
-/// - the retry still revokes the dead attempt's temporary destinations;
-/// - once the operator removes the record, the install treats the files as
-///   pre-existing and sets no default.
+/// enclos dies after the installer exited 0, before it reads the receipt (a
+/// panic, which skips what a kill would skip): the settings it created
+/// stay, with the `created` record, and the receipt in the home, which no
+/// later attempt reads. No destination of the runtime is in force: none
+/// was allowed before recording. A person then removes the default on the
+/// host. The retry creates nothing, runs the installer again, keeps the
+/// person's file and says the default is not set.
 #[test]
-fn interrupted_success_before_succeeded_is_refused_and_reports_the_leftover_receipt() {
+fn a_crash_after_the_installer_exited_keeps_the_created_settings_for_the_retry() {
     let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
-    let hermes: &[u8] = b"hermes\n";
-    for (config_json, expected_value, prior) in [
-        ("{}", None, None),
-        (
-            r#"{"browser":{"extensionRelay":{"allowLegacyAuth":true}}}"#,
-            Some(serde_json::Value::Bool(true)),
-            Some(hermes),
-        ),
-    ] {
-        let lab = Lab::new();
-        let runtime = TestOpenClaw::new(lab._dir.path());
-        let record = lab.engine.fresh_install_record(&lab.name);
-        if let Some(prior) = prior {
-            std::fs::write(&record, prior).unwrap();
-        }
-
-        let mut ops = crate::engine::runtime::FreshInstallOps::real();
-        ops.after_installer_exit = Some(Box::new(|_, _| {
-            panic!("simulated process death after the installer exited 0");
-        }));
-        let died = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            lab.engine.install_runtime_with_ops(
-                &alice(),
-                &lab.name,
-                &runtime,
-                Confirm::Yes,
-                &mut ops,
-            )
-        }));
-        assert!(died.is_err(), "the attempt must die at the injected point");
-        drop(ops);
-
-        // As the dead process left it: the installer ran, its receipt is
-        // in the home, the record still says `started`.
-        assert!(lab.home.join(".local/share/openclaw/bin/openclaw").exists());
-        assert!(!lab.home.join("openclaw-calls").exists(), "no default ran");
-        let receipts = installer_receipts(&lab.home);
-        assert_eq!(receipts.len(), 1, "{receipts:?}");
-        let left = std::fs::read(&record).unwrap();
-        let left_text = String::from_utf8(left.clone()).unwrap();
-        assert!(left_text.contains("phase=started\n"), "{left_text}");
-        match prior {
-            None => assert!(!left_text.contains("prior_hex="), "{left_text}"),
-            Some(_) => assert!(
-                left_text.contains("prior_hex=6865726d65730a\n"),
-                "the started record keeps the prior record's exact bytes: {left_text}"
-            ),
-        }
-        assert!(lab.allows("registry.npmjs.org"));
-
-        // The operator populates the home separately.
-        std::fs::create_dir_all(lab.home.join(".openclaw/agents")).unwrap();
-        std::fs::write(lab.home.join(".openclaw/openclaw.json"), config_json).unwrap();
-        let home_before = home_snapshot(&lab.home);
-        for confirm in [Confirm::DryRun, Confirm::Yes] {
-            let err = lab
-                .engine
-                .install_runtime_with(&alice(), &lab.name, &runtime, confirm)
-                .unwrap_err();
-            let said = err.to_string();
-            assert!(
-                said.contains("never saw that installer succeed"),
-                "{confirm:?}: {said}"
-            );
-            assert!(said.contains(&receipts[0]), "{confirm:?}: {said}");
-        }
-        assert_eq!(home_snapshot(&lab.home), home_before);
-        assert_eq!(std::fs::read(&record).unwrap(), left);
-        assert_eq!(lab.runtime(), None);
-        assert!(!lab.allows("registry.npmjs.org"));
-        assert_eq!(read_openclaw_allow_legacy_auth(&lab.home), expected_value);
-
-        // After inspection the operator removes the record and the receipt.
-        std::fs::remove_file(&record).unwrap();
-        std::fs::remove_file(lab.home.join(&receipts[0])).unwrap();
-        let end = done(
-            lab.engine
-                .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
-                .unwrap(),
-        );
-        assert!(end.installed);
-        assert_eq!(end.kept, None);
-        assert_eq!(read_openclaw_allow_legacy_auth(&lab.home), expected_value);
-        assert_eq!(
-            std::fs::read_to_string(lab.home.join(".openclaw/openclaw.json")).unwrap(),
-            config_json
-        );
-        assert!(!record.exists());
-        assert!(installer_receipts(&lab.home).is_empty());
-    }
-}
-
-/// If the `succeeded` record cannot be published after the installer exited
-/// 0, the install stops before any fresh-install default, `started` stays,
-/// and the retry refuses it instead of treating the populated home as the
-/// installer's. (A live attempt that did publish `succeeded` and then sets
-/// the default is covered by the fresh-install tests above.)
-#[test]
-fn succeeded_record_is_published_after_installer_exit_0_and_its_failure_leaves_started() {
-    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
-
-    // The `succeeded` rename fails: the third rename onto the record (after
-    // `prepared` and `started`).
     let lab = Lab::new();
     let runtime = TestOpenClaw::new(lab._dir.path());
     let record = lab.engine.fresh_install_record(&lab.name);
-    let record_path = record.clone();
     let mut ops = crate::engine::runtime::FreshInstallOps::real();
-    let mut onto_record = 0usize;
-    ops.rename_file = Box::new(move |from, to| {
-        if to == record_path {
-            onto_record += 1;
-            if onto_record == 3 {
-                return Err(std::io::Error::other("injected succeeded rename failure"));
-            }
-        }
-        std::fs::rename(from, to)
-    });
-    let err = lab
-        .engine
-        .install_runtime_with_ops(&alice(), &lab.name, &runtime, Confirm::Yes, &mut ops)
-        .unwrap_err();
+    ops.after_installer_exit = Some(Box::new(|_, _| {
+        panic!("simulated process death after the installer exited 0");
+    }));
+    let died = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        lab.engine
+            .install_runtime_with_ops(&alice(), &lab.name, &runtime, Confirm::Yes, &mut ops)
+    }));
+    assert!(died.is_err(), "the attempt must die at the injected point");
     drop(ops);
+    assert!(lab.home.join(".local/share/openclaw/bin/openclaw").exists());
+    assert_eq!(installer_receipts(&lab.home).len(), 1);
     assert!(
-        err.to_string()
-            .contains("injected succeeded rename failure"),
-        "{err}"
+        std::fs::read_to_string(&record)
+            .unwrap()
+            .ends_with("phase=created\n")
     );
-    assert!(
-        err.to_string()
-            .contains("Nothing was recorded as installed"),
-        "{err}"
-    );
-    assert!(
-        err.to_string()
-            .contains("enclos kept the fresh-install record"),
-        "{err}"
-    );
-    assert!(
-        lab.home.join(".local/share/openclaw/bin/openclaw").exists(),
-        "the installer ran"
-    );
-    assert!(
-        !lab.home.join("openclaw-calls").exists(),
-        "no fresh-install default ran"
-    );
-    let left = std::fs::read(&record).unwrap();
-    assert!(
-        String::from_utf8_lossy(&left).contains("phase=started\n"),
-        "{}",
-        String::from_utf8_lossy(&left)
-    );
-    assert!(!record.with_extension("new").exists());
-    assert_eq!(lab.runtime(), None);
     assert!(!lab.allows("registry.npmjs.org"));
+    assert_eq!(lab.runtime(), None);
 
-    std::fs::create_dir_all(lab.home.join(".openclaw")).unwrap();
-    std::fs::write(lab.home.join(".openclaw/openclaw.json"), "{}").unwrap();
-    let err = lab
-        .engine
-        .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
-        .unwrap_err();
-    assert!(
-        err.to_string().contains("never saw that installer succeed"),
-        "{err}"
+    let config = lab.home.join(".openclaw/openclaw.json");
+    std::fs::write(&config, "{}").unwrap();
+    let end = done(
+        lab.engine
+            .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
+            .unwrap(),
     );
-    assert_eq!(std::fs::read(&record).unwrap(), left);
-    assert_eq!(read_openclaw_allow_legacy_auth(&lab.home), None);
+    assert!(end.installed);
+    assert_eq!(
+        end.kept(),
+        Some("browser.extensionRelay.allowLegacyAuth is not set")
+    );
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), "{}");
+    assert!(!record.exists());
+    assert_eq!(
+        installer_receipts(&lab.home).len(),
+        1,
+        "the dead attempt's receipt is left as it was"
+    );
 }
 
 /// Overlapping runtime install and concurrent sandbox removal fail closed while
@@ -9029,16 +7610,16 @@ fn remove_keep_data_and_recreate_scopes_provenance_to_sandbox_instance() {
     }
 
     // Case 2: Simulated crash during `rm --keep-data` leaves old instance's
-    // `phase=succeeded` record on disk: recreated sandbox refuses it fail-closed.
+    // `phase=created` record on disk: recreated sandbox refuses it fail-closed,
+    // and keeps it byte for byte.
     {
         let lab = Lab::new();
         let runtime = TestOpenClaw::new(lab._dir.path());
         let record = lab.engine.fresh_install_record(&lab.name);
-        let old_started = v2_fresh_install_record(
+        let old_started = fresh_record(
             &lab,
             RuntimeKind::OpenClaw,
-            crate::engine::runtime::FreshInstallPhase::Succeeded,
-            None,
+            crate::engine::runtime::FreshInstallPhase::Created,
         );
         std::fs::create_dir_all(lab.home.join(".openclaw")).unwrap();
         std::fs::write(lab.home.join(".openclaw/openclaw.json"), "{}").unwrap();
@@ -9069,7 +7650,31 @@ fn remove_keep_data_and_recreate_scopes_provenance_to_sandbox_instance() {
         );
         assert_eq!(lab.runtime(), None);
         assert!(!lab.home.join("openclaw-calls").exists());
+        assert_eq!(std::fs::read_to_string(&record).unwrap(), old_started);
     }
+}
+
+/// The fresh-install record this enclos writes, for `lab`'s sandbox
+/// instance, `kind` and `phase`.
+fn fresh_record(
+    lab: &Lab,
+    kind: RuntimeKind,
+    phase: crate::engine::runtime::FreshInstallPhase,
+) -> String {
+    let instance_id = lab
+        .engine
+        .state
+        .get(&lab.name)
+        .unwrap()
+        .unwrap()
+        .instance_id;
+    crate::engine::runtime::FreshInstallRecord {
+        runtime: kind,
+        instance_id,
+        attempt_id: "attempt-fixture-1".to_owned(),
+        phase,
+    }
+    .format()
 }
 
 /// If a sandbox is recreated as a new instance between install phases, the
@@ -9434,4 +8039,2243 @@ fn openclaw_import_keeps_the_fresh_default_and_refuses_an_export_carrying_browse
         read_openclaw_allow_legacy_auth(&lab.home),
         Some(serde_json::Value::Bool(false))
     );
+}
+
+/// The audit log, except that closing the first entry of `failed` fails, as
+/// when the disk fills after the command's work committed.
+struct FinishFailingAudit {
+    inner: crate::audit::jsonl::JsonlAuditLog,
+    failed: &'static str,
+    entry: std::cell::Cell<Option<u64>>,
+    done: std::cell::Cell<bool>,
+}
+
+impl crate::audit::AuditLog for FinishFailingAudit {
+    fn begin<'l>(
+        &self,
+        lock: &'l crate::state::StateLock,
+        intent: crate::model::audit::Intent,
+    ) -> crate::audit::Result<crate::audit::AuditTicket<'l>> {
+        let fails = intent.command == self.failed && !self.done.get();
+        let ticket = self.inner.begin(lock, intent)?;
+        if fails {
+            self.entry.set(Some(ticket.entry()));
+            self.done.set(true);
+        }
+        Ok(ticket)
+    }
+
+    fn finish(
+        &self,
+        ticket: crate::audit::AuditTicket<'_>,
+        outcome: crate::model::audit::Outcome,
+    ) -> crate::audit::Result<()> {
+        if self.entry.get() == Some(ticket.entry()) {
+            self.entry.set(None);
+            let _ = ticket.into_entry();
+            return Err(crate::audit::AuditError::Io {
+                path: "audit.jsonl".into(),
+                source: std::io::Error::other("injected audit finish failure"),
+            });
+        }
+        self.inner.finish(ticket, outcome)
+    }
+
+    fn finish_entry(
+        &self,
+        lock: &crate::state::StateLock,
+        entry: u64,
+        outcome: crate::model::audit::Outcome,
+    ) -> crate::audit::Result<()> {
+        self.inner.finish_entry(lock, entry, outcome)
+    }
+
+    fn entries(
+        &self,
+        filter: &crate::model::audit::AuditFilter,
+    ) -> crate::audit::Result<Vec<crate::model::audit::AuditEntry>> {
+        self.inner.entries(filter)
+    }
+
+    fn verify(&self) -> crate::audit::Result<crate::model::audit::VerifyReport> {
+        self.inner.verify()
+    }
+
+    fn check(&self) -> crate::audit::Result<()> {
+        self.inner.check()
+    }
+}
+
+/// Closing the audit entry of an install's first phase fails: the install
+/// stops, and no destination of the runtime is in force, as that phase
+/// allows none before the runtime is recorded. The settings created before
+/// it stay, with their record, and the error says so. Closing the audit
+/// entry of the creation itself failing likewise leaves them, recorded
+/// `created`, and says so.
+#[test]
+fn an_audit_failure_after_the_first_phase_leaves_no_destination_in_force() {
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    for failed in ["runtime install", "runtime fresh settings"] {
+        let mut lab = Lab::new();
+        let runtime = TestOpenClaw::new(lab._dir.path());
+        let record = lab.engine.fresh_install_record(&lab.name);
+        let before = lab.engine.policy(&lab.name).unwrap().version.version;
+        lab.engine.audit = Box::new(FinishFailingAudit {
+            inner: crate::audit::jsonl::JsonlAuditLog::new(lab.engine.layout.audit_log()),
+            failed,
+            entry: std::cell::Cell::new(None),
+            done: std::cell::Cell::new(false),
+        });
+        let err = lab
+            .engine
+            .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
+            .unwrap_err();
+        let said = err.to_string();
+        assert!(said.contains("injected audit finish failure"), "{said}");
+        assert!(
+            said.contains("that says enclos created them"),
+            "{failed}: {said}"
+        );
+        assert!(!lab.allows("registry.npmjs.org"), "{failed}");
+        assert!(lab.engine.policy(&lab.name).unwrap().version.version >= before);
+        assert!(!lab.home.join("openclaw-calls").exists(), "nothing ran");
+        assert!(
+            std::fs::read_to_string(&record)
+                .unwrap()
+                .ends_with("phase=created\n"),
+            "{failed}"
+        );
+        assert_eq!(
+            read_openclaw_allow_legacy_auth(&lab.home),
+            Some(serde_json::Value::Bool(false))
+        );
+    }
+}
+
+/// Makes the active policy of `lab`'s sandbox, which has no runtime
+/// recorded, one resolved with OpenClaw's layer, as an install of an earlier
+/// enclos left it when it stopped before it could take its destinations
+/// back. No install of this enclos leaves this: it allows nothing before the
+/// runtime is recorded.
+fn with_a_legacy_install_policy(lab: &Lab) {
+    lab.engine
+        .write(
+            &alice(),
+            "test",
+            None,
+            |_| String::new(),
+            |lock| {
+                let overrides = lab.engine.layout.read_policy(lab.name.as_str())?;
+                lab.engine.save_policy_for_runtime(
+                    lock,
+                    &alice(),
+                    &lab.name,
+                    &overrides,
+                    Some(RuntimeKind::OpenClaw),
+                )
+            },
+        )
+        .unwrap();
+    assert!(lab.allows("registry.npmjs.org"));
+    assert_eq!(lab.runtime(), None);
+}
+
+/// An install stopped at any point before its runtime is recorded (an
+/// error after it prepared, an error just before its installer is spawned,
+/// or enclos dying after the installer exited) leaves no destination of the
+/// runtime in force and no policy version of its own: there is nothing for
+/// a caller, a later command or a timer to take back, whatever survives in
+/// the sandbox.
+#[test]
+fn an_install_stopped_before_its_runtime_is_recorded_leaves_no_destination_in_force() {
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    for stop in ["after prepare", "before spawn", "death after the installer"] {
+        let lab = Lab::new();
+        let runtime = TestOpenClaw::new(lab._dir.path());
+        let before = lab.engine.policy(&lab.name).unwrap();
+        let mut ops = crate::engine::runtime::FreshInstallOps::real();
+        let fail = |what: &str| -> Result<()> {
+            Err(Error::Session {
+                what: format!("simulated stop {what}"),
+            })
+        };
+        match stop {
+            "after prepare" => ops.after_prepare = Some(Box::new(move |_, _| fail(stop))),
+            "before spawn" => ops.before_spawn = Some(Box::new(move |_, _| fail(stop))),
+            _ => {
+                ops.after_installer_exit = Some(Box::new(|_, _| {
+                    panic!("simulated process death after the installer exited 0");
+                }))
+            }
+        }
+        let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            lab.engine.install_runtime_with_ops(
+                &alice(),
+                &lab.name,
+                &runtime,
+                Confirm::Yes,
+                &mut ops,
+            )
+        }));
+        drop(ops);
+        assert!(!matches!(ended, Ok(Ok(_))), "{stop}: the install must stop");
+        let after = lab.engine.policy(&lab.name).unwrap();
+        assert_eq!(after.version, before.version, "{stop}");
+        assert_eq!(after.snapshot.id, before.snapshot.id, "{stop}");
+        assert!(after.snapshot.inputs.adapter.is_none(), "{stop}");
+        assert!(!lab.allows("registry.npmjs.org"), "{stop}");
+        assert_eq!(lab.runtime(), None, "{stop}");
+    }
+}
+
+/// An install of an earlier enclos that died with its runtime's
+/// destinations in force left them active with no runtime recorded. The
+/// next launch in that sandbox, here an `exec`, does not run under them: it
+/// revokes them first, and its session is recorded under the policy without
+/// them.
+#[test]
+fn a_launch_after_a_legacy_interrupted_install_runs_without_its_destinations() {
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let lab = Lab::new();
+    with_a_legacy_install_policy(&lab);
+
+    let end = done(
+        lab.engine
+            .exec(&alice(), &lab.name, vec!["/bin/true".into()], Confirm::Yes)
+            .unwrap(),
+    );
+    assert_eq!(end.exit, 0);
+    assert!(!lab.allows("registry.npmjs.org"));
+    let active = lab.engine.policy(&lab.name).unwrap();
+    let sessions = lab.engine.state.sessions(&lab.name, false).unwrap();
+    let last = sessions.last().expect("the exec session");
+    assert_eq!(last.version, active.version.version);
+    assert_eq!(last.snapshot, active.snapshot.id);
+    assert_eq!(lab.runtime(), None);
+}
+
+/// When enclos cannot tell whether an install still holds the install lock,
+/// it cannot tell whether the temporary destinations in force are an
+/// abandoned install's: the launch starts nothing, records no session and
+/// leaves the policy as it is. Once the lock can be checked, the launch
+/// revokes them and starts.
+#[test]
+fn a_launch_that_cannot_check_for_an_abandoned_install_starts_nothing() {
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let lab = Lab::new();
+    with_a_legacy_install_policy(&lab);
+    let held = lab.engine.policy(&lab.name).unwrap();
+
+    // Something other than a lock file where the install lock is: it cannot
+    // be opened, so whether an install holds it cannot be told.
+    let lock = lab.engine.install_lock_path(&lab.name);
+    let _ = std::fs::remove_file(&lock);
+    std::fs::create_dir(&lock).unwrap();
+    let sessions_before = lab.engine.state.sessions(&lab.name, false).unwrap().len();
+    let ran = lab.home.join("ran");
+    let command: Vec<std::ffi::OsString> = vec![
+        "/bin/sh".into(),
+        "-c".into(),
+        format!("touch '{}'", ran.display()).into(),
+    ];
+    let err = lab
+        .engine
+        .exec(&alice(), &lab.name, command.clone(), Confirm::Yes)
+        .unwrap_err();
+    assert!(err.to_string().contains("runtime install lock"), "{err}");
+    assert!(!ran.exists(), "nothing ran");
+    assert_eq!(
+        lab.engine.state.sessions(&lab.name, false).unwrap().len(),
+        sessions_before,
+        "no session was recorded"
+    );
+    let after = lab.engine.policy(&lab.name).unwrap();
+    assert_eq!(after.version.version, held.version.version);
+    assert_eq!(lab.runtime(), None);
+
+    std::fs::remove_dir(&lock).unwrap();
+    let end = done(
+        lab.engine
+            .exec(&alice(), &lab.name, command, Confirm::Yes)
+            .unwrap(),
+    );
+    assert_eq!(end.exit, 0);
+    assert!(ran.exists());
+    assert!(!lab.allows("registry.npmjs.org"));
+}
+
+/// A first install allows no destination before its runtime is recorded:
+/// the sandbox's one proxy cannot hold such access to the installer alone,
+/// nor take it back from what already connected. So the installer starts
+/// under the sandbox's policy as it is, without the runtime's layer, and no
+/// policy version is added for it; only the runtime, once recorded, brings
+/// its destinations.
+#[test]
+fn a_first_installer_runs_under_the_sandbox_policy_without_the_runtimes_destinations() {
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let lab = Lab::new();
+    let runtime = TestOpenClaw::new(lab._dir.path());
+    let before = lab.engine.policy(&lab.name).unwrap();
+    let seen = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let mut ops = crate::engine::runtime::FreshInstallOps::real();
+    let saw = std::rc::Rc::clone(&seen);
+    ops.before_spawn = Some(Box::new(move |engine, name| {
+        let view = engine.policy(name)?;
+        let allowed = view
+            .snapshot
+            .policy
+            .net
+            .allow
+            .iter()
+            .any(|d| d == "registry.npmjs.org");
+        *saw.borrow_mut() = Some((
+            allowed,
+            view.snapshot.inputs.adapter.is_some(),
+            view.version.version,
+        ));
+        Ok(())
+    }));
+    let end = done(
+        lab.engine
+            .install_runtime_with_ops(&alice(), &lab.name, &runtime, Confirm::Yes, &mut ops)
+            .unwrap(),
+    );
+    drop(ops);
+    assert!(end.installed);
+    assert_eq!(
+        *seen.borrow(),
+        Some((false, false, before.version.version)),
+        "the installer starts under the policy as it was"
+    );
+    assert_eq!(
+        read_openclaw_allow_legacy_auth(&lab.home),
+        Some(serde_json::Value::Bool(false)),
+        "the settings enclos created hold the default"
+    );
+    assert!(lab.allows("registry.npmjs.org"));
+    assert_eq!(lab.runtime(), Some(RuntimeKind::OpenClaw));
+}
+
+/// A launch while a first install runs gains nothing from it: no
+/// destination of the runtime is in force for anyone before it is recorded,
+/// so the launch starts, under the policy without them.
+#[test]
+fn a_launch_during_a_first_install_gains_nothing_from_it() {
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let lab = Lab::new();
+    let runtime = TestOpenClaw::new(lab._dir.path());
+    let ran = lab.home.join("ran");
+    let command: Vec<std::ffi::OsString> = vec![
+        "/bin/sh".into(),
+        "-c".into(),
+        format!("touch '{}'", ran.display()).into(),
+    ];
+    let tried = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let saw = std::rc::Rc::clone(&tried);
+    let mut ops = crate::engine::runtime::FreshInstallOps::real();
+    ops.after_prepare = Some(Box::new(move |engine, name| {
+        let ran = engine
+            .exec(&alice(), name, command.clone(), Confirm::Yes)
+            .map(|_| ())
+            .map_err(|e| e.to_string());
+        let session = engine
+            .state
+            .sessions(name, false)?
+            .last()
+            .map(|s| s.snapshot.clone());
+        let held = engine.policy(name)?.snapshot;
+        *saw.borrow_mut() = Some((ran, session, held));
+        Ok(())
+    }));
+    let end = done(
+        lab.engine
+            .install_runtime_with_ops(&alice(), &lab.name, &runtime, Confirm::Yes, &mut ops)
+            .unwrap(),
+    );
+    drop(ops);
+    assert!(end.installed);
+    let (ran_during, session, held) = tried.borrow().clone().expect("the launch was tried");
+    ran_during.expect("a launch during the install starts");
+    assert!(ran.exists());
+    assert!(held.inputs.adapter.is_none());
+    assert!(
+        !held
+            .policy
+            .net
+            .allow
+            .contains(&"registry.npmjs.org".to_owned())
+    );
+    assert_eq!(session, Some(held.id), "it ran under that policy");
+}
+
+/// A runtime layer in force with no runtime recorded that appears while an
+/// install holds its lock (as an earlier enclos's would leave it) is not
+/// that install's: this enclos's installs allow nothing before recording.
+/// So the installer does not start under it either, the install fails, and
+/// no launch runs under it until it is revoked.
+#[test]
+fn an_installer_never_starts_under_a_runtime_layer_it_did_not_bring() {
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let lab = Lab::new();
+    let runtime = TestOpenClaw::new(lab._dir.path());
+    let mut ops = crate::engine::runtime::FreshInstallOps::real();
+    ops.after_prepare = Some(Box::new(|engine, name| {
+        engine.write(
+            &alice(),
+            "test",
+            None,
+            |_| String::new(),
+            |lock| {
+                let overrides = engine.layout.read_policy(name.as_str())?;
+                engine.save_policy_for_runtime(
+                    lock,
+                    &alice(),
+                    name,
+                    &overrides,
+                    Some(RuntimeKind::OpenClaw),
+                )
+            },
+        )?;
+        Ok(())
+    }));
+    let err = lab
+        .engine
+        .install_runtime_with_ops(&alice(), &lab.name, &runtime, Confirm::Yes, &mut ops)
+        .unwrap_err();
+    drop(ops);
+    let said = err.to_string();
+    assert!(said.contains("runtime install is in progress"), "{said}");
+    assert!(
+        !lab.home.join(".local/share/openclaw").exists(),
+        "the installer did not run"
+    );
+    assert_eq!(lab.runtime(), None);
+
+    // The next launch revokes it before it starts.
+    let end = done(
+        lab.engine
+            .exec(&alice(), &lab.name, vec!["/bin/true".into()], Confirm::Yes)
+            .unwrap(),
+    );
+    assert_eq!(end.exit, 0);
+    assert!(!lab.allows("registry.npmjs.org"));
+}
+
+/// A fresh install does not create its runtime's settings while another
+/// session of the sandbox runs, as that session could write the home
+/// meanwhile: it changes nothing, and allows nothing. Once the session
+/// ended, the install goes on.
+#[test]
+fn a_fresh_install_creates_nothing_beside_a_running_session() {
+    use std::os::unix::process::CommandExt;
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let lab = Lab::new();
+    let runtime = TestOpenClaw::new(lab._dir.path());
+    let record = lab.engine.fresh_install_record(&lab.name);
+    let mut running = spawn_unmarked(
+        std::process::Command::new("/bin/sleep")
+            .arg("60")
+            .process_group(0),
+    )
+    .unwrap();
+    {
+        let lock = lab.engine.state.lock().unwrap();
+        let sandbox = lab.engine.state.get(&lab.name).unwrap().unwrap();
+        let session = crate::model::session::SessionRecord {
+            id: crate::model::session::SessionId(0),
+            sandbox: lab.name.clone(),
+            kind: crate::model::session::SessionKind::Interactive,
+            service: None,
+            version: 1,
+            snapshot: crate::model::policy::SnapshotId("s".into()),
+            compiled: None,
+            pgid: Some(running.id()),
+            root: crate::lifecycle::process::reference_of_child(&running).unwrap(),
+            cgroup: None,
+            tracked: Vec::new(),
+            started_at: crate::model::now(),
+            ended_at: None,
+        };
+        lab.engine
+            .state
+            .start_session(&lock, &session, &sandbox)
+            .unwrap();
+    }
+    let before = lab.engine.policy(&lab.name).unwrap().version.version;
+    let err = lab
+        .engine
+        .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
+        .unwrap_err();
+    let said = err.to_string();
+    assert!(said.contains("still run"), "{said}");
+    assert!(said.contains("initial settings"), "{said}");
+    assert!(said.contains("enclos sandbox stop"), "{said}");
+    assert!(!lab.allows("registry.npmjs.org"));
+    assert_eq!(
+        lab.engine.policy(&lab.name).unwrap().version.version,
+        before
+    );
+    assert!(!record.exists());
+    assert!(!lab.home.join(".openclaw").exists(), "nothing created");
+    assert!(
+        !lab.home.join(".local/share/openclaw").exists(),
+        "the installer did not run"
+    );
+
+    running.kill().unwrap();
+    running.wait().unwrap();
+    let end = done(
+        lab.engine
+            .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
+            .unwrap(),
+    );
+    assert!(end.installed);
+}
+
+/// The installer ran, then recording the runtime fails: no destination of
+/// the runtime is in force with no runtime, as none was allowed before
+/// recording. The `created` record stays, and a retry installs without
+/// writing the settings again.
+#[test]
+fn a_runtime_record_that_cannot_be_written_leaves_no_destination_in_force() {
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let lab = Lab::new();
+    let runtime = TestOpenClaw::new(lab._dir.path());
+    let record = lab.engine.fresh_install_record(&lab.name);
+    let mut ops = crate::engine::runtime::FreshInstallOps::real();
+    ops.before_recording_runtime = Some(Box::new(|_, _| {
+        Err(Error::Session {
+            what: "injected runtime record failure".into(),
+        })
+    }));
+    let err = lab
+        .engine
+        .install_runtime_with_ops(&alice(), &lab.name, &runtime, Confirm::Yes, &mut ops)
+        .unwrap_err();
+    drop(ops);
+    assert!(
+        err.to_string().contains("injected runtime record failure"),
+        "{err}"
+    );
+    assert_eq!(lab.runtime(), None);
+    assert!(!lab.allows("registry.npmjs.org"));
+    assert_eq!(
+        read_openclaw_allow_legacy_auth(&lab.home),
+        Some(serde_json::Value::Bool(false))
+    );
+    assert!(
+        err.to_string().contains("that says enclos created them"),
+        "{err}"
+    );
+    assert!(String::from_utf8_lossy(&std::fs::read(&record).unwrap()).ends_with("phase=created\n"));
+    let calls = || std::fs::read_to_string(lab.home.join("openclaw-calls")).unwrap_or_default();
+    let writes_before = calls().matches("config set").count();
+
+    let end = done(
+        lab.engine
+            .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
+            .unwrap(),
+    );
+    assert!(end.installed);
+    assert_eq!(calls().matches("config set").count(), writes_before);
+    assert!(!record.exists());
+}
+
+/// The installer session exits 0 without the attempt's receipt, and ending
+/// the install then fails too, in its audit entry: the error says both, and
+/// the record the attempt kept, rather than only the cleanup's failure,
+/// and that no destination was allowed for the attempt. This is the text
+/// `--json` gives as `error.message`.
+#[test]
+fn a_missing_receipt_and_a_failed_cleanup_are_both_said_with_the_record() {
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut lab = Lab::new();
+    let runtime = TestOpenClaw::new(lab._dir.path());
+    let record = lab.engine.fresh_install_record(&lab.name);
+    lab.engine.audit = Box::new(FinishFailingAudit {
+        inner: crate::audit::jsonl::JsonlAuditLog::new(lab.engine.layout.audit_log()),
+        failed: "runtime install failed",
+        entry: std::cell::Cell::new(None),
+        done: std::cell::Cell::new(false),
+    });
+    let mut ops = crate::engine::runtime::FreshInstallOps::real();
+    ops.installer_command = Some(Box::new(|_| {
+        SandboxCommand::from_words(&["/bin/sh", "-c", "exit 0"])
+    }));
+    let err = lab
+        .engine
+        .install_runtime_with_ops(&alice(), &lab.name, &runtime, Confirm::Yes, &mut ops)
+        .unwrap_err();
+    drop(ops);
+    let Error::CleanupFailed { left, .. } = &err else {
+        panic!("expected CleanupFailed, got: {err}");
+    };
+    assert!(left.contains("could not finish ending"), "{left}");
+    assert!(left.contains("allows no destination"), "{left}");
+    let said = err.to_string();
+    assert!(
+        said.contains("cannot tell whether the installer ran"),
+        "{said}"
+    );
+    assert!(said.contains("Nothing was recorded as installed"), "{said}");
+    assert!(said.contains(&record.display().to_string()), "{said}");
+    assert!(said.contains("injected audit finish failure"), "{said}");
+    let kept = std::fs::read_to_string(&record).unwrap();
+    assert!(kept.ends_with("phase=created\n"), "{kept}");
+    assert_eq!(lab.runtime(), None);
+    assert!(!lab.allows("registry.npmjs.org"));
+}
+
+/// Makes the active policy of `lab`'s sandbox one an older enclos resolved
+/// from the same `policy.toml` with OpenClaw's destinations, whose template
+/// then kept the sandbox to an allowlist: resolved again by this enclos, it
+/// reaches the public web.
+fn with_an_older_temporary_policy(lab: &Lab) -> crate::model::policy::PolicySnapshot {
+    lab.engine
+        .write(
+            &alice(),
+            "test",
+            None,
+            |_| String::new(),
+            |lock| {
+                let (_, active) = lab.engine.state.active_policy(&lab.name)?.unwrap();
+                assert!(active.inputs.adapter.is_some());
+                let mut inputs = active.inputs.clone();
+                inputs.enclos_version = "0.0.1".into();
+                let mut policy = active.policy.clone();
+                assert_eq!(policy.net.mode, crate::model::policy::NetMode::Public);
+                policy.net.mode = crate::model::policy::NetMode::Allowlist;
+                let text = active.overrides_text().to_owned();
+                let older = crate::model::policy::PolicySnapshot::new(
+                    crate::policy::snapshot_id(&inputs, &policy),
+                    inputs,
+                    policy,
+                    text.clone(),
+                )
+                .unwrap();
+                lab.engine
+                    .store_policy(lock, &alice(), &lab.name, &text, &older, None)?;
+                Ok(older)
+            },
+        )
+        .unwrap()
+}
+
+/// An install of an earlier enclos interrupted with its runtime's
+/// destinations in force, which that older enclos resolved; enclos is
+/// upgraded since. Taking the destinations back by resolving `policy.toml`
+/// again would also apply what the upgrade changed, here the public web,
+/// which nobody was asked about. The next launch refuses instead, starts
+/// nothing and records no session, and so does the next install; the policy
+/// stays as it was. `policy refresh` lists both changes and asks; once
+/// accepted, the launch starts.
+#[test]
+fn a_launch_never_applies_unrelated_policy_changes_while_revoking_an_interrupted_install() {
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let lab = Lab::new();
+    let runtime = TestOpenClaw::new(lab._dir.path());
+    with_a_legacy_install_policy(&lab);
+    let older = with_an_older_temporary_policy(&lab);
+    let held = lab.engine.policy(&lab.name).unwrap();
+    assert_eq!(held.snapshot.id, older.id);
+
+    let sessions_before = lab.engine.state.sessions(&lab.name, false).unwrap().len();
+    let ran = lab.home.join("ran");
+    let command: Vec<std::ffi::OsString> = vec![
+        "/bin/sh".into(),
+        "-c".into(),
+        format!("touch '{}'", ran.display()).into(),
+    ];
+    let err = lab
+        .engine
+        .exec(&alice(), &lab.name, command.clone(), Confirm::Yes)
+        .unwrap_err();
+    let said = err.to_string();
+    assert!(said.contains("resolved by another enclos"), "{said}");
+    assert!(said.contains("its version"), "{said}");
+    assert!(said.contains("stop allowing registry.npmjs.org"), "{said}");
+    assert!(said.contains("enclos policy refresh home"), "{said}");
+    assert!(!ran.exists(), "nothing ran");
+    assert_eq!(
+        lab.engine.state.sessions(&lab.name, false).unwrap().len(),
+        sessions_before,
+        "no session was recorded"
+    );
+    let after = lab.engine.policy(&lab.name).unwrap();
+    assert_eq!(after.version.version, held.version.version);
+    assert_eq!(after.snapshot.id, older.id);
+
+    // The next install's recovery refuses the same way, before it plans.
+    let err = lab
+        .engine
+        .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("enclos policy refresh home"),
+        "{err}"
+    );
+    assert_eq!(lab.engine.policy(&lab.name).unwrap().snapshot.id, older.id);
+    assert!(
+        !lab.home.join(".local/share/openclaw").exists(),
+        "the installer did not run"
+    );
+    assert_eq!(lab.runtime(), None);
+
+    // Asked first, then applied.
+    let err = lab
+        .engine
+        .policy_refresh(&alice(), &lab.name, Confirm::Ask)
+        .unwrap_err();
+    assert!(matches!(err, Error::NeedsConfirmation { .. }), "{err}");
+    done(
+        lab.engine
+            .policy_refresh(&alice(), &lab.name, Confirm::Yes)
+            .unwrap(),
+    );
+    let end = done(
+        lab.engine
+            .exec(&alice(), &lab.name, command, Confirm::Yes)
+            .unwrap(),
+    );
+    assert_eq!(end.exit, 0);
+    assert!(ran.exists());
+    assert!(!lab.allows("registry.npmjs.org"));
+}
+
+/// An install of an earlier enclos interrupted with its runtime's
+/// destinations in force; then saving the policy that takes them back
+/// fails, in the policy save itself. That policy stays recorded as active,
+/// and while the save keeps failing, a launch starts nothing and records no
+/// session. Once it can save, the launch revokes them and starts.
+#[test]
+fn a_launch_starts_nothing_while_the_policy_that_revokes_an_interrupted_install_cannot_be_saved() {
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let lab = Lab::new();
+    with_a_legacy_install_policy(&lab);
+    let held = lab.engine.policy(&lab.name).unwrap();
+    assert!(held.snapshot.inputs.adapter.is_some());
+    assert!(lab.allows("registry.npmjs.org"));
+
+    let db = rusqlite::Connection::open(lab.engine.layout.state_db()).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER refuse_policy BEFORE INSERT ON policy_versions
+         BEGIN SELECT RAISE(ABORT, 'injected policy save failure'); END;",
+    )
+    .unwrap();
+    let sessions_before = lab.engine.state.sessions(&lab.name, false).unwrap().len();
+    let ran = lab.home.join("ran");
+    let command: Vec<std::ffi::OsString> = vec![
+        "/bin/sh".into(),
+        "-c".into(),
+        format!("touch '{}'", ran.display()).into(),
+    ];
+    for _ in 0..2 {
+        let err = lab
+            .engine
+            .exec(&alice(), &lab.name, command.clone(), Confirm::Yes)
+            .unwrap_err();
+        let said = err.to_string();
+        assert!(said.contains("could not revoke them"), "{said}");
+        assert!(said.contains("injected policy save failure"), "{said}");
+        assert!(!ran.exists(), "nothing ran");
+        assert_eq!(
+            lab.engine.state.sessions(&lab.name, false).unwrap().len(),
+            sessions_before,
+            "no session was recorded"
+        );
+        let after = lab.engine.policy(&lab.name).unwrap();
+        assert_eq!(after.version.version, held.version.version);
+        assert_eq!(after.snapshot.id, held.snapshot.id);
+        assert!(
+            lab.allows("registry.npmjs.org"),
+            "the temporary policy stays"
+        );
+        assert_eq!(lab.runtime(), None);
+    }
+
+    db.execute_batch("DROP TRIGGER refuse_policy;").unwrap();
+    let end = done(
+        lab.engine
+            .exec(&alice(), &lab.name, command, Confirm::Yes)
+            .unwrap(),
+    );
+    assert_eq!(end.exit, 0);
+    assert!(ran.exists());
+    assert!(!lab.allows("registry.npmjs.org"));
+}
+
+/// A stored policy version resolved with a runtime's layer that the
+/// sandbox has no runtime recorded for (here an earlier enclos's
+/// interrupted install, revoked since) is history, never authority: `policy
+/// rollback` to it is refused, dry run included, and changes nothing. The
+/// version stays in the history as it was.
+#[test]
+fn a_rollback_never_restores_a_runtime_layer_without_its_runtime() {
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let lab = Lab::new();
+    with_a_legacy_install_policy(&lab);
+    let legacy = lab.engine.policy(&lab.name).unwrap();
+    done(
+        lab.engine
+            .exec(&alice(), &lab.name, vec!["/bin/true".into()], Confirm::Yes)
+            .unwrap(),
+    );
+    assert!(!lab.allows("registry.npmjs.org"));
+    let held = lab.engine.policy(&lab.name).unwrap();
+    assert_ne!(held.version.version, legacy.version.version);
+    for confirm in [Confirm::DryRun, Confirm::Ask, Confirm::Yes] {
+        let err = lab
+            .engine
+            .policy_rollback(&alice(), &lab.name, legacy.version.version, confirm)
+            .unwrap_err();
+        let said = err.to_string();
+        assert!(said.contains("openclaw"), "{said}");
+        assert!(said.contains("no runtime recorded"), "{said}");
+        let after = lab.engine.policy(&lab.name).unwrap();
+        assert_eq!(after.version.version, held.version.version);
+        assert_eq!(after.snapshot.id, held.snapshot.id);
+        assert!(after.pending.is_none());
+        assert!(!lab.allows("registry.npmjs.org"));
+    }
+    let history = lab.engine.policy_history(&lab.name).unwrap();
+    let kept = history
+        .versions
+        .iter()
+        .find(|v| v.version == legacy.version.version)
+        .expect("the version stays in the history");
+    assert_eq!(kept.snapshot, legacy.snapshot.id);
+}
+
+/// A pending policy resolved with a runtime's layer that the sandbox has no
+/// runtime recorded for (as an earlier enclos could leave beside an
+/// interrupted install) is never applied: `policy apply` refuses before it
+/// stops anything, the pending policy stays as it is, and so does the
+/// active one.
+#[test]
+fn a_pending_runtime_layer_without_its_runtime_is_never_applied() {
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let lab = Lab::new();
+    let held = lab.engine.policy(&lab.name).unwrap();
+    let pending = lab
+        .engine
+        .write(
+            &alice(),
+            "test",
+            None,
+            |_| String::new(),
+            |lock| {
+                let text = lab.engine.layout.read_policy(lab.name.as_str())?;
+                let edited = format!("{text}\n[resources]\nopen_files = 64\n");
+                let snapshot = lab.engine.checked_policy_with(
+                    &lab.name,
+                    &edited,
+                    Some(crate::engine::policy::adapter_layer(RuntimeKind::OpenClaw)),
+                    lab.engine.recorded_backend(&lab.name)?,
+                )?;
+                lab.engine
+                    .state
+                    .save_pending(lock, &lab.name, &snapshot, None, &alice(), None)?;
+                lab.engine.layout.write_policy("home", &edited)?;
+                Ok(snapshot)
+            },
+        )
+        .unwrap();
+    assert!(pending.inputs.adapter.is_some());
+    for confirm in [Confirm::DryRun, Confirm::Yes] {
+        let err = lab
+            .engine
+            .policy_apply(&alice(), &lab.name, confirm)
+            .unwrap_err();
+        let said = err.to_string();
+        assert!(said.contains("no runtime recorded"), "{said}");
+        let after = lab.engine.policy(&lab.name).unwrap();
+        assert_eq!(after.version.version, held.version.version);
+        assert_eq!(after.snapshot.id, held.snapshot.id);
+        let (_, still) = lab.engine.state.pending_policy(&lab.name).unwrap().unwrap();
+        assert_eq!(still.id, pending.id, "the pending policy is kept");
+        assert!(!lab.allows("registry.npmjs.org"));
+    }
+}
+
+/// The proxy enforces no runtime's layer the sandbox has no runtime
+/// recorded for, whatever left it active (an earlier enclos's interrupted
+/// install, a crash between writes, a restart of the proxy): it reads no
+/// policy then, and so allows no new connection, until a launch or install
+/// revokes it. With it revoked, or the runtime recorded, it reads the
+/// policy again. A unit check of what the proxy reads, not of a live proxy.
+#[test]
+fn the_proxy_reads_no_policy_with_a_runtime_layer_and_no_runtime() {
+    use crate::proxy::PolicySource;
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let lab = Lab::new();
+    let source = crate::proxy::ActivePolicy {
+        store: crate::state::sqlite::SqliteStateStore::new(
+            lab.engine.layout.state_db(),
+            lab.engine.layout.state_lock(),
+            crate::state::Wait::Command,
+        ),
+        sandbox: lab.name.clone(),
+    };
+    assert!(source.policy().is_ok());
+    with_a_legacy_install_policy(&lab);
+    let refused = source.policy().unwrap_err();
+    assert!(refused.contains("openclaw"), "{refused}");
+    assert!(refused.contains("no runtime recorded"), "{refused}");
+
+    done(
+        lab.engine
+            .exec(&alice(), &lab.name, vec!["/bin/true".into()], Confirm::Yes)
+            .unwrap(),
+    );
+    let read = source.policy().unwrap();
+    assert!(!read.net.allow.contains(&"registry.npmjs.org".to_owned()));
+
+    // Recorded, the runtime's layer is its own.
+    let runtime = TestOpenClaw::new(lab._dir.path());
+    assert!(
+        done(
+            lab.engine
+                .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
+                .unwrap()
+        )
+        .installed
+    );
+    let read = source.policy().unwrap();
+    assert!(read.net.allow.contains(&"registry.npmjs.org".to_owned()));
+}
+
+/// The settings a fresh OpenClaw install starts from are created by enclos,
+/// whole, before its installer runs: the installer finds them, and no
+/// OpenClaw command writes the default afterwards.
+#[test]
+fn a_fresh_install_creates_its_settings_before_the_installer_and_writes_nothing_after() {
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let lab = Lab::new();
+    let runtime = TestOpenClaw::new(lab._dir.path());
+    std::fs::write(lab.home.join("installer-copies-config"), "").unwrap();
+    let end = done(
+        lab.engine
+            .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
+            .unwrap(),
+    );
+    assert!(end.installed);
+    assert_eq!(end.kept(), None);
+    assert!(!lab.home.join("config-absent-for-installer").exists());
+    let seen: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(lab.home.join("config-seen-by-installer")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        seen.pointer("/browser/extensionRelay/allowLegacyAuth"),
+        Some(&serde_json::Value::Bool(false)),
+        "{seen}"
+    );
+    let calls = std::fs::read_to_string(lab.home.join("openclaw-calls")).unwrap_or_default();
+    assert!(
+        !calls.contains("browser.extensionRelay.allowLegacyAuth"),
+        "{calls}"
+    );
+    assert_eq!(
+        read_openclaw_allow_legacy_auth(&lab.home),
+        Some(serde_json::Value::Bool(false))
+    );
+    assert!(!lab.engine.fresh_install_record(&lab.name).exists());
+}
+
+/// Settings without the default, written after enclos created its own (here
+/// by the installer; a person on the host is the same to enclos), are
+/// theirs: kept byte for byte, never written into, and the install says the
+/// default is not in force.
+#[test]
+fn settings_written_after_the_initial_ones_are_kept_and_an_absent_default_is_said() {
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let lab = Lab::new();
+    let runtime = TestOpenClaw::new(lab._dir.path());
+    std::fs::write(lab.home.join("installer-writes-config-without-default"), "").unwrap();
+    let end = done(
+        lab.engine
+            .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
+            .unwrap(),
+    );
+    assert!(end.installed);
+    assert_eq!(
+        std::fs::read_to_string(lab.home.join(".openclaw/openclaw.json")).unwrap(),
+        r#"{"gateway":{"mode":"local"}}"#
+    );
+    let kept = end.kept().expect("the default not in force is said");
+    assert!(
+        kept.contains("browser.extensionRelay.allowLegacyAuth is not set"),
+        "{kept}"
+    );
+    let calls = std::fs::read_to_string(lab.home.join("openclaw-calls")).unwrap_or_default();
+    assert!(
+        !calls.contains("browser.extensionRelay.allowLegacyAuth"),
+        "{calls}"
+    );
+}
+
+/// The staging folders an attempt left in `lab`'s sandbox folder.
+fn staging_left(lab: &Lab) -> Vec<String> {
+    std::fs::read_dir(lab.engine.layout.sandbox_dir("home"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("fresh-staging-"))
+        .collect()
+}
+
+/// What an install that stopped before its installer left: no runtime, the
+/// policy version it started from with none of the runtime's destinations,
+/// nothing run in the sandbox.
+fn assert_nothing_installed(lab: &Lab, policy: u32) {
+    assert_eq!(lab.runtime(), None);
+    assert_eq!(
+        lab.engine.policy(&lab.name).unwrap().version.version,
+        policy
+    );
+    assert!(!lab.allows("registry.npmjs.org"));
+    assert!(
+        !lab.home.join(".local/share/openclaw").exists(),
+        "the installer did not run"
+    );
+}
+
+/// A fresh install's dry run says it creates the settings before the
+/// installer, and creates nothing. A home with anything at `~/.openclaw`, an
+/// empty folder included, is not fresh: the install creates nothing there
+/// and leaves it as it is. A link there, or something enclos cannot read, is
+/// refused before anything changes, and what the link points to is never
+/// touched.
+#[test]
+fn anything_at_the_settings_folder_is_left_as_it_is() {
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    {
+        let lab = Lab::new();
+        let runtime = TestOpenClaw::new(lab._dir.path());
+        let Planned::DryRun(plan) = lab
+            .engine
+            .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::DryRun)
+            .unwrap()
+        else {
+            panic!("a dry run installed");
+        };
+        let create = plan
+            .changes
+            .iter()
+            .position(|c| c.starts_with("before the installer runs, create ~/.openclaw/openclaw.json in sandbox home, setting browser.extensionRelay.allowLegacyAuth to false"))
+            .unwrap_or_else(|| panic!("{:?}", plan.changes));
+        let run = plan
+            .changes
+            .iter()
+            .position(|c| c.starts_with("run the installer"))
+            .unwrap();
+        assert!(create < run);
+        assert!(!lab.home.join(".openclaw").exists());
+        assert!(!lab.engine.fresh_install_record(&lab.name).exists());
+    }
+    {
+        let lab = Lab::new();
+        let runtime = TestOpenClaw::new(lab._dir.path());
+        std::fs::create_dir(lab.home.join(".openclaw")).unwrap();
+        let Planned::DryRun(plan) = lab
+            .engine
+            .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::DryRun)
+            .unwrap()
+        else {
+            panic!("a dry run installed");
+        };
+        assert!(
+            !plan.changes.iter().any(|c| c.contains("openclaw.json")),
+            "{:?}",
+            plan.changes
+        );
+        let end = done(
+            lab.engine
+                .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
+                .unwrap(),
+        );
+        assert!(end.installed);
+        assert_eq!(end.kept(), None);
+        assert!(!lab.home.join(".openclaw/openclaw.json").exists());
+        assert!(!lab.engine.fresh_install_record(&lab.name).exists());
+    }
+    for link in [true, false] {
+        let lab = Lab::new();
+        let runtime = TestOpenClaw::new(lab._dir.path());
+        let outside = tempfile::tempdir().unwrap();
+        match link {
+            true => std::os::unix::fs::symlink(outside.path(), lab.home.join(".openclaw")).unwrap(),
+            false => std::fs::write(lab.home.join(".openclaw"), "not a folder").unwrap(),
+        }
+        let before = lab.engine.policy(&lab.name).unwrap().version.version;
+        for confirm in [Confirm::DryRun, Confirm::Yes] {
+            let result = lab
+                .engine
+                .install_runtime_with(&alice(), &lab.name, &runtime, confirm);
+            match link {
+                true => {
+                    let err = result.unwrap_err();
+                    assert!(
+                        err.to_string()
+                            .contains("cannot read what is at ~/.openclaw"),
+                        "{err}"
+                    );
+                }
+                // A file is something at the folder: not fresh, and kept.
+                false => {
+                    result.unwrap();
+                }
+            }
+        }
+        if link {
+            assert_nothing_installed(&lab, before);
+            assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
+        } else {
+            assert_eq!(
+                std::fs::read_to_string(lab.home.join(".openclaw")).unwrap(),
+                "not a folder"
+            );
+        }
+        assert!(!lab.engine.fresh_install_record(&lab.name).exists());
+    }
+}
+
+/// Another writer puts settings at `~/.openclaw` after the install planned,
+/// right before enclos makes its staging folder: moving it into the home,
+/// which replaces nothing, fails; enclos created nothing there, removes its
+/// staging folder and its `intent` record, and keeps their bytes; nothing
+/// else changed. The retry treats them as pre-existing and writes nothing
+/// into them.
+#[test]
+fn settings_put_there_before_the_folder_is_made_are_kept_and_nothing_is_created() {
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let lab = Lab::new();
+    let runtime = TestOpenClaw::new(lab._dir.path());
+    let record = lab.engine.fresh_install_record(&lab.name);
+    let before = lab.engine.policy(&lab.name).unwrap().version.version;
+    let home = lab.home.clone();
+    let mut ops = crate::engine::runtime::FreshInstallOps::real();
+    ops.fresh_step = Some(Box::new(move |at, _| {
+        if at == crate::engine::runtime::FreshStep::Folder {
+            std::fs::create_dir(home.join(".openclaw")).unwrap();
+            std::fs::write(home.join(".openclaw/openclaw.json"), "{}").unwrap();
+        }
+        Ok(())
+    }));
+    let err = lab
+        .engine
+        .install_runtime_with_ops(&alice(), &lab.name, &runtime, Confirm::Yes, &mut ops)
+        .unwrap_err();
+    drop(ops);
+    let said = err.to_string();
+    assert!(!matches!(err, Error::CleanupFailed { .. }), "{said}");
+    assert!(
+        said.contains("~/.openclaw appeared in the sandbox home before enclos could put its own there, and is kept as it is"),
+        "{said}"
+    );
+    assert!(said.contains("enclos created nothing"), "{said}");
+    assert!(said.contains("nothing else was changed"), "{said}");
+    assert_nothing_installed(&lab, before);
+    assert!(!record.exists(), "the intent is taken back");
+    assert!(record_leftovers(&lab).is_empty());
+    assert!(staging_left(&lab).is_empty(), "{:?}", staging_left(&lab));
+    assert_eq!(
+        std::fs::read_to_string(lab.home.join(".openclaw/openclaw.json")).unwrap(),
+        "{}"
+    );
+
+    let end = done(
+        lab.engine
+            .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
+            .unwrap(),
+    );
+    assert!(end.installed);
+    assert_eq!(end.kept(), None);
+    assert_eq!(
+        std::fs::read_to_string(lab.home.join(".openclaw/openclaw.json")).unwrap(),
+        "{}"
+    );
+}
+
+/// The one staging folder an attempt made in the sandbox's folder beside
+/// `home`, while it is there.
+fn staging_in(home: &Path) -> PathBuf {
+    let found: Vec<PathBuf> = std::fs::read_dir(home.parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("fresh-staging-")
+        })
+        .collect();
+    assert_eq!(found.len(), 1, "{found:?}");
+    found.into_iter().next().unwrap()
+}
+
+/// Each step before the settings' folder is moved into the home failing,
+/// as a file system that cannot sync, or cannot move without replacing,
+/// would; or another writer acting on the staging folder (putting
+/// something in it, or an empty folder in its place) or at `~/.openclaw`
+/// first: nothing is put at `~/.openclaw` by enclos, what another writer
+/// put there or in its staging folder is kept, the staging folder is
+/// removed only when it is still enclos's and holds only its file, and
+/// the `intent` record is removed. The home is otherwise as it was. The
+/// retry installs: creating the settings, or, when another writer's
+/// `~/.openclaw` is there, treating it as pre-existing.
+#[test]
+fn a_failure_before_the_folder_is_in_the_home_creates_nothing_there() {
+    use crate::engine::runtime::FreshStep;
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    type Act = fn(&Path) -> std::io::Result<()>;
+    let cases: [(FreshStep, &str, bool, Act); 9] = [
+        (
+            FreshStep::Folder,
+            "making its staging folder failed",
+            false,
+            |_| Err(std::io::Error::other("injected mkdir failure")),
+        ),
+        (
+            FreshStep::OpenFolder,
+            "held something not enclos's",
+            true,
+            |home| std::fs::write(staging_in(home).join("notes"), "theirs"),
+        ),
+        // A link put in place of the staging folder before it is opened:
+        // not followed, and kept. (An empty folder put there instead would
+        // not be told apart from enclos's own: the trust boundary, the
+        // sandbox's folder not being the sandbox's to write, is what keeps
+        // that from the sandbox.)
+        (
+            FreshStep::OpenFolder,
+            "opening its staging folder failed",
+            true,
+            |home| {
+                let staging = staging_in(home);
+                std::fs::remove_dir(&staging)?;
+                std::os::unix::fs::symlink(home, &staging)
+            },
+        ),
+        (
+            FreshStep::Temp,
+            "writing the settings failed",
+            false,
+            |_| Err(std::io::Error::other("injected write failure")),
+        ),
+        (
+            FreshStep::SyncTemp,
+            "syncing the settings failed",
+            false,
+            |_| Err(std::io::Error::other("injected sync failure")),
+        ),
+        (
+            FreshStep::SyncFolder,
+            "syncing its staging folder failed",
+            false,
+            |_| Err(std::io::Error::other("injected folder sync failure")),
+        ),
+        (
+            FreshStep::Publish,
+            "appeared in the sandbox home before enclos could put its own there",
+            false,
+            |home| std::fs::create_dir(home.join(".openclaw")),
+        ),
+        (
+            FreshStep::Publish,
+            "moving its folder into the home as ~/.openclaw failed",
+            false,
+            |_| Err(std::io::Error::from(std::io::ErrorKind::Unsupported)),
+        ),
+        // The settings' file replaced inside the staging folder by a link
+        // before it is moved: kept, never followed.
+        (
+            FreshStep::SyncFolder,
+            "syncing its staging folder failed",
+            true,
+            |home| {
+                let file = staging_in(home).join("openclaw.json");
+                std::fs::remove_file(&file)?;
+                std::os::unix::fs::symlink("/etc/hostname", &file)?;
+                Err(std::io::Error::other("injected after replacing the file"))
+            },
+        ),
+    ];
+    for (at, why, staging_kept, act) in cases {
+        let lab = Lab::new();
+        let runtime = TestOpenClaw::new(lab._dir.path());
+        let record = lab.engine.fresh_install_record(&lab.name);
+        let before = lab.engine.policy(&lab.name).unwrap().version.version;
+        let home_before = home_snapshot(&lab.home);
+        let home = lab.home.clone();
+        let mut ops = crate::engine::runtime::FreshInstallOps::real();
+        ops.fresh_step = Some(Box::new(move |step, _| match step == at {
+            true => act(&home),
+            false => Ok(()),
+        }));
+        let err = lab
+            .engine
+            .install_runtime_with_ops(&alice(), &lab.name, &runtime, Confirm::Yes, &mut ops)
+            .unwrap_err();
+        drop(ops);
+        let said = err.to_string();
+        assert!(said.contains(why), "{at:?}: {said}");
+        assert!(
+            said.contains("created nothing at ~/.openclaw"),
+            "{at:?}: {said}"
+        );
+        assert!(said.contains("nothing else was changed"), "{at:?}: {said}");
+        assert_nothing_installed(&lab, before);
+        assert!(!record.exists(), "{at:?}: the intent is taken back");
+        assert!(record_leftovers(&lab).is_empty());
+        match staging_kept {
+            true => {
+                assert_eq!(staging_left(&lab).len(), 1, "{at:?}");
+                assert!(said.contains("is kept as it is"), "{at:?}: {said}");
+            }
+            false => assert!(staging_left(&lab).is_empty(), "{at:?}"),
+        }
+        let mut home_after = home_snapshot(&lab.home);
+        if why.starts_with("appeared") {
+            home_after.retain(|(p, _)| p != Path::new(".openclaw"));
+        }
+        assert_eq!(home_after, home_before, "{at:?}");
+
+        let end = done(
+            lab.engine
+                .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
+                .unwrap(),
+        );
+        assert!(end.installed, "{at:?}");
+        match why.starts_with("appeared") {
+            true => assert!(!lab.home.join(".openclaw/openclaw.json").exists()),
+            false => assert_eq!(
+                read_openclaw_allow_legacy_auth(&lab.home),
+                Some(serde_json::Value::Bool(false)),
+                "{at:?}"
+            ),
+        }
+        assert!(!record.exists());
+    }
+}
+
+/// Once enclos's folder is in the home, a step failing (syncing the home,
+/// recording `created`) or another writer acting before enclos checks
+/// what it made (moving the folder away and putting another in its place,
+/// replacing the file with a link, adding a file, or rewriting it): enclos
+/// cannot show what is at `~/.openclaw` is what it made, keeps everything
+/// there and wherever the other writer moved it, and keeps its `intent`
+/// record. Every later install, DryRun included, refuses that record and
+/// keeps it byte for byte; nothing else changed. Once a person removes it,
+/// the install treats what is at `~/.openclaw` as pre-existing.
+#[test]
+fn a_failure_or_another_writer_after_the_folder_is_made_leaves_the_intent_for_inspection() {
+    use crate::engine::runtime::FreshStep;
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    type Act = fn(&Path, &Path) -> std::io::Result<()>;
+    let cases: [(FreshStep, &str, Act); 7] = [
+        (
+            FreshStep::RecordCreated,
+            "it could not record that it created them",
+            |_, _| Err(std::io::Error::other("injected record failure")),
+        ),
+        (
+            FreshStep::SyncHome,
+            "syncing the sandbox home failed",
+            |_, _| Err(std::io::Error::other("injected home sync failure")),
+        ),
+        // The folder enclos made, detached: moved elsewhere in the home,
+        // with an empty one in its place.
+        (
+            FreshStep::Verify,
+            "~/.openclaw is not the folder enclos made",
+            |home, _| {
+                std::fs::rename(home.join(".openclaw"), home.join(".openclaw-moved"))?;
+                std::fs::create_dir(home.join(".openclaw"))
+            },
+        ),
+        // The folder enclos made replaced with a link to elsewhere.
+        (
+            FreshStep::Verify,
+            "~/.openclaw is not the folder enclos made",
+            |home, outside| {
+                std::fs::rename(home.join(".openclaw"), home.join(".openclaw-moved"))?;
+                std::os::unix::fs::symlink(outside, home.join(".openclaw"))
+            },
+        ),
+        (
+            FreshStep::Verify,
+            "~/.openclaw/openclaw.json is not the file enclos made",
+            |home, outside| {
+                std::fs::remove_file(home.join(".openclaw/openclaw.json"))?;
+                std::os::unix::fs::symlink(outside, home.join(".openclaw/openclaw.json"))
+            },
+        ),
+        (
+            FreshStep::Verify,
+            "~/.openclaw holds something not enclos's",
+            |home, _| std::fs::write(home.join(".openclaw/notes"), "theirs"),
+        ),
+        (
+            FreshStep::Verify,
+            "does not hold what enclos wrote",
+            |home, _| {
+                use std::io::Write;
+                std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(home.join(".openclaw/openclaw.json"))?
+                    .write_all(b" ")
+            },
+        ),
+    ];
+    for (at, why, act) in cases {
+        let lab = Lab::new();
+        let runtime = TestOpenClaw::new(lab._dir.path());
+        let record = lab.engine.fresh_install_record(&lab.name);
+        let before = lab.engine.policy(&lab.name).unwrap().version.version;
+        let outside = tempfile::tempdir().unwrap();
+        let (home, out) = (lab.home.clone(), outside.path().to_path_buf());
+        let mut ops = crate::engine::runtime::FreshInstallOps::real();
+        ops.fresh_step = Some(Box::new(move |step, _| match step == at {
+            true => act(&home, &out),
+            false => Ok(()),
+        }));
+        let err = lab
+            .engine
+            .install_runtime_with_ops(&alice(), &lab.name, &runtime, Confirm::Yes, &mut ops)
+            .unwrap_err();
+        drop(ops);
+        let said = err.to_string();
+        assert!(said.contains(why), "{at:?}: {said}");
+        assert!(
+            said.contains("cannot show what it created"),
+            "{at:?}: {said}"
+        );
+        assert!(said.contains(&record.display().to_string()), "{said}");
+        assert_nothing_installed(&lab, before);
+        assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
+        let left = std::fs::read(&record).unwrap();
+        assert!(
+            String::from_utf8_lossy(&left).ends_with("phase=intent\n"),
+            "{at:?}"
+        );
+        assert!(record_leftovers(&lab).is_empty(), "{at:?}");
+        // What another writer put there, or moved, is kept, byte for byte;
+        // the folder enclos made, moved away, still holds its file alone.
+        if why == "~/.openclaw holds something not enclos's" {
+            assert_eq!(
+                std::fs::read_to_string(lab.home.join(".openclaw/notes")).unwrap(),
+                "theirs"
+            );
+        }
+        if lab.home.join(".openclaw-moved").exists() {
+            let moved: Vec<_> = std::fs::read_dir(lab.home.join(".openclaw-moved"))
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(moved, ["openclaw.json"], "{at:?}");
+        }
+        if why.contains("is not the file enclos made") {
+            assert!(lab.home.join(".openclaw/openclaw.json").is_symlink());
+        }
+
+        let home_before = home_snapshot(&lab.home);
+        for confirm in [Confirm::DryRun, Confirm::Yes, Confirm::Yes] {
+            let err = lab
+                .engine
+                .install_runtime_with(&alice(), &lab.name, &runtime, confirm)
+                .unwrap_err();
+            let said = err.to_string();
+            assert!(
+                said.contains("was about to create its initial settings"),
+                "{at:?}: {said}"
+            );
+            assert!(said.contains("enclos connect home"), "{said}");
+            assert_eq!(std::fs::read(&record).unwrap(), left, "kept byte for byte");
+        }
+        assert_eq!(home_snapshot(&lab.home), home_before);
+        assert_nothing_installed(&lab, before);
+
+        // Inspected, the record removed: pre-existing, nothing created.
+        std::fs::remove_file(&record).unwrap();
+        if lab.home.join(".openclaw-moved").exists() {
+            match lab.home.join(".openclaw").is_symlink() {
+                true => std::fs::remove_file(lab.home.join(".openclaw")).unwrap(),
+                false => std::fs::remove_dir(lab.home.join(".openclaw")).unwrap(),
+            }
+            std::fs::rename(lab.home.join(".openclaw-moved"), lab.home.join(".openclaw")).unwrap();
+        }
+        if lab.home.join(".openclaw/openclaw.json").is_symlink() {
+            std::fs::remove_file(lab.home.join(".openclaw/openclaw.json")).unwrap();
+        }
+        let config = std::fs::read(lab.home.join(".openclaw/openclaw.json")).ok();
+        let end = done(
+            lab.engine
+                .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
+                .unwrap(),
+        );
+        assert!(end.installed, "{at:?}");
+        assert_eq!(end.kept(), None);
+        assert_eq!(
+            std::fs::read(lab.home.join(".openclaw/openclaw.json")).ok(),
+            config
+        );
+        assert!(!record.exists());
+    }
+}
+
+/// enclos dies while creating the settings, once their folder is moved into
+/// the home and before it is synced and checked (a panic, which skips what
+/// a kill would skip): the `intent` record stays, and every later install
+/// refuses it, byte for byte, rather than take what is there for enclos's.
+#[test]
+fn a_crash_while_creating_the_settings_leaves_the_intent_for_inspection() {
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let lab = Lab::new();
+    let runtime = TestOpenClaw::new(lab._dir.path());
+    let record = lab.engine.fresh_install_record(&lab.name);
+    let before = lab.engine.policy(&lab.name).unwrap().version.version;
+    let mut ops = crate::engine::runtime::FreshInstallOps::real();
+    ops.fresh_step = Some(Box::new(|at, _| {
+        if at == crate::engine::runtime::FreshStep::SyncHome {
+            panic!("simulated process death while creating the settings");
+        }
+        Ok(())
+    }));
+    let died = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        lab.engine
+            .install_runtime_with_ops(&alice(), &lab.name, &runtime, Confirm::Yes, &mut ops)
+    }));
+    assert!(died.is_err());
+    drop(ops);
+    let left = std::fs::read(&record).unwrap();
+    assert!(String::from_utf8_lossy(&left).ends_with("phase=intent\n"));
+    assert!(lab.home.join(".openclaw/openclaw.json").exists());
+    for confirm in [Confirm::DryRun, Confirm::Yes] {
+        let err = lab
+            .engine
+            .install_runtime_with(&alice(), &lab.name, &runtime, confirm)
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("was about to create its initial settings"),
+            "{err}"
+        );
+    }
+    assert_eq!(std::fs::read(&record).unwrap(), left);
+    assert_nothing_installed(&lab, before);
+}
+
+/// The `created` record is in place but its folder cannot be synced: the
+/// install cannot show its completion durable, so it stops before the
+/// policy is saved and the installer runs, keeps the record, and says
+/// what it is and what is not known. A retry relies on it only once it
+/// can sync it again.
+#[test]
+fn a_created_record_whose_folder_cannot_be_synced_stops_before_the_installer() {
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let lab = Lab::new();
+    let runtime = TestOpenClaw::new(lab._dir.path());
+    let seen = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let saw = std::rc::Rc::clone(&seen);
+    let record = lab.engine.fresh_install_record(&lab.name);
+    let record_path = record.clone();
+    let mut ops = crate::engine::runtime::FreshInstallOps::real();
+    let mut syncs = 0;
+    ops.sync_dir = Box::new(move |dir| {
+        syncs += 1;
+        match syncs {
+            // The `intent` record's, then the `created` record's.
+            2 => {
+                *saw.borrow_mut() = std::fs::read_to_string(&record_path).ok();
+                Err(std::io::Error::other("injected sync failure"))
+            }
+            _ => dir.sync_all(),
+        }
+    });
+    let before = lab.engine.policy(&lab.name).unwrap().version.version;
+    let err = lab
+        .engine
+        .install_runtime_with_ops(&alice(), &lab.name, &runtime, Confirm::Yes, &mut ops)
+        .unwrap_err();
+    drop(ops);
+    let said = err.to_string();
+    assert!(said.contains("injected sync failure"), "{said}");
+    assert!(said.contains("cannot show that record durable"), "{said}");
+    assert!(said.contains("The installer did not run"), "{said}");
+    assert!(said.contains("says `created`"), "{said}");
+    assert!(
+        seen.borrow()
+            .as_deref()
+            .is_some_and(|text| text.ends_with("phase=created\n")),
+        "{:?}",
+        seen.borrow()
+    );
+    // Nothing ran, and the temporary destinations were never allowed.
+    assert_nothing_installed(&lab, before);
+    assert!(!lab.home.join("openclaw-calls").exists());
+    assert!(record_leftovers(&lab).is_empty());
+    let created = std::fs::read(&record).unwrap();
+    assert!(String::from_utf8_lossy(&created).ends_with("phase=created\n"));
+
+    // While its folder still cannot be synced, a retry does not rely on
+    // that record: it refuses, and keeps it.
+    crate::engine::runtime::PLAN_SYNC_FAILS.with(|f| f.set(true));
+    let refused = lab
+        .engine
+        .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes);
+    crate::engine::runtime::PLAN_SYNC_FAILS.with(|f| f.set(false));
+    let said = refused.unwrap_err().to_string();
+    assert!(said.contains("injected planning sync failure"), "{said}");
+    assert!(said.contains("does not rely on it"), "{said}");
+    assert_eq!(std::fs::read(&record).unwrap(), created);
+    assert_nothing_installed(&lab, before);
+
+    // Once it can, the retry syncs it, relies on it, and installs without
+    // creating the settings again.
+    let config = std::fs::read(lab.home.join(".openclaw/openclaw.json")).unwrap();
+    let end = done(
+        lab.engine
+            .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
+            .unwrap(),
+    );
+    assert!(end.installed);
+    assert_eq!(
+        std::fs::read(lab.home.join(".openclaw/openclaw.json")).unwrap(),
+        config
+    );
+    assert!(!record.exists());
+}
+
+/// The `intent` record is written and its folder cannot be synced, then
+/// taking it back fails too, in its removal or in syncing that removal:
+/// the error says what is left and what is not known, never that nothing
+/// was changed. A record left behind is refused by the retry, kept as it
+/// is.
+#[test]
+fn a_failed_rollback_of_the_intent_record_is_said_as_it_is() {
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    for unlink_fails in [true, false] {
+        let lab = Lab::new();
+        let runtime = TestOpenClaw::new(lab._dir.path());
+        let record = lab.engine.fresh_install_record(&lab.name);
+        let before = lab.engine.policy(&lab.name).unwrap().version.version;
+        let mut ops = match unlink_fails {
+            true => record_removal_fails(),
+            false => crate::engine::runtime::FreshInstallOps::real(),
+        };
+        let mut syncs = 0;
+        ops.sync_dir = Box::new(move |dir| {
+            syncs += 1;
+            match (syncs, unlink_fails) {
+                (1, _) | (2, false) => Err(std::io::Error::other(format!(
+                    "injected sync failure {syncs}"
+                ))),
+                _ => dir.sync_all(),
+            }
+        });
+        let err = lab
+            .engine
+            .install_runtime_with_ops(&alice(), &lab.name, &runtime, Confirm::Yes, &mut ops)
+            .unwrap_err();
+        drop(ops);
+        let Error::CleanupFailed { left, .. } = &err else {
+            panic!("expected CleanupFailed, got: {err}");
+        };
+        let said = err.to_string();
+        assert!(said.contains("injected sync failure 1"), "{said}");
+        assert!(said.contains("created nothing"), "{said}");
+        assert!(!said.contains("nothing else was changed"), "{said}");
+        assert_nothing_installed(&lab, before);
+        assert!(!lab.home.join(".openclaw").exists());
+        assert!(
+            record_leftovers(&lab).is_empty(),
+            "{:?}",
+            record_leftovers(&lab)
+        );
+        match unlink_fails {
+            true => {
+                assert!(left.contains("could not be removed"), "{left}");
+                assert!(left.contains("injected record removal failure"), "{left}");
+                assert!(left.contains("says `intent`"), "{left}");
+                let kept = std::fs::read_to_string(&record).unwrap();
+                assert!(kept.ends_with("phase=intent\n"), "{kept}");
+                let err = lab
+                    .engine
+                    .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
+                    .unwrap_err();
+                assert!(
+                    err.to_string()
+                        .contains("was about to create its initial settings"),
+                    "{err}"
+                );
+                assert_eq!(std::fs::read_to_string(&record).unwrap(), kept);
+            }
+            false => {
+                assert!(left.contains("removed the record it wrote"), "{left}");
+                assert!(left.contains("injected sync failure 2"), "{left}");
+                assert!(left.contains("a crash could bring it back"), "{left}");
+                assert!(!record.exists());
+            }
+        }
+    }
+}
+
+/// The `intent` record that cannot be written, or whose folder cannot be
+/// synced after it is linked, is not shown durable: enclos creates nothing,
+/// takes back what it wrote, and changes nothing else. The retry creates the
+/// settings and installs.
+#[test]
+fn an_intent_record_that_cannot_be_made_durable_creates_nothing() {
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    for sync in [false, true] {
+        let lab = Lab::new();
+        let runtime = TestOpenClaw::new(lab._dir.path());
+        let record = lab.engine.fresh_install_record(&lab.name);
+        let before = lab.engine.policy(&lab.name).unwrap().version.version;
+        let mut ops = crate::engine::runtime::FreshInstallOps::real();
+        match sync {
+            false => {
+                ops.fresh_step = Some(Box::new(|at, _| match at {
+                    crate::engine::runtime::FreshStep::RecordIntent => {
+                        Err(std::io::Error::other("injected record failure"))
+                    }
+                    _ => Ok(()),
+                }))
+            }
+            true => {
+                let mut syncs = 0;
+                ops.sync_dir = Box::new(move |dir| {
+                    syncs += 1;
+                    match syncs {
+                        1 => Err(std::io::Error::other("injected record failure")),
+                        _ => dir.sync_all(),
+                    }
+                })
+            }
+        }
+        let err = lab
+            .engine
+            .install_runtime_with_ops(&alice(), &lab.name, &runtime, Confirm::Yes, &mut ops)
+            .unwrap_err();
+        drop(ops);
+        let said = err.to_string();
+        assert!(said.contains("injected record failure"), "{said}");
+        assert!(said.contains("created nothing"), "{said}");
+        assert_nothing_installed(&lab, before);
+        assert!(!lab.home.join(".openclaw").exists());
+        assert!(!record.exists());
+        assert!(record_leftovers(&lab).is_empty());
+
+        let end = done(
+            lab.engine
+                .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
+                .unwrap(),
+        );
+        assert!(end.installed);
+        assert_eq!(
+            read_openclaw_allow_legacy_auth(&lab.home),
+            Some(serde_json::Value::Bool(false))
+        );
+    }
+}
+
+/// A fresh-install record that is not a `created` one this enclos wrote for
+/// this sandbox instance and OpenClaw (an earlier format, another
+/// runtime's, another instance's, an `intent`, or anything else) is refused
+/// by DryRun and the install alike, kept byte for byte; nothing is created
+/// and nothing changes. A Hermes install, which has no fresh settings,
+/// leaves such a record as it is.
+#[test]
+fn a_record_enclos_cannot_rely_on_is_refused_and_kept() {
+    use crate::engine::runtime::{FreshInstallPhase, FreshInstallRecord};
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    /// The record's bytes, made for a lab's sandbox instance.
+    type Bytes = Box<dyn Fn(&Lab) -> String>;
+    let fixed = |text: &'static str| -> Bytes { Box::new(move |_| text.to_owned()) };
+    let records: Vec<(Bytes, &str)> = vec![
+        (fixed("openclaw\n"), "not one this enclos writes"),
+        (fixed("hermes\n"), "not one this enclos writes"),
+        (fixed(""), "not one this enclos writes"),
+        (fixed("uncommitted\n"), "not one this enclos writes"),
+        (
+            fixed("v2\nruntime=openclaw\ninstance=x\nattempt=y\nphase=succeeded\n"),
+            "not one this enclos writes",
+        ),
+        (
+            Box::new(|lab| {
+                let mut text = fresh_record(lab, RuntimeKind::OpenClaw, FreshInstallPhase::Created);
+                text.push_str("home=0\n");
+                text
+            }),
+            "not one this enclos writes",
+        ),
+        (
+            Box::new(|_| {
+                FreshInstallRecord {
+                    runtime: RuntimeKind::OpenClaw,
+                    instance_id: "another-instance".into(),
+                    attempt_id: "a".into(),
+                    phase: FreshInstallPhase::Created,
+                }
+                .format()
+            }),
+            "belongs to another sandbox instance",
+        ),
+        (
+            Box::new(|lab| fresh_record(lab, RuntimeKind::Hermes, FreshInstallPhase::Created)),
+            "is hermes's, not openclaw's",
+        ),
+        (
+            Box::new(|lab| fresh_record(lab, RuntimeKind::OpenClaw, FreshInstallPhase::Intent)),
+            "was about to create its initial settings",
+        ),
+    ];
+    for (bytes, why) in records {
+        let lab = Lab::new();
+        let runtime = TestOpenClaw::new(lab._dir.path());
+        let record = lab.engine.fresh_install_record(&lab.name);
+        let bytes = bytes(&lab);
+        std::fs::write(&record, &bytes).unwrap();
+        let before = lab.engine.policy(&lab.name).unwrap().version.version;
+        for confirm in [Confirm::DryRun, Confirm::Yes] {
+            let err = lab
+                .engine
+                .install_runtime_with(&alice(), &lab.name, &runtime, confirm)
+                .unwrap_err();
+            let said = err.to_string();
+            assert!(said.contains(why), "{bytes:?}: {said}");
+            assert!(said.contains("It is kept as it is"), "{said}");
+        }
+        assert_eq!(std::fs::read_to_string(&record).unwrap(), bytes);
+        assert!(!lab.home.join(".openclaw").exists(), "nothing created");
+        assert_nothing_installed(&lab, before);
+    }
+
+    let lab = Lab::new();
+    let record = lab.engine.fresh_install_record(&lab.name);
+    std::fs::write(&record, "openclaw\n").unwrap();
+    assert!(done(lab.install(INSTALLS, Confirm::Yes).unwrap()).installed);
+    assert_eq!(std::fs::read_to_string(&record).unwrap(), "openclaw\n");
+}
+
+/// An install of an earlier enclos interrupted with its runtime's
+/// destinations in force, whose `policy.toml` already kept them from
+/// changing anything, and which that older enclos resolved: taking them
+/// back changes no rule, so the next launch does, starts, and the active
+/// policy no longer names the install's runtime. An edit of `policy.toml`
+/// not applied stays unapplied. `policy refresh`, which finds nothing to
+/// change, is not needed.
+#[test]
+fn a_launch_clears_an_interrupted_install_whose_destinations_changed_no_rule() {
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let lab = Lab::new();
+    with_a_legacy_install_policy(&lab);
+    let neutral = lab
+        .engine
+        .write(
+            &alice(),
+            "test",
+            None,
+            |_| String::new(),
+            |lock| {
+                let (_, active) = lab.engine.state.active_policy(&lab.name)?.unwrap();
+                assert!(active.inputs.adapter.is_some());
+                let text = active.overrides_text().to_owned();
+                // The rules this enclos resolves without the runtime's layer.
+                let without = lab.engine.checked_policy(&lab.name, &text)?;
+                assert!(without.inputs.adapter.is_none());
+                let mut inputs = active.inputs.clone();
+                inputs.enclos_version = "0.0.1".into();
+                let older = crate::model::policy::PolicySnapshot::new(
+                    crate::policy::snapshot_id(&inputs, &without.policy),
+                    inputs,
+                    without.policy.clone(),
+                    text.clone(),
+                )
+                .unwrap();
+                lab.engine
+                    .store_policy(lock, &alice(), &lab.name, &text, &older, None)?;
+                Ok(older)
+            },
+        )
+        .unwrap();
+    assert!(!lab.allows("registry.npmjs.org"));
+    let text = lab.engine.layout.read_policy("home").unwrap();
+    let edited = crate::engine::policy::with_allowed(&text, "unapplied.example.org")
+        .unwrap()
+        .unwrap();
+    lab.engine.layout.write_policy("home", &edited).unwrap();
+
+    let ran = lab.home.join("ran");
+    let command: Vec<std::ffi::OsString> = vec![
+        "/bin/sh".into(),
+        "-c".into(),
+        format!("touch '{}'", ran.display()).into(),
+    ];
+    let end = done(
+        lab.engine
+            .exec(&alice(), &lab.name, command, Confirm::Yes)
+            .unwrap(),
+    );
+    assert_eq!(end.exit, 0);
+    assert!(ran.exists());
+    let after = lab.engine.policy(&lab.name).unwrap();
+    assert!(
+        after.snapshot.inputs.adapter.is_none(),
+        "the install's runtime is no longer named"
+    );
+    assert_eq!(after.snapshot.policy, neutral.policy, "no rule changed");
+    assert!(!lab.allows("unapplied.example.org"));
+    assert_eq!(lab.engine.layout.read_policy("home").unwrap(), edited);
+    assert_eq!(lab.runtime(), None);
+}
+
+/// An install of an earlier enclos interrupted with its runtime's
+/// destinations in force, which is then made one an older enclos resolved
+/// with the rules this enclos resolves without the runtime, so that taking
+/// the destinations back changes no rule; beside it, a pending policy,
+/// resolved from `policy.toml` with an edit that waits for a restart, as
+/// `pending_version` of enclos did. Returns the active and the pending
+/// snapshots.
+fn interrupted_with_pending(
+    lab: &Lab,
+    pending_version: &str,
+) -> (
+    crate::model::policy::PolicySnapshot,
+    crate::model::policy::PolicySnapshot,
+) {
+    with_a_legacy_install_policy(lab);
+    lab.engine
+        .write(
+            &alice(),
+            "test",
+            None,
+            |_| String::new(),
+            |lock| {
+                let (_, active) = lab.engine.state.active_policy(&lab.name)?.unwrap();
+                assert!(active.inputs.adapter.is_some());
+                let text = active.overrides_text().to_owned();
+                let without = lab.engine.checked_policy(&lab.name, &text)?;
+                let mut inputs = active.inputs.clone();
+                inputs.enclos_version = "0.0.1".into();
+                let older = crate::model::policy::PolicySnapshot::new(
+                    crate::policy::snapshot_id(&inputs, &without.policy),
+                    inputs,
+                    without.policy.clone(),
+                    text.clone(),
+                )
+                .unwrap();
+                lab.engine
+                    .store_policy(lock, &alice(), &lab.name, &text, &older, None)?;
+                let edited = format!("{text}\n[resources]\nopen_files = 64\n");
+                let resolved = lab.engine.checked_policy(&lab.name, &edited)?;
+                let mut inputs = resolved.inputs.clone();
+                inputs.enclos_version = pending_version.into();
+                let pending = crate::model::policy::PolicySnapshot::new(
+                    crate::policy::snapshot_id(&inputs, &resolved.policy),
+                    inputs,
+                    resolved.policy.clone(),
+                    edited.clone(),
+                )
+                .unwrap();
+                lab.engine
+                    .state
+                    .save_pending(lock, &lab.name, &pending, None, &alice(), None)?;
+                lab.engine.layout.write_policy("home", &edited)?;
+                Ok((older, pending))
+            },
+        )
+        .unwrap()
+}
+
+/// With a pending policy beside the interrupted install's temporary one,
+/// and nothing for taking the destinations back to change in either's
+/// rules: the next launch saves the active policy without the runtime and
+/// keeps the pending one exactly as it was, then starts.
+#[test]
+fn a_launch_clears_an_interrupted_install_and_keeps_its_pending_policy() {
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let lab = Lab::new();
+    let current = lab
+        .engine
+        .policy(&lab.name)
+        .unwrap()
+        .snapshot
+        .inputs
+        .enclos_version;
+    let (older, pending) = interrupted_with_pending(&lab, &current);
+    let end = done(
+        lab.engine
+            .exec(&alice(), &lab.name, vec!["/bin/true".into()], Confirm::Yes)
+            .unwrap(),
+    );
+    assert_eq!(end.exit, 0);
+    let after = lab.engine.policy(&lab.name).unwrap();
+    assert!(after.snapshot.inputs.adapter.is_none());
+    assert_eq!(after.snapshot.policy, older.policy, "no rule changed");
+    let (_, kept) = lab.engine.state.pending_policy(&lab.name).unwrap().unwrap();
+    assert_eq!(kept.id, pending.id, "the pending policy is kept as it was");
+    assert_eq!(lab.runtime(), None);
+}
+
+/// With a pending policy that taking the destinations back would resolve
+/// again (an older enclos resolved it, with the same rules), saving fails:
+/// the active and the pending policies are worked out first and saved in
+/// one transaction, so neither changes, and nothing starts. Once saving
+/// works, the launch saves both and starts.
+#[test]
+fn a_failed_save_while_revoking_an_interrupted_install_changes_neither_policy() {
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let lab = Lab::new();
+    let (older, pending) = interrupted_with_pending(&lab, "0.0.1");
+    let held = lab.engine.policy(&lab.name).unwrap();
+    assert_eq!(held.snapshot.id, older.id);
+    let db = rusqlite::Connection::open(lab.engine.layout.state_db()).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER refuse_policy BEFORE INSERT ON policy_versions
+         BEGIN SELECT RAISE(ABORT, 'injected policy save failure'); END;",
+    )
+    .unwrap();
+    let err = lab
+        .engine
+        .exec(&alice(), &lab.name, vec!["/bin/true".into()], Confirm::Yes)
+        .unwrap_err();
+    let said = err.to_string();
+    assert!(said.contains("injected policy save failure"), "{said}");
+    let after = lab.engine.policy(&lab.name).unwrap();
+    assert_eq!(after.version.version, held.version.version);
+    assert_eq!(after.snapshot.id, older.id);
+    let (_, still) = lab.engine.state.pending_policy(&lab.name).unwrap().unwrap();
+    assert_eq!(
+        still.id, pending.id,
+        "the pending policy was not saved alone"
+    );
+
+    db.execute_batch("DROP TRIGGER refuse_policy;").unwrap();
+    let end = done(
+        lab.engine
+            .exec(&alice(), &lab.name, vec!["/bin/true".into()], Confirm::Yes)
+            .unwrap(),
+    );
+    assert_eq!(end.exit, 0);
+    let after = lab.engine.policy(&lab.name).unwrap();
+    assert!(after.snapshot.inputs.adapter.is_none());
+    let (_, again) = lab.engine.state.pending_policy(&lab.name).unwrap().unwrap();
+    assert_ne!(again.id, pending.id);
+    assert_eq!(again.policy, pending.policy, "no pending rule changed");
+}
+
+/// Every install, not only a fresh one, needs its receipt: a reinstall, and
+/// a first install into a home that already has `~/.openclaw`, whose
+/// session exits 0 without enclos's install script running, records
+/// nothing new. Neither creates settings or a record.
+#[test]
+fn every_install_needs_its_receipt_whatever_its_settings() {
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let wrapper = || {
+        let mut ops = crate::engine::runtime::FreshInstallOps::real();
+        ops.installer_command = Some(Box::new(|_| {
+            SandboxCommand::from_words(&["/bin/sh", "-c", "exit 0"])
+        }));
+        ops
+    };
+    // A first install into a home with settings already there.
+    let lab = Lab::new();
+    let runtime = TestOpenClaw::new(lab._dir.path());
+    std::fs::create_dir(lab.home.join(".openclaw")).unwrap();
+    std::fs::write(lab.home.join(".openclaw/openclaw.json"), "{}").unwrap();
+    let err = lab
+        .engine
+        .install_runtime_with_ops(&alice(), &lab.name, &runtime, Confirm::Yes, &mut wrapper())
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("cannot tell whether the installer ran"),
+        "{err}"
+    );
+    assert_eq!(lab.runtime(), None);
+    assert!(!lab.allows("registry.npmjs.org"));
+    assert!(!lab.engine.fresh_install_record(&lab.name).exists());
+
+    // A reinstall: the runtime stays recorded, under its destinations.
+    let end = done(
+        lab.engine
+            .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
+            .unwrap(),
+    );
+    assert!(end.installed);
+    let audits = lab.audit().matches("runtime installed").count();
+    let err = lab
+        .engine
+        .install_runtime_with_ops(&alice(), &lab.name, &runtime, Confirm::Yes, &mut wrapper())
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("cannot tell whether the installer ran"),
+        "{err}"
+    );
+    assert_eq!(lab.runtime(), Some(RuntimeKind::OpenClaw));
+    assert!(lab.allows("registry.npmjs.org"));
+    assert_eq!(lab.audit().matches("runtime installed").count(), audits);
+    assert_eq!(
+        std::fs::read_to_string(lab.home.join(".openclaw/openclaw.json")).unwrap(),
+        "{}"
+    );
+}
+
+/// The receipt is written without replacing anything: a plain file already
+/// at its name, put there before the installer exited, makes the write,
+/// and so the install's command, fail (exit 2, `set -C`); nothing is
+/// recorded, and that file is kept byte for byte.
+#[test]
+fn a_receipt_is_written_without_replacing_what_is_at_its_name() {
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let lab = Lab::new();
+    let runtime = TestOpenClaw::new(lab._dir.path());
+    let mut ops = crate::engine::runtime::FreshInstallOps::real();
+    ops.installer_command = Some(Box::new(|command| {
+        let shown = command.shown();
+        let at = shown.find(".enclos-installer-").expect("a receipt");
+        let file: String = shown[at..]
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.'))
+            .collect();
+        // Another writer puts its own file there first; then enclos's
+        // script runs as it would.
+        let (script, reads) = command.into_parts();
+        let mut words: Vec<std::ffi::OsString> = vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            format!("printf 'theirs\\n' > \"$HOME\"/{file} && exec \"$@\"").into(),
+            "sh".into(),
+        ];
+        words.extend(script);
+        SandboxCommand::new(words).reading(reads)
+    }));
+    let end = done(
+        lab.engine
+            .install_runtime_with_ops(&alice(), &lab.name, &runtime, Confirm::Yes, &mut ops)
+            .unwrap(),
+    );
+    drop(ops);
+    assert!(!end.installed);
+    assert_ne!(end.end.exit, 0);
+    // The installer itself ran to its end before the write failed.
+    assert!(lab.home.join(".local/share/openclaw/bin/openclaw").exists());
+    let receipts = installer_receipts(&lab.home);
+    assert_eq!(receipts.len(), 1, "{receipts:?}");
+    assert_eq!(
+        std::fs::read_to_string(lab.home.join(&receipts[0])).unwrap(),
+        "theirs\n"
+    );
+    assert_eq!(lab.runtime(), None);
+    assert!(!lab.allows("registry.npmjs.org"));
+}
+
+/// A fresh-install record that is a link, to a `created` record of this
+/// instance and runtime or anything else, is never followed: the install
+/// refuses it, and the link and what it points to stay.
+#[test]
+fn a_record_that_is_a_link_is_refused_and_kept() {
+    use crate::engine::runtime::FreshInstallPhase;
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let lab = Lab::new();
+    let runtime = TestOpenClaw::new(lab._dir.path());
+    let record = lab.engine.fresh_install_record(&lab.name);
+    let outside = tempfile::tempdir().unwrap();
+    let target = outside.path().join("record");
+    let bytes = fresh_record(&lab, RuntimeKind::OpenClaw, FreshInstallPhase::Created);
+    std::fs::write(&target, &bytes).unwrap();
+    std::os::unix::fs::symlink(&target, &record).unwrap();
+    let before = lab.engine.policy(&lab.name).unwrap().version.version;
+    for confirm in [Confirm::DryRun, Confirm::Yes] {
+        let err = lab
+            .engine
+            .install_runtime_with(&alice(), &lab.name, &runtime, confirm)
+            .unwrap_err();
+        assert!(err.to_string().contains("it is a link"), "{err}");
+    }
+    assert!(record.is_symlink());
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), bytes);
+    assert!(!lab.home.join(".openclaw").exists());
+    assert_nothing_installed(&lab, before);
+}
+
+/// Entries an attempt that did not finish left beside the record, while
+/// replacing or removing it, make every install that reads the record
+/// refuse, kept as they are, until a person removes them.
+#[test]
+fn entries_left_beside_the_record_are_refused_and_kept() {
+    use crate::engine::runtime::FreshInstallPhase;
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let lab = Lab::new();
+    let runtime = TestOpenClaw::new(lab._dir.path());
+    let dir = lab.engine.layout.sandbox_dir("home");
+    let left = dir.join("fresh-install-init.attempt-1.intent");
+    let bytes = fresh_record(&lab, RuntimeKind::OpenClaw, FreshInstallPhase::Intent);
+    std::fs::write(&left, &bytes).unwrap();
+    let before = lab.engine.policy(&lab.name).unwrap().version.version;
+    for confirm in [Confirm::DryRun, Confirm::Yes] {
+        let err = lab
+            .engine
+            .install_runtime_with(&alice(), &lab.name, &runtime, confirm)
+            .unwrap_err();
+        let said = err.to_string();
+        assert!(
+            said.contains("fresh-install-init.attempt-1.intent"),
+            "{said}"
+        );
+        assert!(said.contains("They are kept as they are"), "{said}");
+    }
+    assert_eq!(std::fs::read_to_string(&left).unwrap(), bytes);
+    assert!(!lab.home.join(".openclaw").exists());
+    assert_nothing_installed(&lab, before);
+
+    std::fs::remove_file(&left).unwrap();
+    assert!(
+        done(
+            lab.engine
+                .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
+                .unwrap()
+        )
+        .installed
+    );
+}
+
+/// Another writer replaces the `intent` record between enclos writing it
+/// and recording `created`: enclos takes aside what is there, finds it is
+/// not its own, puts it back, and keeps it byte for byte; it does not
+/// overwrite or remove it, and cannot show what it created.
+#[test]
+fn a_record_replaced_before_created_is_recorded_is_kept() {
+    use crate::engine::runtime::FreshStep;
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let lab = Lab::new();
+    let runtime = TestOpenClaw::new(lab._dir.path());
+    let record = lab.engine.fresh_install_record(&lab.name);
+    let before = lab.engine.policy(&lab.name).unwrap().version.version;
+    let at = record.clone();
+    let mut ops = crate::engine::runtime::FreshInstallOps::real();
+    ops.fresh_step = Some(Box::new(move |step, _| {
+        if step == FreshStep::RecordClaim {
+            std::fs::remove_file(&at)?;
+            std::fs::write(&at, "theirs\n")?;
+        }
+        Ok(())
+    }));
+    let err = lab
+        .engine
+        .install_runtime_with_ops(&alice(), &lab.name, &runtime, Confirm::Yes, &mut ops)
+        .unwrap_err();
+    drop(ops);
+    let said = err.to_string();
+    assert!(said.contains("is not the one enclos wrote"), "{said}");
+    assert!(said.contains("cannot show what it created"), "{said}");
+    assert_eq!(std::fs::read_to_string(&record).unwrap(), "theirs\n");
+    assert!(
+        record_leftovers(&lab).is_empty(),
+        "{:?}",
+        record_leftovers(&lab)
+    );
+    assert_nothing_installed(&lab, before);
 }

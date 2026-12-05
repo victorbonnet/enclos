@@ -202,23 +202,6 @@ impl Engine {
         self.run_in_sandbox_signalled(by, name, command, audit_name, kind, at, true)
     }
 
-    /// [`Engine::run_in_sandbox`], told to end at `deadline`, as `launch`
-    /// is when its service stops: every member of the session is stopped,
-    /// TERM then KILL, whatever its process group, and so is what it left
-    /// running, before the end is recorded. Also says whether it was told
-    /// to end.
-    pub(super) fn run_in_sandbox_within(
-        &self,
-        by: &Actor,
-        name: &SandboxName,
-        command: SandboxCommand,
-        audit_name: &str,
-        deadline: Instant,
-    ) -> Result<(SessionEnd, bool)> {
-        let kind = CommandKind::Interactive;
-        self.run_in_sandbox_as(by, name, command, audit_name, kind, Some(deadline))
-    }
-
     /// Runs `command` in the sandbox as a recorded session of `kind`, with
     /// this process's input and output (design §8 steps 1-6), and returns
     /// when it exits, ending it at `deadline`, and whether it did.
@@ -234,10 +217,12 @@ impl Engine {
         self.run_in_sandbox_signalled(by, name, command, audit_name, kind, deadline, false)
     }
 
-    /// Runs a runtime installer command in the sandbox with `before_spawn`
-    /// invoked under the state lock immediately before the backend's wrapper
-    /// is spawned, and reports via `spawned` whether the wrapper was spawned
-    /// (which does not say the installer inside it ran).
+    /// Runs a runtime install's own command in the sandbox, its installer,
+    /// with `before_spawn` invoked under the state lock immediately before
+    /// the backend's wrapper is spawned, and reports via `spawned` whether
+    /// the wrapper was spawned (which does not say the command inside it
+    /// ran). It starts under the policy as any launch does, guarded alike
+    /// ([`Engine::revoke_abandoned_install_policy`]).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn run_in_sandbox_for_install(
         &self,
@@ -324,6 +309,9 @@ impl Engine {
             unreachable,
             prepared: keep_waiting,
         } = self.write(by, audit_name, Some(name.to_string()), summary, |lock| {
+            // Never under a runtime's layer with no such runtime recorded,
+            // which an interrupted install of an earlier enclos left.
+            self.revoke_abandoned_install_policy(lock, by, name)?;
             let starting = Starting::Command {
                 kind,
                 group,
