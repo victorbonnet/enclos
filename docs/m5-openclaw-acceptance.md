@@ -127,11 +127,38 @@ requested release. For a manual SDK run against the retained minimum, set
 
 ### OpenClaw 2026.12.3 compatibility check
 
-On 2026-12-05, `org-runtime-check openclaw latest --enclos <worktree>` passed
-against OpenClaw 2026.12.3 on Linux at Enclos `4093ca08abaa` with worktree changes.
-The run counted 171 tests, with 170 passing and the macOS-only launcher test
-skipped. All 122 channel tests passed, including the native SDK assertions.
-Hosted CI and live Gateway checks in the disposable VM require separate results.
+The focused source review covered selected changes between upstream tags
+`v2026.12.2` and `v2026.12.3`.
+[Release notes](https://github.com/openclaw/openclaw/releases/tag/v2026.12.3),
+[tag comparison](https://github.com/openclaw/openclaw/compare/v2026.12.2...v2026.12.3).
+
+- Plugin discovery, metadata scans and hook directory scans skip
+  `.openclaw-install-` staging, rollback and backup trees, including leftovers
+  from interrupted installs. Explicit plugin paths follow a distinct path
+  through discovery and remain unverified. (#211376)
+- The Linux installer uses a hidden `--stage-only` refresh for inactive managed
+  Gateways so they stay stopped. It skips refresh when runtime state is unknown.
+  Active managed Gateways follow a different refresh path. (#211294)
+- Doctor changes its compile-cache and respawn recommendations. (#211091)
+- Concurrent duplicate Codex native MCP calls get separate approval handling.
+  The enclos app's approval decision path remains unverified. (#211269)
+- Cron filters empty active windows for recurring and one-shot deferred
+  receivers. (#211404)
+- The Gateway changes plugin planning and hot reload when selected providers
+  change. (#211449)
+
+The remainder of the 284-commit comparison was unreviewed. The disposable VM
+smoke did not run. Live installer behavior, plugin loading and hot reload,
+Gateway startup and shutdown, chat, approvals, cron, paired-phone behavior and
+macOS/Seatbelt installation remain unverified. Hosted CI requires separate
+results.
+
+In a separate Linux run on 2026-12-05,
+`org-runtime-check openclaw latest --enclos <worktree>` passed against OpenClaw
+2026.12.3. The run record identifies enclos candidate `d6a98d8a8ffa` in the
+run directory name. The log records the check output. Of 171 tests, 170 passed:
+122 channel tests (including the native SDK assertions), 30 launcher tests and
+18 transfer tests. The one skip was a Darwin-only launcher test.
 
 ### Historical OpenClaw 2026.12.2 compatibility check
 
