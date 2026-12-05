@@ -262,6 +262,11 @@ fn known(capabilities: Vec<Capability>) -> Vec<Capability> {
         .collect()
 }
 
+/// Test-only: what a test runs on each message a session reads, before it
+/// is handled ([`Hub`]'s `received`).
+#[cfg(test)]
+type ReceivedHook = Box<dyn Fn(&FromDevice) + Send>;
+
 /// What every connection shares.
 struct Hub {
     transport: Transport,
@@ -363,6 +368,11 @@ struct Hub {
     /// whatever the bridge serves. `None` in a run.
     #[cfg(test)]
     audience: Mutex<Option<HashMap<String, HashSet<String>>>>,
+    /// Test-only: called with each message a device's session reads, after
+    /// `receive` and before the message is handled, so a test can change
+    /// what the bridge holds in exactly that window. `None` in a run.
+    #[cfg(test)]
+    received: Mutex<Option<ReceivedHook>>,
     silence: Duration,
     /// The key the bridge signs each runtime-approval decision with (ADR
     /// 0060, proposed), which the plugin checks; without it the bridge
@@ -854,6 +864,8 @@ impl Hub {
             artefact_refusals: Mutex::new(HashSet::new()),
             #[cfg(test)]
             audience: Mutex::new(None),
+            #[cfg(test)]
+            received: Mutex::new(None),
             silence,
             approval_key: None,
             push: None,
@@ -3488,6 +3500,23 @@ pub(super) fn kept_token(
     None
 }
 
+/// Whether `device` is still paired with the key it connected with: false
+/// once it was unpaired, or paired again with another key.
+fn still_paired(store: &Store, device: &Device) -> Result<bool, String> {
+    Ok(store
+        .device(&device.id)
+        .map_err(|e| e.to_string())?
+        .is_some_and(|d| d.noise_key == device.noise_key))
+}
+
+/// Closes the connection of a device unpaired while it was connected, and
+/// says why it ended.
+fn cut_off(link: &mut Link) -> String {
+    let _ = link.socket.close(None);
+    let _ = link.socket.flush();
+    UNPAIRED.to_owned()
+}
+
 fn run_session(
     hub: &Arc<Hub>,
     store: &Store,
@@ -3507,14 +3536,8 @@ fn run_session(
             return Err(SILENT.to_owned());
         }
         // Unpaired since the last message: it gets nothing more
-        if store
-            .device(&device.id)
-            .map_err(|e| e.to_string())?
-            .is_none_or(|d| d.noise_key != device.noise_key)
-        {
-            let _ = link.socket.close(None);
-            let _ = link.socket.flush();
-            return Err(UNPAIRED.to_owned());
+        if !still_paired(store, device)? {
+            return Err(cut_off(link));
         }
         drain(hub, store, link, &device.id, person, outbox, &mut sent)?;
         let message = match link.receive() {
@@ -3530,6 +3553,10 @@ fn run_session(
             }
             Err(Unread::Ended(why)) => return Err(why),
         };
+        #[cfg(test)]
+        if let Some(hook) = hub.received.lock().expect("not poisoned").as_ref() {
+            hook(&message.body);
+        }
         match message.body {
             FromDevice::UsageGet {
                 since,
@@ -4404,6 +4431,12 @@ fn run_session(
                 send_attachment(hub, store, link, person, &attachment, offset, message.id)?;
             }
             FromDevice::Artefacts { sandbox } => {
+                // As for a fetch below: pairing is read again now the
+                // request is in, so an unpaired device's list request gets
+                // no answer, neither the list nor its refusal.
+                if !still_paired(store, device)? {
+                    return Err(cut_off(link));
+                }
                 artefacts::list(hub, link, person, &sandbox, message.id)?;
             }
             // No bridge fetches artefacts yet: the offset is never read.
@@ -4412,6 +4445,13 @@ fn run_session(
                 artefact,
                 offset: _,
             } => {
+                // Pairing is read again now the request is in: the check at
+                // the top of the loop ran before `receive`, which may have
+                // waited while the device was unpaired. An unpaired device's
+                // fetch gets no answer, not even its refusal.
+                if !still_paired(store, device)? {
+                    return Err(cut_off(link));
+                }
                 artefacts::get(hub, link, person, &sandbox, &artefact, message.id)?;
             }
             FromDevice::PushTokenUpdate(push) => {

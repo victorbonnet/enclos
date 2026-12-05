@@ -48,7 +48,7 @@ pub(super) const MAX_REFUSALS_REMEMBERED: usize = 8192;
 /// Exact length of an artefact id (base64url-encoded SHA-256 prefix).
 const ARTEFACT_ID_LEN: usize = 22;
 
-/// The longest sandbox name accepted in an artefacts request.
+/// The most characters of an artefacts request's `sandbox` text.
 const MAX_SANDBOX_CHARS: usize = 128;
 
 /// Refusal message for a sandbox the person asking is shown no agent of.
@@ -94,9 +94,10 @@ pub(super) enum ExcludedReason {
         size: u64,
         limit: u64,
     },
-    /// A newer file already did not fit within `limit` (with `used` bytes
-    /// listed), and every file older than it is left out too.
-    OlderThanTotal {
+    /// A file before it in list order (newer, or as new and earlier by
+    /// name) already did not fit within `limit` (with `used` bytes listed),
+    /// and every file after that one is left out too.
+    AfterTotal {
         used: u64,
         limit: u64,
     },
@@ -132,7 +133,14 @@ pub(super) fn valid_artefact_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
-/// Whether `sandbox` is a syntactically valid sandbox name for a request.
+/// Whether an artefacts request's `sandbox` text is well formed on the
+/// wire: 1 to 128 characters, nothing more. This is looser than the
+/// sandbox naming rule (`crate::model::sandbox::is_short_name`) on purpose,
+/// as `artefacts` has always accepted it: a nonempty text of at most 128
+/// characters that is no valid sandbox name (`../lab`, `Lab`) is not
+/// malformed here, matches no sandbox the person is shown and is refused
+/// `not_allowed`. It is only compared with the bridge's agent names, never
+/// joined onto a path.
 fn valid_sandbox(sandbox: &str) -> bool {
     !sandbox.is_empty() && sandbox.chars().count() <= MAX_SANDBOX_CHARS
 }
@@ -195,7 +203,7 @@ pub(super) fn apply_limits(mut candidates: Vec<Candidate>) -> (Vec<Candidate>, V
         if over_total {
             excluded.push(Excluded {
                 name: candidate.name,
-                reason: ExcludedReason::OlderThanTotal {
+                reason: ExcludedReason::AfterTotal {
                     used: total,
                     limit: MAX_ARTEFACT_TOTAL,
                 },
@@ -256,9 +264,10 @@ pub(super) fn exclusion_line(sandbox: &str, excluded: &Excluded) -> String {
             "enclos app: {sandbox}: {path} is left out: its {size} bytes would take the \
              artefacts listed from {used} bytes past 1 GiB"
         ),
-        ExcludedReason::OlderThanTotal { used, .. } => format!(
-            "enclos app: {sandbox}: {path} is left out: it is older than an artefact that \
-             did not fit within 1 GiB ({used} bytes listed)"
+        ExcludedReason::AfterTotal { used, .. } => format!(
+            "enclos app: {sandbox}: {path} is left out: it comes after an artefact that \
+             did not fit within 1 GiB, in list order (newest first, ties by name; {used} \
+             bytes listed)"
         ),
     }
 }
@@ -513,9 +522,7 @@ pub(super) fn walk_sandbox(
     for ex in &excluded {
         let reason_key = match ex.reason {
             ExcludedReason::CountLimit { .. } => "count_limit",
-            ExcludedReason::TotalLimit { .. } | ExcludedReason::OlderThanTotal { .. } => {
-                "total_limit"
-            }
+            ExcludedReason::TotalLimit { .. } | ExcludedReason::AfterTotal { .. } => "total_limit",
         };
         let line = exclusion_line(sandbox, ex);
         if let Some(l) = log_once(seen, sandbox, ex.name.as_bytes(), reason_key, line) {
@@ -577,7 +584,8 @@ pub(super) fn list(
 }
 
 /// The refusal the bridge answers an `artefact.get` with: `bad_message`
-/// for a malformed sandbox name or id, `not_allowed` when the bridge shows
+/// for a `sandbox` text that is empty or over 128 characters
+/// ([`valid_sandbox`]) or a malformed id, `not_allowed` when the bridge shows
 /// `person` no agent of `sandbox` (the rule `list` applies, read afresh on
 /// every request), and otherwise `unsupported` with [`FETCH_UNAVAILABLE`],
 /// whatever the id, the offset or the folder.

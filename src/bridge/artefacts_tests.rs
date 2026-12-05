@@ -359,20 +359,94 @@ fn count_and_total_limits_are_exclusions_named_in_the_log() {
          bytes would take the artefacts listed from 1048576000 bytes past 1 GiB"
     );
     assert!(!total_line.contains("exceeds"), "{total_line}");
-    // A file older than the one that did not fit is left out on its own
+    // A file after the one that did not fit is left out on its own
     // grounds, even though it alone would fit.
     assert_eq!(
         excluded[5].reason,
-        ExcludedReason::OlderThanTotal {
+        ExcludedReason::AfterTotal {
             used: expected_used,
             limit: MAX_ARTEFACT_TOTAL,
         }
     );
     assert_eq!(
         exclusion_line("lab", &excluded[5]),
-        "enclos app: lab: ~/.enclos-app/artefacts/tiny-oldest.txt is left out: it is older \
-         than an artefact that did not fit within 1 GiB (1048576000 bytes listed)"
+        "enclos app: lab: ~/.enclos-app/artefacts/tiny-oldest.txt is left out: it comes \
+         after an artefact that did not fit within 1 GiB, in list order (newest first, ties \
+         by name; 1048576000 bytes listed)"
     );
+}
+
+/// Files with one recorded time are listed by name: the first 40 of 25 MiB
+/// fit, the 41st would carry the total past 1 GiB, and the ones after it
+/// (one as large, one of a single byte) are left out because they come
+/// after it by name, not because they are older. The log says so.
+#[test]
+fn a_tie_past_the_total_limit_is_left_out_by_list_order() {
+    let arrived = 1_700_000_000;
+    let mut tied: Vec<Candidate> = (0..42)
+        .map(|i| Candidate {
+            name: format!("chunk-{i:02}.bin"),
+            size: MAX_ARTEFACT_BYTES,
+            arrived,
+        })
+        .collect();
+    // Alone it would fit; as new as the rest, it comes last by name.
+    tied.push(Candidate {
+        name: "zz-tiny.txt".into(),
+        size: 1,
+        arrived,
+    });
+    // Offered out of order: the order is the limit's, not the walk's.
+    tied.reverse();
+    let (kept, excluded) = apply_limits(tied);
+    let used = 40 * MAX_ARTEFACT_BYTES;
+    assert_eq!(
+        kept.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+        (0..40)
+            .map(|i| format!("chunk-{i:02}.bin"))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        excluded,
+        vec![
+            Excluded {
+                name: "chunk-40.bin".into(),
+                reason: ExcludedReason::TotalLimit {
+                    used,
+                    size: MAX_ARTEFACT_BYTES,
+                    limit: MAX_ARTEFACT_TOTAL,
+                },
+            },
+            Excluded {
+                name: "chunk-41.bin".into(),
+                reason: ExcludedReason::AfterTotal {
+                    used,
+                    limit: MAX_ARTEFACT_TOTAL,
+                },
+            },
+            Excluded {
+                name: "zz-tiny.txt".into(),
+                reason: ExcludedReason::AfterTotal {
+                    used,
+                    limit: MAX_ARTEFACT_TOTAL,
+                },
+            },
+        ]
+    );
+    for ex in &excluded[1..] {
+        let line = exclusion_line("lab", ex);
+        assert_eq!(
+            line,
+            format!(
+                "enclos app: lab: ~/.enclos-app/artefacts/{} is left out: it comes after an \
+                 artefact that did not fit within 1 GiB, in list order (newest first, ties by \
+                 name; 1048576000 bytes listed)",
+                ex.name
+            )
+        );
+        // Its time is the same as the one that did not fit: never "older".
+        assert!(!line.contains("older"), "{line}");
+    }
 }
 
 #[test]
@@ -437,7 +511,7 @@ fn a_file_name_with_a_line_break_stays_on_one_log_line() {
             size: 1,
             limit: MAX_ARTEFACT_TOTAL,
         },
-        ExcludedReason::OlderThanTotal {
+        ExcludedReason::AfterTotal {
             used: MAX_ARTEFACT_TOTAL,
             limit: MAX_ARTEFACT_TOTAL,
         },
@@ -726,6 +800,48 @@ fn malformed_requests_are_bad_message_and_every_well_formed_id_is_refused_alike(
         .0,
         ErrorCode::BadMessage
     );
+
+    // On the wire `sandbox` is checked for length alone, looser than the
+    // sandbox naming rule: a nonempty text of at most 128 characters that
+    // is no valid sandbox name is well formed, names no sandbox the person
+    // is shown, and both list and fetch are refused `not_allowed`.
+    let longest = "s".repeat(128);
+    for (i, text) in ["../lab", "Lab", "lab/main", "lab ", longest.as_str()]
+        .into_iter()
+        .enumerate()
+    {
+        assert!(!crate::model::sandbox::is_short_name(text), "{text:?}");
+        let req = format!("odd-l-{i}");
+        device.send(
+            &req,
+            FromDevice::Artefacts {
+                sandbox: text.to_owned(),
+            },
+        );
+        match device.receive().expect("error") {
+            ToDevice::Error(err) => {
+                assert_eq!(err.of.as_ref().map(MessageId::as_str), Some(req.as_str()));
+                assert_eq!(
+                    (err.code, err.message.as_str()),
+                    (ErrorCode::NotAllowed, "no such artefact"),
+                    "list of {text:?}"
+                );
+            }
+            other => panic!("expected not_allowed for {text:?}, got {other:?}"),
+        }
+        let (code, message) = fetch(
+            &mut device,
+            &format!("odd-g-{i}"),
+            text,
+            &artefact_id("lab", "ok.txt"),
+            0,
+        );
+        assert_eq!(
+            (code, message.as_str()),
+            (ErrorCode::NotAllowed, "no such artefact"),
+            "fetch of {text:?}"
+        );
+    }
 
     // The id of a file the folder holds, of a name it does not hold, and a
     // well-formed id that is no file's at all are refused alike: the answer
@@ -1166,6 +1282,152 @@ fn each_fetch_checks_the_audience_rule_again_on_one_connection() {
 
     b.hub.show_to("victor@example.com", ["lab/main"]);
     assert_unavailable(fetch(&mut device, "shown-2", "lab", &id, 0), "shown again");
+}
+
+/// Pairing is read again between receiving a fetch and answering it. The
+/// device is unpaired in exactly that window, after the session's check at
+/// the top of its loop and its `receive`, before the request is handled
+/// (the hub's test hook runs there), and while the person is still shown
+/// the sandbox: the fetch gets no answer, not even its refusal, and the
+/// connection ends as any unpaired device's does.
+#[test]
+fn a_device_unpaired_while_its_fetch_arrives_gets_no_answer() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (ep, artefacts_dir) = sandbox_endpoint(dir.path(), "lab", "main");
+    std::fs::create_dir_all(&artefacts_dir).unwrap();
+    std::fs::write(artefacts_dir.join("ok.txt"), b"hello").unwrap();
+    let id = artefact_id("lab", "ok.txt");
+
+    let b = bridge_for(dir.path(), vec![ep]);
+    let phone = paired(&b, "n-pixel");
+    let (mut device, _) = connect(&b, &phone);
+
+    // Paired: the fetch gets the refusal every authorized one gets.
+    assert_unavailable(fetch(&mut device, "g-paired", "lab", &id, 0), "paired");
+
+    // Unpaired once the next fetch is read, before it is handled.
+    let unpaired = std::sync::Arc::new(AtomicBool::new(false));
+    let (store_path, device_id, done) = (b.store.clone(), phone.id.clone(), unpaired.clone());
+    *b.hub.received.lock().unwrap() = Some(Box::new(move |body| {
+        if matches!(body, FromDevice::ArtefactGet { .. })
+            && !done.load(SeqCst)
+            && Store::open(&store_path)
+                .unwrap()
+                .remove_device(&device_id)
+                .unwrap()
+        {
+            done.store(true, SeqCst);
+        }
+    }));
+    device.send(
+        "g-unpaired",
+        FromDevice::ArtefactGet {
+            sandbox: "lab".into(),
+            artefact: id.clone(),
+            offset: 0,
+        },
+    );
+    // No refusal, no other answer: the connection ends.
+    assert_eq!(device.receive(), None);
+    assert!(unpaired.load(SeqCst), "the hook did not unpair the device");
+    // The person was still shown the sandbox: only pairing stopped it.
+    assert!(b.hub.sees_agent(PERSON, "lab/main"));
+
+    let store = Store::open(&b.store).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let log = store.log_lines(10).unwrap();
+        if log
+            .iter()
+            .any(|l| l.event == "disconnected" && l.reason.as_deref() == Some(UNPAIRED))
+        {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{log:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // And it cannot come back.
+    let (_, first) = connect(&b, &phone);
+    assert_eq!(first, None);
+}
+
+/// A list request is held to the same rule as a fetch: the device is
+/// unpaired after the session's check at the top of its loop and its
+/// `receive`, before the request is handled (the hub's test hook runs
+/// there), while the person is still shown the sandbox. The list request
+/// gets no answer, neither the list nor a refusal, so nothing about the
+/// folder reaches it, and the connection ends as any unpaired device's does.
+#[test]
+fn a_device_unpaired_while_its_list_request_arrives_gets_no_answer() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (ep, artefacts_dir) = sandbox_endpoint(dir.path(), "lab", "main");
+    std::fs::create_dir_all(&artefacts_dir).unwrap();
+    std::fs::write(artefacts_dir.join("ok.txt"), b"hello").unwrap();
+
+    let b = bridge_for(dir.path(), vec![ep]);
+    let phone = paired(&b, "n-pixel");
+    let (mut device, _) = connect(&b, &phone);
+
+    // Paired: the list is answered as before.
+    device.send(
+        "l-paired",
+        FromDevice::Artefacts {
+            sandbox: "lab".into(),
+        },
+    );
+    let (count, files, _) = receive_list(&mut device, "l-paired");
+    assert_eq!(count, 1);
+    assert_eq!(
+        files.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(),
+        ["ok.txt"]
+    );
+
+    // Unpaired once the next list request is read, before it is handled.
+    let unpaired = std::sync::Arc::new(AtomicBool::new(false));
+    let (store_path, device_id, done) = (b.store.clone(), phone.id.clone(), unpaired.clone());
+    *b.hub.received.lock().unwrap() = Some(Box::new(move |body| {
+        if matches!(body, FromDevice::Artefacts { .. })
+            && !done.load(SeqCst)
+            && Store::open(&store_path)
+                .unwrap()
+                .remove_device(&device_id)
+                .unwrap()
+        {
+            done.store(true, SeqCst);
+        }
+    }));
+    device.send(
+        "l-unpaired",
+        FromDevice::Artefacts {
+            sandbox: "lab".into(),
+        },
+    );
+    // No list, no refusal: the connection ends.
+    assert_eq!(device.receive(), None);
+    assert!(unpaired.load(SeqCst), "the hook did not unpair the device");
+    // The person was still shown the sandbox: only pairing stopped it.
+    assert!(b.hub.sees_agent(PERSON, "lab/main"));
+
+    let store = Store::open(&b.store).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let log = store.log_lines(10).unwrap();
+        if log
+            .iter()
+            .any(|l| l.event == "disconnected" && l.reason.as_deref() == Some(UNPAIRED))
+        {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{log:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // And it cannot come back.
+    let (_, first) = connect(&b, &phone);
+    assert_eq!(first, None);
 }
 
 #[test]
