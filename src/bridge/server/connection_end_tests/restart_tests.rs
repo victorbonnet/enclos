@@ -7,6 +7,15 @@ use crate::state::{StateStore, Wait};
 use enclos_protocol::incoming::{Begin, IncomingFile, MAX_PART_BYTES, Part, PartData};
 use std::time::{Duration, Instant};
 
+/// A restart wait far longer than any answer given at once: a bridge that
+/// waited it would take the full 30 s.
+const LONG_WAIT: Duration = Duration::from_secs(30);
+
+/// How soon an answer that did not wait for [`LONG_WAIT`] comes. Well above
+/// one second, which a loaded CI runner can take for the round trip, and
+/// below the device link's 5 s read timeout, so a late answer fails here.
+const ANSWERED_AT_ONCE: Duration = Duration::from_secs(4);
+
 /// The state `enclos` has recorded for sandbox `lab`, as a stop or a
 /// restart leaves it.
 fn record_state(layout: &crate::layout::Layout, state: SandboxState) {
@@ -240,7 +249,7 @@ fn a_channel_that_never_answered_is_reported_as_before() {
     let folder = tempfile::tempdir().unwrap();
     let layout = provisioning_state(folder.path());
     record_state(&layout, SandboxState::Running);
-    let bridge = bridge_restarting(folder.path(), Duration::from_secs(5));
+    let bridge = bridge_restarting(folder.path(), LONG_WAIT);
     let phone = paired(&bridge, "n-pixel");
     let (mut device, _) = connect(&bridge, &phone);
     start_conversation(&mut device);
@@ -257,7 +266,7 @@ fn a_channel_that_never_answered_is_reported_as_before() {
     assert_eq!(error.code, ErrorCode::AgentUnavailable);
     assert_eq!(error.message, expected);
     assert!(
-        elapsed < Duration::from_secs(1),
+        elapsed < ANSWERED_AT_ONCE,
         "waited when the channel never answered: {elapsed:?}"
     );
 }
@@ -267,7 +276,7 @@ fn a_stopped_sandbox_is_said_to_be_stopped() {
     let folder = tempfile::tempdir().unwrap();
     let layout = provisioning_state(folder.path());
     record_state(&layout, SandboxState::Stopped);
-    let bridge = bridge_restarting(folder.path(), Duration::from_secs(5));
+    let bridge = bridge_restarting(folder.path(), LONG_WAIT);
     let phone = paired(&bridge, "n-pixel");
     let (mut device, _) = connect(&bridge, &phone);
     start_conversation(&mut device);
@@ -283,7 +292,7 @@ fn a_stopped_sandbox_is_said_to_be_stopped() {
     assert_eq!(error.code, ErrorCode::AgentUnavailable);
     assert_eq!(error.message, STOPPED);
     assert!(
-        elapsed < Duration::from_secs(1),
+        elapsed < ANSWERED_AT_ONCE,
         "waited for a stopped sandbox: {elapsed:?}"
     );
 }
@@ -292,7 +301,7 @@ fn a_stopped_sandbox_is_said_to_be_stopped() {
 fn a_sandbox_never_started_is_said_to_be_stopped() {
     let folder = tempfile::tempdir().unwrap();
     let _layout = provisioning_state(folder.path());
-    let bridge = bridge_restarting(folder.path(), Duration::from_secs(5));
+    let bridge = bridge_restarting(folder.path(), LONG_WAIT);
     let phone = paired(&bridge, "n-pixel");
     let (mut device, _) = connect(&bridge, &phone);
     start_conversation(&mut device);
@@ -308,7 +317,7 @@ fn a_sandbox_never_started_is_said_to_be_stopped() {
     assert_eq!(error.code, ErrorCode::AgentUnavailable);
     assert_eq!(error.message, STOPPED);
     assert!(
-        elapsed < Duration::from_secs(1),
+        elapsed < ANSWERED_AT_ONCE,
         "waited for a created sandbox: {elapsed:?}"
     );
 }
@@ -318,7 +327,7 @@ fn a_failed_sandbox_is_not_called_a_restart() {
     let folder = tempfile::tempdir().unwrap();
     let layout = provisioning_state(folder.path());
     record_state(&layout, SandboxState::Running);
-    let bridge = bridge_restarting(folder.path(), Duration::from_secs(5));
+    let bridge = bridge_restarting(folder.path(), LONG_WAIT);
     let (mut device, _got) = talking_to_the_agent(&bridge, &bridge.socket);
 
     the_channel_goes(&bridge, &bridge.socket);
@@ -339,7 +348,7 @@ fn a_failed_sandbox_is_not_called_a_restart() {
     assert_eq!(error.code, ErrorCode::AgentUnavailable);
     assert_eq!(error.message, expected);
     assert!(
-        elapsed < Duration::from_secs(1),
+        elapsed < ANSWERED_AT_ONCE,
         "waited for a failed sandbox: {elapsed:?}"
     );
 }
@@ -349,7 +358,7 @@ fn a_state_that_cannot_be_read_is_not_called_a_restart() {
     let folder = tempfile::tempdir().unwrap();
     let layout = provisioning_state(folder.path());
     record_state(&layout, SandboxState::Running);
-    let bridge = bridge_restarting(folder.path(), Duration::from_secs(5));
+    let bridge = bridge_restarting(folder.path(), LONG_WAIT);
     let (mut device, _got) = talking_to_the_agent(&bridge, &bridge.socket);
 
     the_channel_goes(&bridge, &bridge.socket);
@@ -365,7 +374,7 @@ fn a_state_that_cannot_be_read_is_not_called_a_restart() {
     assert_eq!(error.code, ErrorCode::AgentUnavailable);
     assert_eq!(error.message, expected);
     assert!(
-        elapsed < Duration::from_secs(1),
+        elapsed < ANSWERED_AT_ONCE,
         "guessed a restart from an unreadable state: {elapsed:?}"
     );
 }
@@ -375,7 +384,7 @@ fn a_wrong_token_is_not_called_a_restart() {
     let folder = tempfile::tempdir().unwrap();
     let layout = provisioning_state(folder.path());
     record_state(&layout, SandboxState::Running);
-    let bridge = bridge_restarting(folder.path(), Duration::from_secs(5));
+    let bridge = bridge_restarting(folder.path(), LONG_WAIT);
     let (mut device, _got) = talking_to_the_agent(&bridge, &bridge.socket);
 
     the_channel_goes(&bridge, &bridge.socket);
@@ -400,7 +409,7 @@ fn a_wrong_token_is_not_called_a_restart() {
     assert_eq!(error.code, ErrorCode::AgentUnavailable);
     assert_eq!(error.message, expected);
     assert!(
-        elapsed < Duration::from_secs(1),
+        elapsed < ANSWERED_AT_ONCE,
         "waited when the token was refused: {elapsed:?}"
     );
 }
@@ -410,7 +419,7 @@ fn an_agent_the_app_forgot_keeps_its_own_answer() {
     let folder = tempfile::tempdir().unwrap();
     let layout = provisioning_state(folder.path());
     record_state(&layout, SandboxState::Running);
-    let bridge = bridge_restarting(folder.path(), Duration::from_secs(5));
+    let bridge = bridge_restarting(folder.path(), LONG_WAIT);
     let (mut device, _got) = talking_to_the_agent(&bridge, &bridge.socket);
 
     the_channel_goes(&bridge, &bridge.socket);
@@ -438,7 +447,7 @@ fn an_agent_the_app_forgot_keeps_its_own_answer() {
     assert_eq!(error.code, ErrorCode::AgentUnavailable);
     assert_eq!(error.message, expected);
     assert!(
-        elapsed < Duration::from_secs(1),
+        elapsed < ANSWERED_AT_ONCE,
         "waited for a forgotten agent: {elapsed:?}"
     );
 }
@@ -448,7 +457,7 @@ fn an_agent_not_served_keeps_its_own_answer() {
     let folder = tempfile::tempdir().unwrap();
     let layout = provisioning_state(folder.path());
     record_state(&layout, SandboxState::Running);
-    let bridge = bridge_restarting(folder.path(), Duration::from_secs(5));
+    let bridge = bridge_restarting(folder.path(), LONG_WAIT);
     let (mut device, _got) = talking_to_the_agent(&bridge, &bridge.socket);
 
     bridge.hub.serve_agents(Vec::new()).unwrap();
@@ -469,7 +478,7 @@ fn an_agent_not_served_keeps_its_own_answer() {
     assert_eq!(error.code, ErrorCode::AgentUnavailable);
     assert_eq!(error.message, expected);
     assert!(
-        elapsed < Duration::from_secs(1),
+        elapsed < ANSWERED_AT_ONCE,
         "waited for an unserved agent: {elapsed:?}"
     );
 }
@@ -649,7 +658,7 @@ fn a_restarting_channel_is_forgotten_when_the_agent_leaves() {
     let folder = tempfile::tempdir().unwrap();
     let layout = provisioning_state(folder.path());
     record_state(&layout, SandboxState::Running);
-    let bridge = bridge_restarting(folder.path(), Duration::from_secs(5));
+    let bridge = bridge_restarting(folder.path(), LONG_WAIT);
     let (mut device, _got) = talking_to_the_agent(&bridge, &bridge.socket);
 
     let endpoint = bridge
@@ -679,7 +688,7 @@ fn a_restarting_channel_is_forgotten_when_the_agent_leaves() {
     assert_eq!(error.code, ErrorCode::AgentUnavailable);
     assert_eq!(error.message, expected);
     assert!(
-        elapsed < Duration::from_secs(1),
+        elapsed < ANSWERED_AT_ONCE,
         "waited after the agent left and returned: {elapsed:?}"
     );
 }
@@ -689,7 +698,7 @@ fn a_model_read_does_not_wait() {
     let folder = tempfile::tempdir().unwrap();
     let layout = provisioning_state(folder.path());
     record_state(&layout, SandboxState::Running);
-    let bridge = bridge_restarting(folder.path(), Duration::from_secs(5));
+    let bridge = bridge_restarting(folder.path(), LONG_WAIT);
     let (mut device, _got) = talking_to_the_agent(&bridge, &bridge.socket);
     Store::open(&bridge.store)
         .unwrap()
@@ -712,7 +721,7 @@ fn a_model_read_does_not_wait() {
     assert_eq!(error.code, ErrorCode::AgentUnavailable);
     assert_eq!(error.message, expected);
     assert!(
-        elapsed < Duration::from_secs(1),
+        elapsed < ANSWERED_AT_ONCE,
         "model read waited for a restarting channel: {elapsed:?}"
     );
 }
@@ -768,7 +777,7 @@ fn a_file_message_to_a_stopped_sandbox_is_not_said_to_go() {
     let folder = tempfile::tempdir().unwrap();
     let layout = provisioning_state(folder.path());
     record_state(&layout, SandboxState::Stopped);
-    let bridge = bridge_restarting(folder.path(), Duration::from_secs(5));
+    let bridge = bridge_restarting(folder.path(), LONG_WAIT);
     let phone = paired(&bridge, "n-pixel");
     let (mut device, _) = connect(&bridge, &phone);
     start_conversation(&mut device);
@@ -793,7 +802,7 @@ fn a_file_message_to_a_stopped_sandbox_is_not_said_to_go() {
         error.message
     );
     assert!(
-        elapsed < Duration::from_secs(1),
+        elapsed < ANSWERED_AT_ONCE,
         "waited for a stopped sandbox on file message: {elapsed:?}"
     );
 }
@@ -802,7 +811,7 @@ fn a_file_message_to_a_stopped_sandbox_is_not_said_to_go() {
 fn a_file_message_to_a_created_sandbox_is_not_said_to_go() {
     let folder = tempfile::tempdir().unwrap();
     let _layout = provisioning_state(folder.path());
-    let bridge = bridge_restarting(folder.path(), Duration::from_secs(5));
+    let bridge = bridge_restarting(folder.path(), LONG_WAIT);
     let phone = paired(&bridge, "n-pixel");
     let (mut device, _) = connect(&bridge, &phone);
     start_conversation(&mut device);
@@ -827,7 +836,7 @@ fn a_file_message_to_a_created_sandbox_is_not_said_to_go() {
         error.message
     );
     assert!(
-        elapsed < Duration::from_secs(1),
+        elapsed < ANSWERED_AT_ONCE,
         "waited for a created sandbox on file message: {elapsed:?}"
     );
 }
@@ -837,7 +846,7 @@ fn a_retry_that_is_refused_is_not_called_a_restart() {
     let folder = tempfile::tempdir().unwrap();
     let layout = provisioning_state(folder.path());
     record_state(&layout, SandboxState::Running);
-    let bridge = bridge_restarting(folder.path(), Duration::from_secs(2));
+    let bridge = bridge_restarting(folder.path(), LONG_WAIT);
     let (mut device, _got) = talking_to_the_agent(&bridge, &bridge.socket);
 
     the_channel_goes(&bridge, &bridge.socket);
@@ -866,7 +875,7 @@ fn a_retry_that_is_refused_is_not_called_a_restart() {
     assert_eq!(error.message, expected);
     assert_ne!(error.message, RESTARTING);
     assert!(
-        elapsed < Duration::from_secs(1),
+        elapsed < ANSWERED_AT_ONCE,
         "kept waiting after retry was refused: {elapsed:?}"
     );
 }
@@ -876,7 +885,7 @@ fn a_linked_socket_is_not_called_a_restart() {
     let folder = tempfile::tempdir().unwrap();
     let layout = provisioning_state(folder.path());
     record_state(&layout, SandboxState::Running);
-    let bridge = bridge_restarting(folder.path(), Duration::from_secs(5));
+    let bridge = bridge_restarting(folder.path(), LONG_WAIT);
     let (mut device, _got) = talking_to_the_agent(&bridge, &bridge.socket);
 
     the_channel_goes(&bridge, &bridge.socket);
@@ -900,7 +909,7 @@ fn a_linked_socket_is_not_called_a_restart() {
     );
     assert_ne!(error.message, RESTARTING);
     assert!(
-        elapsed < Duration::from_secs(1),
+        elapsed < ANSWERED_AT_ONCE,
         "waited for a linked socket: {elapsed:?}"
     );
 }
@@ -910,7 +919,7 @@ fn a_held_task_answer_is_not_held() {
     let folder = tempfile::tempdir().unwrap();
     let layout = provisioning_state(folder.path());
     record_state(&layout, SandboxState::Running);
-    let bridge = bridge_restarting(folder.path(), Duration::from_secs(5));
+    let bridge = bridge_restarting(folder.path(), LONG_WAIT);
     let (_device, _got) = talking_to_the_agent(&bridge, &bridge.socket);
 
     the_channel_goes(&bridge, &bridge.socket);
@@ -951,7 +960,7 @@ fn a_held_task_answer_is_not_held() {
     assert_eq!(error.message, expected);
     assert_ne!(error.message, RESTARTING);
     assert!(
-        elapsed < Duration::from_secs(1),
+        elapsed < ANSWERED_AT_ONCE,
         "held task answer waited for a restarting channel: {elapsed:?}"
     );
 }
@@ -967,7 +976,7 @@ fn an_accept_and_drop_channel_is_never_called_a_restart() {
     let folder = tempfile::tempdir().unwrap();
     let layout = provisioning_state(folder.path());
     record_state(&layout, SandboxState::Running);
-    let bridge = bridge_restarting(folder.path(), Duration::from_secs(2));
+    let bridge = bridge_restarting(folder.path(), LONG_WAIT);
     let (mut device, _got) = talking_to_the_agent(&bridge, &bridge.socket);
     the_channel_goes(&bridge, &bridge.socket);
 
@@ -988,7 +997,7 @@ fn an_accept_and_drop_channel_is_never_called_a_restart() {
         let elapsed = started.elapsed();
         assert_eq!(error.message, refused, "attempt {n}");
         assert_ne!(error.message, RESTARTING, "attempt {n}");
-        assert!(elapsed < Duration::from_secs(1), "attempt {n}: {elapsed:?}");
+        assert!(elapsed < ANSWERED_AT_ONCE, "attempt {n}: {elapsed:?}");
     }
 }
 
@@ -1021,7 +1030,7 @@ fn a_link_where_the_socket_was_gets_the_links_own_text() {
     let folder = tempfile::tempdir().unwrap();
     let layout = provisioning_state(folder.path());
     record_state(&layout, SandboxState::Running);
-    let bridge = bridge_restarting(folder.path(), Duration::from_secs(5));
+    let bridge = bridge_restarting(folder.path(), LONG_WAIT);
     let (mut device, _got) = talking_to_the_agent(&bridge, &bridge.socket);
 
     the_channel_goes(&bridge, &bridge.socket);
@@ -1044,7 +1053,7 @@ fn a_link_where_the_socket_was_gets_the_links_own_text() {
         error.message
     );
     assert_ne!(error.message, RESTARTING);
-    assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
+    assert!(elapsed < ANSWERED_AT_ONCE, "{elapsed:?}");
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(
         *conns.lock().unwrap(),
@@ -1155,7 +1164,7 @@ fn a_channel_that_reads_the_hello_and_closes_is_not_called_a_restart() {
     let folder = tempfile::tempdir().unwrap();
     let layout = provisioning_state(folder.path());
     record_state(&layout, SandboxState::Running);
-    let bridge = bridge_restarting(folder.path(), Duration::from_secs(5));
+    let bridge = bridge_restarting(folder.path(), LONG_WAIT);
     let (mut device, _got) = talking_to_the_agent(&bridge, &bridge.socket);
     the_channel_goes(&bridge, &bridge.socket);
 
@@ -1177,7 +1186,7 @@ fn a_channel_that_reads_the_hello_and_closes_is_not_called_a_restart() {
         error.message,
         fallback_chat(&PluginError::Refused.to_string())
     );
-    assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
+    assert!(elapsed < ANSWERED_AT_ONCE, "{elapsed:?}");
 }
 
 /// A path where a channel's socket belongs that is a file, not a socket, is
@@ -1187,7 +1196,7 @@ fn a_file_where_the_socket_belongs_is_not_called_a_restart() {
     let folder = tempfile::tempdir().unwrap();
     let layout = provisioning_state(folder.path());
     record_state(&layout, SandboxState::Running);
-    let bridge = bridge_restarting(folder.path(), Duration::from_secs(5));
+    let bridge = bridge_restarting(folder.path(), LONG_WAIT);
     let (mut device, _got) = talking_to_the_agent(&bridge, &bridge.socket);
     the_channel_goes(&bridge, &bridge.socket);
     std::fs::write(&bridge.socket, b"not a socket").unwrap();
@@ -1207,5 +1216,5 @@ fn a_file_where_the_socket_belongs_is_not_called_a_restart() {
         "{}",
         error.message
     );
-    assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
+    assert!(elapsed < ANSWERED_AT_ONCE, "{elapsed:?}");
 }
