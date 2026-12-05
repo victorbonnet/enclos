@@ -84,6 +84,9 @@ pub(super) struct HeldTaskRequests {
     before_open: Option<std::sync::Arc<(std::sync::Barrier, std::sync::Barrier)>>,
     #[cfg(test)]
     before_send_failure_finish: Option<std::sync::Arc<(std::sync::Barrier, std::sync::Barrier)>>,
+    /// Runs while a quiet fallback check holds its source guards.
+    #[cfg(test)]
+    holding_fallback_sources: Option<Box<dyn Fn() + Send + Sync>>,
     /// Each agent's current plugin connection, as `held_task_connected` saw it.
     connections: HashMap<String, String>,
     observations: HashMap<String, HoldObservation>,
@@ -865,12 +868,24 @@ impl Hub {
     ) -> bool {
         use enclos_protocol::held_task::DecisionOwner;
         let agent = &expected.info.agent;
+        // Check presence before taking any other bridge guard, as reminders
+        // do: presentation holds devices while it reads agents, so waiting
+        // for devices under the guards below can deadlock behind a queued
+        // agents writer. A phone can still connect after this check and
+        // before transport, the same window reminders have.
+        if self.person_connected(&device.person) {
+            return false;
+        }
         let Ok(store) = self.store() else {
             return false;
         };
         let requests = self.held_tasks.lock().expect("not poisoned");
         let plugins = self.plugins.lock().expect("not poisoned");
         let agents = self.agents.read().expect("not poisoned");
+        #[cfg(test)]
+        if let Some(checkpoint) = &requests.holding_fallback_sources {
+            checkpoint();
+        }
         if !plugins.get(agent).is_some_and(|plugin| {
             plugin.generation == generation
                 && plugin
@@ -882,7 +897,6 @@ impl Hub {
                 .observations
                 .get(agent)
                 .is_some_and(|observation| observation.current())
-            || self.person_connected(&device.person)
         {
             return false;
         }
@@ -2102,6 +2116,141 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
+    fn fallback_check_finishes_while_presentation_holds_devices_behind_a_queued_agents_writer() {
+        use enclos_protocol::held_task::{DecisionOwner, HoldSnapshot};
+        use std::sync::{TryLockError, mpsc};
+        use std::time::Duration;
+
+        let (_dir, mut hub, store, phone, _) = fixture();
+        let (pusher, jobs) = crate::bridge::push::Pusher::queued();
+        Arc::get_mut(&mut hub).unwrap().push = Some((pusher, "synthetic-host".into()));
+        hub.devices.lock().unwrap().clear();
+        store.set_quiet_decisions(&phone.id, true).unwrap();
+        store.set_push_token(&phone.id, "synthetic-token").unwrap();
+        let (mut plugin, replies) = fake_plugin(
+            &hub,
+            vec![Capability::HeldTasks, Capability::HeldTaskDecisions],
+        );
+        let mut held = task("current");
+        held.decision_owner = Some(DecisionOwner::Person);
+        say(
+            &mut plugin,
+            "snapshot",
+            FromPlugin::HeldTaskSnapshot(HoldSnapshot {
+                revision: 1,
+                observed_at: now(),
+                truncated: false,
+                tasks: vec![held],
+            }),
+        );
+        assert!(matches!(
+            plugin_frame(&replies).body,
+            FromBridge::Ack { .. }
+        ));
+        let check = jobs.try_recv().unwrap().decision_is_current.unwrap();
+        assert!(check());
+
+        // Another person's connection leaves the alert current; the
+        // person's own connection suppresses it.
+        let (guest, _guest_frames) = channel();
+        hub.devices
+            .lock()
+            .unwrap()
+            .insert("guest-device".into(), (GUEST.into(), guest, 1));
+        assert!(check());
+        let (own, _own_frames) = channel();
+        hub.devices
+            .lock()
+            .unwrap()
+            .insert(phone.id.clone(), (OWNER.into(), own, 1));
+        assert!(!check());
+        hub.devices.lock().unwrap().remove(&phone.id);
+        assert!(check());
+
+        // Every wait below is bounded. Should the test thread panic, its
+        // senders drop and each paused party resumes at once. A real
+        // deadlock cannot be unwound: its threads are left parked and the
+        // test fails at the timeout instead of hanging the suite.
+        let bound = Duration::from_secs(5);
+        let (paused, at_checkpoint) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let released = std::sync::Mutex::new(released);
+        hub.held_tasks.lock().unwrap().holding_fallback_sources = Some(Box::new(move || {
+            let _ = paused.send(());
+            let _ = released.lock().unwrap().recv_timeout(bound);
+        }));
+
+        // 1. The push worker's final check, paused holding the held-task,
+        //    plugin and agents guards.
+        let (checked, callback) = mpsc::channel();
+        std::thread::spawn(move || {
+            let current = check();
+            let _ = checked.send(current);
+        });
+        at_checkpoint
+            .recv_timeout(bound)
+            .expect("the check reaches its source guards");
+
+        // 2. Presentation: holds the real device guard, then asks whether
+        //    each connected person sees the agent, as the name and photo
+        //    broadcasts do.
+        let (holding, presenter_holds) = mpsc::channel();
+        let (go, present) = mpsc::channel::<()>();
+        let (shown, presenter) = mpsc::channel();
+        let presenting = Arc::clone(&hub);
+        std::thread::spawn(move || {
+            let devices = presenting.devices.lock().unwrap();
+            let _ = holding.send(());
+            let _ = present.recv_timeout(bound);
+            let sees: Vec<bool> = devices
+                .values()
+                .map(|(person, _, _)| presenting.sees_agent(person, AGENT))
+                .collect();
+            drop(devices);
+            let _ = shown.send(sees);
+        });
+        presenter_holds
+            .recv_timeout(bound)
+            .expect("presentation holds devices");
+
+        // 3. A change of the served agents, queued behind the check's read.
+        let (wrote, writer) = mpsc::channel();
+        let writing = Arc::clone(&hub);
+        std::thread::spawn(move || {
+            drop(writing.agents.write().unwrap());
+            let _ = wrote.send(());
+        });
+        let deadline = std::time::Instant::now() + bound;
+        // The paused check holds a read guard, so WouldBlock proves the
+        // writer is queued and keeps new readers out.
+        while !matches!(hub.agents.try_read(), Err(TryLockError::WouldBlock)) {
+            assert!(std::time::Instant::now() < deadline, "writer never queued");
+            std::thread::yield_now();
+        }
+
+        // Presentation now waits for agents behind the writer, still
+        // holding devices; then the check resumes.
+        go.send(()).unwrap();
+        release.send(()).unwrap();
+        let current = callback
+            .recv_timeout(bound)
+            .expect("the check finishes while presentation holds devices");
+        writer
+            .recv_timeout(bound)
+            .expect("the agents writer finishes");
+        let sees = presenter
+            .recv_timeout(bound)
+            .expect("presentation finishes");
+        hub.held_tasks.lock().unwrap().holding_fallback_sources = None;
+        assert!(
+            current,
+            "the person is not connected and the hold is current"
+        );
+        assert_eq!(sees, vec![true]);
+    }
+
+    #[test]
     fn fallback_requires_valid_explicit_person_and_current_authenticated_generation() {
         use enclos_protocol::held_task::{DecisionOwner, HoldEpisode, HoldSnapshot};
         for optional in [
@@ -2505,7 +2654,7 @@ mod tests {
     }
 
     #[test]
-    fn queued_fallback_rearms_only_after_release_in_the_same_observation() {
+    fn quiet_fallback_tracks_question_changes_and_rearms_after_continuous_release() {
         use enclos_protocol::held_task::{DecisionOwner, HeldTaskAsk, HoldSnapshot};
         let (_dir, mut hub, store, phone, _) = fixture();
         let (pusher, jobs) = crate::bridge::push::Pusher::queued();
@@ -2539,12 +2688,27 @@ mod tests {
             asked: Some(1),
         });
         report(&mut plugin, &replies, 1, Some(held.clone()));
-        let initial = jobs.try_recv().unwrap().decision_is_current.unwrap();
+        let initial = jobs.try_recv().expect("initial quiet-phone alert");
+        assert_eq!(initial.device, phone.id);
+        let initial = initial.decision_is_current.unwrap();
         assert!(initial());
         let first = hub.held_tasks.lock().unwrap().alert_observations[AGENT].clone();
         held.ask.as_mut().unwrap().settled = true;
         report(&mut plugin, &replies, 2, Some(held.clone()));
         assert!(!initial());
+        assert_eq!(
+            store
+                .held_task(AGENT, "fallback")
+                .unwrap()
+                .unwrap()
+                .info
+                .state,
+            HeldTaskState::Answered
+        );
+        assert!(matches!(
+            jobs.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
         held.ask.as_mut().unwrap().settled = false;
         held.ask.as_mut().unwrap().asked = Some(2);
         report(&mut plugin, &replies, 3, Some(held.clone()));
@@ -2557,14 +2721,38 @@ mod tests {
                 .state,
             HeldTaskState::Held
         );
-        assert!(jobs.try_recv().is_err());
-        held.ask.as_mut().unwrap().decision = "Approve the revised draft?".into();
+        assert!(matches!(
+            jobs.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+        assert!(
+            !initial(),
+            "the same-words re-ask must not revive the initial job"
+        );
+
+        held.ask.as_mut().unwrap().settled = true;
         report(&mut plugin, &replies, 4, Some(held.clone()));
-        let changed = jobs.try_recv().unwrap().decision_is_current.unwrap();
+        assert!(matches!(
+            jobs.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+        let ask = held.ask.as_mut().unwrap();
+        ask.settled = false;
+        ask.asked = Some(3);
+        ask.decision = "Approve the revised draft?".into();
+        report(&mut plugin, &replies, 5, Some(held.clone()));
+        let changed = jobs.try_recv().expect("materially changed question alert");
+        assert_eq!(changed.device, phone.id);
+        assert_eq!(changed.preview.as_slice(), DECISION_PREVIEW);
+        assert!(matches!(
+            jobs.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+        let changed = changed.decision_is_current.unwrap();
         assert!(changed());
-        report(&mut plugin, &replies, 5, None);
+        report(&mut plugin, &replies, 6, None);
         assert!(!changed());
-        report(&mut plugin, &replies, 6, Some(held.clone()));
+        report(&mut plugin, &replies, 7, Some(held.clone()));
         assert_eq!(
             hub.held_tasks.lock().unwrap().alert_observations[AGENT],
             first
@@ -2631,6 +2819,7 @@ mod tests {
         for scenario in [
             "continuous",
             "gap",
+            "reconnect",
             "truncated",
             "no episode",
             "changed start",
@@ -2641,33 +2830,29 @@ mod tests {
             hub.devices.lock().unwrap().clear();
             store.set_quiet_decisions(&phone.id, true).unwrap();
             store.set_push_token(&phone.id, "synthetic-token").unwrap();
-            let (mut plugin, replies) = fake_plugin(
-                &hub,
-                vec![
-                    Capability::HeldTasks,
-                    Capability::HeldTaskDecisions,
-                    Capability::HoldEpisodes,
-                    Capability::HoldReminders,
-                    Capability::HoldSnapshotLimits,
-                ],
-            );
+            let capabilities = vec![
+                Capability::HeldTasks,
+                Capability::HeldTaskDecisions,
+                Capability::HoldEpisodes,
+                Capability::HoldReminders,
+                Capability::HoldSnapshotLimits,
+            ];
+            let (mut plugin, mut replies) = fake_plugin(&hub, capabilities.clone());
             let observed_at = now();
-            let report = |plugin: &mut UnixStream, revision, truncated, task: HeldTask| {
-                say(
-                    plugin,
-                    "supported",
-                    FromPlugin::HeldTaskSnapshot(HoldSnapshot {
-                        revision,
-                        observed_at,
-                        truncated,
-                        tasks: vec![task],
-                    }),
-                );
-                assert!(matches!(
-                    plugin_frame(&replies).body,
-                    FromBridge::Ack { .. }
-                ));
-            };
+            let report =
+                |plugin: &mut UnixStream, replies: &_, revision, truncated, task: HeldTask| {
+                    say(
+                        plugin,
+                        "supported",
+                        FromPlugin::HeldTaskSnapshot(HoldSnapshot {
+                            revision,
+                            observed_at,
+                            truncated,
+                            tasks: vec![task],
+                        }),
+                    );
+                    assert!(matches!(plugin_frame(replies).body, FromBridge::Ack { .. }));
+                };
             let mut held = task("remind");
             held.decision_owner = Some(DecisionOwner::Person);
             let mut episode = HoldEpisode {
@@ -2676,7 +2861,13 @@ mod tests {
                 reminder_eligible: true,
             };
             held.episode = (scenario != "no episode").then(|| episode.clone());
-            report(&mut plugin, 1, scenario == "truncated", held.clone());
+            report(
+                &mut plugin,
+                &replies,
+                1,
+                scenario == "truncated",
+                held.clone(),
+            );
             let first_token = hub.held_tasks.lock().unwrap().alert_observations[AGENT].clone();
             let establish_grace = || {
                 let mut requests = hub.held_tasks.lock().unwrap();
@@ -2705,23 +2896,36 @@ mod tests {
                     .unwrap()
                     .received_at -= REMINDER_GRACE;
             }
+            let next_revision = if scenario == "reconnect" {
+                plugin.shutdown(std::net::Shutdown::Both).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while hub.plugins.lock().unwrap().contains_key(AGENT) {
+                    assert!(Instant::now() < deadline, "plugin did not disconnect");
+                    std::thread::yield_now();
+                }
+                std::fs::remove_file(&hub.agents()[0].socket).unwrap();
+                (plugin, replies) = fake_plugin(&hub, capabilities);
+                1
+            } else {
+                2
+            };
             if scenario != "changed start" {
                 episode.id = HeldTaskRevision::new("source-episode-2").unwrap();
             }
             episode.started_at += 1;
             held.episode = Some(episode);
-            report(&mut plugin, 2, false, held.clone());
+            report(&mut plugin, &replies, next_revision, false, held.clone());
             if let Some(check) = first_job {
                 assert!(!check());
             }
             // A second report of E2 cannot turn a rejected transition into a match.
-            report(&mut plugin, 3, false, held);
+            report(&mut plugin, &replies, next_revision + 1, false, held);
             assert!(jobs.try_recv().is_err());
             hub.remind_held(&store, AGENT).unwrap();
             assert!(jobs.try_recv().is_err(), "{scenario}");
             assert_eq!(
                 hub.held_tasks.lock().unwrap().alert_observations[AGENT] == first_token,
-                !matches!(scenario, "gap" | "truncated"),
+                !matches!(scenario, "gap" | "reconnect" | "truncated"),
                 "{scenario}"
             );
             establish_grace();
@@ -2732,6 +2936,17 @@ mod tests {
                 assert!((job.decision_is_current.unwrap())());
             }
             assert!(jobs.try_recv().is_err(), "{scenario}");
+            let claims: i64 = rusqlite::Connection::open(&hub.store_path)
+                .unwrap()
+                .query_row("SELECT COUNT(*) FROM hold_reminder_claims", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(
+                claims,
+                if scenario == "continuous" { 2 } else { 0 },
+                "{scenario}"
+            );
         }
     }
 
