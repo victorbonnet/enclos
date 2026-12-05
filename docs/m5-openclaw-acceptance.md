@@ -105,27 +105,64 @@ ENCLOS_OPENCLAW_PACKAGE=/path/to/openclaw \
 
 Without this variable, native-package tests explicitly skip. Standard transport,
 protocol, routing, files and authority tests still run. CI installs only the
-tested SDK release, 2026.12.2, in a disposable prefix. The retained minimum
+SDK test target, 2026.12.3, in a disposable prefix. The retained minimum
 requires a separate run. SDK tests exercise selected interfaces. Source
 contracts cited for 2026.11.5 remain unverified for later releases. See the
 loader fixture results below. Live Gateway loading requires separate evidence.
 
-To check OpenClaw 2026.12.2 with an explicit exact-version expectation:
+To check OpenClaw 2026.12.3 with an explicit exact-version expectation:
 
 ```sh
 ENCLOS_OPENCLAW_PACKAGE=/path/to/openclaw \
-ENCLOS_OPENCLAW_EXPECTED_VERSION=2026.12.2 \
+ENCLOS_OPENCLAW_EXPECTED_VERSION=2026.12.3 \
   node --test channels/openclaw/tests/*.test.js
 ```
 
 The override must be a nonempty release version and must exactly match the
-installed package. Without it, the expectation is `TESTED_OPENCLAW` (2026.12.2).
+installed package. Without it, the expectation is `TESTED_OPENCLAW` (2026.12.3).
 The exact match catches cases where the package under test differs from the
 requested release. For a manual SDK run against the retained minimum, set
 `ENCLOS_OPENCLAW_EXPECTED_VERSION=2026.11.5` and point
 `ENCLOS_OPENCLAW_PACKAGE` at that release. The override applies only to tests.
 
-### OpenClaw 2026.12.2 compatibility check
+### OpenClaw 2026.12.3 compatibility check
+
+The focused source review covered selected changes between upstream tags
+`v2026.12.2` and `v2026.12.3`.
+[Release notes](https://github.com/openclaw/openclaw/releases/tag/v2026.12.3),
+[tag comparison](https://github.com/openclaw/openclaw/compare/v2026.12.2...v2026.12.3).
+
+- Plugin discovery, metadata scans and hook directory scans skip
+  `.openclaw-install-` staging, rollback and backup trees. Explicit plugin paths
+  follow a distinct path through discovery and remain unverified.
+  (openclaw/openclaw#211376)
+- The Linux installer uses a hidden `--stage-only` refresh for inactive managed
+  Gateways so they stay stopped. It skips refresh when runtime state is unknown.
+  Active managed Gateways follow a different refresh path. (openclaw/openclaw#211294)
+- Doctor changes its compile-cache and respawn recommendations.
+  (openclaw/openclaw#211091)
+- OpenClaw changes how it handles approvals for concurrent duplicate Codex
+  native MCP calls. The enclos app's approval decision path remains unverified.
+  (openclaw/openclaw#211269)
+- Cron filters empty active windows for recurring and one-shot deferred
+  receivers. (openclaw/openclaw#211404)
+- The Gateway changes plugin planning and hot reload when selected providers
+  change. (openclaw/openclaw#211449)
+
+The remainder of the 284-commit comparison was unreviewed. The disposable VM
+smoke did not run. Live installer behavior, plugin loading and hot reload,
+Gateway startup and shutdown, chat, approvals, cron, paired-phone behavior and
+macOS/Seatbelt installation remain unverified. Hosted CI requires separate
+results.
+
+In a separate Linux run on 2026-12-05,
+`org-runtime-check openclaw latest --enclos <worktree>` passed against OpenClaw
+2026.12.3. The run record identifies enclos candidate `d6a98d8a8ffa` in the
+run directory name. The log records the check output. Of 171 tests, 170 passed:
+122 channel tests (including the native SDK assertions), 30 launcher tests and
+18 transfer tests. The one skip was a Darwin-only launcher test.
+
+### Historical OpenClaw 2026.12.2 compatibility check
 
 On 2026-12-04, npm's `latest` tag resolved to 2026.12.2. The source check
 covered the installer refresh and channel reload changes between upstream
