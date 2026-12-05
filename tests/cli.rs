@@ -2975,6 +2975,388 @@ fn an_update_asked_at_a_terminal_prints_one_json_document() {
     assert!(!said.contains('{'), "{said}");
 }
 
+/// The same question at a terminal with stderr a pipe whose reader has left:
+/// the warnings, the plan and the question cannot be written, so the
+/// person did not read them and the "y" typed ahead answers nothing. No
+/// panic: stdout still holds one JSON document, a failure saying the update
+/// did not start, and the update never ran (had it, it would fail at its
+/// log, a folder here, as in the test above).
+#[cfg(target_os = "linux")]
+#[test]
+fn an_update_whose_question_cannot_be_written_starts_nothing_and_prints_one_json_document() {
+    use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+    let home = Home::new();
+    home.init(1);
+    record_sandbox_said_to_run(&home, "home");
+    let _ = record_hermes(&home, "home");
+    let log = enclos::layout::Layout::at(&home.root).update_log("home");
+    std::fs::create_dir_all(&log).unwrap();
+
+    for args in [
+        &["runtime", "update", "home"][..],
+        &["--json", "runtime", "update", "home"][..],
+    ] {
+        let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+        grantpt(&master).unwrap();
+        unlockpt(&master).unwrap();
+        let path = ptsname(&master, Vec::new()).unwrap();
+        let slave = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path.to_str().unwrap())
+            .unwrap();
+        rustix::io::write(&master, b"y\n").unwrap();
+        // The reader is gone before enclos starts: each write to stderr
+        // fails with a broken pipe.
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let out = Run(home
+            .piped(args)
+            .stdin(slave)
+            .stdout(Stdio::piped())
+            .stderr(writer)
+            .output()
+            .unwrap());
+        drop(master);
+
+        let stdout = out.stdout();
+        let docs: Vec<serde_json::Value> = serde_json::Deserializer::from_str(&stdout)
+            .into_iter()
+            .collect::<Result<_, _>>()
+            .unwrap_or_else(|e| panic!("{args:?}: {e}\nstdout: {stdout}"));
+        assert_eq!(docs.len(), 1, "{args:?}: {stdout}");
+        let doc = &docs[0];
+        assert_eq!(out.code(), 1, "{args:?}: {doc}");
+        assert_eq!(doc["updated"], false, "{args:?}: {doc}");
+        assert!(doc.get("declined").is_none(), "{args:?}: {doc}");
+        assert_eq!(doc["error"]["exit_code"], 1, "{args:?}: {doc}");
+        let message = doc["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains("could not be written to stderr"),
+            "{args:?}: {doc}"
+        );
+        assert!(
+            message.contains("sandbox home was not updated and nothing was changed"),
+            "{args:?}: {doc}"
+        );
+        // The update did not go ahead: it would have failed at its log.
+        assert!(!message.contains("update.log"), "{args:?}: {doc}");
+        assert!(!stdout.contains("panicked"), "{args:?}: {stdout}");
+        assert!(log.is_dir());
+    }
+}
+
+/// The same question at a terminal with where it is said closed when enclos
+/// starts, or the null device: Rust reopens a closed descriptor 0, 1 or 2 on
+/// `/dev/null` before `main`, so each write there succeeds and no one reads
+/// it. The "y" typed ahead answers nothing: the update does not start, and
+/// the one failure says why. With JSON the question goes to stderr, and
+/// stdout holds the document; in text it goes to stdout, and the error to
+/// stderr. A shell closes the descriptor before it runs enclos, as a person
+/// or a script running `enclos runtime update home 2>&-` would.
+/// `args` run at a terminal (stdin a pty holding a "y" typed ahead) by a
+/// shell that first applies `redirect`, with what the test's `piped`
+/// command sets in its environment; stdout and stderr are pipes unless
+/// `redirect` says otherwise.
+#[cfg(target_os = "linux")]
+fn update_at_terminal(home: &Home, args: &[&str], redirect: &str) -> Run {
+    use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+    let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+    grantpt(&master).unwrap();
+    unlockpt(&master).unwrap();
+    let path = ptsname(&master, Vec::new()).unwrap();
+    let slave = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path.to_str().unwrap())
+        .unwrap();
+    rustix::io::write(&master, b"y\n").unwrap();
+    let enclos = home.piped(args);
+    let mut shell = Command::new("/bin/sh");
+    shell
+        .arg("-c")
+        .arg(format!("exec \"$0\" \"$@\" {redirect}"))
+        .arg(enclos.get_program())
+        .args(enclos.get_args());
+    for (key, value) in enclos.get_envs() {
+        match value {
+            Some(value) => shell.env(key, value),
+            None => shell.env_remove(key),
+        };
+    }
+    let out = shell
+        .stdin(slave)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    drop(master);
+    Run(out)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_update_whose_question_goes_nowhere_starts_nothing() {
+    let home = Home::new();
+    home.init(1);
+    record_sandbox_said_to_run(&home, "home");
+    let _ = record_hermes(&home, "home");
+    let log = enclos::layout::Layout::at(&home.root).update_log("home");
+    std::fs::create_dir_all(&log).unwrap();
+    let at_terminal = |args: &[&str], redirect: &str| update_at_terminal(&home, args, redirect);
+
+    for redirect in ["2>&-", "2>/dev/null"] {
+        for args in [
+            &["runtime", "update", "home"][..],
+            &["--json", "runtime", "update", "home"][..],
+        ] {
+            let out = at_terminal(args, redirect);
+            let stdout = out.stdout();
+            let docs: Vec<serde_json::Value> = serde_json::Deserializer::from_str(&stdout)
+                .into_iter()
+                .collect::<Result<_, _>>()
+                .unwrap_or_else(|e| panic!("{redirect} {args:?}: {e}\nstdout: {stdout}"));
+            assert_eq!(docs.len(), 1, "{redirect} {args:?}: {stdout}");
+            let doc = &docs[0];
+            assert_eq!(out.code(), 1, "{redirect} {args:?}: {doc}");
+            assert_eq!(doc["updated"], false, "{redirect} {args:?}: {doc}");
+            assert!(doc.get("declined").is_none(), "{redirect} {args:?}: {doc}");
+            let message = doc["error"]["message"].as_str().unwrap_or_default();
+            assert!(
+                message.contains("could not be written to stderr (it is the null device"),
+                "{redirect} {args:?}: {doc}"
+            );
+            assert!(
+                message.contains("sandbox home was not updated and nothing was changed"),
+                "{redirect} {args:?}: {doc}"
+            );
+            assert!(message.contains("--yes"), "{redirect} {args:?}: {doc}");
+            // The update did not go ahead: it would have failed at its log.
+            assert!(
+                !message.contains("update.log"),
+                "{redirect} {args:?}: {doc}"
+            );
+            assert!(!stdout.contains("Update sandbox home now?"), "{stdout}");
+            assert!(out.stderr().is_empty(), "{}", out.stderr());
+            assert!(log.is_dir());
+        }
+    }
+
+    // Text: the question goes to stdout, and the failure to stderr.
+    for redirect in ["1>&-", "1>/dev/null"] {
+        let out = at_terminal(&["--text", "runtime", "update", "home"], redirect);
+        let said = out.stderr();
+        assert_eq!(out.code(), 1, "{redirect}: {said}");
+        assert!(
+            said.contains("could not be written to stdout (it is the null device"),
+            "{redirect}: {said}"
+        );
+        assert!(
+            said.contains("sandbox home was not updated and nothing was changed"),
+            "{redirect}: {said}"
+        );
+        assert!(!said.contains("update.log"), "{redirect}: {said}");
+        assert!(out.stdout().is_empty(), "{}", out.stdout());
+        assert!(log.is_dir());
+    }
+}
+
+/// With JSON, the update's result is its document on stdout. At a terminal
+/// whose stdout was closed when enclos started (`1>&-`), which Rust reopens
+/// on `/dev/null` before `main`, that document would reach no one, though
+/// stderr can show the question: so nothing is asked, the "y" typed ahead
+/// answers nothing, the update does not start, and the failure is said on
+/// stderr, as for a document that could not be written. The same without a
+/// question (`--yes`), with `--dry-run`, whose plan would be lost, and with a
+/// stdout given as the null device open both ways (`1<>/dev/null`), which
+/// cannot be told from a closed one and is said as what it is. A stdout
+/// sent to `/dev/null` for writing on purpose drops the
+/// document by choice: the question is asked and the update goes ahead
+/// (failing at its log, a folder here). A stdout whose reader left before
+/// enclos started still gets the update's result said on stderr when the
+/// document's write fails.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_update_whose_json_document_would_reach_no_one_starts_nothing() {
+    let home = Home::new();
+    home.init(1);
+    record_sandbox_said_to_run(&home, "home");
+    let _ = record_hermes(&home, "home");
+    let log = enclos::layout::Layout::at(&home.root).update_log("home");
+    std::fs::create_dir_all(&log).unwrap();
+    // Each a whole line, as a line-oriented reader of JSON takes it: one
+    // that shares the question's line, which ends with no newline, is not.
+    let error_lines = |stderr: &str| -> Vec<serde_json::Value> {
+        stderr
+            .lines()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .filter(|v| v.get("error").is_some())
+            .collect()
+    };
+
+    // Closed (`1>&-`), or given as the null device open both ways
+    // (`1<>/dev/null`), which cannot be told apart: the reason says what is
+    // seen, never that stdout was closed. A dry run's document is its plan,
+    // lost the same way, so it is refused too.
+    for redirect in ["1>&-", "1<>/dev/null"] {
+        for args in [
+            &["runtime", "update", "home"][..],
+            &["--json", "runtime", "update", "home"][..],
+            &["--json", "runtime", "update", "home", "--yes"][..],
+            &["--json", "runtime", "update", "home", "--dry-run"][..],
+        ] {
+            let out = update_at_terminal(&home, args, redirect);
+            let stderr = out.stderr();
+            assert_eq!(out.code(), 1, "{redirect} {args:?}: {stderr}");
+            assert!(
+                out.stdout().is_empty(),
+                "{redirect} {args:?}: {}",
+                out.stdout()
+            );
+            // Not asked, and nothing said before the question either.
+            assert!(!stderr.contains("Update sandbox home now?"), "{stderr}");
+            assert!(!stderr.contains("Would "), "{stderr}");
+            let errors = error_lines(&stderr);
+            assert_eq!(errors.len(), 1, "{redirect} {args:?}: {stderr}");
+            let message = errors[0]["error"]["message"].as_str().unwrap_or_default();
+            assert!(
+                message.starts_with(
+                    "cannot write the JSON document (stdout is the null device open for reading and writing, as a stdout closed when enclos started is reopened, so no one reads it); the command itself failed, with exit code 1: "
+                ),
+                "{redirect} {args:?}: {message}"
+            );
+            assert!(
+                !message.contains("was closed"),
+                "{redirect} {args:?}: {message}"
+            );
+            assert!(
+                message.contains("sandbox home was not updated and nothing was changed"),
+                "{redirect} {args:?}: {message}"
+            );
+            // The update did not go ahead: it would have failed at its log.
+            assert!(
+                !message.contains("update.log"),
+                "{redirect} {args:?}: {message}"
+            );
+            assert!(log.is_dir());
+        }
+    }
+
+    // A dry run with stdout open prints its plan as before.
+    let out = update_at_terminal(
+        &home,
+        &["--json", "runtime", "update", "home", "--dry-run"],
+        "",
+    );
+    let stdout = out.stdout();
+    let doc: serde_json::Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("{e}\nstdout: {stdout}\nstderr: {}", out.stderr()));
+    assert!(doc.get("error").is_none(), "{doc}");
+    assert_eq!(out.code(), 0, "{doc}");
+
+    // Sent to the null device on purpose: asked on stderr, answered, and
+    // the update goes ahead, its document dropped as asked.
+    let out = update_at_terminal(
+        &home,
+        &["--json", "runtime", "update", "home"],
+        "1>/dev/null",
+    );
+    let stderr = out.stderr();
+    assert_eq!(out.code(), 1, "{stderr}");
+    assert!(
+        stderr.contains("Update sandbox home now? [y/N]"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("would reach no one"), "{stderr}");
+    assert!(error_lines(&stderr).is_empty(), "{stderr}");
+    assert!(out.stdout().is_empty(), "{}", out.stdout());
+
+    // A pipe whose reader left before enclos started: the update goes
+    // ahead and fails at its log, and its document's write fails, so
+    // stderr says both.
+    use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+    let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+    grantpt(&master).unwrap();
+    unlockpt(&master).unwrap();
+    let path = ptsname(&master, Vec::new()).unwrap();
+    let slave = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path.to_str().unwrap())
+        .unwrap();
+    rustix::io::write(&master, b"y\n").unwrap();
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let out = Run(home
+        .piped(&["--json", "runtime", "update", "home"])
+        .stdin(slave)
+        .stdout(writer)
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap());
+    drop(master);
+    let stderr = out.stderr();
+    assert_eq!(out.code(), 1, "{stderr}");
+    // The question was asked and answered, and the failure starts a line of
+    // its own after it.
+    assert!(
+        stderr.contains("Update sandbox home now? [y/N] \n{"),
+        "{stderr:?}"
+    );
+    let errors = error_lines(&stderr);
+    assert_eq!(errors.len(), 1, "{stderr}");
+    let message = errors[0]["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.starts_with("cannot write the JSON document ("),
+        "{message}"
+    );
+    assert!(message.contains("update.log"), "{message}");
+}
+
+/// A command that did its work, whose JSON document cannot be written as
+/// its stdout's reader left before enclos started: stderr says so on one
+/// line that holds the whole result, every field kept, with an `error`
+/// beside it, and the command fails. `sandbox list` stands in for any
+/// command that completes, `runtime update` included, which writes its
+/// document the same way.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_result_whose_document_cannot_be_written_is_said_whole_on_stderr() {
+    let home = Home::new();
+    home.init(1);
+    record_sandbox_said_to_run(&home, "home");
+    let (code, listed) = home.json(&["sandbox", "list"]);
+    assert_eq!(code, 0, "{listed}");
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let out = Run(home
+        .piped(&["--json", "sandbox", "list"])
+        .stdout(writer)
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap());
+    let stderr = out.stderr();
+    assert_eq!(out.code(), 1, "{stderr}");
+    let lines: Vec<serde_json::Value> = stderr
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    let [said] = lines.as_slice() else {
+        panic!("{stderr}");
+    };
+    assert_eq!(said["sandboxes"], listed["sandboxes"], "{said}");
+    assert_eq!(said["schema_version"], listed["schema_version"], "{said}");
+    let message = said["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.starts_with("cannot write the JSON document ("),
+        "{message}"
+    );
+    assert!(
+        message.ends_with("; the command itself succeeded"),
+        "{message}"
+    );
+}
+
 /// A sandbox recorded stopped with a stray unit of it installed, as an
 /// earlier enclos can leave: `runtime update --dry-run`, and the plan the
 /// question at a terminal shows, say the services are stopped and the

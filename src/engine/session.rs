@@ -260,6 +260,9 @@ impl Engine {
             || std::io::stderr().is_terminal();
         let group = Group::of(in_terminal, leads_group);
         self.wait_service_proxy(name)?;
+        // Until the session is recorded, which records the sandbox running:
+        // a lifecycle command that looked at the sandbox acts on what it read.
+        let turn = self.session_turn(name)?;
         let Started {
             session,
             mut child,
@@ -274,6 +277,7 @@ impl Engine {
             let started = self.start_session(lock, name, &command, starting, KeepWaiting::new);
             self.failed_on_error(lock, name, audit_name, started)
         })?;
+        drop(turn);
 
         // Past its deadline, it is told to end: each member, whatever its
         // process group, is stopped, not only the group it leads.
@@ -350,6 +354,26 @@ impl Engine {
     /// stderr and its last [`UPDATE_LOG_LIMIT`] bytes are kept in `log`.
     /// The pump thread is joined before the session's end is recorded so the
     /// log is complete when any failure line names it.
+    ///
+    /// `None`, with nothing started, when a `sandbox stop` cancelled the
+    /// update ([`Engine::cancel_update`]): that is looked at under the state
+    /// lock the session is recorded under, so the stop either finds the
+    /// session and ends it, or the session never starts.
+    ///
+    /// Once the program started and its session is recorded, this process
+    /// keeps it whatever else fails: when the session's audit entry cannot
+    /// be closed after that, the program is stopped (TERM then KILL, as at
+    /// a time limit) and reaped, its end recorded, and the error says so,
+    /// rather than leaving it running with no one waiting on it.
+    ///
+    /// What the program left running when it exited is stopped too (TERM
+    /// then KILL): the update goes on only once nothing of its updater
+    /// runs. When that is not seen — a member survived, what is left could
+    /// not be looked at, the program could not be stopped or waited for, or
+    /// a process still holds its output once the rest ended — this fails
+    /// and says so in `log` ([`UpdateLog::unended`]), never waiting longer
+    /// than [`PUMP_DRAIN`] for its output: the caller runs no other command
+    /// and starts no service, and keeps the update's mark.
     pub(super) fn run_update_in_sandbox(
         &self,
         by: &Actor,
@@ -358,37 +382,109 @@ impl Engine {
         audit_name: &str,
         deadline: Option<Instant>,
         log: &mut UpdateLog,
-    ) -> Result<(SessionEnd, bool)> {
+    ) -> Result<Option<(SessionEnd, bool)>> {
         let (command, reads) = command.into_parts();
-        let summary = |started: &Started<KeepWaiting>| format!("session {}", started.session.id);
         let (reader, writer) = std::io::pipe().map_err(|e| Error::Session {
             what: format!("cannot open updater output pipe: {e}"),
         })?;
+        // Which pipe it writes to, in the update's mark before it starts:
+        // what still holds it once it ended is one of its own.
+        let pipe = rustix::fs::fstat(&reader)
+            .map_err(|e| Error::Session {
+                what: format!("cannot identify the updater's output pipe: {e}"),
+            })?
+            .st_ino;
+        self.mark_update_output(name, pipe)?;
         self.wait_service_proxy(name)?;
-        let Started {
-            session,
-            mut child,
-            unreachable,
-            prepared: keep_waiting,
-        } = self.write(by, audit_name, Some(name.to_string()), summary, |lock| {
+        let slot: std::cell::RefCell<Option<Started<KeepWaiting>>> = std::cell::RefCell::new(None);
+        let summary = |_: &bool| match slot.borrow().as_ref() {
+            Some(started) => format!("session {}", started.session.id),
+            None => "not started: a `sandbox stop` cancelled the runtime update".to_owned(),
+        };
+        let under = log.policy;
+        let spawned = std::cell::Cell::new(false);
+        let opened = self.write(by, audit_name, Some(name.to_string()), summary, |lock| {
+            if self.update_cancelled(name) {
+                return Ok(false);
+            }
+            // The policy the update began under, and the person confirmed,
+            // is the one each of its commands runs under: a change that
+            // went in force since (it takes the state lock, not the
+            // lifecycle turn) refuses the command, read under the same lock
+            // its session would be recorded under.
+            if let Some(under) = under {
+                let (now, _) = self.active_policy(name)?;
+                if now.version != under {
+                    return Err(Error::Session {
+                        what: format!(
+                            "policy v{} of sandbox {name} went in force after its runtime update began under v{under}, so the {} did not start: it runs under the policy the update was asked under. Run `enclos runtime update {name}` again to update under v{}.",
+                            now.version,
+                            match audit_name {
+                                "runtime version" => "version command",
+                                _ => "updater",
+                            },
+                            now.version
+                        ),
+                    });
+                }
+            }
             let starting = Starting::Update {
                 out: &writer,
                 reads: &reads,
+                spawned: &spawned,
             };
-            let started = self.start_session(lock, name, &command, starting, KeepWaiting::new);
             // The updater failing is not the sandbox failing (F1): the sandbox
             // was running before the update and step 9 starts its services
             // again, so recording `Failed` here left it failed with none. This
             // session's audit entry still closes as failed — `write` closes it
             // with the error — and the update's own entry says why.
-            started
-        })?;
+            let started = self.start_update_session(lock, name, &command, starting)?;
+            *slot.borrow_mut() = Some(started);
+            Ok(true)
+        });
+        // Its entry not closed, after the program started: this process owns
+        // it all the same, and stops it below.
+        let (started, unclosed) = match (opened, slot.into_inner()) {
+            (Ok(false), _) => return Ok(None),
+            (Ok(true), Some(started)) => (started, None),
+            (Err(error), Some(started)) => (started, Some(error)),
+            // Its program started and its session could not be recorded:
+            // it was ended (KILL), and what it started with it only when it
+            // ran in a scope whose end succeeded. Otherwise, or while its
+            // output is still held, nothing shows that all it started ended.
+            (Err(error), None) if spawned.get() => {
+                drop(writer);
+                let pump = log.spawn_pump(reader);
+                let drained = log.finish_pump_within(pump, PUMP_DRAIN);
+                let ended_whole =
+                    self.scopes.is_some() && !matches!(error, Error::CleanupFailed { .. });
+                if !(drained && ended_whole) {
+                    let why = match drained {
+                        false => format!(
+                            "its program started, its session could not be recorded, and a process still held its output {} after it was ended",
+                            spoken(PUMP_DRAIN)
+                        ),
+                        true => "its program started and its session could not be recorded: it was ended, but whether all it started ended too could not be told".to_owned(),
+                    };
+                    log.unended.get_or_insert(why);
+                }
+                return Err(error);
+            }
+            (Err(error), None) => return Err(error),
+            (Ok(true), None) => unreachable!("a session that started is kept"),
+        };
+        let Started {
+            session,
+            mut child,
+            unreachable,
+            prepared: keep_waiting,
+        } = started;
         // Drop the parent's write end so the pump sees EOF as soon as the
         // updater and anything it spawned exit.
         drop(writer);
 
         let pump = log.spawn_pump(reader);
-        let ended = AtomicBool::new(false);
+        let ended = AtomicBool::new(unclosed.is_some());
         let pgid = child.id();
         let mut pass_on = |notes: &mut Vec<String>| {
             if deadline.is_some_and(|at| Instant::now() >= at) {
@@ -405,42 +501,153 @@ impl Engine {
                 note(notes, format!("could not pass {} on: {why}", signal.name()));
             }
         };
-        let waited =
-            self.wait_session(&session, &mut child, deadline.map(|_| &ended), &mut pass_on);
+        let watched = (deadline.is_some() || unclosed.is_some()).then_some(&ended);
+        let waited = self.wait_session(&session, &mut child, watched, &mut pass_on);
         let timed_out = ended.load(Ordering::Relaxed);
-        let why = timed_out.then_some("stopped at its time limit");
+        let why = match (&unclosed, timed_out) {
+            (Some(_), _) => Some("stopped: the audit entry of its start could not be closed"),
+            (None, true) => Some("stopped at its time limit"),
+            (None, false) => None,
+        };
+        // What failed first, when the entry of its start could not be
+        // closed: said whatever becomes of its end.
+        let id = session.id;
+        let with_first = |error: Error| match &unclosed {
+            None => error,
+            Some(first) => Error::WithContext {
+                what: format!(
+                    "the audit entry of the updater's session {id} could not be closed after it started ({first}), so the updater was stopped (TERM then KILL) rather than left running with no one waiting on it; then {error}"
+                ),
+                error: Box::new(error),
+            },
+        };
+        // Not seen to end, all it started included: said in the log for the
+        // caller, and never waited on for longer than `PUMP_DRAIN` more.
+        let unended = |log: &mut UpdateLog, why: String| {
+            log.unended.get_or_insert(format!("session {id}: {why}"));
+        };
         let mut waited = match (waited, why) {
             (Ok(waited), _) => waited,
             (Err(error), Some(why)) => {
-                log.finish_pump(pump);
+                log.finish_pump_within(pump, PUMP_DRAIN);
+                unended(log, error.to_string());
                 let error = Error::Session {
                     what: format!("{why}, but {error}"),
                 };
-                return Err(self.record_unended(by, "session end", &session, error));
+                return Err(with_first(self.record_unended(
+                    by,
+                    "session end",
+                    &session,
+                    error,
+                )));
             }
             (Err(error), None) => {
-                log.finish_pump(pump);
-                return Err(error);
+                log.finish_pump_within(pump, PUMP_DRAIN);
+                unended(log, error.to_string());
+                return Err(with_first(self.record_unended(
+                    by,
+                    "session end",
+                    &session,
+                    error,
+                )));
             }
         };
-        if timed_out {
-            self.stop_left(&session, &mut waited);
-        }
-        log.finish_pump(pump);
+        // Whatever it ended of: what it left running would run on beside
+        // the services step 9 starts, or the next command.
+        self.stop_left_with(&session, &mut waited, self.stop_members);
+        let left = match &waited.left {
+            Ok(left) if left.is_empty() => None,
+            Ok(left) => Some(format!(
+                "{} it started survived TERM and KILL",
+                count(left.len(), "process", "processes")
+            )),
+            Err(e) => Some(format!("what it left running could not be looked at ({e})")),
+        };
+        // Once nothing of it is seen to run, its output ends at once; a
+        // process that still holds it is one of its own that was not seen.
+        let drained = log.finish_pump_within(pump, PUMP_DRAIN);
         let exit = waited.status;
+        // Nothing of it seen, but its output held: its session is not ended,
+        // as it would be for one with nothing left, nor its marker forgotten.
+        // It stays open, the failed end in the audit log, and the update's
+        // mark, which names that output, stays until a stop finds nothing
+        // holding it.
+        if left.is_none() && !drained {
+            let held = format!(
+                "a process still held its output {} after the rest of it ended",
+                spoken(PUMP_DRAIN)
+            );
+            unended(log, held.clone());
+            let error = Error::Session {
+                what: format!(
+                    "the updater's session {id} did not end: its program ended ({exit}), but {held}"
+                ),
+            };
+            return Err(with_first(self.record_unended(
+                by,
+                "session end",
+                &session,
+                error,
+            )));
+        }
+        if let Some(left) = &left {
+            unended(log, left.clone());
+        }
         let mut end = self
             .finish_session_saying(by, "session end", &session, waited, why)
-            .map_err(|error| Error::WithContext {
-                what: format!("{error} (the command itself ended: {exit})"),
-                error: Box::new(error),
+            .map_err(|error| {
+                with_first(Error::WithContext {
+                    what: format!("{error} (the command itself ended: {exit})"),
+                    error: Box::new(error),
+                })
             })?;
+        if let Some(left) = left {
+            return Err(with_first(Error::Session {
+                what: format!(
+                    "the updater's session {id} did not end: its program ended ({exit}), but {left}, so it stays open and `enclos sandbox show {}` lists what still runs",
+                    session.sandbox
+                ),
+            }));
+        }
+        if unclosed.is_some() {
+            return Err(with_first(Error::Session {
+                what: format!("its end was recorded (it ended: {exit})"),
+            }));
+        }
         end.notes.extend(unreachable);
-        Ok((end, timed_out))
+        Ok(Some((end, timed_out)))
+    }
+
+    /// Starts the updater's process and records its session, under `lock`
+    /// ([`Engine::start_session`]); a test stands in its own process for
+    /// the backend's.
+    fn start_update_session(
+        &self,
+        lock: &StateLock,
+        name: &SandboxName,
+        command: &[std::ffi::OsString],
+        starting: Starting,
+    ) -> Result<Started<KeepWaiting>> {
+        #[cfg(test)]
+        if let (Some(spawn), Starting::Update { out, spawned, .. }) = (&self.update_spawn, starting)
+        {
+            let keep_waiting = KeepWaiting::new()?;
+            let started = spawn(self, lock, name, out, spawned)?;
+            return Ok(Started {
+                session: started.session,
+                child: started.child,
+                unreachable: started.unreachable,
+                prepared: keep_waiting,
+            });
+        }
+        self.start_session(lock, name, command, starting, KeepWaiting::new)
     }
 
     /// Saves `Failed { reason: "<what> failed: …" }` on the sandbox when
     /// `done`, the work of the audited command `what`, failed (design §8
     /// step 7): in the same write, whose audit entry then closes as failed.
+    /// A sandbox recorded failed because services it ran are not all put
+    /// back keeps that reason.
     /// The program the work started and could not record, it ended already;
     /// a proxy it started stays recorded and running, as after a `connect`
     /// that succeeds, for `sandbox stop` to end.
@@ -458,6 +665,10 @@ impl Engine {
         let marked = self.state.get(name).and_then(|record| match record {
             // No record, no state to mark: the sandbox does not exist.
             None => Ok(()),
+            // Failed already, as services it ran are not all put back: that
+            // stays what it says, so that the next update refuses the
+            // sandbox until they are ([`awaits_repair`]).
+            Some(record) if super::service::awaits_repair(&record.state) => Ok(()),
             Some(mut record) => {
                 record.state = SandboxState::Failed {
                     reason: format!("{what} failed: {error}"),
@@ -727,6 +938,18 @@ impl Engine {
     /// Stops what the session's program left running, TERM then KILL, and
     /// looks again at what is left.
     pub(super) fn stop_left(&self, session: &SessionRecord, waited: &mut Waited) {
+        self.stop_left_with(session, waited, stop);
+    }
+
+    /// [`Engine::stop_left`], stopping the members with `stop`: the
+    /// engine's own ([`Engine::with_stop_members`]) for an updater, whose
+    /// survivors a test stands in.
+    fn stop_left_with(
+        &self,
+        session: &SessionRecord,
+        waited: &mut Waited,
+        stop: super::StopMembers,
+    ) {
         let sure: Vec<ProcessRef> = match &waited.left {
             Ok(left) if !left.is_empty() => left.iter().filter_map(Found::sure_ref).collect(),
             _ => return,
@@ -928,7 +1151,21 @@ pub(super) struct UpdateLog {
     path: PathBuf,
     tail: Vec<u8>,
     written: usize,
+    /// The first of the update's sessions not seen to end, all it started
+    /// included, and why ([`Engine::run_update_in_sandbox`]): its update
+    /// runs no other command, starts no service and keeps its mark.
+    pub(super) unended: Option<String>,
+    /// The active policy version the update began under, which the person
+    /// confirmed: each of its commands starts only while it is still the
+    /// one in force ([`Engine::run_update_in_sandbox`]).
+    pub(super) policy: Option<u32>,
 }
+
+/// How long the end of an updater's session waits for its output to end
+/// once nothing of it is seen to run, or once it could not be stopped:
+/// past that, a process holds it that was not seen, and the session is not
+/// taken for ended.
+pub(super) const PUMP_DRAIN: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 10 });
 
 impl UpdateLog {
     /// Creates or truncates `path` for a new update run.
@@ -952,6 +1189,8 @@ impl UpdateLog {
             path,
             tail: Vec::new(),
             written: 0,
+            unended: None,
+            policy: None,
         })
     }
 
@@ -1006,12 +1245,26 @@ impl UpdateLog {
     }
 
     /// Joins the pump thread so `self.path` is complete before the session's
-    /// end is recorded.
-    pub(super) fn finish_pump(&mut self, pump: JoinHandle<(Vec<u8>, usize)>) {
+    /// end is recorded, waiting up to `wait` for the output to end: whether
+    /// it did. A process that still holds the output keeps the pump
+    /// reading, and it is left to read on rather than waited for.
+    pub(super) fn finish_pump_within(
+        &mut self,
+        pump: JoinHandle<(Vec<u8>, usize)>,
+        wait: Duration,
+    ) -> bool {
+        let begun = Instant::now();
+        while !pump.is_finished() {
+            if begun.elapsed() >= wait {
+                return false;
+            }
+            std::thread::sleep(EXIT_POLL);
+        }
         if let Ok((tail, written)) = pump.join() {
             self.tail = tail;
             self.written = written;
         }
+        true
     }
 }
 

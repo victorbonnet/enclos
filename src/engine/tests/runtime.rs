@@ -6231,15 +6231,46 @@ fn a_failed_step_nine_record_read_writes_exactly_one_failed_audit_row() {
     // step 9 reads it: the updater and the version record both succeeded.
     change_record_when_version_lands(&lab, "corrupt");
     let before = runtime_update_rows(&lab);
-    let err = lab
-        .engine
-        .update_runtime_with(&alice(), &lab.name, &rt, Confirm::Yes)
-        .unwrap_err();
-    assert!(err.to_string().contains("unknown sandbox state"), "{err}");
+    let why = step_nine_failed(
+        lab.engine
+            .update_runtime_with(&alice(), &lab.name, &rt, Confirm::Yes),
+    );
+    assert!(
+        why.starts_with("its services were left as they were (")
+            && why.contains("unknown sandbox state"),
+        "{why}"
+    );
 
-    // Exactly one row for the run, and it says the services were left as
-    // they were. Nothing was stopped or started after the failed read.
-    let after = runtime_update_rows(&lab);
+    // Exactly one row for the run, failed, saying what step 9 said. Nothing
+    // was stopped or started after the failed read.
+    one_failed_row_saying(&lab, &before, &why);
+    assert!(!fake.started.borrow().iter().any(|u| u.label == gateway));
+}
+
+/// What a `runtime update` whose step 9 failed returned: the run itself
+/// ended (step 8 recorded 9.9.9), with step 9's failure said beside it, the
+/// services not known to be as planned (ADR 0074). Returns that failure.
+fn step_nine_failed(ended: crate::error::Result<Planned<crate::engine::UpdateEnd>>) -> String {
+    let end = done(ended.unwrap());
+    assert!(end.succeeded && end.updated, "{end:?}");
+    assert_eq!(
+        end.after.as_ref().unwrap().as_ref().unwrap().to_string(),
+        "9.9.9"
+    );
+    assert_eq!(
+        end.services,
+        crate::engine::ServicesAfter::NotReconciled,
+        "{end:?}"
+    );
+    assert!(end.unrecorded.is_none(), "{end:?}");
+    end.services_error.expect("step 9's failure is said")
+}
+
+/// Exactly one `runtime update` row more than `before`, finished and
+/// failed, saying the version step 8 recorded and ending with `why`, step
+/// 9's failure.
+fn one_failed_row_saying(lab: &Lab, before: &[Option<(AuditResult, String)>], why: &str) {
+    let after = runtime_update_rows(lab);
     assert_eq!(after.len(), before.len() + 1, "{after:?}");
     let (result, message) = after
         .last()
@@ -6248,11 +6279,7 @@ fn a_failed_step_nine_record_read_writes_exactly_one_failed_audit_row() {
         .unwrap_or_else(|| panic!("expected finished audit row: {after:?}"));
     assert_eq!(*result, AuditResult::Failed, "{after:?}");
     assert!(message.contains("to 9.9.9"), "{message}");
-    assert!(
-        message.ends_with("; its services were left as they were"),
-        "{message}"
-    );
-    assert!(!fake.started.borrow().iter().any(|u| u.label == gateway));
+    assert!(message.ends_with(&format!("; {why}")), "{message}");
 }
 
 #[test]
@@ -6272,25 +6299,18 @@ fn a_failed_step_nine_start_writes_exactly_one_failed_audit_row() {
     // at step 9.
     *fake.refuse.borrow_mut() = Some(gateway.as_str().to_owned());
     let before = runtime_update_rows(&lab);
-    let err = lab
-        .engine
-        .update_runtime_with(&alice(), &lab.name, &rt, Confirm::Yes)
-        .unwrap_err();
-    assert!(err.to_string().contains("refused"), "{err}");
-
-    let after = runtime_update_rows(&lab);
-    assert_eq!(after.len(), before.len() + 1, "{after:?}");
-    let (result, message) = after
-        .last()
-        .unwrap()
-        .as_ref()
-        .unwrap_or_else(|| panic!("expected finished audit row: {after:?}"));
-    assert_eq!(*result, AuditResult::Failed, "{after:?}");
-    assert!(message.contains("to 9.9.9"), "{message}");
-    assert!(
-        message.contains("; its services were not started again (") && message.ends_with(')'),
-        "{message}"
+    let why = step_nine_failed(
+        lab.engine
+            .update_runtime_with(&alice(), &lab.name, &rt, Confirm::Yes),
     );
+    assert!(
+        why.starts_with("its services were not started again (")
+            && why.contains(&format!("refused {gateway}"))
+            && why.ends_with(')'),
+        "{why}"
+    );
+
+    one_failed_row_saying(&lab, &before, &why);
 }
 
 #[test]
@@ -6318,25 +6338,18 @@ fn a_failed_step_nine_session_end_writes_exactly_one_failed_audit_row() {
     }));
     change_record_when_version_lands(&lab, "stopped");
     let before = runtime_update_rows(&lab);
-    let err = lab
-        .engine
-        .update_runtime_with(&alice(), &lab.name, &rt, Confirm::Yes)
-        .unwrap_err();
-    assert!(err.to_string().contains("would not stop"), "{err}");
-
-    let after = runtime_update_rows(&lab);
-    assert_eq!(after.len(), before.len() + 1, "{after:?}");
-    let (result, message) = after
-        .last()
-        .unwrap()
-        .as_ref()
-        .unwrap_or_else(|| panic!("expected finished audit row: {after:?}"));
-    assert_eq!(*result, AuditResult::Failed, "{after:?}");
-    assert!(message.contains("to 9.9.9"), "{message}");
-    assert!(
-        message.contains("; its sessions were not ended (") && message.ends_with(')'),
-        "{message}"
+    let why = step_nine_failed(
+        lab.engine
+            .update_runtime_with(&alice(), &lab.name, &rt, Confirm::Yes),
     );
+    assert!(
+        why.starts_with("its sessions were not ended (")
+            && why.contains(&format!("would not stop {holder}"))
+            && why.ends_with(')'),
+        "{why}"
+    );
+
+    one_failed_row_saying(&lab, &before, &why);
 }
 
 /// Step 6 failing part way: the proxy, removed last, refuses to stop after the gateway was stopped. The updater must not
@@ -6417,33 +6430,98 @@ fn a_step_six_stop_that_fails_part_way_puts_the_stopped_services_back() {
     assert!(message.contains("would not stop"), "{message}");
 }
 
-/// The same step-6 failure with a proxy that refuses every stop: the
-/// services cannot be put back either, and the error and the audit row say
-/// both, and how to start them.
+/// The same step-6 failure with a proxy that refuses every stop and still
+/// runs: the gateway step 6 removed is installed again, and the proxy is
+/// not asked to stop again, so it runs on uninterrupted and its refusal
+/// keeps nothing from being put back. The error and the audit row say the
+/// gateway is back and the proxy may still be stopping.
 #[test]
-fn a_step_six_stop_whose_services_cannot_be_put_back_says_so() {
+fn a_step_six_stop_refused_for_good_puts_back_what_it_removed_and_leaves_the_proxy_running() {
+    use crate::model::sandbox::SandboxState;
+    use crate::runtime::ServiceName;
     use crate::service::fake::FakeServices;
+    use crate::service::{RunState, ServiceManager};
     use std::rc::Rc;
     let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
     let fake = Rc::new(FakeServices::default());
     let (lab, rt) = running_lab_with_services_and_updater(&fake);
+    let gateway = lab
+        .engine
+        .label(&lab.name, Unit::Runtime(ServiceName::new("gateway")))
+        .unwrap();
     let proxy = lab.engine.label(&lab.name, Unit::Proxy).unwrap();
+    let installed_before = lab.engine.installed_labels(&lab.name).unwrap();
+    assert_eq!(installed_before, [gateway.clone(), proxy.clone()]);
+    let unit_of = |fake: &FakeServices, label: &crate::service::ServiceLabel| {
+        fake.started
+            .borrow()
+            .iter()
+            .find(|u| u.label == *label)
+            .cloned()
+    };
+    let gateway_before = unit_of(&fake, &gateway).unwrap();
+    let proxy_before = unit_of(&fake, &proxy).unwrap();
+    // Every stop of the proxy is refused: a second one, by the put-back,
+    // would keep the gateway from being installed again.
     *fake.refuse_stop.borrow_mut() = Some(proxy.as_str().to_owned());
+    let starts_before = entries_of(&lab, "sandbox start");
     let rows_before = runtime_update_rows(&lab);
     let err = lab
         .engine
         .update_runtime_with(&alice(), &lab.name, &rt, Confirm::Yes)
         .unwrap_err();
+    fake.refuse_stop.borrow_mut().take();
     let said = err.to_string();
     assert!(said.contains("did not run"), "{said}");
     assert!(said.contains("would not stop"), "{said}");
-    assert!(said.contains("not started again"), "{said}");
     assert!(
-        said.contains(&format!("`enclos sandbox start {}`", lab.name)),
+        said.contains(&format!(
+            "The services it was stopping were installed again ({gateway}) and the service manager was asked to start them"
+        )),
         "{said}"
     );
+    assert!(
+        said.contains(&format!(
+            "The service manager reports {proxy} running, but may still be ending it after the stop that failed: if it stops, `enclos sandbox start {}` starts it again.",
+            lab.name
+        )),
+        "{said}"
+    );
+    assert!(!said.contains("not started again"), "{said}");
     // Still the service manager's failure, as its exit code says.
     assert_eq!(err.exit_code(), crate::error::exit::ERROR, "{said}");
+
+    // The gateway is back as it was; the proxy was asked one stop, step
+    // 6's, and runs as it did: its unit was never removed or replaced.
+    assert_eq!(*fake.stopped.borrow(), std::slice::from_ref(&gateway));
+    assert_eq!(
+        lab.engine.installed_labels(&lab.name).unwrap(),
+        installed_before
+    );
+    assert_eq!(unit_of(&fake, &gateway).unwrap(), gateway_before);
+    assert_eq!(unit_of(&fake, &proxy).unwrap(), proxy_before);
+    assert!(!fake.stopped_by_hand(&proxy).unwrap(), "the proxy runs");
+    assert_eq!(fake.run_state(&proxy).unwrap(), RunState::Runs);
+    assert_eq!(entries_of(&lab, "sandbox start"), starts_before + 1);
+    assert_eq!(
+        lab.engine.record(&lab.name).unwrap().state,
+        SandboxState::Running
+    );
+    // The one removal the put-back asked for is none: the proxy is not in
+    // a "services remove" entry after step 6's.
+    let removes: Vec<String> = lab
+        .engine
+        .audit(None)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.intent.command == "services remove")
+        .filter_map(|e| e.finished.map(|f| f.outcome.message))
+        .collect();
+    assert_eq!(
+        removes.last().unwrap(),
+        &format!("removing {gateway}, {proxy} for runtime update"),
+        "{removes:?}"
+    );
 
     let rows = runtime_update_rows(&lab);
     assert_eq!(rows.len(), rows_before.len() + 1, "{rows:?}");
@@ -6451,7 +6529,9 @@ fn a_step_six_stop_whose_services_cannot_be_put_back_says_so() {
     assert_eq!(*result, AuditResult::Failed, "{rows:?}");
     assert!(message.contains("the updater did not run"), "{message}");
     assert!(
-        message.contains("; its services were not started again ("),
+        message.ends_with(&format!(
+            "; installed {gateway} again; {proxy} may still be stopping"
+        )),
         "{message}"
     );
 }
@@ -6489,7 +6569,11 @@ fn a_step_six_stop_failure_names_the_version_that_stays_recorded() {
     let said = err.to_string();
     assert!(said.contains("did not run"), "{said}");
     assert!(said.contains("Hermes 0.23.1 stays recorded"), "{said}");
-    assert!(said.contains("Its services are running again"), "{said}");
+    assert!(
+        said.contains("The services it was stopping were installed again"),
+        "{said}"
+    );
+    assert!(!said.contains("running again"), "{said}");
     assert!(!said.contains("not started again"), "{said}");
     assert!(
         said.contains(&format!("`enclos runtime update {}` again", lab.name)),
@@ -6803,7 +6887,13 @@ fn a_step_six_stop_that_left_a_stopped_service_installed_starts_it_again() {
     assert!(said.contains("could not remove its unit file"), "{said}");
     assert!(said.contains("did not run"), "{said}");
     assert!(!said.contains("were not stopped"), "{said}");
-    assert!(said.contains("Its services are running again"), "{said}");
+    assert!(
+        said.contains(&format!(
+            "The services it was stopping were installed again ({first}) and the service manager was asked to start them"
+        )),
+        "{said}"
+    );
+    assert!(!said.contains("running again"), "{said}");
     assert!(!said.contains("not started again"), "{said}");
 
     // Started again: one `sandbox start`, every service installed and none
@@ -6839,9 +6929,11 @@ fn a_step_six_stop_that_left_a_stopped_service_installed_starts_it_again() {
 }
 
 /// The same with a unit that cannot be removed when asked again either:
-/// the start fails at it too. The service stays installed and stopped, and
-/// the error and the audit row say the services were not started again and
-/// how to start them, never that they were not stopped.
+/// the put-back's removal of it, under its lock, fails too. The service
+/// stays installed and stopped, and the error and the audit row say it was
+/// not started again and how to start it, never that it was not stopped.
+/// Not seen running, it leaves the sandbox not whole: recorded failed, and
+/// the next update is refused until its services are put back as a whole.
 #[test]
 fn a_step_six_stop_that_strands_a_service_for_good_says_it_was_not_started_again() {
     use crate::model::sandbox::SandboxState;
@@ -6877,9 +6969,21 @@ fn a_step_six_stop_that_strands_a_service_for_good_says_it_was_not_started_again
             .contains(&first)
     );
     assert!(fake.stopped_by_hand(&first).unwrap());
-    assert_eq!(
-        lab.engine.record(&lab.name).unwrap().state,
-        SandboxState::Running
+    let SandboxState::Failed { reason } = lab.engine.record(&lab.name).unwrap().state else {
+        panic!("not recorded failed");
+    };
+    assert!(
+        reason.contains(&format!(
+            "left {first} as it is (its unit could not be removed first: "
+        )),
+        "{reason}"
+    );
+    assert!(
+        said.contains(&format!(
+            "run `enclos sandbox start {}` to put its services back as a whole",
+            lab.name
+        )),
+        "{said}"
     );
 
     let rows = runtime_update_rows(&lab);
@@ -6887,9 +6991,21 @@ fn a_step_six_stop_that_strands_a_service_for_good_says_it_was_not_started_again
     let (result, message) = rows.last().unwrap().as_ref().unwrap();
     assert_eq!(*result, AuditResult::Failed, "{rows:?}");
     assert!(
-        message.contains("; its services were not started again ("),
+        message.contains(&format!(
+            "; {first} was not started again: its unit could not be removed first ("
+        )),
         "{message}"
     );
+
+    // The next update is refused before anything is stopped.
+    fake.stopped.borrow_mut().clear();
+    let err = lab
+        .engine
+        .update_runtime_with(&alice(), &lab.name, &rt, Confirm::Yes)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("is recorded failed"), "{err}");
+    assert!(fake.stopped.borrow().is_empty(), "{:?}", fake.stopped);
 }
 
 /// A stranded service whose state the manager cannot give: whether it runs
@@ -7696,11 +7812,1281 @@ fn a_step_six_stop_that_removed_only_a_service_stopped_by_hand_says_so() {
     );
 }
 
+/// Step 6 fails at the listing its removal begins with, before any stop,
+/// and meanwhile a service that ran when the update read it stops on its
+/// own (`gone` false: it stays installed, stopped) or is removed by hand
+/// (`gone` true). This update stopped nothing, so it starts nothing: the
+/// service stays as it went, no `sandbox start` runs, nothing else is
+/// removed or installed again, and the error says the update stopped none
+/// of the services.
+fn a_step_six_listing_refused_as_a_service_stops_on_its_own(gone: bool) {
+    use crate::runtime::ServiceName;
+    use crate::service::ServiceManager;
+    use crate::service::fake::FakeServices;
+    use std::rc::Rc;
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let fake = Rc::new(FakeServices::default());
+    let (lab, rt) = running_lab_with_services_and_updater(&fake);
+    let gateway = lab
+        .engine
+        .label(&lab.name, Unit::Runtime(ServiceName::new("gateway")))
+        .unwrap();
+    let installed_before = lab.engine.installed_labels(&lab.name).unwrap();
+    assert!(installed_before.contains(&gateway), "{installed_before:?}");
+    let (manager, stops) = (Rc::clone(&fake), gateway.clone());
+    refuse_step_six_listing(&fake, move || match gone {
+        true => manager.started.borrow_mut().retain(|u| u.label != stops),
+        false => manager.unloaded.borrow_mut().push(stops.clone()),
+    });
+    let units_left = |fake: &FakeServices| {
+        let mut units = fake.started.borrow().clone();
+        units.retain(|u| u.label != gateway);
+        units
+    };
+    let others_before = units_left(&fake);
+    let starts_before = entries_of(&lab, "sandbox start");
+    let removes_before = entries_of(&lab, "services remove");
+    let rows_before = runtime_update_rows(&lab);
+
+    let err = lab
+        .engine
+        .update_runtime_with(&alice(), &lab.name, &rt, Confirm::Yes)
+        .unwrap_err();
+    fake.on_run_state.borrow_mut().take();
+    fake.on_installed.borrow_mut().take();
+    let said = err.to_string();
+    assert!(
+        said.contains("the service manager did not answer"),
+        "{said}"
+    );
+    assert!(
+        said.contains("The update stopped none of its services."),
+        "{said}"
+    );
+    assert!(!said.contains("installed again"), "{said}");
+    assert!(!said.contains("running again"), "{said}");
+    assert!(!said.contains("not started again"), "{said}");
+
+    // Nothing was stopped, removed, started or installed by the update.
+    assert!(
+        fake.stopped.borrow().is_empty(),
+        "{:?}",
+        fake.stopped.borrow()
+    );
+    assert_eq!(entries_of(&lab, "services remove"), removes_before);
+    assert_eq!(entries_of(&lab, "sandbox start"), starts_before);
+    assert_eq!(units_left(&fake), others_before);
+    let installed = lab.engine.installed_labels(&lab.name).unwrap();
+    match gone {
+        true => assert!(!installed.contains(&gateway), "{installed:?}"),
+        false => {
+            assert_eq!(installed, installed_before);
+            assert!(fake.stopped_by_hand(&gateway).unwrap(), "left as it went");
+        }
+    }
+
+    let rows = runtime_update_rows(&lab);
+    assert_eq!(rows.len(), rows_before.len() + 1, "{rows:?}");
+    let (result, message) = rows.last().unwrap().as_ref().unwrap();
+    assert_eq!(*result, AuditResult::Failed, "{rows:?}");
+    assert_eq!(
+        message,
+        "the updater did not run: the service manager did not answer"
+    );
+}
+
+#[test]
+fn a_step_six_listing_refused_as_a_service_stops_on_its_own_starts_nothing() {
+    a_step_six_listing_refused_as_a_service_stops_on_its_own(false);
+}
+
+#[test]
+fn a_step_six_listing_refused_as_a_service_is_removed_by_hand_starts_nothing() {
+    a_step_six_listing_refused_as_a_service_stops_on_its_own(true);
+}
+
+/// Step 6 fails at its first stop, the gateway's, and meanwhile the proxy
+/// after it, which ran when the update read it, stops on its own. Step 6
+/// asked no stop of the proxy, so its stop is not the update's: nothing is
+/// started, the proxy stays stopped, and the gateway, which the manager
+/// reports running, is said to be perhaps still stopping.
+#[test]
+fn a_step_six_stop_refused_as_a_later_service_stops_on_its_own_starts_nothing() {
+    use crate::runtime::ServiceName;
+    use crate::service::ServiceManager;
+    use crate::service::fake::FakeServices;
+    use std::cell::Cell;
+    use std::rc::Rc;
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let fake = Rc::new(FakeServices::default());
+    let (lab, rt) = running_lab_with_services_and_updater(&fake);
+    let gateway = lab
+        .engine
+        .label(&lab.name, Unit::Runtime(ServiceName::new("gateway")))
+        .unwrap();
+    let proxy = lab.engine.label(&lab.name, Unit::Proxy).unwrap();
+    assert_eq!(
+        lab.engine.installed_labels(&lab.name).unwrap(),
+        [gateway.clone(), proxy.clone()]
+    );
+    *fake.refuse_stop.borrow_mut() = Some(gateway.as_str().to_owned());
+    // The proxy stops at the listing step 6's removal begins with, after
+    // the update read what each service was doing.
+    let read = Rc::new(Cell::new(false));
+    let seen = Rc::clone(&read);
+    *fake.on_run_state.borrow_mut() = Some(Box::new(move |_| seen.set(true)));
+    let (manager, stops, once) = (Rc::clone(&fake), proxy.clone(), Cell::new(true));
+    *fake.on_installed.borrow_mut() = Some(Box::new(move || {
+        if read.get() && once.replace(false) {
+            manager.unloaded.borrow_mut().push(stops.clone());
+        }
+    }));
+    let units_before = fake.started.borrow().clone();
+    let starts_before = entries_of(&lab, "sandbox start");
+
+    let err = lab
+        .engine
+        .update_runtime_with(&alice(), &lab.name, &rt, Confirm::Yes)
+        .unwrap_err();
+    fake.on_run_state.borrow_mut().take();
+    fake.on_installed.borrow_mut().take();
+    let said = err.to_string();
+    assert!(said.contains("would not stop"), "{said}");
+    assert!(
+        said.contains("stopped none of its services as far as the service manager reports"),
+        "{said}"
+    );
+    assert!(
+        said.contains(&format!(
+            "reports {gateway} running, but may still be ending it"
+        )),
+        "{said}"
+    );
+    assert!(!said.contains("installed again"), "{said}");
+    assert!(!said.contains("not started again"), "{said}");
+
+    assert_eq!(entries_of(&lab, "sandbox start"), starts_before);
+    assert!(
+        fake.stopped.borrow().is_empty(),
+        "{:?}",
+        fake.stopped.borrow()
+    );
+    assert_eq!(*fake.started.borrow(), units_before);
+    assert!(fake.stopped_by_hand(&proxy).unwrap(), "left as it went");
+}
+
+/// Step 6 removes the running gateway, then the proxy, stopped by hand
+/// before the update, refuses its stop once. Only the gateway, which ran
+/// and which step 6 removed, is put back: the proxy is not removed and
+/// installed again, so it stays stopped as the person left it. The error
+/// names what was installed again and says the manager was asked to start
+/// it, never that it runs.
+#[test]
+fn a_step_six_stop_puts_back_only_the_running_services_it_removed() {
+    use crate::model::sandbox::SandboxState;
+    use crate::runtime::ServiceName;
+    use crate::service::ServiceManager;
+    use crate::service::fake::FakeServices;
+    use std::rc::Rc;
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let fake = Rc::new(FakeServices::default());
+    let (lab, rt) = running_lab_with_services_and_updater(&fake);
+    let gateway = lab
+        .engine
+        .label(&lab.name, Unit::Runtime(ServiceName::new("gateway")))
+        .unwrap();
+    let proxy = lab.engine.label(&lab.name, Unit::Proxy).unwrap();
+    let installed_before = lab.engine.installed_labels(&lab.name).unwrap();
+    assert_eq!(installed_before, [gateway.clone(), proxy.clone()]);
+    fake.unloaded.borrow_mut().push(proxy.clone());
+    // Once: a start that removed the proxy, as `sandbox start` does, would
+    // then install it and start it again.
+    *fake.refuse_stop.borrow_mut() = Some(proxy.as_str().to_owned());
+    *fake.refuse_stop_once.borrow_mut() = true;
+    let unit_of = |fake: &FakeServices, label: &crate::service::ServiceLabel| {
+        fake.started
+            .borrow()
+            .iter()
+            .find(|u| u.label == *label)
+            .cloned()
+    };
+    let gateway_before = unit_of(&fake, &gateway).unwrap();
+    let proxy_before = unit_of(&fake, &proxy).unwrap();
+    let starts_before = entries_of(&lab, "sandbox start");
+    let rows_before = runtime_update_rows(&lab);
+
+    let err = lab
+        .engine
+        .update_runtime_with(&alice(), &lab.name, &rt, Confirm::Yes)
+        .unwrap_err();
+    let said = err.to_string();
+    assert!(said.contains("would not stop"), "{said}");
+    assert!(said.contains("did not run"), "{said}");
+    assert!(
+        said.contains(&format!(
+            "The services it was stopping were installed again ({gateway}) and the service manager was asked to start them: `enclos logs {}` shows how they start.",
+            lab.name
+        )),
+        "{said}"
+    );
+    assert!(!said.contains("running again"), "{said}");
+    assert!(!said.contains("not started again"), "{said}");
+
+    // One start, of the gateway alone; the proxy was asked one stop, step
+    // 6's, and is as the person left it.
+    assert_eq!(entries_of(&lab, "sandbox start"), starts_before + 1);
+    assert_eq!(*fake.stopped.borrow(), std::slice::from_ref(&gateway));
+    assert_eq!(
+        lab.engine.installed_labels(&lab.name).unwrap(),
+        installed_before
+    );
+    assert_eq!(unit_of(&fake, &gateway).unwrap(), gateway_before);
+    assert_eq!(unit_of(&fake, &proxy).unwrap(), proxy_before);
+    assert!(fake.stopped_by_hand(&proxy).unwrap(), "left as it was");
+    assert!(!fake.stopped_by_hand(&gateway).unwrap());
+    assert_eq!(
+        lab.engine.record(&lab.name).unwrap().state,
+        SandboxState::Running
+    );
+    let log = std::fs::read_to_string(lab.engine.update_log(&lab.name)).unwrap_or_default();
+    assert!(!log.contains("probe: updating"), "{log}");
+
+    let rows = runtime_update_rows(&lab);
+    assert_eq!(rows.len(), rows_before.len() + 1, "{rows:?}");
+    let (result, message) = rows.last().unwrap().as_ref().unwrap();
+    assert_eq!(*result, AuditResult::Failed, "{rows:?}");
+    assert!(
+        message.ends_with(&format!("; installed {gateway} again")),
+        "{message}"
+    );
+}
+
+/// systemd's `stop` deletes the gateway's unit file, then fails at
+/// `daemon-reload`, so step 6 asks no stop of the proxy, which runs. The
+/// gateway, whose stop step 6 asked, is put back; the proxy, gone from
+/// nothing and asked nothing, is not removed and installed again.
+#[test]
+fn a_step_six_stop_that_removed_a_unit_then_failed_puts_back_that_one_alone() {
+    use crate::model::sandbox::SandboxState;
+    use crate::runtime::ServiceName;
+    use crate::service::ServiceManager;
+    use crate::service::fake::FakeServices;
+    use std::rc::Rc;
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let fake = Rc::new(FakeServices::default());
+    let (lab, rt) = running_lab_with_services_and_updater(&fake);
+    let gateway = lab
+        .engine
+        .label(&lab.name, Unit::Runtime(ServiceName::new("gateway")))
+        .unwrap();
+    let proxy = lab.engine.label(&lab.name, Unit::Proxy).unwrap();
+    let installed_before = lab.engine.installed_labels(&lab.name).unwrap();
+    assert_eq!(installed_before, [gateway.clone(), proxy.clone()]);
+    *fake.remove_then_fail.borrow_mut() = Some(gateway.as_str().to_owned());
+    let unit_of = |label: &crate::service::ServiceLabel| {
+        fake.started
+            .borrow()
+            .iter()
+            .find(|u| u.label == *label)
+            .cloned()
+    };
+    let gateway_before = unit_of(&gateway).unwrap();
+    let proxy_before = unit_of(&proxy).unwrap();
+    let starts_before = entries_of(&lab, "sandbox start");
+    let rows_before = runtime_update_rows(&lab);
+
+    let err = lab
+        .engine
+        .update_runtime_with(&alice(), &lab.name, &rt, Confirm::Yes)
+        .unwrap_err();
+    fake.remove_then_fail.borrow_mut().take();
+    let said = err.to_string();
+    assert!(said.contains("could not reload"), "{said}");
+    assert!(said.contains("did not run"), "{said}");
+    assert!(
+        said.contains(&format!("were installed again ({gateway})")),
+        "{said}"
+    );
+
+    // The proxy was asked no stop, by step 6 or by the start that put the
+    // gateway back, and runs as it was.
+    assert!(
+        fake.stopped.borrow().is_empty(),
+        "{:?}",
+        fake.stopped.borrow()
+    );
+    assert_eq!(unit_of(&proxy).unwrap(), proxy_before);
+    assert!(!fake.stopped_by_hand(&proxy).unwrap(), "runs as it was");
+    assert_eq!(unit_of(&gateway).unwrap(), gateway_before);
+    assert_eq!(entries_of(&lab, "sandbox start"), starts_before + 1);
+    assert_eq!(
+        lab.engine.installed_labels(&lab.name).unwrap(),
+        installed_before
+    );
+    assert_eq!(
+        lab.engine.record(&lab.name).unwrap().state,
+        SandboxState::Running
+    );
+    let log = std::fs::read_to_string(lab.engine.update_log(&lab.name)).unwrap_or_default();
+    assert!(!log.contains("probe: updating"), "{log}");
+
+    // Step 6's removal is recorded as it was: the gateway's stop failed
+    // after it removed the unit, so whether the gateway is still installed
+    // is not said to be known, and of the proxy, asked nothing, only that:
+    // never that it is still installed. The put-back removed nothing, so
+    // that is the last removal recorded.
+    let removed: Vec<(AuditResult, String)> = lab
+        .engine
+        .audit(None)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.intent.command == "services removed")
+        .filter_map(|e| e.finished.map(|f| (f.outcome.result, f.outcome.message)))
+        .collect();
+    assert_eq!(
+        removed.last().unwrap(),
+        &(
+            AuditResult::Failed,
+            format!(
+                "removed none; could not remove {gateway}: removed {gateway}, then the manager could not reload; whether {gateway} is still installed is not known; not asked to stop: {proxy}"
+            )
+        ),
+        "{removed:?}"
+    );
+    assert!(
+        !removed.last().unwrap().1.contains("still installed:"),
+        "{removed:?}"
+    );
+
+    let rows = runtime_update_rows(&lab);
+    assert_eq!(rows.len(), rows_before.len() + 1, "{rows:?}");
+    let (result, message) = rows.last().unwrap().as_ref().unwrap();
+    assert_eq!(*result, AuditResult::Failed, "{rows:?}");
+    assert!(
+        message.ends_with(&format!("; installed {gateway} again")),
+        "{message}"
+    );
+}
+
+/// The gateway and proxy labels of a lab, and the unit installed now for
+/// `label`, if any.
+fn gateway_and_proxy(lab: &Lab) -> (crate::service::ServiceLabel, crate::service::ServiceLabel) {
+    use crate::runtime::ServiceName;
+    (
+        lab.engine
+            .label(&lab.name, Unit::Runtime(ServiceName::new("gateway")))
+            .unwrap(),
+        lab.engine.label(&lab.name, Unit::Proxy).unwrap(),
+    )
+}
+
+fn unit_now(
+    fake: &crate::service::fake::FakeServices,
+    label: &crate::service::ServiceLabel,
+) -> Option<crate::service::ServiceUnit> {
+    fake.started
+        .borrow()
+        .iter()
+        .find(|u| u.label == *label)
+        .cloned()
+}
+
+/// A failed step 6 removed the gateway, and the proxy refused its stop.
+/// After the put-back read the record (running) and before it installs
+/// anything, a `sandbox stop` runs to its end: it removes what is installed
+/// and records the sandbox stopped. That decision stands: under its lock
+/// the put-back finds the record changed, installs nothing, records
+/// nothing, and says why.
+#[test]
+fn a_stop_that_ends_after_the_put_back_read_the_record_stays_done() {
+    use crate::model::sandbox::SandboxState;
+    use crate::service::fake::FakeServices;
+    use std::cell::Cell;
+    use std::rc::Rc;
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let fake = Rc::new(FakeServices::default());
+    let (lab, rt) = running_lab_with_services_and_updater(&fake);
+    let (gateway, proxy) = gateway_and_proxy(&lab);
+    *fake.refuse_stop.borrow_mut() = Some(proxy.as_str().to_owned());
+    // Armed by step 6's removal of the gateway; fired by the listing the
+    // put-back reads once it has read the record.
+    let armed = Rc::new(Cell::new(false));
+    let arm = (Rc::clone(&armed), gateway.clone());
+    *fake.on_stop.borrow_mut() = Some(Box::new(move |l| {
+        if *l == arm.1 {
+            arm.0.set(true);
+        }
+    }));
+    let (manager, db, sandbox) = (
+        Rc::clone(&fake),
+        lab.engine.layout.state_db(),
+        lab.name.to_string(),
+    );
+    *fake.on_installed.borrow_mut() = Some(Box::new(move || {
+        if armed.replace(false) {
+            manager.started.borrow_mut().clear();
+            rusqlite::Connection::open(&db)
+                .unwrap()
+                .execute(
+                    "UPDATE sandboxes SET state = 'stopped' WHERE name = ?1",
+                    [&sandbox],
+                )
+                .unwrap();
+        }
+    }));
+    let starts_before = entries_of(&lab, "sandbox start");
+    let rows_before = runtime_update_rows(&lab);
+
+    let err = lab
+        .engine
+        .update_runtime_with(&alice(), &lab.name, &rt, Confirm::Yes)
+        .unwrap_err();
+    fake.on_installed.borrow_mut().take();
+    fake.on_stop.borrow_mut().take();
+    fake.refuse_stop.borrow_mut().take();
+    let said = err.to_string();
+    assert!(said.contains("would not stop"), "{said}");
+    assert!(
+        said.contains(
+            "A command that ran meanwhile changed the sandbox (a `sandbox stop`), so none of the services it was stopping was installed again"
+        ),
+        "{said}"
+    );
+    assert!(!said.contains("were installed again ("), "{said}");
+
+    // Stopped, with nothing installed, as the stop left it.
+    assert!(
+        fake.started.borrow().is_empty(),
+        "{:?}",
+        fake.started.borrow()
+    );
+    assert_eq!(
+        lab.engine.record(&lab.name).unwrap().state,
+        SandboxState::Stopped
+    );
+    assert_eq!(entries_of(&lab, "sandbox start"), starts_before);
+    let rows = runtime_update_rows(&lab);
+    assert_eq!(rows.len(), rows_before.len() + 1, "{rows:?}");
+    let (result, message) = rows.last().unwrap().as_ref().unwrap();
+    assert_eq!(*result, AuditResult::Failed, "{rows:?}");
+    assert!(
+        message.ends_with(
+            "; a command that ran meanwhile changed the sandbox, so none of its services was installed again"
+        ),
+        "{message}"
+    );
+}
+
+/// A failed step 6 removed the gateway, and the proxy refused its stop and
+/// runs. After the put-back read what is installed, another `sandbox start`
+/// installs the gateway itself. The put-back finds it there under its lock
+/// and leaves it as that start left it: it is not removed, not replaced,
+/// and no start of the put-back's own is recorded.
+#[test]
+fn a_start_that_installs_the_removed_service_meanwhile_keeps_it() {
+    use crate::service::fake::FakeServices;
+    use std::cell::Cell;
+    use std::rc::Rc;
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let fake = Rc::new(FakeServices::default());
+    let (lab, rt) = running_lab_with_services_and_updater(&fake);
+    let (gateway, proxy) = gateway_and_proxy(&lab);
+    let proxy_before = unit_now(&fake, &proxy).unwrap();
+    *fake.refuse_stop.borrow_mut() = Some(proxy.as_str().to_owned());
+    // Armed by step 6's removal of the gateway; fired once the put-back
+    // asks what the proxy does, after it read what is installed.
+    let armed = Rc::new(Cell::new(false));
+    let arm = (Rc::clone(&armed), gateway.clone());
+    *fake.on_stop.borrow_mut() = Some(Box::new(move |l| {
+        if *l == arm.1 {
+            arm.0.set(true);
+        }
+    }));
+    let (manager, theirs) = (Rc::clone(&fake), gateway.clone());
+    *fake.on_run_state.borrow_mut() = Some(Box::new(move |_| {
+        if armed.replace(false) {
+            manager.seed(theirs.as_str());
+        }
+    }));
+    let starts_before = entries_of(&lab, "sandbox start");
+    let rows_before = runtime_update_rows(&lab);
+
+    let err = lab
+        .engine
+        .update_runtime_with(&alice(), &lab.name, &rt, Confirm::Yes)
+        .unwrap_err();
+    fake.on_run_state.borrow_mut().take();
+    fake.on_stop.borrow_mut().take();
+    fake.refuse_stop.borrow_mut().take();
+    let said = err.to_string();
+    assert!(
+        said.contains(&format!(
+            "A command that ran meanwhile installed {gateway} again, which stays as it left it."
+        )),
+        "{said}"
+    );
+    assert!(!said.contains("were installed again ("), "{said}");
+    assert!(
+        said.contains(&format!(
+            "reports {proxy} running, but may still be ending it"
+        )),
+        "{said}"
+    );
+
+    // The other start's gateway (a seeded unit: no arguments) is the one
+    // installed; one stop of it, step 6's, and none of the proxy.
+    let gateway_now = unit_now(&fake, &gateway).unwrap();
+    assert!(gateway_now.args.is_empty(), "replaced: {gateway_now:?}");
+    assert_eq!(*fake.stopped.borrow(), std::slice::from_ref(&gateway));
+    assert_eq!(unit_now(&fake, &proxy).unwrap(), proxy_before);
+    assert_eq!(entries_of(&lab, "sandbox start"), starts_before);
+    let rows = runtime_update_rows(&lab);
+    assert_eq!(rows.len(), rows_before.len() + 1, "{rows:?}");
+    let (_, message) = rows.last().unwrap().as_ref().unwrap();
+    assert!(
+        message.ends_with(&format!(
+            "; {gateway} installed again by another command; {proxy} may still be stopping"
+        )),
+        "{message}"
+    );
+}
+
+/// A failed step 6 removed the gateway and left the proxy being stopped,
+/// so the put-back is to replace the proxy. Right after it read the proxy
+/// stopping, another start replaces the proxy with one that runs. The
+/// put-back asks again before it removes it, finds it running, and leaves
+/// it: only the gateway is installed again. Running is all it sees: that
+/// another command started it is not said, as the failed stop may simply
+/// not have ended it.
+#[test]
+fn a_start_that_replaces_the_service_being_stopped_meanwhile_keeps_it() {
+    use crate::service::fake::FakeServices;
+    use std::cell::Cell;
+    use std::rc::Rc;
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let fake = Rc::new(FakeServices::default());
+    let (lab, rt) = running_lab_with_services_and_updater(&fake);
+    let (gateway, proxy) = gateway_and_proxy(&lab);
+    let gateway_before = unit_now(&fake, &gateway).unwrap();
+    *fake.unfinished.borrow_mut() = Some(proxy.as_str().to_owned());
+    let armed = Rc::new(Cell::new(false));
+    let arm = (Rc::clone(&armed), gateway.clone());
+    *fake.on_stop.borrow_mut() = Some(Box::new(move |l| {
+        if *l == arm.1 {
+            arm.0.set(true);
+        }
+    }));
+    // After the put-back read the proxy being stopped: another start
+    // removes it and installs its own, which runs.
+    let (manager, theirs) = (Rc::clone(&fake), proxy.clone());
+    *fake.on_run_state.borrow_mut() = Some(Box::new(move |l| {
+        if *l == theirs && armed.replace(false) {
+            manager.stopping.borrow_mut().retain(|s| *s != theirs);
+            manager.started.borrow_mut().retain(|u| u.label != theirs);
+            manager.seed(theirs.as_str());
+        }
+    }));
+
+    let err = lab
+        .engine
+        .update_runtime_with(&alice(), &lab.name, &rt, Confirm::Yes)
+        .unwrap_err();
+    fake.on_run_state.borrow_mut().take();
+    fake.on_stop.borrow_mut().take();
+    fake.unfinished.borrow_mut().take();
+    let said = err.to_string();
+    assert!(said.contains("still stopping"), "{said}");
+    assert!(
+        said.contains(&format!("were installed again ({gateway})")),
+        "{said}"
+    );
+    assert!(
+        said.contains(&format!(
+            "The service manager reported {proxy} running when the update looked again, after the stop of it that failed: that stop may not have ended it, or another command or the manager may have started it again, which cannot be told apart, so it was left as it is, not stopped again"
+        )),
+        "{said}"
+    );
+    assert!(
+        !said.contains(&format!("A command that ran meanwhile installed {proxy}")),
+        "{said}"
+    );
+
+    // The other start's proxy stays, never stopped; the gateway is back.
+    let proxy_now = unit_now(&fake, &proxy).unwrap();
+    assert!(proxy_now.args.is_empty(), "replaced: {proxy_now:?}");
+    assert_eq!(*fake.stopped.borrow(), std::slice::from_ref(&gateway));
+    assert_eq!(unit_now(&fake, &gateway).unwrap(), gateway_before);
+    // Seen running, every service is there: the sandbox is recorded
+    // running, and the update can be run again as it is.
+    assert_eq!(
+        lab.engine.record(&lab.name).unwrap().state,
+        crate::model::sandbox::SandboxState::Running
+    );
+    assert!(
+        said.ends_with(&format!(
+            "Fix the cause, then run `enclos runtime update {}` again.",
+            lab.name
+        )),
+        "{said}"
+    );
+}
+
+/// Step 6 removes the gateway and strands the proxy (stopped, its unit
+/// still installed), and another start installs the gateway before the
+/// update looks again. The put-back leaves that gateway as it is, removes
+/// the stopped proxy under its lock, and its install of the proxy is
+/// refused: the refused proxy is said, per service, the sandbox recorded
+/// failed, and nothing is removed for it, never the other start's gateway.
+/// Step 6's stop of the gateway stands as done: the error and the audit
+/// row say it, apart from the gateway being installed now.
+#[test]
+fn a_failed_put_back_removes_nothing_and_says_the_stop_another_start_undid() {
+    use crate::service::fake::FakeServices;
+    use std::cell::Cell;
+    use std::rc::Rc;
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let fake = Rc::new(FakeServices::default());
+    let (lab, rt) = running_lab_with_services_and_updater(&fake);
+    let (gateway, proxy) = gateway_and_proxy(&lab);
+    *fake.strand.borrow_mut() = Some(proxy.as_str().to_owned());
+    *fake.strand_once.borrow_mut() = true;
+    *fake.refuse.borrow_mut() = Some(proxy.as_str().to_owned());
+    // Armed by step 6's removal of the gateway; fired by the next listing,
+    // the update's own look at what is installed.
+    let armed = Rc::new(Cell::new(false));
+    let arm = (Rc::clone(&armed), gateway.clone());
+    *fake.on_stop.borrow_mut() = Some(Box::new(move |l| {
+        if *l == arm.1 {
+            arm.0.set(true);
+        }
+    }));
+    let (manager, theirs) = (Rc::clone(&fake), gateway.clone());
+    *fake.on_installed.borrow_mut() = Some(Box::new(move || {
+        if armed.replace(false) {
+            manager.seed(theirs.as_str());
+        }
+    }));
+    let removes_before = entries_of(&lab, "services removed");
+    let rows_before = runtime_update_rows(&lab);
+
+    let err = lab
+        .engine
+        .update_runtime_with(&alice(), &lab.name, &rt, Confirm::Yes)
+        .unwrap_err();
+    fake.on_installed.borrow_mut().take();
+    fake.on_stop.borrow_mut().take();
+    fake.refuse.borrow_mut().take();
+    let said = err.to_string();
+    assert!(
+        said.contains(&format!(
+            "{proxy} could not be installed again (refused {proxy}): it was left as it is"
+        )),
+        "{said}"
+    );
+    assert!(
+        said.contains(&format!(
+            "The update stopped {gateway}, which a command that ran meanwhile installed again and which stays as it left it."
+        )),
+        "{said}"
+    );
+    assert!(!said.contains("stopped none"), "{said}");
+    assert!(!said.contains("were installed again ("), "{said}");
+
+    // Step 6 removed the gateway, the put-back the stopped proxy; the other
+    // start's gateway (no arguments) stays, and nothing was removed after:
+    // the refused proxy was never installed.
+    assert_eq!(*fake.stopped.borrow(), [gateway.clone(), proxy.clone()]);
+    let gateway_now = unit_now(&fake, &gateway).unwrap();
+    assert!(gateway_now.args.is_empty(), "removed: {gateway_now:?}");
+    assert_eq!(
+        lab.engine.installed_labels(&lab.name).unwrap(),
+        std::slice::from_ref(&gateway)
+    );
+    // Step 6's removal and the put-back's removal of the proxy; no undo.
+    assert_eq!(entries_of(&lab, "services removed"), removes_before + 2);
+    assert!(matches!(
+        lab.engine.record(&lab.name).unwrap().state,
+        crate::model::sandbox::SandboxState::Failed { reason } if reason.contains(&format!("could not install {proxy} (refused {proxy})"))
+    ));
+    let rows = runtime_update_rows(&lab);
+    assert_eq!(rows.len(), rows_before.len() + 1, "{rows:?}");
+    let (result, message) = rows.last().unwrap().as_ref().unwrap();
+    assert_eq!(*result, AuditResult::Failed, "{rows:?}");
+    assert!(
+        message.ends_with(&format!(
+            "; {proxy} was not installed again (refused {proxy}); stopped {gateway}, installed again since by another command"
+        )),
+        "{message}"
+    );
+}
+
+/// Step 6 removes the gateway, then the proxy refuses its stop and runs.
+/// Before the update's first look at what is installed, another command
+/// installs the gateway again. Nothing is to be put back, but step 6's
+/// stop of the gateway was done: the error and the audit row say so, and
+/// say the gateway is installed again by that command, never that the
+/// update stopped none of its services.
+#[test]
+fn a_stop_undone_before_the_first_recovery_listing_is_still_said_done() {
+    use crate::service::fake::FakeServices;
+    use std::cell::Cell;
+    use std::rc::Rc;
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let fake = Rc::new(FakeServices::default());
+    let (lab, rt) = running_lab_with_services_and_updater(&fake);
+    let (gateway, proxy) = gateway_and_proxy(&lab);
+    let proxy_before = unit_now(&fake, &proxy).unwrap();
+    *fake.refuse_stop.borrow_mut() = Some(proxy.as_str().to_owned());
+    // Armed by step 6's removal of the gateway; fired by the next listing,
+    // the update's own first look at what is installed.
+    let armed = Rc::new(Cell::new(false));
+    let arm = (Rc::clone(&armed), gateway.clone());
+    *fake.on_stop.borrow_mut() = Some(Box::new(move |l| {
+        if *l == arm.1 {
+            arm.0.set(true);
+        }
+    }));
+    let (manager, theirs) = (Rc::clone(&fake), gateway.clone());
+    *fake.on_installed.borrow_mut() = Some(Box::new(move || {
+        if armed.replace(false) {
+            manager.seed(theirs.as_str());
+        }
+    }));
+    let starts_before = entries_of(&lab, "sandbox start");
+    let rows_before = runtime_update_rows(&lab);
+
+    let err = lab
+        .engine
+        .update_runtime_with(&alice(), &lab.name, &rt, Confirm::Yes)
+        .unwrap_err();
+    fake.on_installed.borrow_mut().take();
+    fake.on_stop.borrow_mut().take();
+    fake.refuse_stop.borrow_mut().take();
+    let said = err.to_string();
+    assert!(
+        said.contains(&format!(
+            " The update stopped {gateway}, which a command that ran meanwhile installed again and which stays as it left it. The update stopped none of its other services as far as the service manager reports. The service manager reports {proxy} running"
+        )),
+        "{said}"
+    );
+    assert!(!said.contains("stopped none of its services"), "{said}");
+
+    // Nothing was put back or stopped again: the other command's gateway
+    // (no arguments) and the proxy as it ran.
+    assert_eq!(entries_of(&lab, "sandbox start"), starts_before);
+    assert_eq!(*fake.stopped.borrow(), std::slice::from_ref(&gateway));
+    assert!(unit_now(&fake, &gateway).unwrap().args.is_empty());
+    assert_eq!(unit_now(&fake, &proxy).unwrap(), proxy_before);
+    let rows = runtime_update_rows(&lab);
+    assert_eq!(rows.len(), rows_before.len() + 1, "{rows:?}");
+    let (result, message) = rows.last().unwrap().as_ref().unwrap();
+    assert_eq!(*result, AuditResult::Failed, "{rows:?}");
+    assert!(
+        message.ends_with(&format!(
+            "; stopped {gateway}, installed again since by another command; {proxy} may still be stopping"
+        )),
+        "{message}"
+    );
+}
+
+/// The sessions recorded open when step 6 removed the namespace holder, or
+/// failed at its stop, are named, in the audit reason and in the error, as
+/// ones that may be left in its network namespace, never as known to be
+/// there or to run, with what to do; and why when they cannot be read. None
+/// recorded open, nothing is said. Who installed the next namespace holder
+/// plays no part.
+#[test]
+fn sessions_left_in_the_old_namespace_are_said() {
+    use crate::engine::runtime::left_in_old_namespace;
+    use crate::model::session::SessionId;
+    let name: SandboxName = "home".parse().unwrap();
+    let holder = crate::service::ServiceLabel::parse("enclos.0123abcd.home.holder").unwrap();
+    let (mut reason, mut said) = (String::new(), String::new());
+    left_in_old_namespace(&holder, true, Ok(&[]), &name, &mut reason, &mut said);
+    assert!(reason.is_empty() && said.is_empty());
+    let ids = [SessionId(4), SessionId(7)];
+    left_in_old_namespace(&holder, true, Ok(&ids), &name, &mut reason, &mut said);
+    assert_eq!(
+        reason,
+        format!(
+            "; removed the namespace holder {holder}; sessions 4, 7, recorded open before then, may be left in its network namespace"
+        )
+    );
+    assert_eq!(
+        said,
+        format!(
+            " The update removed the namespace holder {holder}: a session that had joined its network namespace stays there, cut off from the proxy, whichever namespace holder runs now and whoever installed it (ADR 0039). Sessions 4, 7 were recorded open before then; whether each still runs, and which namespace it is in, was not checked: end them, or run `enclos sandbox stop home` then `enclos sandbox start home`."
+        )
+    );
+    let (mut reason, mut said) = (String::new(), String::new());
+    left_in_old_namespace(&holder, false, Ok(&ids[..1]), &name, &mut reason, &mut said);
+    assert!(
+        said.starts_with(&format!(
+            " The update failed at the stop of the namespace holder {holder}, which may have ended it: "
+        )),
+        "{said}"
+    );
+    assert!(
+        said.contains(" Session 4 was recorded open before then;"),
+        "{said}"
+    );
+    let (mut reason, mut said) = (String::new(), String::new());
+    left_in_old_namespace(
+        &holder,
+        true,
+        Err("database is locked".into()),
+        &name,
+        &mut reason,
+        &mut said,
+    );
+    assert!(
+        reason.ends_with("could not be read (database is locked)"),
+        "{reason}"
+    );
+    assert!(
+        said.contains("which sessions are recorded open could not be read (database is locked)"),
+        "{said}"
+    );
+}
+
+/// Step 6 removed the gateway, which another command installed again, then
+/// failed at the proxy's stop, and what the proxy does now cannot be read.
+/// Nothing is known stopped, so nothing is put back, but what was seen
+/// stands beside what could not be read: the gateway removed and installed
+/// again since, which the update then says.
+#[test]
+fn a_step_six_left_unreadable_keeps_the_removed_one_installed_again() {
+    use crate::engine::runtime::{StepSixLeft, Untouched, step_six_left};
+    use crate::engine::service::Stops;
+    use crate::service::{RunState, ServiceError, ServiceLabel};
+    let a = ServiceLabel::parse("enclos.12345678.home.gateway").unwrap();
+    let p = ServiceLabel::parse("enclos.12345678.home.proxy").unwrap();
+    let before = [
+        (a.clone(), Ok(RunState::Runs)),
+        (p.clone(), Ok(RunState::Runs)),
+    ];
+    let stops = Stops {
+        done: vec![a.clone()],
+        failed: Some(p.clone()),
+    };
+    let unreadable = |_: &ServiceLabel| {
+        Err(ServiceError {
+            what: "no answer".into(),
+        })
+    };
+    assert_eq!(
+        step_six_left(&before, &stops, &[a.clone(), p.clone()], unreadable),
+        StepSixLeft::CannotTell(
+            ServiceError {
+                what: "no answer".into()
+            },
+            Untouched {
+                reinstalled: vec![a.clone()],
+                ..Untouched::default()
+            }
+        )
+    );
+}
+
+/// The last "sandbox start" entry: how it ended, and its message.
+fn last_start_entry(lab: &Lab) -> (AuditResult, String) {
+    lab.engine
+        .audit(None)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.intent.command == "sandbox start")
+        .filter_map(|e| e.finished.map(|f| (f.outcome.result, f.outcome.message)))
+        .next_back()
+        .unwrap()
+}
+
+/// Step 6 removes the gateway and strands the proxy, whose process has
+/// stopped. The put-back removes the stopped proxy under its lock, and its
+/// install of the proxy, which comes first, is refused: the gateway is still
+/// installed again, as it can run without it (its launch waits for the
+/// proxy), and each service's result is said.
+#[test]
+fn a_put_back_whose_proxy_install_is_refused_still_puts_the_gateway_back() {
+    use crate::service::fake::FakeServices;
+    use std::rc::Rc;
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let fake = Rc::new(FakeServices::default());
+    let (lab, rt) = running_lab_with_services_and_updater(&fake);
+    let (gateway, proxy) = gateway_and_proxy(&lab);
+    let gateway_before = unit_now(&fake, &gateway).unwrap();
+    *fake.strand.borrow_mut() = Some(proxy.as_str().to_owned());
+    *fake.strand_once.borrow_mut() = true;
+    *fake.refuse.borrow_mut() = Some(proxy.as_str().to_owned());
+    let rows_before = runtime_update_rows(&lab);
+
+    let err = lab
+        .engine
+        .update_runtime_with(&alice(), &lab.name, &rt, Confirm::Yes)
+        .unwrap_err();
+    fake.refuse.borrow_mut().take();
+    let said = err.to_string();
+    assert!(
+        said.contains(&format!("were installed again ({gateway})")),
+        "{said}"
+    );
+    assert!(
+        said.contains(&format!(
+            "{proxy} could not be installed again (refused {proxy})"
+        )),
+        "{said}"
+    );
+
+    // The gateway is back as it was; the proxy, refused, is not installed,
+    // and nothing was stopped after the put-back's removal of the proxy.
+    assert_eq!(unit_now(&fake, &gateway).unwrap(), gateway_before);
+    assert!(unit_now(&fake, &proxy).is_none());
+    assert_eq!(*fake.stopped.borrow(), [gateway.clone(), proxy.clone()]);
+    assert!(matches!(
+        lab.engine.record(&lab.name).unwrap().state,
+        crate::model::sandbox::SandboxState::Failed { .. }
+    ));
+    let (result, message) = last_start_entry(&lab);
+    assert_eq!(result, AuditResult::Failed);
+    assert_eq!(
+        message,
+        format!("installed {gateway}; could not install {proxy} (refused {proxy})")
+    );
+    let rows = runtime_update_rows(&lab);
+    assert_eq!(rows.len(), rows_before.len() + 1, "{rows:?}");
+    let (_, message) = rows.last().unwrap().as_ref().unwrap();
+    assert!(
+        message.ends_with(&format!(
+            "; installed {gateway} again; {proxy} was not installed again (refused {proxy})"
+        )),
+        "{message}"
+    );
+}
+
+/// The update reads the record and what is installed once, then looks
+/// again just before step 6. Between the two, after its first read of the
+/// record, a recovery records the sandbox failed with services of it
+/// installed, as a put-back that left one out does. That stands: nothing is
+/// stopped, the updater does not run, the run is in the audit log as failed,
+/// and the next update is refused as for any sandbox recorded failed with
+/// services installed.
+#[test]
+fn a_sandbox_recorded_failed_while_the_update_got_ready_is_not_stopped() {
+    use crate::model::sandbox::SandboxState;
+    use crate::service::fake::FakeServices;
+    use std::cell::Cell;
+    use std::rc::Rc;
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let fake = Rc::new(FakeServices::default());
+    let (lab, rt) = running_lab_with_services_and_updater(&fake);
+    let installed = lab.engine.installed_labels(&lab.name).unwrap();
+    let reason = "start failed: could not install x (refused x)";
+    // The update's first listing of the services comes after its read of
+    // the record.
+    let fired = Rc::new(Cell::new(false));
+    let (once, db, sandbox) = (
+        Rc::clone(&fired),
+        lab.engine.layout.state_db(),
+        lab.name.to_string(),
+    );
+    *fake.on_installed.borrow_mut() = Some(Box::new(move || {
+        if !once.replace(true) {
+            rusqlite::Connection::open(&db)
+                .unwrap()
+                .execute(
+                    "UPDATE sandboxes SET state = 'failed', failed_reason = ?2 WHERE name = ?1",
+                    rusqlite::params![sandbox, reason],
+                )
+                .unwrap();
+        }
+    }));
+    let rows_before = runtime_update_rows(&lab);
+
+    let err = lab
+        .engine
+        .update_runtime_with(&alice(), &lab.name, &rt, Confirm::Yes)
+        .unwrap_err()
+        .to_string();
+    fake.on_installed.borrow_mut().take();
+    assert!(fired.get());
+    assert!(err.contains("nothing was changed"), "{err}");
+    assert!(
+        fake.stopped.borrow().is_empty(),
+        "{:?}",
+        fake.stopped.borrow()
+    );
+    assert_eq!(lab.engine.installed_labels(&lab.name).unwrap(), installed);
+    let log = std::fs::read_to_string(lab.engine.update_log(&lab.name)).unwrap_or_default();
+    assert!(!log.contains("probe: updating"), "{log}");
+    assert_eq!(
+        lab.engine.record(&lab.name).unwrap().state,
+        SandboxState::Failed {
+            reason: reason.to_owned()
+        }
+    );
+    let rows = runtime_update_rows(&lab);
+    assert_eq!(rows.len(), rows_before.len() + 1, "{rows:?}");
+    let (result, message) = rows.last().unwrap().as_ref().unwrap();
+    assert_eq!(*result, AuditResult::Failed, "{rows:?}");
+    assert!(message.contains("the updater did not run"), "{message}");
+
+    let err = lab
+        .engine
+        .update_runtime_with(&alice(), &lab.name, &rt, Confirm::Yes)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("is recorded failed"), "{err}");
+    assert!(fake.stopped.borrow().is_empty());
+}
+
+/// The same with a stop recorded while the update got ready, its services
+/// not yet removed: what the update read first no longer holds, so it stops
+/// before step 6, with nothing stopped, and says the sandbox changed.
+#[test]
+fn a_sandbox_stopped_while_the_update_got_ready_is_left_to_that_stop() {
+    use crate::model::sandbox::SandboxState;
+    use crate::service::fake::FakeServices;
+    use std::cell::Cell;
+    use std::rc::Rc;
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let fake = Rc::new(FakeServices::default());
+    let (lab, rt) = running_lab_with_services_and_updater(&fake);
+    let installed = lab.engine.installed_labels(&lab.name).unwrap();
+    let fired = Rc::new(Cell::new(false));
+    let (once, db, sandbox) = (
+        Rc::clone(&fired),
+        lab.engine.layout.state_db(),
+        lab.name.to_string(),
+    );
+    *fake.on_installed.borrow_mut() = Some(Box::new(move || {
+        if !once.replace(true) {
+            rusqlite::Connection::open(&db)
+                .unwrap()
+                .execute(
+                    "UPDATE sandboxes SET state = 'stopped', failed_reason = NULL WHERE name = ?1",
+                    [&sandbox],
+                )
+                .unwrap();
+        }
+    }));
+
+    let err = lab
+        .engine
+        .update_runtime_with(&alice(), &lab.name, &rt, Confirm::Yes)
+        .unwrap_err()
+        .to_string();
+    fake.on_installed.borrow_mut().take();
+    assert!(fired.get());
+    assert!(err.contains("changed while the update got ready"), "{err}");
+    assert!(err.contains("nothing was changed"), "{err}");
+    assert!(
+        fake.stopped.borrow().is_empty(),
+        "{:?}",
+        fake.stopped.borrow()
+    );
+    assert_eq!(lab.engine.installed_labels(&lab.name).unwrap(), installed);
+    assert_eq!(
+        lab.engine.record(&lab.name).unwrap().state,
+        SandboxState::Stopped
+    );
+}
+
+/// As above, and the put-back's write of the sandbox's record then fails,
+/// after the manager took the gateway's install: the record still says
+/// what it said before, so the update never says the sandbox is recorded
+/// failed. It says the record could not be written, what the manager took
+/// and refused, and to put the services back as a whole before an update.
+#[test]
+fn a_put_back_whose_record_cannot_be_written_never_says_it_is_recorded_failed() {
+    use crate::model::sandbox::SandboxState;
+    use crate::service::fake::FakeServices;
+    use std::rc::Rc;
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let fake = Rc::new(FakeServices::default());
+    let (lab, rt) = running_lab_with_services_and_updater(&fake);
+    let (gateway, proxy) = gateway_and_proxy(&lab);
+    *fake.strand.borrow_mut() = Some(proxy.as_str().to_owned());
+    *fake.strand_once.borrow_mut() = true;
+    *fake.refuse.borrow_mut() = Some(proxy.as_str().to_owned());
+    // Step 6 installs nothing: the gateway's install is the put-back's,
+    // under its lock, before it writes the record.
+    let (db, theirs) = (lab.engine.layout.state_db(), gateway.clone());
+    *fake.on_start.borrow_mut() = Some(Box::new(move |l| {
+        if *l == theirs {
+            rusqlite::Connection::open(&db)
+                .unwrap()
+                .execute_batch(
+                    "CREATE TRIGGER IF NOT EXISTS no_state_write BEFORE UPDATE OF state ON sandboxes
+                     BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+                )
+                .unwrap();
+        }
+    }));
+
+    let err = lab
+        .engine
+        .update_runtime_with(&alice(), &lab.name, &rt, Confirm::Yes)
+        .unwrap_err();
+    fake.on_start.borrow_mut().take();
+    fake.refuse.borrow_mut().take();
+    rusqlite::Connection::open(lab.engine.layout.state_db())
+        .unwrap()
+        .execute_batch("DROP TRIGGER no_state_write;")
+        .unwrap();
+    let said = err.to_string();
+    assert!(
+        said.contains(&format!(
+            "The service manager took the install of {gateway} again"
+        )),
+        "{said}"
+    );
+    assert!(
+        said.contains("the sandbox's record could not be written"),
+        "{said}"
+    );
+    assert!(said.contains("disk full"), "{said}");
+    assert!(
+        said.contains(&format!(
+            "{proxy} could not be installed again (refused {proxy})"
+        )),
+        "{said}"
+    );
+    assert!(!said.contains("is recorded failed"), "{said}");
+    assert!(
+        said.contains("run `enclos sandbox start home` to put its services back as a whole"),
+        "{said}"
+    );
+    assert_eq!(
+        lab.engine.record(&lab.name).unwrap().state,
+        SandboxState::Running
+    );
+    let rows = runtime_update_rows(&lab);
+    let (_, message) = rows.last().unwrap().as_ref().unwrap();
+    assert!(
+        message.contains("the sandbox's record could not be written"),
+        "{message}"
+    );
+}
+
+/// Step 6 removes the gateway and strands the proxy; the put-back removes
+/// the stopped proxy under its lock and installs it, then its install of
+/// the gateway is refused. The proxy it installed stays: it is not removed
+/// for the gateway's refusal, and each service's result is said.
+///
+/// Right after the put-back's proxy is installed, before the gateway's
+/// install is refused, a unit of the same label replaces it (a seeded unit:
+/// no arguments), as one another command installs would: units carry no
+/// owner, so the replacement is there before any cleanup could look, and a
+/// cleanup that stopped by label would end it. No stop is asked of it, by
+/// the put-back or after it: the only stops of the proxy are step 6's,
+/// which stranded it, and the put-back's removal of the stopped one under
+/// its lock, both before the replacement.
+#[test]
+fn a_put_back_whose_gateway_install_is_refused_keeps_its_proxy_and_stops_no_replacement() {
+    use crate::service::fake::FakeServices;
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let fake = Rc::new(FakeServices::default());
+    let (lab, rt) = running_lab_with_services_and_updater(&fake);
+    let (gateway, proxy) = gateway_and_proxy(&lab);
+    *fake.strand.borrow_mut() = Some(proxy.as_str().to_owned());
+    *fake.strand_once.borrow_mut() = true;
+    *fake.refuse.borrow_mut() = Some(gateway.as_str().to_owned());
+    // Armed once the put-back's proxy is installed: the other start runs
+    // then, and every stop after it is counted.
+    let replaced = Rc::new(Cell::new(false));
+    let (manager, theirs, flag) = (Rc::clone(&fake), proxy.clone(), Rc::clone(&replaced));
+    let put_back_proxy = Rc::new(RefCell::new(None));
+    let ours = Rc::clone(&put_back_proxy);
+    *fake.on_start.borrow_mut() = Some(Box::new(move |l| {
+        if *l != theirs || flag.get() {
+            return;
+        }
+        // Step 6 has not started anything: this is the put-back's.
+        *ours.borrow_mut() = manager
+            .started
+            .borrow()
+            .iter()
+            .find(|u| u.label == theirs)
+            .cloned();
+        flag.set(true);
+        manager.started.borrow_mut().retain(|u| u.label != theirs);
+        manager.seed(theirs.as_str());
+    }));
+    let stops_after = Rc::new(RefCell::new(Vec::new()));
+    let (after, armed) = (Rc::clone(&stops_after), Rc::clone(&replaced));
+    *fake.on_stop.borrow_mut() = Some(Box::new(move |l| {
+        if armed.get() {
+            after.borrow_mut().push(l.clone());
+        }
+    }));
+    let rows_before = runtime_update_rows(&lab);
+
+    let err = lab
+        .engine
+        .update_runtime_with(&alice(), &lab.name, &rt, Confirm::Yes)
+        .unwrap_err();
+    fake.on_start.borrow_mut().take();
+    fake.on_stop.borrow_mut().take();
+    fake.refuse.borrow_mut().take();
+    let said = err.to_string();
+    assert!(replaced.get(), "the put-back installed its proxy: {said}");
+    let ours = put_back_proxy.borrow().clone().unwrap();
+    assert!(!ours.args.is_empty(), "{ours:?}");
+    assert!(
+        said.contains(&format!("were installed again ({proxy})")),
+        "{said}"
+    );
+    assert!(
+        said.contains(&format!(
+            "{gateway} could not be installed again (refused {gateway}): it was left as it is"
+        )),
+        "{said}"
+    );
+    assert!(!said.contains("cleaning up"), "{said}");
+    assert!(!said.contains("undo"), "{said}");
+
+    // No stop after the replacement, of any service; the proxy's stops are
+    // step 6's (stranded: not in `stopped`) and the put-back's under its
+    // lock, once.
+    assert!(
+        stops_after.borrow().is_empty(),
+        "{:?}",
+        stops_after.borrow()
+    );
+    let proxy_stops = fake
+        .stopped
+        .borrow()
+        .iter()
+        .filter(|l| **l == proxy)
+        .count();
+    assert_eq!(proxy_stops, 1, "{:?}", fake.stopped.borrow());
+    let proxy_now = unit_now(&fake, &proxy).unwrap();
+    assert!(proxy_now.args.is_empty(), "removed: {proxy_now:?}");
+    assert!(unit_now(&fake, &gateway).is_none());
+    let (result, message) = last_start_entry(&lab);
+    assert_eq!(result, AuditResult::Failed);
+    assert_eq!(
+        message,
+        format!("installed {proxy}; could not install {gateway} (refused {gateway})")
+    );
+    let rows = runtime_update_rows(&lab);
+    assert_eq!(rows.len(), rows_before.len() + 1, "{rows:?}");
+    let (_, message) = rows.last().unwrap().as_ref().unwrap();
+    assert!(
+        message.ends_with(&format!(
+            "; installed {proxy} again; {gateway} was not installed again (refused {gateway})"
+        )),
+        "{message}"
+    );
+}
+
 /// The manager took the first
 /// service's stop and had not finished it when the wait ended (systemd's
 /// `deactivating`, launchd's bootout still loaded). That is not "not
-/// stopped": the sandbox is started again, and that start's removal waits
-/// for the stop under way, then installs every service again.
+/// stopped": its put-back is to replace it. The manager finishes the stop
+/// on its own once the update read it, so under the put-back's lock it
+/// reads stopped: it is removed there and every service installed again.
 #[test]
 fn a_step_six_stop_left_under_way_starts_the_services_again() {
     use crate::model::sandbox::SandboxState;
@@ -7714,16 +9100,32 @@ fn a_step_six_stop_left_under_way_starts_the_services_again() {
     let first = installed_before[0].clone();
     *fake.unfinished.borrow_mut() = Some(first.as_str().to_owned());
     *fake.unfinished_once.borrow_mut() = true;
+    // Once read being stopped, the stop ends: the job is gone and the unit
+    // still installed, as systemd's `inactive` once `deactivating` ends.
+    let (manager, ending) = (Rc::clone(&fake), first.clone());
+    *fake.on_run_state.borrow_mut() = Some(Box::new(move |l| {
+        if *l == ending && manager.stopping.borrow().contains(l) {
+            manager.stopping.borrow_mut().retain(|s| s != l);
+            manager.unloaded.borrow_mut().push(l.clone());
+        }
+    }));
     let starts_before = entries_of(&lab, "sandbox start");
     let rows_before = runtime_update_rows(&lab);
     let err = lab
         .engine
         .update_runtime_with(&alice(), &lab.name, &rt, Confirm::Yes)
         .unwrap_err();
+    fake.on_run_state.borrow_mut().take();
     let said = err.to_string();
     assert!(said.contains("still stopping"), "{said}");
     assert!(said.contains("did not run"), "{said}");
-    assert!(said.contains("Its services are running again"), "{said}");
+    assert!(
+        said.contains(&format!(
+            "The services it was stopping were installed again ({first})"
+        )),
+        "{said}"
+    );
+    assert!(!said.contains("running again"), "{said}");
     assert!(!said.contains("stopped none"), "{said}");
     assert!(!said.contains("not started again"), "{said}");
 
@@ -7750,10 +9152,11 @@ fn a_step_six_stop_left_under_way_starts_the_services_again() {
     assert!(!message.contains("not started again"), "{message}");
 }
 
-/// The same with a stop that never finishes: the start's removal fails at
-/// it too. The unit is not said to be stopped or to run; the error and the
-/// audit row say the services were not started again and how to start
-/// them.
+/// The same with a stop that never finishes: under the put-back's lock the
+/// unit still reads being stopped, so no stop is asked of it again and it
+/// is not installed again. It is not said to be stopped or to run; the
+/// error and the audit row say it was not started again and how to start
+/// it.
 #[test]
 fn a_step_six_stop_that_never_finishes_says_how_to_start_the_services() {
     use crate::service::fake::FakeServices;
@@ -7780,13 +9183,233 @@ fn a_step_six_stop_that_never_finishes_says_how_to_start_the_services() {
     assert!(!said.contains("stopped none"), "{said}");
     assert!(!said.contains("running again"), "{said}");
     assert_eq!(fake.run_state(&first).unwrap(), RunState::Stopping);
+    assert!(fake.stopped.borrow().is_empty(), "no stop asked again");
 
     let rows = runtime_update_rows(&lab);
     assert_eq!(rows.len(), rows_before.len() + 1, "{rows:?}");
     let (result, message) = rows.last().unwrap().as_ref().unwrap();
     assert_eq!(*result, AuditResult::Failed, "{rows:?}");
     assert!(
-        message.contains("; its services were not started again ("),
+        message.ends_with(&format!(
+            "; {first} was not started again: it was still being stopped"
+        )),
+        "{message}"
+    );
+}
+
+/// Step 6 removes the gateway, then the proxy's stop is left under way for
+/// good, as when the manager never finishes ending it. The gateway, which
+/// does not depend on the proxy's unit, is put back; the proxy is asked no
+/// stop again, left as it is, and said to be still being stopped, with
+/// how to start it once it has stopped. The sandbox is not whole, so it is
+/// recorded failed, never running, and the update says to put its
+/// services back as a whole first: the next update is refused until then,
+/// and stops nothing.
+#[test]
+fn a_proxy_stop_that_never_finishes_still_puts_the_gateway_back() {
+    use crate::model::sandbox::SandboxState;
+    use crate::service::fake::FakeServices;
+    use crate::service::{RunState, ServiceManager};
+    use std::rc::Rc;
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let fake = Rc::new(FakeServices::default());
+    let (lab, rt) = running_lab_with_services_and_updater(&fake);
+    let (gateway, proxy) = gateway_and_proxy(&lab);
+    let gateway_before = unit_now(&fake, &gateway).unwrap();
+    let proxy_before = unit_now(&fake, &proxy).unwrap();
+    *fake.unfinished.borrow_mut() = Some(proxy.as_str().to_owned());
+    let starts_before = entries_of(&lab, "sandbox start");
+    let rows_before = runtime_update_rows(&lab);
+
+    let err = lab
+        .engine
+        .update_runtime_with(&alice(), &lab.name, &rt, Confirm::Yes)
+        .unwrap_err();
+    let said = err.to_string();
+    assert!(said.contains("still stopping"), "{said}");
+    assert!(
+        said.contains(&format!(
+            "The services it was stopping were installed again ({gateway})"
+        )),
+        "{said}"
+    );
+    assert!(
+        said.contains(&format!(
+            "The service manager still reported {proxy} being stopped, so it was left as it is, not stopped again and not started again: once it has stopped, `enclos sandbox start {}` starts it.",
+            lab.name
+        )),
+        "{said}"
+    );
+    assert!(
+        !said.contains("Its services were not started again"),
+        "{said}"
+    );
+
+    // Step 6 removed the gateway, and it is back as it was; the proxy got
+    // the one stop step 6 asked, and still reads being stopped.
+    assert_eq!(*fake.stopped.borrow(), std::slice::from_ref(&gateway));
+    assert_eq!(unit_now(&fake, &gateway).unwrap(), gateway_before);
+    assert_eq!(unit_now(&fake, &proxy).unwrap(), proxy_before);
+    assert_eq!(fake.run_state(&proxy).unwrap(), RunState::Stopping);
+    assert_eq!(entries_of(&lab, "sandbox start"), starts_before + 1);
+    assert!(
+        said.contains(&format!(
+            "run `enclos sandbox start {}` to put its services back as a whole",
+            lab.name
+        )),
+        "{said}"
+    );
+    assert!(
+        !said.contains("Fix the cause, then run `enclos runtime update"),
+        "{said}"
+    );
+    let SandboxState::Failed { reason } = lab.engine.record(&lab.name).unwrap().state else {
+        panic!("not recorded failed");
+    };
+    assert!(
+        reason.contains(&format!("left {proxy} as it is (still being stopped)")),
+        "{reason}"
+    );
+    let (result, message) = last_start_entry(&lab);
+    assert_eq!(result, AuditResult::Failed);
+    assert_eq!(
+        message,
+        format!("installed {gateway}; left {proxy} as it is (still being stopped)")
+    );
+    let rows = runtime_update_rows(&lab);
+    assert_eq!(rows.len(), rows_before.len() + 1, "{rows:?}");
+    let (result, message) = rows.last().unwrap().as_ref().unwrap();
+    assert_eq!(*result, AuditResult::Failed, "{rows:?}");
+    assert!(
+        message.ends_with(&format!(
+            "; installed {gateway} again; {proxy} was not started again: it was still being stopped"
+        )),
+        "{message}"
+    );
+
+    // The next update is refused before anything is stopped.
+    fake.stopped.borrow_mut().clear();
+    let err = lab
+        .engine
+        .update_runtime_with(&alice(), &lab.name, &rt, Confirm::Yes)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("is recorded failed"), "{err}");
+    assert!(fake.stopped.borrow().is_empty(), "{:?}", fake.stopped);
+    assert_eq!(unit_now(&fake, &gateway).unwrap(), gateway_before);
+    fake.unfinished.borrow_mut().take();
+}
+
+/// The same, with another start replacing the proxy once the update read
+/// it being stopped, by a unit that the manager still reports being stopped
+/// (as launchd does from this process's own bootouts, which a unit of the
+/// same label installed since does not clear). The replacement is never
+/// stopped: it stays as that start left it, and the gateway is put back.
+#[test]
+fn a_replacement_that_reads_as_being_stopped_is_never_stopped() {
+    use crate::service::fake::FakeServices;
+    use std::cell::Cell;
+    use std::rc::Rc;
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let fake = Rc::new(FakeServices::default());
+    let (lab, rt) = running_lab_with_services_and_updater(&fake);
+    let (gateway, proxy) = gateway_and_proxy(&lab);
+    let gateway_before = unit_now(&fake, &gateway).unwrap();
+    *fake.unfinished.borrow_mut() = Some(proxy.as_str().to_owned());
+    let replaced = Rc::new(Cell::new(false));
+    let (manager, theirs, once) = (Rc::clone(&fake), proxy.clone(), Rc::clone(&replaced));
+    *fake.on_run_state.borrow_mut() = Some(Box::new(move |l| {
+        if *l == theirs && !once.replace(true) {
+            manager.started.borrow_mut().retain(|u| u.label != theirs);
+            manager.seed(theirs.as_str());
+        }
+    }));
+
+    let err = lab
+        .engine
+        .update_runtime_with(&alice(), &lab.name, &rt, Confirm::Yes)
+        .unwrap_err();
+    fake.on_run_state.borrow_mut().take();
+    fake.unfinished.borrow_mut().take();
+    assert!(replaced.get());
+    let said = err.to_string();
+    assert!(
+        said.contains(&format!("were installed again ({gateway})")),
+        "{said}"
+    );
+    assert!(
+        said.contains(&format!("still reported {proxy} being stopped")),
+        "{said}"
+    );
+    // The other start's proxy (a seeded unit: no arguments) stays, never
+    // stopped; the gateway is back.
+    let proxy_now = unit_now(&fake, &proxy).unwrap();
+    assert!(proxy_now.args.is_empty(), "replaced: {proxy_now:?}");
+    assert_eq!(*fake.stopped.borrow(), std::slice::from_ref(&gateway));
+    assert_eq!(unit_now(&fake, &gateway).unwrap(), gateway_before);
+}
+
+/// Step 6 removes the gateway and strands the proxy: stopped, its unit
+/// still installed. Once the update read it stopped, the manager stops
+/// answering what it does. Under the put-back's lock it is not taken for
+/// stopped: it is asked no stop, left as it is and said so, and the gateway
+/// is put back.
+#[test]
+fn a_service_whose_state_cannot_be_read_under_the_lock_is_never_stopped() {
+    use crate::service::fake::FakeServices;
+    use std::rc::Rc;
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let fake = Rc::new(FakeServices::default());
+    let (lab, rt) = running_lab_with_services_and_updater(&fake);
+    let (gateway, proxy) = gateway_and_proxy(&lab);
+    let gateway_before = unit_now(&fake, &gateway).unwrap();
+    let proxy_before = unit_now(&fake, &proxy).unwrap();
+    *fake.strand.borrow_mut() = Some(proxy.as_str().to_owned());
+    *fake.strand_once.borrow_mut() = true;
+    // Armed by step 6's removal of the gateway, so that the read of the
+    // proxy before step 6 answers; fired once the update read it after.
+    let armed = Rc::new(std::cell::Cell::new(false));
+    let arm = (Rc::clone(&armed), gateway.clone());
+    *fake.on_stop.borrow_mut() = Some(Box::new(move |l| {
+        if *l == arm.1 {
+            arm.0.set(true);
+        }
+    }));
+    let (manager, theirs) = (Rc::clone(&fake), proxy.clone());
+    *fake.on_run_state.borrow_mut() = Some(Box::new(move |l| {
+        if *l == theirs && armed.get() {
+            *manager.refuse_status.borrow_mut() = true;
+        }
+    }));
+
+    let err = lab
+        .engine
+        .update_runtime_with(&alice(), &lab.name, &rt, Confirm::Yes)
+        .unwrap_err();
+    fake.on_run_state.borrow_mut().take();
+    fake.on_stop.borrow_mut().take();
+    *fake.refuse_status.borrow_mut() = false;
+    let said = err.to_string();
+    assert!(
+        said.contains(&format!("were installed again ({gateway})")),
+        "{said}"
+    );
+    assert!(
+        said.contains(&format!(
+            "What {proxy} does could not be read (launchctl did not answer), so it was left as it is and not started again"
+        )),
+        "{said}"
+    );
+    assert_eq!(*fake.stopped.borrow(), std::slice::from_ref(&gateway));
+    assert_eq!(unit_now(&fake, &proxy).unwrap(), proxy_before);
+    assert!(fake.unloaded.borrow().contains(&proxy));
+    assert_eq!(unit_now(&fake, &gateway).unwrap(), gateway_before);
+    let rows = runtime_update_rows(&lab);
+    let (_, message) = rows.last().unwrap().as_ref().unwrap();
+    assert!(
+        message.ends_with(&format!(
+            "; installed {gateway} again; {proxy} was not started again: what it does could not be read (launchctl did not answer)"
+        )),
         "{message}"
     );
 }
@@ -7796,10 +9419,13 @@ fn a_step_six_stop_that_never_finishes_says_how_to_start_the_services() {
 /// state the manager could not give before step 6.
 #[test]
 fn what_a_failed_step_six_left_is_read_from_before_and_now() {
-    use crate::engine::runtime::{StepSixLeft, Untouched, step_six_left};
+    use crate::engine::runtime::{Restore, StepSixLeft, Untouched, step_six_left};
+    use crate::engine::service::Stops;
     use crate::service::{RunState, ServiceError, ServiceLabel};
     let a = ServiceLabel::parse("enclos.12345678.home.gateway").unwrap();
     let p = ServiceLabel::parse("enclos.12345678.home.proxy").unwrap();
+    let none = Stops::default();
+    let at = stops_at;
     let unknown = || {
         Err(ServiceError {
             what: "no answer".into(),
@@ -7808,35 +9434,87 @@ fn what_a_failed_step_six_left_is_read_from_before_and_now() {
     let both = [a.clone(), p.clone()];
     let now_is = |state: RunState| move |_: &ServiceLabel| Ok(state);
 
-    // Ran before, gone now: stopped.
+    // Ran before, gone now: stopped, and put back. The one step 6 failed
+    // at, which the manager reports running, is left running beside it,
+    // not stopped again.
     let ran = [
         (a.clone(), Ok(RunState::Runs)),
         (p.clone(), Ok(RunState::Runs)),
     ];
     let only_p = std::slice::from_ref(&p);
     assert_eq!(
-        step_six_left(&ran, only_p, now_is(RunState::Runs), true),
-        StepSixLeft::Stopped
+        step_six_left(&ran, &at(&[&a], &p), only_p, now_is(RunState::Runs)),
+        restores(&[&a], None, Some(&p))
     );
-    // Ran before, still installed and stopped, or being stopped.
+    // Ran before, still installed and stopped, or being stopped: only that
+    // one is put back, replaced, not the one after it, which step 6 did not
+    // stop.
     for state in [RunState::Stopped, RunState::Stopping] {
         assert_eq!(
-            step_six_left(&ran, &both, now_is(state), true),
-            StepSixLeft::Stopped,
+            step_six_left(&ran, &at(&[], &a), &both, now_is(state)),
+            restores(&[], Some(&a), None),
             "{state:?}"
         );
     }
-    // Ran and runs: only the first, when a stop may have been asked, is
-    // said to be perhaps still stopping.
+    // Still installed and asked no stop by step 6, stopped or being stopped
+    // now (by hand, or on its own): not step 6's. Only the first, which
+    // step 6 failed at and runs, may still be stopping.
+    let a_runs_p_is = |state: RunState| {
+        let p = p.clone();
+        move |l: &ServiceLabel| match *l == p {
+            true => Ok(state),
+            false => Ok(RunState::Runs),
+        }
+    };
+    for state in [RunState::Stopped, RunState::Stopping] {
+        assert_eq!(
+            step_six_left(&ran, &at(&[], &a), &both, a_runs_p_is(state)),
+            StepSixLeft::NotStopped(Untouched {
+                maybe_stopping: Some(a.clone()),
+                removed_idle: Vec::new(),
+                reinstalled: Vec::new(),
+            }),
+            "{state:?}"
+        );
+        // With no stop asked, none is step 6's.
+        assert_eq!(
+            step_six_left(&ran, &none, &both, now_is(state)),
+            StepSixLeft::NotStopped(Untouched::default()),
+            "{state:?}"
+        );
+    }
+    // A mix: one stopped before and removed, one that ran and was removed,
+    // and the proxy step 6 failed at, which runs. The stopped one is not put
+    // back, only said; the proxy is left running.
+    let h = ServiceLabel::parse("enclos.12345678.home.mail").unwrap();
+    let mixed = [
+        (a.clone(), Ok(RunState::Stopped)),
+        (h.clone(), Ok(RunState::Runs)),
+        (p.clone(), Ok(RunState::Runs)),
+    ];
     assert_eq!(
-        step_six_left(&ran, &both, now_is(RunState::Runs), true),
+        step_six_left(&mixed, &at(&[&a, &h], &p), only_p, now_is(RunState::Runs)),
+        StepSixLeft::Stopped(Restore {
+            absent: vec![h.clone()],
+            left: Untouched {
+                maybe_stopping: Some(p.clone()),
+                removed_idle: vec![a.clone()],
+                reinstalled: Vec::new(),
+            },
+            ..Restore::default()
+        })
+    );
+    // Ran and runs: only the one whose stop failed is said to be perhaps
+    // still stopping.
+    assert_eq!(
+        step_six_left(&ran, &at(&[], &a), &both, now_is(RunState::Runs)),
         StepSixLeft::NotStopped(Untouched {
             maybe_stopping: Some(a.clone()),
-            removed_idle: Vec::new(),
+            ..Untouched::default()
         })
     );
     assert_eq!(
-        step_six_left(&ran, &both, now_is(RunState::Runs), false),
+        step_six_left(&ran, &none, &both, now_is(RunState::Runs)),
         StepSixLeft::NotStopped(Untouched::default())
     );
 
@@ -7854,7 +9532,12 @@ fn what_a_failed_step_six_left_is_read_from_before_and_now() {
         }
     };
     assert_eq!(
-        step_six_left(&idle_first, &both, state_of(RunState::Stopped), true),
+        step_six_left(
+            &idle_first,
+            &at(&[], &a),
+            &both,
+            state_of(RunState::Stopped)
+        ),
         StepSixLeft::NotStopped(Untouched::default())
     );
     let failing = |l: &ServiceLabel| match *l == a {
@@ -7862,16 +9545,17 @@ fn what_a_failed_step_six_left_is_read_from_before_and_now() {
         false => Ok(RunState::Runs),
     };
     assert_eq!(
-        step_six_left(&idle_first, &both, failing, true),
+        step_six_left(&idle_first, &at(&[], &a), &both, failing),
         StepSixLeft::NotStopped(Untouched::default())
     );
     // Stopped before and removed: said, with the next as the one that
     // failed.
     assert_eq!(
-        step_six_left(&idle_first, only_p, now_is(RunState::Runs), true),
+        step_six_left(&idle_first, &at(&[&a], &p), only_p, now_is(RunState::Runs)),
         StepSixLeft::NotStopped(Untouched {
             maybe_stopping: Some(p.clone()),
             removed_idle: vec![a.clone()],
+            reinstalled: Vec::new(),
         })
     );
 
@@ -7879,27 +9563,196 @@ fn what_a_failed_step_six_left_is_read_from_before_and_now() {
     // stopped by hand; running now is running.
     let not_known = [(a.clone(), unknown()), (p.clone(), Ok(RunState::Runs))];
     assert_eq!(
-        step_six_left(&not_known, only_p, now_is(RunState::Runs), true),
-        StepSixLeft::Stopped
+        step_six_left(&not_known, &at(&[&a], &p), only_p, now_is(RunState::Runs)),
+        restores(&[&a], None, Some(&p))
     );
     assert!(matches!(
-        step_six_left(&not_known, &both, state_of(RunState::Stopped), true),
-        StepSixLeft::CannotTell(e) if e.what == "no answer"
+        step_six_left(&not_known, &at(&[], &a), &both, state_of(RunState::Stopped)),
+        StepSixLeft::CannotTell(e, _) if e.what == "no answer"
     ));
     assert_eq!(
-        step_six_left(&not_known, &both, state_of(RunState::Stopping), true),
-        StepSixLeft::Stopped
+        step_six_left(
+            &not_known,
+            &at(&[], &a),
+            &both,
+            state_of(RunState::Stopping)
+        ),
+        restores(&[], Some(&a), None)
+    );
+    // Not known before, stopped now, the one step 6 failed at after it
+    // removed another: that other is put back, and this one, which may
+    // have been stopped by hand, is left as it is and said.
+    let three_not_known = [
+        (h.clone(), Ok(RunState::Runs)),
+        (a.clone(), unknown()),
+        (p.clone(), Ok(RunState::Runs)),
+    ];
+    assert_eq!(
+        step_six_left(
+            &three_not_known,
+            &at(&[&h], &a),
+            &both,
+            state_of(RunState::Stopped)
+        ),
+        StepSixLeft::Stopped(Restore {
+            absent: vec![h.clone()],
+            unsure: Some((
+                a.clone(),
+                ServiceError {
+                    what: "no answer".into()
+                }
+            )),
+            ..Restore::default()
+        })
     );
     // Ran before, unreadable now: not known, unless another is known
-    // stopped.
+    // stopped; then that other is put back, and this one left as it is.
     let unreadable = |_: &ServiceLabel| unknown();
     assert!(matches!(
-        step_six_left(&ran, &both, unreadable, true),
-        StepSixLeft::CannotTell(_)
+        step_six_left(&ran, &at(&[], &a), &both, unreadable),
+        StepSixLeft::CannotTell(..)
     ));
     assert_eq!(
-        step_six_left(&ran, only_p, unreadable, true),
-        StepSixLeft::Stopped
+        step_six_left(&ran, &at(&[&a], &p), only_p, unreadable),
+        StepSixLeft::Stopped(Restore {
+            absent: vec![a.clone()],
+            unsure: Some((
+                p.clone(),
+                ServiceError {
+                    what: "no answer".into()
+                }
+            )),
+            ..Restore::default()
+        })
+    );
+}
+
+/// A failed step 6 that puts back `absent`, gone now, and `replace`,
+/// stopped or being stopped, leaving `maybe_stopping` running as it is.
+fn restores(
+    absent: &[&crate::service::ServiceLabel],
+    replace: Option<&crate::service::ServiceLabel>,
+    maybe_stopping: Option<&crate::service::ServiceLabel>,
+) -> crate::engine::runtime::StepSixLeft {
+    use crate::engine::runtime::{Restore, StepSixLeft, Untouched};
+    StepSixLeft::Stopped(Restore {
+        absent: absent.iter().map(|l| (*l).clone()).collect(),
+        replace: replace.cloned(),
+        left: Untouched {
+            maybe_stopping: maybe_stopping.cloned(),
+            removed_idle: Vec::new(),
+            reinstalled: Vec::new(),
+        },
+        unsure: None,
+    })
+}
+
+/// The stops step 6 asked, `done` then the one that `failed`.
+fn stops_at(
+    done: &[&crate::service::ServiceLabel],
+    failed: &crate::service::ServiceLabel,
+) -> crate::engine::service::Stops {
+    crate::engine::service::Stops {
+        done: done.iter().map(|l| (*l).clone()).collect(),
+        failed: Some(failed.clone()),
+    }
+}
+
+/// Which services a failed step 6 stopped comes from the stops it asked,
+/// never from which are gone now: a unit its failed stop removed is its
+/// own, and one gone that it asked no stop of, or one it removed that is
+/// installed again, is not.
+#[test]
+fn a_failed_step_six_counts_only_the_stops_it_asked() {
+    use crate::engine::runtime::{StepSixLeft, Untouched, step_six_left};
+    use crate::engine::service::Stops;
+    use crate::service::{RunState, ServiceLabel};
+    let a = ServiceLabel::parse("enclos.12345678.home.gateway").unwrap();
+    let h = ServiceLabel::parse("enclos.12345678.home.mail").unwrap();
+    let p = ServiceLabel::parse("enclos.12345678.home.proxy").unwrap();
+    let runs = |_: &ServiceLabel| Ok(RunState::Runs);
+    let ran = [
+        (a.clone(), Ok(RunState::Runs)),
+        (p.clone(), Ok(RunState::Runs)),
+    ];
+    let only_p = std::slice::from_ref(&p);
+
+    // systemd removed the gateway's unit file, then failed at
+    // `daemon-reload`: step 6 asked no stop of the proxy, which runs, so
+    // only the gateway is put back.
+    assert_eq!(
+        step_six_left(&ran, &stops_at(&[], &a), only_p, runs),
+        restores(&[&a], None, None)
+    );
+    // The same, the gateway stopped before the update: said, not put back.
+    let idle_first = [
+        (a.clone(), Ok(RunState::Stopped)),
+        (p.clone(), Ok(RunState::Runs)),
+    ];
+    assert_eq!(
+        step_six_left(&idle_first, &stops_at(&[], &a), only_p, runs),
+        StepSixLeft::NotStopped(Untouched {
+            maybe_stopping: None,
+            removed_idle: vec![a.clone()],
+            reinstalled: Vec::new(),
+        })
+    );
+
+    // A later service removed by hand while step 6's first stop failed is
+    // not counted as step 6's, gone or not.
+    let three = [
+        (a.clone(), Ok(RunState::Runs)),
+        (h.clone(), Ok(RunState::Runs)),
+        (p.clone(), Ok(RunState::Runs)),
+    ];
+    let a_and_p = [a.clone(), p.clone()];
+    assert_eq!(
+        step_six_left(&three, &stops_at(&[], &a), &a_and_p, runs),
+        StepSixLeft::NotStopped(Untouched {
+            maybe_stopping: Some(a.clone()),
+            removed_idle: Vec::new(),
+            reinstalled: Vec::new(),
+        })
+    );
+    let a_stopping = |l: &ServiceLabel| match *l == a {
+        true => Ok(RunState::Stopping),
+        false => Ok(RunState::Runs),
+    };
+    assert_eq!(
+        step_six_left(&three, &stops_at(&[], &a), &a_and_p, a_stopping),
+        restores(&[], Some(&a), None)
+    );
+    // With no stop asked, one gone is not step 6's either.
+    assert_eq!(
+        step_six_left(&ran, &Stops::default(), only_p, runs),
+        StepSixLeft::NotStopped(Untouched::default())
+    );
+
+    // One step 6 removed and installed again since, by another command,
+    // stays as that command left it, and its stop stands as done: it is
+    // never said not stopped.
+    let all = [a.clone(), h.clone(), p.clone()];
+    assert_eq!(
+        step_six_left(&three, &stops_at(&[&a], &h), &all, a_stopping),
+        StepSixLeft::NotStopped(Untouched {
+            maybe_stopping: Some(h.clone()),
+            removed_idle: Vec::new(),
+            reinstalled: vec![a.clone()],
+        })
+    );
+    // Stopped before step 6, removed, then installed again: nothing is said
+    // of it, as of any stopped before that is installed.
+    let idle_then_three = [
+        (a.clone(), Ok(RunState::Stopped)),
+        (h.clone(), Ok(RunState::Runs)),
+        (p.clone(), Ok(RunState::Runs)),
+    ];
+    assert_eq!(
+        step_six_left(&idle_then_three, &stops_at(&[&a], &h), &all, runs),
+        StepSixLeft::NotStopped(Untouched {
+            maybe_stopping: Some(h.clone()),
+            ..Untouched::default()
+        })
     );
 }
 
@@ -7911,7 +9764,9 @@ fn what_a_failed_step_six_left_is_read_from_before_and_now() {
 #[test]
 fn a_service_being_stopped_before_step_six_counts_only_if_step_six_asked_its_stop() {
     use crate::engine::runtime::{StepSixLeft, Untouched, step_six_left};
+    use crate::engine::service::Stops;
     use crate::service::{RunState, ServiceLabel};
+    let none = Stops::default();
     let a = ServiceLabel::parse("enclos.12345678.home.gateway").unwrap();
     let p = ServiceLabel::parse("enclos.12345678.home.proxy").unwrap();
     let both = [a.clone(), p.clone()];
@@ -7938,7 +9793,7 @@ fn a_service_being_stopped_before_step_six_counts_only_if_step_six_asked_its_sto
     ];
     for now in [RunState::Stopping, RunState::Stopped, RunState::Runs] {
         assert_eq!(
-            step_six_left(&stopping_first, &both, a_is(now), false),
+            step_six_left(&stopping_first, &none, &both, a_is(now)),
             StepSixLeft::NotStopped(Untouched::default()),
             "{now:?}"
         );
@@ -7950,26 +9805,34 @@ fn a_service_being_stopped_before_step_six_counts_only_if_step_six_asked_its_sto
     ];
     for now in [RunState::Stopping, RunState::Stopped] {
         assert_eq!(
-            step_six_left(&stopping_second, &both, p_is(now), true),
+            step_six_left(&stopping_second, &stops_at(&[], &a), &both, p_is(now)),
             StepSixLeft::NotStopped(Untouched {
                 maybe_stopping: Some(a.clone()),
                 removed_idle: Vec::new(),
+                reinstalled: Vec::new(),
             }),
             "{now:?}"
         );
     }
-    // The one step 6 may have asked to stop, ending or ended now: counted.
+    // The one step 6 may have asked to stop, ending or ended now: counted,
+    // and put back alone.
     for now in [RunState::Stopping, RunState::Stopped] {
         assert_eq!(
-            step_six_left(&stopping_first, &both, a_is(now), true),
-            StepSixLeft::Stopped,
+            step_six_left(&stopping_first, &stops_at(&[], &a), &both, a_is(now)),
+            restores(&[], Some(&a), None),
             "{now:?}"
         );
     }
-    // Removed by step 6: counted.
+    // Removed by step 6: counted, and put back beside the one it failed at,
+    // which runs and is left so.
     assert_eq!(
-        step_six_left(&stopping_first, only_p, a_is(RunState::Runs), true),
-        StepSixLeft::Stopped
+        step_six_left(
+            &stopping_first,
+            &stops_at(&[&a], &p),
+            only_p,
+            a_is(RunState::Runs)
+        ),
+        restores(&[&a], None, Some(&p))
     );
 }
 
@@ -8726,4 +10589,440 @@ fn unreachable_destinations_is_empty_in_public_mode_and_lists_removed_host_in_al
         .unreachable_destinations(&lab.name, &Hermes)
         .unwrap();
     assert_eq!(missing_allowlist, vec!["github.com".to_owned()]);
+}
+
+/// What a failed update says when services it ran are not all back: put
+/// them back as a whole before the next update.
+const REPAIR_FIRST: &str = "run `enclos sandbox start home` to put its services back as a whole, then run `enclos runtime update home` again";
+
+/// Step 6 of an update of a running sandbox removes the gateway, then the
+/// proxy refuses its stop, once; `fault`, run as it refuses, breaks what the
+/// put-back needs next. Gives the lab, its updater, the manager, the
+/// gateway, the proxy and what the update said.
+fn a_recovery_broken_after_the_gateway_went(
+    fault: impl Fn(&crate::service::fake::FakeServices) + 'static,
+) -> (
+    Lab,
+    UpdatingRuntime,
+    std::rc::Rc<crate::service::fake::FakeServices>,
+    crate::service::ServiceLabel,
+    crate::service::ServiceLabel,
+    String,
+) {
+    use std::rc::Rc;
+    let fake = Rc::new(crate::service::fake::FakeServices::default());
+    let (lab, rt) = running_lab_with_services_and_updater(&fake);
+    let (gateway, proxy) = gateway_and_proxy(&lab);
+    *fake.refuse_stop.borrow_mut() = Some(proxy.as_str().to_owned());
+    *fake.refuse_stop_once.borrow_mut() = true;
+    let manager = Rc::downgrade(&fake);
+    *fake.on_refused_stop.borrow_mut() = Some(Box::new(move |_| {
+        if let Some(manager) = manager.upgrade() {
+            fault(&manager);
+        }
+    }));
+    let said = lab
+        .engine
+        .update_runtime_with(&alice(), &lab.name, &rt, Confirm::Yes)
+        .unwrap_err()
+        .to_string();
+    fake.on_refused_stop.borrow_mut().take();
+    (lab, rt, fake, gateway, proxy, said)
+}
+
+/// An update asked at once after one that left the sandbox recorded failed
+/// with services of it installed is refused, with nothing stopped or
+/// installed and the updater not run.
+fn an_update_at_once_is_refused(
+    lab: &Lab,
+    rt: &UpdatingRuntime,
+    fake: &crate::service::fake::FakeServices,
+) {
+    let stopped = fake.stopped.borrow().clone();
+    let units = fake.started.borrow().clone();
+    let rows = runtime_update_rows(lab);
+    let err = lab
+        .engine
+        .update_runtime_with(&alice(), &lab.name, rt, Confirm::Yes)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("is recorded failed"), "{err}");
+    assert!(err.contains("nothing was changed"), "{err}");
+    assert_eq!(*fake.stopped.borrow(), stopped);
+    assert_eq!(*fake.started.borrow(), units);
+    assert_eq!(runtime_update_rows(lab), rows, "no update ran");
+}
+
+/// The sandbox's recorded failure reason, or a panic when it is not failed.
+fn failed_reason(lab: &Lab) -> String {
+    match lab.engine.record(&lab.name).unwrap().state {
+        crate::model::sandbox::SandboxState::Failed { reason } => reason,
+        other => panic!("not recorded failed: {other:?}"),
+    }
+}
+
+/// The finished `runtime update` row of the run that just failed.
+fn last_failed_update_row(lab: &Lab, rows_before: usize) -> String {
+    let rows = runtime_update_rows(lab);
+    assert_eq!(rows.len(), rows_before + 1, "{rows:?}");
+    let (result, message) = rows.last().unwrap().clone().expect("a finished row");
+    assert_eq!(result, AuditResult::Failed, "{message}");
+    message
+}
+
+/// Step 6 removed the gateway and the proxy refused its stop; the first
+/// listing of the recovery, which reads what is installed, then fails. It
+/// cannot tell what to put back and installs nothing, but the gateway's
+/// removal stands: the update records the sandbox failed, says so and says
+/// to put its services back first, and the next update is refused.
+#[test]
+fn a_recovery_whose_first_listing_fails_records_the_sandbox_failed() {
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let rows_before = 0;
+    let (lab, rt, fake, gateway, proxy, said) = a_recovery_broken_after_the_gateway_went(|m| {
+        *m.refuse_installed.borrow_mut() = true;
+        *m.refuse_installed_once.borrow_mut() = true;
+    });
+    assert!(
+        said.contains(&format!("The update removed {gateway} before it failed.")),
+        "{said}"
+    );
+    assert!(
+        said.contains("Whether the update stopped its services could not be told"),
+        "{said}"
+    );
+    assert!(
+        said.contains("the service manager did not answer"),
+        "{said}"
+    );
+    assert!(said.contains("The sandbox is recorded failed"), "{said}");
+    assert!(said.contains(REPAIR_FIRST), "{said}");
+    assert!(!said.contains("Fix the cause, then run"), "{said}");
+
+    // The gateway is gone, the proxy as the refused stop left it.
+    assert!(unit_now(&fake, &gateway).is_none());
+    assert!(unit_now(&fake, &proxy).is_some());
+    assert_eq!(*fake.stopped.borrow(), std::slice::from_ref(&gateway));
+    let reason = failed_reason(&lab);
+    assert!(reason.starts_with("runtime update failed"), "{reason}");
+    assert!(
+        reason.contains("the service manager did not answer"),
+        "{reason}"
+    );
+    let message = last_failed_update_row(&lab, rows_before);
+    assert!(
+        message.contains(&format!("; removed {gateway}")),
+        "{message}"
+    );
+    assert!(
+        message.ends_with("; recorded the sandbox failed"),
+        "{message}"
+    );
+
+    an_update_at_once_is_refused(&lab, &rt, &fake);
+}
+
+/// The same, the manager answering the listing but not what the proxy
+/// does, the recovery's first read of a service's state after step 6: the
+/// gateway is put back, the proxy left as it is, and the put-back records
+/// the sandbox failed, as whether the proxy runs cannot be told. The person
+/// is told to put the services back first, and the next update is refused.
+#[test]
+fn a_recovery_whose_first_status_read_fails_puts_the_gateway_back_and_records_it_failed() {
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let (lab, rt, fake, gateway, proxy, said) =
+        a_recovery_broken_after_the_gateway_went(|m| *m.refuse_status.borrow_mut() = true);
+    *fake.refuse_status.borrow_mut() = false;
+    assert!(
+        said.contains(&format!("were installed again ({gateway})")),
+        "{said}"
+    );
+    assert!(
+        said.contains(&format!(
+            "Whether the update stopped {proxy} could not be told (launchctl did not answer)"
+        )),
+        "{said}"
+    );
+    assert!(said.contains(REPAIR_FIRST), "{said}");
+    assert!(!said.contains("Fix the cause, then run"), "{said}");
+
+    assert!(unit_now(&fake, &gateway).is_some());
+    assert!(unit_now(&fake, &proxy).is_some());
+    assert_eq!(*fake.stopped.borrow(), std::slice::from_ref(&gateway));
+    let reason = failed_reason(&lab);
+    assert!(
+        reason.contains(&format!(
+            "left {proxy} as it is (whether the update stopped it could not be told"
+        )),
+        "{reason}"
+    );
+    let message = last_failed_update_row(&lab, 0);
+    assert!(
+        message.contains(&format!("; installed {gateway} again")),
+        "{message}"
+    );
+
+    an_update_at_once_is_refused(&lab, &rt, &fake);
+}
+
+/// The same, the recovery's start failing before it asks any install: the
+/// manager has no login session. The put-back records nothing, so the
+/// update records the sandbox failed, says so and says to put its services
+/// back first, and the next update is refused.
+#[test]
+fn a_recovery_that_fails_before_its_first_install_records_the_sandbox_failed() {
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let (lab, rt, fake, gateway, proxy, said) =
+        a_recovery_broken_after_the_gateway_went(|m| *m.refuse_available.borrow_mut() = true);
+    *fake.refuse_available.borrow_mut() = false;
+    assert!(
+        said.contains("Its services were not started again ("),
+        "{said}"
+    );
+    assert!(said.contains("launchd has no login session"), "{said}");
+    assert!(said.contains("The sandbox is recorded failed"), "{said}");
+    assert!(said.contains(REPAIR_FIRST), "{said}");
+    assert!(!said.contains("Fix the cause, then run"), "{said}");
+
+    assert!(unit_now(&fake, &gateway).is_none());
+    assert!(unit_now(&fake, &proxy).is_some());
+    assert_eq!(*fake.stopped.borrow(), std::slice::from_ref(&gateway));
+    assert_eq!(fake.started.borrow().len(), 1, "nothing was installed");
+    let reason = failed_reason(&lab);
+    assert!(reason.starts_with("runtime update failed"), "{reason}");
+    assert!(reason.contains("launchd has no login session"), "{reason}");
+    let message = last_failed_update_row(&lab, 0);
+    assert!(
+        message.ends_with("; recorded the sandbox failed"),
+        "{message}"
+    );
+
+    an_update_at_once_is_refused(&lab, &rt, &fake);
+}
+
+/// Step 6 removes the gateway and strands the proxy. The put-back removes
+/// the stopped proxy under its lock, the manager takes that removal, and
+/// the audit entry saying so cannot be opened. The proxy is not installed
+/// again, so that no install follows a removal the log does not record, and
+/// the update says it was removed. With `start_refused`, the put-back's own
+/// entry cannot be opened either, so it installs nothing: the update still
+/// says what became of the proxy, and records the sandbox failed itself.
+fn a_put_back_removal_left_unrecorded(start_refused: bool) {
+    use crate::service::fake::FakeServices;
+    use std::rc::Rc;
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let fake = Rc::new(FakeServices::default());
+    let (mut lab, rt) = running_lab_with_services_and_updater(&fake);
+    let refused = super::services::refusing_audit(&mut lab.engine);
+    let (gateway, proxy) = gateway_and_proxy(&lab);
+    *fake.strand.borrow_mut() = Some(proxy.as_str().to_owned());
+    *fake.strand_once.borrow_mut() = true;
+    // The stop that works of the proxy is the put-back's: step 6's strands
+    // it.
+    let (theirs, refuse) = (proxy.clone(), Rc::clone(&refused));
+    *fake.on_stop.borrow_mut() = Some(Box::new(move |l| {
+        if *l == theirs {
+            refuse.borrow_mut().push("services removed");
+            if start_refused {
+                refuse.borrow_mut().push("sandbox start");
+            }
+        }
+    }));
+    let starts_before = entries_of(&lab, "sandbox start");
+
+    let said = lab
+        .engine
+        .update_runtime_with(&alice(), &lab.name, &rt, Confirm::Yes)
+        .unwrap_err()
+        .to_string();
+    fake.on_stop.borrow_mut().take();
+    refused.borrow_mut().clear();
+
+    // Removed, by step 6 the gateway and by the put-back the proxy, which
+    // is not installed again.
+    assert_eq!(*fake.stopped.borrow(), [gateway.clone(), proxy.clone()]);
+    assert!(unit_now(&fake, &proxy).is_none());
+    assert!(
+        said.contains(&format!(
+            "{proxy}, stopped, was removed, then the audit entry of its removal could not be closed ("
+        )),
+        "{said}"
+    );
+    assert!(said.contains("so it was not installed again"), "{said}");
+    assert!(said.contains("disk full"), "{said}");
+    assert!(said.contains(REPAIR_FIRST), "{said}");
+    assert!(!said.contains("Fix the cause, then run"), "{said}");
+    failed_reason(&lab);
+    let message = last_failed_update_row(&lab, 0);
+    assert!(
+        message.contains(&format!(
+            "; {proxy} was removed and not installed again: the audit entry of its removal could not be closed"
+        )),
+        "{message}"
+    );
+    match start_refused {
+        false => {
+            assert!(unit_now(&fake, &gateway).is_some());
+            assert!(
+                said.contains(&format!("were installed again ({gateway})")),
+                "{said}"
+            );
+            let (result, start) = last_start_entry(&lab);
+            assert_eq!(result, AuditResult::Failed);
+            assert!(
+                start.contains(&format!("left {proxy} as it is (its unit was removed")),
+                "{start}"
+            );
+            an_update_at_once_is_refused(&lab, &rt, &fake);
+        }
+        true => {
+            assert!(unit_now(&fake, &gateway).is_none());
+            assert_eq!(entries_of(&lab, "sandbox start"), starts_before);
+            assert!(
+                said.contains("Its services were not started again ("),
+                "{said}"
+            );
+            assert!(said.contains("The sandbox is recorded failed"), "{said}");
+            assert!(
+                message.ends_with("; recorded the sandbox failed"),
+                "{message}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_put_back_removal_whose_audit_entry_cannot_be_closed_is_not_installed_again() {
+    a_put_back_removal_left_unrecorded(false);
+}
+
+#[test]
+fn a_put_back_that_installs_nothing_still_says_the_removal_it_made() {
+    a_put_back_removal_left_unrecorded(true);
+}
+
+/// An update of a stopped sandbox with no services looks at it again in its
+/// lifecycle turn. Just then, an `exec` of the sandbox begins, from another
+/// command's engine. Its session would record the sandbox running and be
+/// ended by step 6, which acts on what the update read: so its start waits
+/// for the turn, and it is recorded only once step 6 is done. It runs to
+/// its own end, never ended by the update, and the sandbox is left running,
+/// as its session records it.
+#[test]
+fn an_exec_begun_after_the_update_looked_again_waits_for_step_six() {
+    use crate::model::plan::Planned;
+    use crate::model::sandbox::SandboxState;
+    use crate::model::session::SessionKind;
+    use crate::service::fake::FakeServices;
+    use std::cell::{Cell, RefCell};
+    use std::ffi::OsString;
+    use std::rc::Rc;
+    use std::sync::mpsc;
+    use std::time::Instant;
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let fake = Rc::new(FakeServices::default());
+    let lab = Lab::with_services(Some(Box::new(Rc::clone(&fake))));
+    done(lab.install(INSTALLS, Confirm::Yes).unwrap());
+    done(
+        lab.engine
+            .stop_sandbox(&alice(), &lab.name, Confirm::Yes)
+            .unwrap(),
+    );
+    assert_eq!(
+        lab.engine.record(&lab.name).unwrap().state,
+        SandboxState::Stopped
+    );
+    assert!(!lab.engine.has_services(&lab.name).unwrap());
+    let rt = UpdatingRuntime {
+        inner: TestRuntime::new(lab._dir.path(), INSTALLS),
+        update_script: "echo 'probe: updating'".into(),
+        version_script: "printf '9.9.9\\n' > \"$1\"".into(),
+    };
+
+    type Exec = std::thread::JoinHandle<std::result::Result<i32, String>>;
+    let exec: Rc<RefCell<Option<Exec>>> = Rc::default();
+    let recorded_meanwhile = Rc::new(Cell::new(None));
+    let turn = lab
+        .engine
+        .layout
+        .run_dir()
+        .join(format!("{}.lifecycle.lock", lab.name));
+    let (layout, name, proxy) = (
+        lab.engine.layout.clone(),
+        lab.name.clone(),
+        lab._dir.path().join("proxy.sh"),
+    );
+    let (slot, seen) = (Rc::clone(&exec), Rc::clone(&recorded_meanwhile));
+    // A listing of the services in the update's lifecycle turn: the first
+    // is its look again, after it read the record.
+    *fake.on_installed.borrow_mut() = Some(Box::new(move || {
+        if slot.borrow().is_some() {
+            return;
+        }
+        let held = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&turn)
+            .is_ok_and(|f| matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
+        if !held {
+            return;
+        }
+        let (began_tx, began_rx) = mpsc::channel();
+        let (theirs, sandbox, program) = (layout.clone(), name.clone(), proxy.clone());
+        *slot.borrow_mut() = Some(std::thread::spawn(move || {
+            let engine = super::engine_on(
+                vec![Box::new(FakeBackend::available(BackendKind::Seatbelt))],
+                theirs,
+            )
+            .with_services(Box::new(FakeServices::default()))
+            .with_exe(program);
+            began_tx.send(()).unwrap();
+            // Open long enough to be seen, and for step 6 to end it.
+            let command = ["sh", "-c", "sleep 1; exit 3"].map(OsString::from).to_vec();
+            match engine.exec(&alice(), &sandbox, command, Confirm::Yes) {
+                Ok(Planned::Done(end)) => Ok(end.exit),
+                Ok(Planned::DryRun(_)) => Err("a dry run".to_owned()),
+                Err(e) => Err(e.to_string()),
+            }
+        }));
+        began_rx.recv().unwrap();
+        // Long enough for the session to be recorded, were its start not
+        // held back by the turn.
+        let reader = super::engine_on(Vec::new(), layout.clone());
+        let until = Instant::now() + Duration::from_millis(1500);
+        let mut recorded = false;
+        while !recorded && Instant::now() < until {
+            recorded = reader
+                .state
+                .sessions(&name, true)
+                .unwrap()
+                .iter()
+                .any(|s| s.kind == SessionKind::Exec);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        seen.set(Some(recorded));
+    }));
+
+    let end = done(
+        lab.engine
+            .update_runtime_with(&alice(), &lab.name, &rt, Confirm::Yes)
+            .unwrap(),
+    );
+    fake.on_installed.borrow_mut().take();
+    let exited = exec
+        .borrow_mut()
+        .take()
+        .expect("the exec began in the update's turn")
+        .join()
+        .unwrap();
+    assert_eq!(
+        recorded_meanwhile.get(),
+        Some(false),
+        "the exec's session was recorded before step 6"
+    );
+    assert_eq!(exited, Ok(3), "the exec ran to its own end");
+    assert!(end.succeeded);
+    assert_eq!(
+        lab.engine.record(&lab.name).unwrap().state,
+        SandboxState::Running
+    );
 }

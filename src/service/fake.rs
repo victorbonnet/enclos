@@ -35,12 +35,23 @@ pub struct FakeServices {
     /// `unfinished` leaves one stop unfinished only, then is cleared, as a
     /// stop asked again that waits for the first to end.
     pub unfinished_once: RefCell<bool>,
+    /// Stops of labels ending with this end the job and remove the unit,
+    /// then fail: as systemd's `stop` that deleted the unit file and then
+    /// failed at `daemon-reload`. The label is no longer installed, and not
+    /// in `stopped`, which holds the stops that worked.
+    pub remove_then_fail: RefCell<Option<String>>,
     /// Labels `run_state` reports as being stopped. `stop` that works
     /// clears them.
     pub stopping: RefCell<Vec<ServiceLabel>>,
     /// Runs after each stop that worked, given its label, for a test to act
     /// in between.
     pub on_stop: RefCell<Option<Meanwhile>>,
+    /// Runs after each stop `refuse_stop` refused, given its label, for a
+    /// test to act in between.
+    pub on_refused_stop: RefCell<Option<Meanwhile>>,
+    /// Runs after each stop that failed through `strand`, `unfinished` or
+    /// `remove_then_fail`, given its label, for a test to act in between.
+    pub on_failed_stop: RefCell<Option<Meanwhile>>,
     /// Runs after each start that worked, given its label, as the job the
     /// manager would start.
     pub on_start: RefCell<Option<Meanwhile>>,
@@ -86,6 +97,13 @@ impl FakeServices {
             env: Vec::new(),
             stop_timeout: std::time::Duration::ZERO,
         });
+    }
+
+    /// Runs `on_failed_stop` for `label`, if set.
+    fn failed_stop(&self, label: &ServiceLabel) {
+        if let Some(meanwhile) = self.on_failed_stop.borrow().as_ref() {
+            meanwhile(label);
+        }
     }
 
     /// Ends and reaps the processes standing in for `label`'s job.
@@ -143,6 +161,9 @@ impl ServiceManager for FakeServices {
             if *self.refuse_stop_once.borrow() {
                 *self.refuse_stop.borrow_mut() = None;
             }
+            if let Some(meanwhile) = self.on_refused_stop.borrow().as_ref() {
+                meanwhile(label);
+            }
             return Err(ServiceError {
                 what: format!("would not stop {label}"),
             });
@@ -160,6 +181,7 @@ impl ServiceManager for FakeServices {
             if !self.unloaded.borrow().contains(label) {
                 self.unloaded.borrow_mut().push(label.clone());
             }
+            self.failed_stop(label);
             return Err(ServiceError {
                 what: format!("stopped {label}, then could not remove its unit file"),
             });
@@ -176,13 +198,26 @@ impl ServiceManager for FakeServices {
             if !self.stopping.borrow().contains(label) {
                 self.stopping.borrow_mut().push(label.clone());
             }
+            self.failed_stop(label);
             return Err(ServiceError {
                 what: format!("{label} was still stopping when the wait for it ended"),
             });
         }
+        let removed_then_failed = self
+            .remove_then_fail
+            .borrow()
+            .as_deref()
+            .is_some_and(|end| label.as_str().ends_with(end));
         self.started.borrow_mut().retain(|u| u.label != *label);
         self.unloaded.borrow_mut().retain(|l| l != label);
         self.stopping.borrow_mut().retain(|l| l != label);
+        if removed_then_failed {
+            self.end_jobs(label);
+            self.failed_stop(label);
+            return Err(ServiceError {
+                what: format!("removed {label}, then the manager could not reload"),
+            });
+        }
         self.stopped.borrow_mut().push(label.clone());
         self.end_jobs(label);
         if let Some(meanwhile) = self.on_stop.borrow().as_ref() {
