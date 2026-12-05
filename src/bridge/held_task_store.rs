@@ -164,7 +164,7 @@ fn read_card(row: &rusqlite::Row) -> rusqlite::Result<Row> {
         },
         waits_on: task.waits_on,
         decision_owner: task.decision_owner,
-        episode: task.episode,
+        episode: task.episode.and_then(Result::ok),
         runtime_revision: task.revision,
         owner,
         recipient: row.get(8)?,
@@ -610,8 +610,7 @@ impl Store {
             });
             let fence = alert.as_ref().zip(person).map(|(alert, person)| {
                 let episode = task
-                    .episode
-                    .as_ref()
+                    .episode()
                     .filter(|_| alert.reminders)
                     .map(|episode| (episode.id.clone(), episode.started_at));
                 let established = prior_fence.and_then(|fence| fence.episode.as_ref());
@@ -696,7 +695,7 @@ impl Store {
                     let new_hold =
                         stored
                             .as_ref()
-                            .is_some_and(|s| match (&s.episode, &task.episode) {
+                            .is_some_and(|s| match (s.episode(), task.episode()) {
                                 (Some(before), Some(now)) => before.id != now.id,
                                 (_, None)
                                     if task.decision_owner == Some(DecisionOwner::Unknown) =>
@@ -1031,10 +1030,12 @@ mod tests {
     fn decision(id: &str, supported: bool) -> HeldTask {
         let mut held = asked(id, "Approve the draft?", false);
         held.decision_owner = Some(DecisionOwner::Person);
-        held.episode = supported.then(|| HoldEpisode {
-            id: HeldTaskRevision::new("source-episode").unwrap(),
-            started_at: 1_000,
-            reminder_eligible: true,
+        held.episode = supported.then(|| {
+            Ok(HoldEpisode {
+                id: HeldTaskRevision::new("source-episode").unwrap(),
+                started_at: 1_000,
+                reminder_eligible: true,
+            })
         });
         held
     }
@@ -1065,7 +1066,7 @@ mod tests {
                         OWNER,
                         AGENT,
                         "held",
-                        task.episode.as_ref().unwrap(),
+                        task.episode().unwrap(),
                         card.info.revision,
                         2_000,
                     )
@@ -1137,7 +1138,7 @@ mod tests {
 
             project(&store, &[], !initially_supported, "third", false);
             let mut rearmed = opposite;
-            if let Some(episode) = &mut rearmed.episode {
+            if let Some(Ok(episode)) = &mut rearmed.episode {
                 episode.id = HeldTaskRevision::new("new-source-episode").unwrap();
             }
             let changes = project(
@@ -1213,7 +1214,7 @@ mod tests {
         };
         let supported = decision("held", true);
         let card = project(supported.clone(), true)[0].card.clone();
-        let episode = supported.episode.as_ref().unwrap();
+        let episode = supported.episode().unwrap();
         assert!(
             !store
                 .claim_hold_reminder(OWNER, AGENT, "held", episode, card.info.revision, 2_000)
@@ -1281,7 +1282,7 @@ mod tests {
                     OWNER,
                     AGENT,
                     "held",
-                    supported.episode.as_ref().unwrap(),
+                    supported.episode().unwrap(),
                     changes[0].card.info.revision,
                     2_000
                 )
@@ -1294,7 +1295,7 @@ mod tests {
         let (_dir, store, home) = store();
         store.claim_host(OWNER).unwrap();
         let held = decision("held", true);
-        let episode = held.episode.as_ref().unwrap();
+        let episode = held.episode().unwrap();
         store
             .project_held_report(
                 AGENT,
@@ -1366,7 +1367,7 @@ mod tests {
             .project_held_report(AGENT, &home, std::slice::from_ref(&held), false, admit())
             .unwrap();
         let revision = changes[0].card.info.revision;
-        let episode = held.episode.as_ref().unwrap();
+        let episode = held.episode().unwrap();
         let other = Store::open(&dir.path().join("app.db")).unwrap();
         let barrier = std::sync::Barrier::new(2);
         let claimed = std::thread::scope(|scope| {
@@ -1406,8 +1407,8 @@ mod tests {
             let (_dir, store, home) = store();
             store.claim_host(OWNER).unwrap();
             let mut held = decision("held", true);
-            let episode = held.episode.take().unwrap();
-            held.episode = known.then(|| episode.clone());
+            let episode = held.episode.take().unwrap().unwrap();
+            held.episode = known.then(|| Ok(episode.clone()));
             held.ask.as_mut().unwrap().settled = true;
             let admit = || Some(admission(true, "continuous", "source"));
             let changes = store
@@ -1429,7 +1430,7 @@ mod tests {
             let ask = held.ask.as_mut().unwrap();
             ask.settled = false;
             ask.asked = Some(2);
-            held.episode = Some(episode.clone());
+            held.episode = Some(Ok(episode.clone()));
             let changes = store
                 .project_held_report(AGENT, &home, &[held], false, admit())
                 .unwrap();
@@ -1462,7 +1463,7 @@ mod tests {
 
         let path = dir.path().join("app.db");
         let barrier = std::sync::Barrier::new(2);
-        let episode = held.episode.unwrap();
+        let episode = held.episode.unwrap().unwrap();
         std::thread::scope(|scope| {
             let claim = || {
                 let store = Store::open(&path).unwrap();
@@ -1527,7 +1528,7 @@ mod tests {
             started_at: 1_000,
             reminder_eligible: true,
         };
-        held.episode = Some(episode.clone());
+        held.episode = Some(Ok(episode.clone()));
         for (agent, home) in [(AGENT, home), (other, home_id(other))] {
             store
                 .project_held_report(
@@ -1660,8 +1661,8 @@ mod tests {
             started_at: 1_000 + 31 * 24 * 60 * 60,
             reminder_eligible: true,
         };
-        old.episode = Some(old_episode.clone());
-        new.episode = Some(new_episode.clone());
+        old.episode = Some(Ok(old_episode.clone()));
+        new.episode = Some(Ok(new_episode.clone()));
         store
             .project_held_report(
                 AGENT,
