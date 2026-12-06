@@ -2013,9 +2013,13 @@ mod tests {
         use base64::Engine as _;
         use enclos_protocol::preview::{PushFields, open};
         let mut quiet = device("quiet", OWNER);
-        quiet.push_key = vec![3; 32];
+        quiet.push_key = crate::bridge::ids::random_bytes(32).unwrap();
+        assert_eq!(quiet.push_key.len(), 32);
         let mut guest = device("guest", GUEST);
-        guest.push_key = vec![4; 32];
+        guest.push_key = quiet.push_key.clone();
+        guest.push_key[0] ^= 1;
+        assert_eq!(guest.push_key.len(), 32);
+        assert_ne!(quiet.push_key, guest.push_key);
         store.add_device(&guest).unwrap();
         store.set_quiet_decisions(&guest.id, true).unwrap();
         store.add_device(&quiet).unwrap();
