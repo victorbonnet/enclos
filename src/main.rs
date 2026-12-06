@@ -58,7 +58,7 @@ enum Command {
     Secret(cli::secret::SecretArgs),
     /// Check enclos's records against the host, or repair what it can.
     State(cli::state::StateArgs),
-    /// Install a runtime in a sandbox, or configure an agent: its own secrets, its settings, a bot.
+    /// Install or update a runtime in a sandbox, or configure an agent: its own secrets, its settings, a bot.
     Runtime(cli::runtime::RuntimeArgs),
     /// Add, list, remove, export or import the runtime's agents.
     Agent(cli::agent::AgentArgs),
@@ -235,7 +235,7 @@ fn written(code: u8, exec: bool) -> u8 {
         exit::OK => format!("{who} succeeded"),
         code => format!("{who} failed, with exit code {code}"),
     };
-    let (message, unsent) = match cli::output::sent() {
+    let (message, unsent, document) = match cli::output::sent() {
         Sent::Written => return code,
         Sent::Nothing if !expected => return code,
         Sent::Nothing => {
@@ -243,11 +243,17 @@ fn written(code: u8, exec: bool) -> u8 {
             (
                 format!("enclos printed no JSON document, a bug of enclos; {did}"),
                 None,
+                None,
             )
         }
-        Sent::WriteFailed { why, unsent } => (
+        Sent::WriteFailed {
+            why,
+            unsent,
+            document,
+        } => (
             format!("cannot write the JSON document ({why}); {did}"),
             unsent,
+            Some(document),
         ),
         Sent::SecondRefused {
             first_failed: None,
@@ -257,6 +263,7 @@ fn written(code: u8, exec: bool) -> u8 {
                 "enclos tried to print a second JSON document, refused: a bug of enclos; the first was printed, and {did}"
             ),
             unsent,
+            None,
         ),
         Sent::SecondRefused {
             first_failed: Some(why),
@@ -266,6 +273,7 @@ fn written(code: u8, exec: bool) -> u8 {
                 "cannot write the JSON document ({why}), and a second was refused, a bug of enclos; {did}"
             ),
             unsent,
+            None,
         ),
     };
     // What the document said of a failure is said here, or it is lost.
@@ -273,9 +281,14 @@ fn written(code: u8, exec: bool) -> u8 {
         Some(why) => format!("{message}: {why}"),
         None => message,
     };
-    say(&cli::output::line(&cli::output::error_text(
-        &message, failed,
-    )));
+    // On a line of its own, also after a question that ends with none: the
+    // document that could not be written, whole, so that a result the
+    // command reached (an update that completed) loses no field.
+    say(&format!(
+        "{}{}",
+        cli::output::fresh_stderr_line(),
+        cli::output::unsent_line(document, &message, failed)
+    ));
     failed
 }
 
@@ -298,8 +311,8 @@ fn run(cli: Cli) -> Result<u8> {
         Command::Sandbox(args) => cli::sandbox::accepted_unenforced(args),
         _ => Vec::new(),
     };
-    let engine =
-        Engine::open(Layout::from_env()?, writes_wait(&command)).accepting_unenforced(accepted);
+    let layout = Layout::from_env()?;
+    let engine = Engine::open(layout.clone(), writes_wait(&command)).accepting_unenforced(accepted);
     let confirm = Confirm::from_flags(cli.yes, cli.dry_run);
     match command {
         Command::Init => {
@@ -351,7 +364,9 @@ fn run(cli: Cli) -> Result<u8> {
         Command::Exec(args) => cli::connect::exec(&engine, &current_actor(), confirm, args),
         Command::Secret(args) => cli::secret::run(&engine, &current_actor(), confirm, args),
         Command::State(args) => cli::state::run(&engine, &current_actor(), confirm, args),
-        Command::Runtime(args) => cli::runtime::run(&engine, &current_actor(), confirm, args),
+        Command::Runtime(args) => {
+            cli::runtime::run(&engine, &layout, &current_actor(), confirm, args)
+        }
         Command::App(args) => cli::app::run(&engine, &current_actor(), args),
         Command::Agent(args) => cli::agent::run(&engine, &current_actor(), confirm, args),
         Command::Policy(args) => cli::policy::run(&engine, &current_actor(), confirm, args),

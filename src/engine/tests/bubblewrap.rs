@@ -406,6 +406,150 @@ fn sandbox_start_keeps_a_namespace_holder_that_answers() {
     assert_eq!(holders(), 1);
 }
 
+/// A started sandbox whose namespace holder a failed step 6 of `runtime
+/// update` removed, none answering: what the put-back is given to install
+/// again, the holder alone, and the record's state it read.
+fn holder_removed_by_step_six(
+    stood: &Stood,
+    services: &FakeServices,
+) -> (
+    crate::service::ServiceLabel,
+    crate::model::sandbox::SandboxState,
+) {
+    let holder = stood.engine.label(&stood.name, Unit::Holder).unwrap();
+    stood.engine.start_sandbox(&alice(), &stood.name).unwrap();
+    assert!(services.started.borrow().iter().any(|u| u.label == holder));
+    services.started.borrow_mut().retain(|u| u.label != holder);
+    services.stopped.borrow_mut().clear();
+    let state = stood.engine.record(&stood.name).unwrap().state;
+    (holder, state)
+}
+
+/// A first session installs the namespace holder outside the state lock
+/// (`ensure_holder`), so the put-back's listing under its lock does not
+/// settle whether one is there. Here one is installed after that listing
+/// and before the put-back's install: the put-back looks again just before,
+/// finds it, and leaves it as it is, never replaced, as that would split
+/// the sandbox (ADR 0039). Both look and install in the sandbox's holder
+/// turn, so a session's `ensure_holder` cannot install one between that
+/// last look and the install (`services.rs`, the holder turn tests).
+#[test]
+fn a_put_back_leaves_a_namespace_holder_a_session_installed_meanwhile() {
+    use crate::engine::service::{PutBackPlan, PutBackStart};
+    use std::cell::Cell;
+    use std::rc::Rc;
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let services = Rc::new(FakeServices::default());
+    let stood = Stood::with(true, Some(services.clone()));
+    let (holder, state) = holder_removed_by_step_six(&stood, &services);
+    // The first listing from here is the put-back's, under its lock; the
+    // session's install comes after it.
+    let listings = Rc::new(Cell::new(0));
+    let (count, manager, theirs) = (Rc::clone(&listings), Rc::clone(&services), holder.clone());
+    *services.on_installed.borrow_mut() = Some(Box::new(move || {
+        count.set(count.get() + 1);
+        if count.get() == 2 {
+            manager.seed(theirs.as_str());
+        }
+    }));
+    let absent = [holder.clone()];
+    let plan = PutBackPlan {
+        absent: &absent,
+        replace: None,
+        unsure: None,
+        state: &state,
+    };
+    let put = stood
+        .engine
+        .put_back_services(&alice(), &stood.name, &plan)
+        .unwrap();
+    services.on_installed.borrow_mut().take();
+    // The listing under the lock, then the look just before the install,
+    // which alone saw the session's holder.
+    assert_eq!(listings.get(), 2);
+    let PutBackStart::Installed {
+        started,
+        meanwhile,
+        failed,
+        ..
+    } = put
+    else {
+        panic!("{put:?}");
+    };
+    assert!(started.labels.is_empty(), "{started:?}");
+    assert_eq!(meanwhile, std::slice::from_ref(&holder));
+    assert!(failed.is_empty(), "{failed:?}");
+    // The session's holder (a seeded unit: no arguments) is the one there,
+    // never stopped.
+    let installed = services.started.borrow();
+    let holders: Vec<_> = installed.iter().filter(|u| u.label == holder).collect();
+    let [unit] = holders.as_slice() else {
+        panic!("{installed:?}");
+    };
+    assert!(unit.args.is_empty(), "replaced: {unit:?}");
+    assert!(!services.stopped.borrow().contains(&holder));
+}
+
+/// A put-back that installs a new namespace holder after a failed step 6
+/// removed the old one: a session still open joined the old one's network
+/// namespace, which it keeps, cut off from the proxy (ADR 0039). The
+/// put-back cannot move it and ends no session of the person's; which
+/// sessions may be left there is the update's to say, from step 6's own
+/// removal, whoever installs the next one (`left_in_old_namespace`).
+#[test]
+fn a_put_back_that_installs_a_new_namespace_holder_leaves_the_sessions_open() {
+    use crate::engine::service::{PutBackPlan, PutBackStart};
+    use crate::model::session::{SessionId, SessionKind, SessionRecord};
+    use std::rc::Rc;
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let services = Rc::new(FakeServices::default());
+    let stood = Stood::with(true, Some(services.clone()));
+    let (holder, state) = holder_removed_by_step_six(&stood, &services);
+    let session = SessionRecord {
+        id: SessionId(0),
+        sandbox: stood.name.clone(),
+        kind: SessionKind::Exec,
+        service: None,
+        version: stood.engine.policy(&stood.name).unwrap().version.version,
+        snapshot: stood.engine.policy(&stood.name).unwrap().snapshot.id,
+        compiled: None,
+        root: crate::lifecycle::process::reference(std::process::id())
+            .unwrap()
+            .unwrap(),
+        pgid: None,
+        cgroup: None,
+        tracked: Vec::new(),
+        started_at: crate::model::now(),
+        ended_at: None,
+    };
+    let id = {
+        let lock = stood.engine.state.lock().unwrap();
+        stood.engine.state.put_session(&lock, &session).unwrap()
+    };
+    let absent = [holder.clone()];
+    let plan = PutBackPlan {
+        absent: &absent,
+        replace: None,
+        unsure: None,
+        state: &state,
+    };
+    let put = stood
+        .engine
+        .put_back_services(&alice(), &stood.name, &plan)
+        .unwrap();
+    let PutBackStart::Installed {
+        started, failed, ..
+    } = put
+    else {
+        panic!("{put:?}");
+    };
+    assert_eq!(started.labels, std::slice::from_ref(&holder));
+    assert!(failed.is_empty(), "{failed:?}");
+    // Still recorded open: the put-back ends no session of the person's.
+    let open = stood.engine.state.sessions(&stood.name, true).unwrap();
+    assert!(open.iter().any(|s| s.id == id), "{open:?}");
+}
+
 /// `status` looks for no listener of a bubblewrap sandbox: its sessions
 /// listen in its own network namespace, which the host's network does not
 /// reach (ADR 0040). A look at every member would not tell anyway, since
