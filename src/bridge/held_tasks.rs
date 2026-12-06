@@ -2077,6 +2077,16 @@ mod tests {
             .find(|endpoint| endpoint.name == agent)
             .unwrap();
         let listener = UnixListener::bind(&endpoint.socket).unwrap();
+        connect_fake_plugin(hub, agent, &listener, capabilities)
+    }
+
+    fn connect_fake_plugin(
+        hub: &Arc<Hub>,
+        agent: &str,
+        listener: &UnixListener,
+        capabilities: Vec<Capability>,
+    ) -> (UnixStream, Receiver<Envelope<FromBridge>>) {
+        let listener = listener.try_clone().unwrap();
         let name = agent.split_once('/').unwrap().1.to_owned();
         let (frames, received) = channel();
         let accepted = std::thread::spawn(move || {
@@ -3053,6 +3063,149 @@ mod tests {
         store.remove_device(&phone.id).unwrap();
         assert!(!current());
         assert!(jobs.try_recv().is_err());
+    }
+
+    #[test]
+    fn quiet_fallback_does_not_repeat_across_reminder_capability_round_trip() {
+        use crate::bridge::push::{Job, Outcome, Payload, PushService, Pusher, test_push_key};
+        use enclos_protocol::held_task::{DecisionOwner, HeldTaskAsk, HoldEpisode, HoldSnapshot};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingProvider(Arc<AtomicUsize>);
+
+        impl PushService for CountingProvider {
+            fn send(&mut self, _token: &str, _payload: &Payload) -> Option<Outcome> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Some(Outcome::Sent)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut hub = test_hub(dir.path());
+        let store = hub.store().unwrap();
+        store.ensure_home(AGENT, OWNER, true).unwrap();
+        let token = "synthetic-token";
+        let phone = Device {
+            push_key: test_push_key(),
+            push_token: Some(token.into()),
+            ..device("phone", OWNER)
+        };
+        store.add_device(&phone).unwrap();
+        store.set_quiet_decisions(&phone.id, true).unwrap();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let host = "synthetic-host";
+        let pusher = Pusher::start(
+            Box::new(CountingProvider(Arc::clone(&attempts))),
+            host.into(),
+            hub.store_path.clone(),
+        );
+        Arc::get_mut(&mut hub).unwrap().push = Some((pusher.clone(), host.into()));
+
+        let assert_attempts = |expected, phase| {
+            // A marker reaches the currentness check and cancels before send.
+            // A second marker also waits for chat jobs sorted after the first
+            // marker in its batch.
+            for _ in 0..2 {
+                let (done, reached) = channel();
+                pusher.push(Job {
+                    device: phone.id.clone(),
+                    person: phone.person.clone(),
+                    token: token.into(),
+                    push_key: phone.push_key.clone(),
+                    seq: 0,
+                    preview: DECISION_PREVIEW.to_vec(),
+                    decision_is_current: Some(Box::new(move || {
+                        done.send(()).unwrap();
+                        false
+                    })),
+                });
+                reached.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            assert_eq!(attempts.load(Ordering::Relaxed), expected, "{phase}");
+        };
+        let listener = UnixListener::bind(&hub.agents()[0].socket).unwrap();
+        let unsupported = vec![Capability::HeldTasks, Capability::HeldTaskDecisions];
+        let mut supported = unsupported.clone();
+        supported.extend([Capability::HoldEpisodes, Capability::HoldReminders]);
+        let connect = |capabilities| connect_fake_plugin(&hub, AGENT, &listener, capabilities);
+        let disconnect = |plugin: UnixStream| {
+            plugin.shutdown(std::net::Shutdown::Both).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while hub.plugins.lock().unwrap().contains_key(AGENT) {
+                assert!(Instant::now() < deadline, "plugin did not disconnect");
+                std::thread::yield_now();
+            }
+        };
+        let report = |plugin: &mut UnixStream, replies: &_, revision, task: Option<HeldTask>| {
+            say(
+                plugin,
+                "fallback-round-trip",
+                FromPlugin::HeldTaskSnapshot(HoldSnapshot {
+                    revision,
+                    observed_at: now(),
+                    truncated: false,
+                    tasks: task.into_iter().collect(),
+                }),
+            );
+            assert!(matches!(plugin_frame(replies).body, FromBridge::Ack { .. }));
+        };
+        let mut held = task("fallback");
+        held.decision_owner = Some(DecisionOwner::Person);
+        held.ask = Some(HeldTaskAsk {
+            decision: "Approve the draft?".into(),
+            blocked: String::new(),
+            choices: vec![],
+            recommended: None,
+            settled: false,
+            asked: Some(1),
+        });
+
+        let (mut plugin, replies) = connect(unsupported.clone());
+        report(&mut plugin, &replies, 1, Some(held.clone()));
+        assert_attempts(1, "initial fallback");
+        disconnect(plugin);
+
+        let (mut plugin, replies) = connect(supported);
+        let mut with_episode = held.clone();
+        with_episode.episode = Some(Ok(HoldEpisode {
+            id: HeldTaskRevision::new("source-episode-1").unwrap(),
+            started_at: now() - REMINDER_GRACE.as_secs() as i64,
+            reminder_eligible: true,
+        }));
+        report(&mut plugin, &replies, 1, Some(with_episode.clone()));
+        assert_attempts(1, "switch to reminder support");
+        {
+            let mut requests = hub.held_tasks.lock().unwrap();
+            let observation = requests.observations[AGENT];
+            let candidate = requests
+                .reminder_candidates
+                .get_mut(AGENT)
+                .unwrap()
+                .get_mut("fallback")
+                .unwrap();
+            candidate.first_seen = observation.received_at - REMINDER_GRACE;
+            assert!(reminder_due(candidate, observation));
+        }
+        report(&mut plugin, &replies, 2, Some(with_episode));
+        assert_attempts(1, "supported reminder after grace");
+        disconnect(plugin);
+
+        let (mut plugin, replies) = connect(unsupported);
+        report(&mut plugin, &replies, 1, Some(held.clone()));
+        assert_attempts(1, "switch back to fallback");
+        let observation = hub.held_tasks.lock().unwrap().alert_observations[AGENT].clone();
+        report(&mut plugin, &replies, 2, None);
+        assert_eq!(
+            hub.held_tasks.lock().unwrap().alert_observations[AGENT],
+            observation
+        );
+        assert_attempts(1, "continuous authoritative release");
+        report(&mut plugin, &replies, 3, Some(held));
+        assert_eq!(
+            hub.held_tasks.lock().unwrap().alert_observations[AGENT],
+            observation
+        );
+        assert_attempts(2, "rehold after release");
     }
 
     #[test]
