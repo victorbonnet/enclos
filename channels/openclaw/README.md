@@ -7,9 +7,12 @@ route to the host. Text and unsolicited output are baseline. Typing, native
 command discovery, files, exact tool events and sandbox policy requests are negotiated
 only when their native adapters/hooks have been registered.
 
-The package is tested against **OpenClaw 2026.11.5**. The channel requires
-that release or newer and checks the native interfaces at account startup. The
-SDK is experimental. This does not change enclos's installer-as-served policy.
+CI runs the native SDK tests on Linux and macOS with **OpenClaw 2026.12.3**
+(tested) and **OpenClaw 2026.11.5** (minimum). The channel requires the minimum
+release or newer and checks the native interfaces at account startup.
+Source observations cited for 2026.11.5 remain unverified for later releases.
+The SDK is experimental.
+The installer-as-served policy still applies.
 There are no runtime dependencies besides Node's standard library and the host's
 public `openclaw/plugin-sdk` entry points.
 
@@ -243,13 +246,18 @@ fake secrets, and read the Rust/Hermes wire fixtures. Set `ENCLOS_OPENCLAW_PACKA
 to the installed OpenClaw package directory to enable the native SDK probes.
 The installed version must match `TESTED_OPENCLAW` by default. To probe another
 supported release, set `ENCLOS_OPENCLAW_EXPECTED_VERSION` to its exact version.
-The native SDK tests fail if that variable is set without `ENCLOS_OPENCLAW_PACKAGE`.
-The approval source harness uses public SDK lifecycle calls and an in-memory
+The native SDK tests fail if that variable is set without `ENCLOS_OPENCLAW_PACKAGE`
+or if the installed version differs from the expected version. With both variables
+unset, the native SDK probes are skipped.
+The approval test harness uses public SDK lifecycle calls and an in-memory
 canonical resolver transport: it verifies native action sets, exact reviewer
 parameters and receipts without starting a gateway client or executing a command.
-Live gateway/plugin loading, Seatbelt socket reachability and real model/scheduled
-output are recorded separately in `prototype/m5/`; source/fixture tests alone do
-not establish those behaviors.
+The SDK tests exercise selected interfaces directly. A separate historical
+loader fixture registered the channel built with 2026.12.1 metadata on
+OpenClaw 2026.11.5 and 2026.12.1. The current 2026.12.3 metadata is outside
+that fixture's coverage. Live Gateway loading, Seatbelt socket reachability,
+and real model or scheduled output require separate verification. See
+`prototype/m5/` for historical live observations.
 
 The channel keeps the latest 10,000 inbound receipts per account and preserves
 in-flight receipts until dispatch finishes. It retains up to 4,096 conversation
