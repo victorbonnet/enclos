@@ -34,6 +34,7 @@ const CHECKED_RELEASES: &[&str] = &[
     "2026.11.12",
     "2026.12.1",
     "2026.12.2",
+    "2026.12.3",
 ];
 const CONFIG: &str = ".openclaw/openclaw.json";
 const MAX_CONFIG: u64 = 256 * 1024;
