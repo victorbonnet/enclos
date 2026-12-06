@@ -930,7 +930,7 @@ enclos connect community -- hermes ...                     # Hermes told of the 
     policy.toml                overrides: the input to the next policy change (snapshots in state.db)
     compiled/<digest>.<ext>                 what the backend received (.sb, bwrap argv), named by its text's digest
     installers/                the runtime's installer, named by its hash, and files for the home, put there from the host; the sandbox reads, never writes them
-    home/                      the runtime's home: agents, skills, environments, bin/, caches, tmp/
+    home/                      the runtime's home: agents, skills, environments, bin/, caches, tmp/, and .enclos-app/artefacts/ (files the bridge lists, ADR 0078, proposed)
     logs/                      its services' output, and `enclos dashboard`'s program's
 ```
 
