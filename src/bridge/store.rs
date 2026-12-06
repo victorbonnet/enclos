@@ -390,13 +390,15 @@ pub struct Window {
     pub sum: Vec<UsagePoint>,
 }
 
-/// One hour of one agent's usage of one model through one model provider.
+/// One agent's usage of a model in one hour, or a folded runtime row.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HourRow {
     /// `<sandbox>/<agent>`.
     pub agent: String,
     /// Hours since the Unix epoch.
     pub hour: i64,
+    /// Earliest possible hour covered by a folded runtime row, in epoch hours.
+    pub folded_from: Option<i64>,
     /// Empty when not named.
     pub model: String,
     pub model_provider: String,
@@ -415,6 +417,39 @@ pub struct RuntimeHours {
     pub agents: std::collections::BTreeSet<String>,
     /// Their usage, each chat whole in the hour of its last activity.
     pub hours: Vec<HourRow>,
+}
+
+impl RuntimeHours {
+    /// Why the requested window or series cannot place a folded row exactly.
+    pub fn window_refusal(&self, ask: &WindowAsk<'_>) -> Option<&'static str> {
+        if !ask.outside {
+            return None;
+        }
+        let from = ask.since.max(0) / 3600;
+        for row in &self.hours {
+            let Some(start) = row.folded_from else {
+                continue;
+            };
+            if row.hour < from || !ask.scope.covers(&row.agent) {
+                continue;
+            }
+            if start < from {
+                return Some(
+                    "The usage window starts inside a span of combined hours. Choose a window that includes or excludes the whole span.",
+                );
+            }
+            if let Some((bucket, offset)) = ask.series {
+                let bucket = i64::from(bucket.max(1));
+                let offset = i64::from(offset);
+                if bucket_of(start, bucket, offset) != bucket_of(row.hour, bucket, offset) {
+                    return Some(
+                        "A span of combined hours covers multiple series buckets. Choose a window that excludes the span or view totals without a series.",
+                    );
+                }
+            }
+        }
+        None
+    }
 }
 
 /// A text column's value as a report named it: none when empty.
@@ -1921,6 +1956,7 @@ impl Store {
             Ok(HourRow {
                 agent: row.get(0)?,
                 hour: row.get(1)?,
+                folded_from: None,
                 model: row.get(2)?,
                 model_provider: row.get(3)?,
                 counts: usage_row(row, 4)?,
@@ -4957,6 +4993,7 @@ mod tests {
             .add_usage_by("c-b", "scout", hour, Served::default(), 1, tokens(7))
             .unwrap();
         let row = |agent: &str, hour, calls, input| HourRow {
+            folded_from: None,
             agent: agent.into(),
             hour,
             model: "gpt".into(),
