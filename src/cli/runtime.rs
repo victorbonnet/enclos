@@ -422,11 +422,11 @@ fn update(
     sandbox: SandboxName,
     limit: Option<Duration>,
 ) -> Result<u8> {
-    // The command prompts before stopping services when stdin is a terminal
-    // and no time limit is set. The bridge passes `--time-limit` and runs
-    // without a terminal, so it can proceed without prompting. `--yes`
-    // confirms the update in advance, and `--dry-run` returns the plan
-    // without prompting.
+    // Prompting before stopping services is enabled only when stdin is a
+    // terminal, no `--time-limit` is set, and confirmation is `Confirm::Ask`.
+    // `--yes` and `--dry-run` also avoid prompting, and earlier failure paths
+    // (such as an unreadable output stream or a preflight/plan error) may
+    // abort before any prompt is shown.
     //
     // With JSON (`--json`, or stdout piped), what is said to the person at
     // the terminal — the preflight's warnings, the plan, the question and
@@ -634,7 +634,8 @@ fn update(
     if !end.succeeded {
         // Text output and the JSON `error.message` use the same failure
         // message. It describes how the updater ended, including a time
-        // limit or signal, and gives the log path and recorded version.
+        // limit or signal, gives the log path, and includes the recorded
+        // prior version when available.
         //
         // The log path comes from the layout and the validated sandbox name,
         // keeping the path lookup independent of the secret-bearing engine.
