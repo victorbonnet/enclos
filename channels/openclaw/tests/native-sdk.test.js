@@ -13,10 +13,9 @@ import { createNativeApprovals } from '../native-approvals.js';
 import { message } from '../protocol.js';
 import { accountFixture, bridge, waitFor } from './helpers.js';
 
-import { expectedOpenClawVersion, assertOpenClawVersion } from './openclaw-version.js';
+import { openClawTestPackage } from './openclaw-version.js';
 
-const expectedVersion = expectedOpenClawVersion();
-const installed = process.env.ENCLOS_OPENCLAW_PACKAGE;
+const { installed, expectedVersion } = openClawTestPackage();
 // Native database helpers also own a shared schema/lease registry. Select a
 // disposable native state root before importing any SDK runtime, not just a
 // temporary session-store filename.
@@ -39,7 +38,6 @@ test('the installed package exports what enclos usage\'s reader loads from it (#
 });
 
 test('the installed public SDK registers a channel entry directly and builds isolated session keys', { skip: !installed }, async () => {
-  assertOpenClawVersion(JSON.parse(readFileSync(path.join(installed, 'package.json'))).version, expectedVersion);
   const sdk = await import(pathToFileURL(path.join(installed, 'dist/plugin-sdk/channel-core.js')));
   const routing = await import(pathToFileURL(path.join(installed, 'dist/plugin-sdk/routing.js')));
   const channel = createChannel();
