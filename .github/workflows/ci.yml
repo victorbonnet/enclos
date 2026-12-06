@@ -584,7 +584,7 @@ jobs:
           echo "ENCLOS_OPENCLAW_PACKAGE=$sdk_package" >>"$GITHUB_ENV"
           echo "ENCLOS_OPENCLAW_EXPECTED_VERSION=$version" >>"$GITHUB_ENV"
       - name: Channel tests including installed SDK probes
-        run: node --test channels/openclaw/tests/*.test.js
+        run: node channels/openclaw/scripts/test-required-sdk.mjs channels/openclaw/tests/*.test.js
 
   ci-ok:
     if: always()

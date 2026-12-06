@@ -12,17 +12,9 @@ import { createNativeTitles } from '../native-titles.js';
 import { createNativeApprovals } from '../native-approvals.js';
 import { message } from '../protocol.js';
 import { accountFixture, bridge, waitFor } from './helpers.js';
-import { expectedOpenClawVersion, assertOpenClawVersion } from './openclaw-version.js';
+import { openClawTestPackage } from './openclaw-version.js';
 
-const expectedVersion = expectedOpenClawVersion();
-const installed = process.env.ENCLOS_OPENCLAW_PACKAGE;
-if (process.env.ENCLOS_OPENCLAW_EXPECTED_VERSION !== undefined) {
-  assert.ok(installed, 'ENCLOS_OPENCLAW_PACKAGE is required when ENCLOS_OPENCLAW_EXPECTED_VERSION is set');
-}
-const installedVersion = installed
-  ? JSON.parse(readFileSync(path.join(installed, 'package.json'), 'utf8')).version
-  : undefined;
-if (installed) assertOpenClawVersion(installedVersion, expectedVersion);
+const { installed, installedVersion } = openClawTestPackage();
 
 // Native database helpers also own a shared schema/lease registry. Select a
 // disposable native state root before importing any SDK runtime, not just a
