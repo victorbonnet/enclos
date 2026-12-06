@@ -206,7 +206,44 @@ test('required SDK runner enforces test outcomes and individual probe coverage',
     writeTests(sdk, probes[0][1]);
     const result = runNode([runner, ...files], { expected: TESTED_OPENCLAW });
     assert.equal(result.status, 1, result.output);
+    assert.match(result.output, /✔ SDK one/);
     assert.match(result.output, /probe did not pass: .*native-sdk\.test\.js:/);
     assert.match(result.output, /probe did not pass: .*native-approvals\.test\.js:/);
   });
+});
+
+test('required SDK runner CLI recognizes a symlinked entry point', t => {
+  const alias = path.join(scratch(t), 'runner # alias.mjs');
+  symlinkSync(runner, alias);
+  const result = runNode([alias]);
+  assert.equal(result.status, 1, result.output);
+  assert.match(result.output, /Pass the channel test files to run/);
+});
+
+test('required SDK runner CLI rejects test filters before running files', t => {
+  const fixture = path.join(scratch(t), 'filtered.test.cjs');
+  writeFileSync(fixture, `throw new Error(${JSON.stringify(importMarker)});`);
+  const filter = '--test-skip-pattern=other';
+  for (const [nodeArgs, nodeOptions, source] of [
+    [[], filter, /NODE_OPTIONS/],
+    [[filter], undefined, /Node CLI options/],
+  ]) {
+    const result = runNode([...nodeArgs, runner, fixture], { expected: TESTED_OPENCLAW, nodeOptions });
+    assert.equal(result.status, 1, result.output);
+    assert.match(result.output, /Required OpenClaw SDK run does not support/);
+    assert.match(result.output, source);
+    assert.ok(!result.output.includes(importMarker), result.output);
+  }
+});
+
+test('importing the required SDK runner does not invoke its CLI', t => {
+  const entry = path.join(scratch(t), 'import-runner.mjs');
+  writeFileSync(entry, `
+    import { runRequiredSdk } from ${JSON.stringify(new URL('../scripts/test-required-sdk.mjs', import.meta.url).href)};
+    if (typeof runRequiredSdk !== 'function') throw new Error('Missing SDK runner export');
+    console.log('SDK runner imported');
+  `);
+  const result = runNode([entry, runner]);
+  assert.equal(result.status, 0, result.output);
+  assert.equal(result.output.trim(), 'SDK runner imported');
 });

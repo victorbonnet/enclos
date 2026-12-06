@@ -96,6 +96,12 @@ export async function runRequiredSdk(files, probes) {
   return success && !invalidResult ? 0 : 1;
 }
 
-if (import.meta.main) {
+// Early Node 24 releases lack import.meta.main. Compare canonical paths so
+// invoking the script through a symlink still reaches the runner.
+const isMain = import.meta.main ?? (
+  process.argv[1] !== undefined &&
+  canonicalFile(process.argv[1]) === canonicalFile(fileURLToPath(import.meta.url))
+);
+if (isMain) {
   process.exitCode = await runRequiredSdk(process.argv.slice(2), requiredProbes);
 }
