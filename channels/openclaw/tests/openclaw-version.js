@@ -24,7 +24,7 @@ export function openClawTestPackage(env = process.env) {
   if (!env.ENCLOS_OPENCLAW_PACKAGE) {
     assert.equal(env.ENCLOS_OPENCLAW_EXPECTED_VERSION, undefined,
       'ENCLOS_OPENCLAW_PACKAGE is required when ENCLOS_OPENCLAW_EXPECTED_VERSION is set');
-    return { installed: undefined, expectedVersion };
+    return { installed: undefined, installedVersion: undefined };
   }
 
   const installed = path.resolve(env.ENCLOS_OPENCLAW_PACKAGE);
@@ -37,5 +37,5 @@ export function openClawTestPackage(env = process.env) {
   }
   assert.equal(metadata?.name, 'openclaw', 'installed package metadata must name openclaw');
   assertOpenClawVersion(metadata.version, expectedVersion);
-  return { installed, expectedVersion };
+  return { installed, installedVersion: metadata.version };
 }

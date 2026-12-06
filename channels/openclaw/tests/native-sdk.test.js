@@ -12,10 +12,10 @@ import { createNativeTitles } from '../native-titles.js';
 import { createNativeApprovals } from '../native-approvals.js';
 import { message } from '../protocol.js';
 import { accountFixture, bridge, waitFor } from './helpers.js';
-
 import { openClawTestPackage } from './openclaw-version.js';
 
-const { installed, expectedVersion } = openClawTestPackage();
+const { installed, installedVersion } = openClawTestPackage();
+
 // Native database helpers also own a shared schema/lease registry. Select a
 // disposable native state root before importing any SDK runtime, not just a
 // temporary session-store filename.
@@ -44,7 +44,7 @@ test('the installed public SDK registers a channel entry directly and builds iso
   const entry = sdk.defineChannelPluginEntry({ id: 'enclos', name: 'enclos app', description: 'enclos',
     plugin: channel.plugin, setRuntime: channel.setRuntime });
   let registered;
-  entry.register({ registrationMode: 'full', runtime: { version: expectedVersion }, registerChannel(value) { registered = value.plugin; } });
+  entry.register({ registrationMode: 'full', runtime: { version: installedVersion }, registerChannel(value) { registered = value.plugin; } });
   assert.equal(registered.id, 'enclos');
   const route = conversation => routing.buildAgentSessionKey({ agentId: 'main', channel: 'enclos', accountId: 'main',
     peer: { kind: 'direct', id: sessionPeer(conversation, 'alice') }, dmScope: 'per-account-channel-peer' });
@@ -80,7 +80,7 @@ test('the combined channel registers the native approval context with its actual
     runtimeContexts: { register(params) { registration = params; return { dispose() { disposed = true; } }; } } };
   const channel = createChannel({ nativeApprovals });
   assert.equal(channel.plugin.approvalCapability, nativeApprovals.approvalCapability);
-  channel.setRuntime({ version: expectedVersion, channel: channelRuntime, config: { current: () => cfg } });
+  channel.setRuntime({ version: installedVersion, channel: channelRuntime, config: { current: () => cfg } });
   const abort = new AbortController();
   const lifetime = channel.plugin.gateway.startAccount({ cfg, accountId: 'main', abortSignal: abort.signal, setStatus() {} });
   t.after(async () => { abort.abort(); await lifetime; });
@@ -250,7 +250,7 @@ test('an installed native resolver failure reaches the app and settles answering
     session: { store: path.join(folder, 'sessions.json') } };
   let resolverCalls = 0;
   const channel = createChannel();
-  channel.setRuntime({ version: expectedVersion, config: { current: () => cfg }, channel: { routing,
+  channel.setRuntime({ version: installedVersion, config: { current: () => cfg }, channel: { routing,
     inbound: {
       ingress: { resolve: async () => ({ ingress: { admission: 'dispatch' }, senderAccess: { allowed: true }, routeAccess: { allowed: true }, activationAccess: {}, commandAccess: {} }) },
       buildContext: sdk.buildChannelInboundEventContext,
@@ -294,7 +294,7 @@ test('the native message target resolver accepts owned bridge conversations with
   const channel = createChannel();
   const targets = [];
   let resolve;
-  channel.setRuntime({ version: expectedVersion, config: { current: () => cfg }, channel: { routing,
+  channel.setRuntime({ version: installedVersion, config: { current: () => cfg }, channel: { routing,
     inbound: { ingress: { resolve: async () => ({ ingress: { admission: 'dispatch' }, senderAccess: { allowed: true }, routeAccess: { allowed: true } }) },
       buildContext: value => value, dispatch: async () => {
         for (const input of [account.home, `enclos:${account.home}`, 'home', conversation, 'home.other.scout', 'alice@example.com']) {
