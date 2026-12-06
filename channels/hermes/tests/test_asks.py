@@ -114,6 +114,80 @@ class Store(unittest.TestCase):
         self.assertEqual(listed[1]["ask"], {"decision": "Task t_2", "blocked": "Waiting on a reviewer.",
                                             "choices": [], "settled": True})
 
+    def test_an_ask_rides_the_hold_whose_event_it_names_even_within_one_second(self):
+        _, ask = asks.validate(GOOD)
+        self.asks.put("t_1", 100, ask, hold=7)
+        self.assertEqual(self.asks.attach([entry("t_1", 100, hold=7)])[0]["ask"]["decision"], GOOD["decision"])
+        # Another hold begun in the same second: the ask is not its own, and is forgotten.
+        self.assertNotIn("ask", self.asks.attach([entry("t_1", 100, hold=9)], read_at=time.time() + 1)[0])
+        self.assertEqual(json.loads(Path(self.path).read_text()), {})
+        # Settling another hold of the same second stands for that hold alone.
+        self.asks.put("t_1", 100, ask, hold=7)
+        self.asks.settle("t_1", 100, "Task t_1", hold=9)
+        [listed] = self.asks.attach([entry("t_1", 100, hold=9)])
+        self.assertEqual((listed["ask"]["decision"], listed["ask"]["settled"]), ("Task t_1", True))
+
+    def test_an_ask_kept_before_asks_named_their_hold_is_told_by_since_then_pinned(self):
+        # As an earlier plugin wrote it: no `hold`. Told by `since` while no
+        # other hold of the task began or ended in that second (`ALONE`).
+        _, ask = asks.validate(GOOD)
+        legacy = {"t_1": {"since": 100, "at": 1.0, "ask": {**ask, "asked": 5}}}
+        Path(self.path).write_text(json.dumps(legacy))
+        alone = {held_tasks.ALONE: True}
+        self.assertEqual(self.asks.attach([entry("t_1", 100, hold=7, **alone)])[0]["ask"]["asked"], 5)
+        self.assertEqual(json.loads(Path(self.path).read_text())["t_1"]["hold"], 7)
+        self.assertNotIn("ask", self.asks.attach([entry("t_1", 100, hold=9, **alone)])[0])
+
+    def test_an_ask_kept_before_asks_named_their_hold_is_not_told_by_a_second_two_holds_share(self):
+        # Synthetic: the task was resumed and held again in the ask's second
+        # before any reading pinned it. Which hold it was given for cannot be
+        # told: never attached, nor settled for the new hold, and kept while
+        # that second's hold lasts.
+        _, ask = asks.validate(GOOD)
+        legacy = {"t_1": {"since": 100, "at": 1.0, "ask": {**ask, "asked": 5}}}
+        Path(self.path).write_text(json.dumps(legacy))
+        shared = entry("t_1", 100, hold=9, **{held_tasks.ALONE: False})
+        self.assertNotIn("ask", self.asks.attach([shared], read_at=time.time() + 1)[0])
+        self.assertEqual(json.loads(Path(self.path).read_text()), legacy)
+        # Read without `ALONE` (an older reader): not attached either.
+        self.assertNotIn("ask", self.asks.attach([entry("t_1", 100, hold=9)], read_at=time.time() + 1)[0])
+        self.asks.settle("t_1", 100, "Task t_1", hold=9, alone=False)
+        [listed] = self.asks.attach([shared])
+        self.assertEqual((listed["ask"]["decision"], listed["ask"]["settled"]), ("Task t_1", True))
+        self.assertNotIn("asked", listed["ask"])
+
+    def test_what_is_recorded_for_a_hold_rides_it_and_goes_with_it(self):
+        # `record` and the subscriptions seen are kept with the hold, survive
+        # an ask, and are forgotten with the hold; a file that does not read
+        # is left as it is.
+        wakers = {held_tasks.WAKERS: {"sub-a": True, "sub-b": False}}
+        [read] = self.asks.attach([entry("t_1", 100, hold=7, **wakers)])
+        self.assertEqual(read[held_tasks.SEEN], ("sub-a",))
+        self.asks.record({"t_1": (100, 7), "t_2": (100, None)})
+        _, ask = asks.validate(GOOD)
+        self.asks.put("t_1", 100, ask, hold=7)
+        [one, two] = self.asks.attach([entry("t_1", 100, hold=7), entry("t_2", 100)])
+        self.assertEqual((one[held_tasks.SHOWN], one[held_tasks.SEEN], one["ask"]["decision"]),
+                         (True, ("sub-a",), GOOD["decision"]))
+        self.assertEqual((two[held_tasks.SHOWN], "ask" in two), (True, False))
+        self.asks.record({"t_1": (100, 7)})
+        self.assertNotIn("t_2", json.loads(Path(self.path).read_text()))
+        [again] = self.asks.attach([entry("t_1", 100, hold=8)], read_at=time.time() + 1)
+        self.assertEqual({key for key in again if key in (held_tasks.SHOWN, held_tasks.SEEN, "ask")}, set())
+        self.assertEqual(json.loads(Path(self.path).read_text()), {})
+        Path(self.path).write_text("not json")
+        with self.assertRaises(OSError):
+            self.asks.record({"t_1": (100, 8)})
+        self.assertEqual(Path(self.path).read_text(), "not json")
+
+    def test_a_reading_that_lacks_a_board_s_holds_forgets_no_ask(self):
+        _, ask = asks.validate(GOOD)
+        self.asks.put("t_1", 100, ask, hold=7)
+        self.asks.put("t_2", 100, ask, hold=8)
+        listed = self.asks.attach([entry("t_1", 100, hold=7)], read_at=time.time() + 1, prune=False)
+        self.assertIn("ask", listed[0])
+        self.assertEqual(set(json.loads(Path(self.path).read_text())), {"t_1", "t_2"})
+
     def test_a_file_that_does_not_read_is_an_error_and_is_not_written_over(self):
         Path(self.path).write_text("not json")
         with self.assertRaises(OSError):
@@ -193,6 +267,24 @@ class Tools(unittest.TestCase):
         self.assertIn("not connected", self.call("enclos_ask_person", GOOD)["error"])
         self.assertEqual(self.main._asks.attach([entry("t_1", 100)]), [entry("t_1", 100)])
 
+    def test_an_ask_for_a_hold_left_with_the_agent_is_kept(self):
+        # A task the agent created blocked, or one Hermes wakes it for, is read
+        # but not listed until it asks: the tool finds it all the same.
+        self.main._held.board.held["main"] = [entry("t_1", 100, **{held_tasks.WOKEN: True})]
+        self.assertEqual(self.call("enclos_ask_person", GOOD)["status"], "asked")
+        listed = self.main._asks.attach([entry("t_1", 100, **{held_tasks.WOKEN: True})])
+        self.assertEqual(listed[0]["ask"]["decision"], GOOD["decision"])
+
+    def test_an_ask_that_cannot_be_saved_tells_the_agent_and_keeps_nothing(self):
+        # The agent may give it again; a hold Hermes does not wake it for is
+        # listed without it all the same.
+        Path(self.main._asks.path).write_text("not json")
+        said = self.call("enclos_ask_person", GOOD)
+        self.assertIn("cannot be read", said["error"])
+        self.assertEqual(self.main._loop.called, [])
+        Path(self.main._asks.path).unlink()
+        self.assertEqual(self.main._asks.attach([entry("t_1", 100)]), [entry("t_1", 100)])
+
     def test_the_person_answered_in_the_conversation(self):
         self.call("enclos_ask_person", GOOD)
         said = self.call("enclos_person_answered", {"task": "t_1"})
@@ -237,15 +329,61 @@ class List(unittest.TestCase):
             sent.append(message)
             return True
 
-        manager = held_tasks.Manager("main", write, board=Board({"main": [entry("t_1", 100)]}))
+        held = {"main": [entry("t_1", 100, hold=1)]}
+        manager = held_tasks.Manager("main", write, board=Board(held))
         manager.bridge_supports = True
         path = os.path.join(folder.name, "main.sock.held-asks.json")
         Path(path).write_text("[")
         manager.asks = asks.Asks(path)
-        with self.assertLogs(held_tasks.logger, "ERROR"):
-            asyncio.run(manager.refresh())
-        # A list without the asks would withdraw them from the cards.
-        self.assertEqual(sent, [])
+
+        async def run():
+            with self.assertLogs(held_tasks.logger, "ERROR"):
+                await manager.refresh()
+            # A list without the asks would withdraw them from the cards:
+            # with no list sent by this process, which cards have asks is
+            # not known, so the last list stands while no hold is new.
+            await manager.refresh()
+            self.assertEqual(sent, [])
+            # A hold begun since cannot have an ask (nothing is written to an
+            # unreadable file): it is not kept from the person.
+            held["main"].insert(0, entry("t_2", 200, hold=2))
+            await manager.refresh()
+
+        asyncio.run(run())
+        self.assertEqual([[(t["task"], "ask" in t) for t in m["tasks"]] for m in sent],
+                         [[("t_2", False), ("t_1", False)]])
+        self.assertEqual(Path(path).read_text(), "[")
+
+    def test_asks_that_stop_reading_after_a_list_was_sent_keep_its_asks_and_list_new_holds(self):
+        # Synthetic: the file stops reading as JSON once a list was sent.
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        sent = []
+
+        async def write(message):
+            sent.append(message)
+            return True
+
+        held = {"main": [entry("t_1", 100, hold=1)]}
+        manager = held_tasks.Manager("main", write, board=Board(held))
+        manager.bridge_supports = True
+        path = os.path.join(folder.name, "main.sock.held-asks.json")
+        manager.asks = asks.Asks(path)
+        _, ask = asks.validate(GOOD)
+        manager.asks.put("t_1", 100, ask, hold=1)
+
+        async def run():
+            await manager.refresh()
+            Path(path).write_text("[")
+            held["main"].insert(0, entry("t_2", 200, hold=2))
+            with self.assertLogs(held_tasks.logger, "ERROR"):
+                await manager.refresh()
+
+        asyncio.run(run())
+        self.assertEqual([[(t["task"], t.get("ask", {}).get("decision")) for t in m["tasks"]] for m in sent],
+                         [[("t_1", GOOD["decision"])], [("t_2", None), ("t_1", GOOD["decision"])]])
+        self.assertEqual(sent[0]["tasks"][0]["ask"], sent[1]["tasks"][1]["ask"])
+        self.assertTrue(all(held_tasks.HOLD not in t for m in sent for t in m["tasks"]))
 
 
 class Hint(unittest.TestCase):
@@ -254,6 +392,11 @@ class Hint(unittest.TestCase):
         self.assertIn("enclos_ask_person", text)
         self.assertIn("enclos_person_answered", text)
         self.assertLess(len(text), 700)
+
+    def test_the_hint_says_a_task_created_blocked_for_the_person_reaches_them_at_once(self):
+        self.assertIn("initial_status blocked", asks.HINT)
+        self.assertIn("at once", asks.HINT)
+        self.assertNotIn("minutes", asks.HINT)
 
 
 if __name__ == "__main__":

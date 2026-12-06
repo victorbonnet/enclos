@@ -7,11 +7,19 @@ as the person's message.
 
 The agent calls `enclos_ask_person` for a task it created that is held now,
 and `enclos_person_answered` when the person answered in the conversation
-instead. An ask is kept for the hold it was given for (the task and its
-`since`), in a file beside the agent's socket so a gateway restart keeps
-it, attached to that task in each `held_tasks` (`held_tasks.Manager`) and
-forgotten once the task is no longer held or is held anew. A hold Hermes
-wakes the agent for reaches the person only with an ask (ADR 0072).
+instead. An ask is kept for the hold it was given for (the task, its
+`since` and the id of the event that holds it, `held_tasks.HOLD`), in a file
+beside the agent's socket so a gateway restart keeps it, attached to that
+task in each `held_tasks` (`held_tasks.Manager`) and forgotten once the task
+is no longer held or is held anew. A hold Hermes wakes the agent for reaches
+the person only with an ask (ADR 0072); any other hold, a task the agent
+created for itself already blocked among them, is listed at once, and an
+ask attached to it when given.
+
+The same file keeps, for the same hold, what `held_tasks.Manager` must still
+know after a restart: that a list the bridge took carried it (`shown`), and
+the subscriptions it saw before the hold's event (`woken`). A file that
+cannot be read is never written over: every call reads it first and raises.
 """
 
 import json
@@ -37,8 +45,9 @@ MAX_CHOICE_CHARS = 80
 # in every turn.
 HINT = (
     "When a kanban task you created stops, act on it yourself first: answer its assignee, resume it or end it. "
-    "The person sees it only once you call enclos_ask_person, which you do when only they can decide. They "
-    "decide from its card alone, so say what was tried, why it stopped and what each choice costs. "
+    "Call enclos_ask_person when only the person can decide. A task you create for yourself with "
+    "initial_status blocked reaches them at once with its title alone: ask about it right after. They decide "
+    "from its card alone, so say what was tried, why it stopped and what each choice costs. "
     "The answer comes back to you as their message naming the task. If they answer in the conversation "
     "instead, call enclos_person_answered. Write for the person: no run numbers, hashes or board terms."
 )
@@ -84,55 +93,161 @@ class Asks:
                 os.unlink(temporary)
             raise
 
-    def put(self, task: str, since: int, ask: dict[str, Any]) -> None:
-        """Keeps `ask` for `task`'s hold since `since`, replacing any earlier
-        one, stamped `asked` so the same words asked again read as a new
-        question to the bridge."""
+    def put(self, task: str, since: int, ask: dict[str, Any], hold: Optional[int] = None) -> None:
+        """Keeps `ask` for `task`'s hold since `since`, whose event is `hold`
+        (`held_tasks.HOLD`, None when the board has none), replacing any
+        earlier one, stamped `asked` so the same words asked again read as a
+        new question to the bridge."""
         with self._lock:
             data = self._read()
             now = time.time()
-            data[task] = {"since": since, "at": now, "ask": {**ask, "asked": int(now * 1000)}}
+            before = data.get(task)
+            # What else was kept for this very hold (`record`, `attach`) stays.
+            marks = ({key: before[key] for key in ("shown", "woken") if key in before}
+                     if isinstance(before, dict) and "hold" in before and before.get("since") == since
+                     and before["hold"] == hold else {})
+            data[task] = {"since": since, **_hold(hold), "at": now, "ask": {**ask, "asked": int(now * 1000)},
+                          **marks}
             self._write(data)
 
-    def settle(self, task: str, since: int, title: str, reason: str = "") -> None:
+    def settle(self, task: str, since: int, title: str, reason: str = "", hold: Optional[int] = None,
+               alone: bool = False) -> None:
         """The person answered `task`'s hold in the conversation: its ask is
         `settled`. When the agent never asked, the task's own title and
-        reason stand for it, as the card already shows them."""
+        reason stand for it, as the card already shows them. `alone` is the
+        hold's `held_tasks.ALONE` (`_same_hold`)."""
         with self._lock:
             data = self._read()
             kept = data.get(task)
-            if not isinstance(kept, dict) or kept.get("since") != since or not isinstance(kept.get("ask"), dict):
-                kept = {"since": since, "at": time.time(),
+            if (not isinstance(kept, dict) or not _same_hold(kept, since, hold, alone)
+                    or not isinstance(kept.get("ask"), dict)):
+                kept = {"since": since, **_hold(hold), "at": time.time(),
                         "ask": {"decision": title or task, "blocked": reason[:MAX_BLOCKED_CHARS], "choices": []}}
+            kept = {**kept, **_hold(hold)}
             kept["ask"]["settled"] = True
             data[task] = kept
             self._write(data)
 
-    def attach(self, held: list[dict[str, Any]], read_at: float = 0.0) -> list[dict[str, Any]]:
+    def attach(self, held: list[dict[str, Any]], read_at: float = 0.0, prune: bool = True) -> list[dict[str, Any]]:
         """`held`, the agent's held tasks as read from `read_at` on, each with
-        the ask kept for its hold. An ask for a task no longer held, or held
-        anew, is forgotten, unless it was kept after that reading began: the
-        reading may predate the hold it is for. Raises when the asks cannot
-        be read."""
+        what is kept for its hold: its ask, whether a list the bridge took
+        carried it (`held_tasks.SHOWN`, `record`) and the subscriptions seen
+        to wake the agent for it (`held_tasks.SEEN`). A hold read with a
+        subscription that will wake the agent for it (`held_tasks.WAKERS`)
+        has that subscription kept for it.
+
+        What is kept for a task no longer held, or held anew, is forgotten,
+        unless it was kept after that reading began: the reading may predate
+        the hold it is for. With `prune` false (a reading that lacks a
+        board's holds since its last good one), none is forgotten. An ask kept
+        before asks named their hold's event is told by its `since` while no
+        other hold of the task began or ended in that second
+        (`held_tasks.ALONE`), and then pinned to that hold; while one did, it
+        is neither attached nor forgotten. Raises when the asks cannot be
+        read, and then writes nothing."""
         with self._lock:
             data = self._read()
-            current = {entry["task"]: entry["since"] for entry in held}
-
-            def usable(value: Any) -> bool:
-                return isinstance(value, dict) and isinstance(value.get("ask"), dict)
-
-            matching = {task: value for task, value in data.items()
-                        if usable(value) and current.get(task) == value.get("since")}
-            kept = {task: value for task, value in data.items()
-                    if task in matching or (usable(value) and isinstance(value.get("at"), (int, float))
-                                            and value["at"] >= read_at)}
+            current = {entry["task"]: entry for entry in held}
+            now = time.time()
+            matching: dict[str, dict[str, Any]] = {}
+            kept: dict[str, Any] = {}
+            for task, value in data.items():
+                entry = current.get(task)
+                if not isinstance(value, dict):
+                    if not prune:
+                        kept[task] = value
+                    continue
+                if entry is not None and _same_hold(value, entry["since"], entry.get(held_tasks.HOLD),
+                                                    entry.get(held_tasks.ALONE, False)):
+                    value = {**value, **_hold(entry.get(held_tasks.HOLD))}
+                    matching[task] = kept[task] = value
+                elif entry is not None and "hold" not in value and value.get("since") == entry["since"]:
+                    # An earlier plugin's, which may be this hold's or an
+                    # earlier one of its second: kept, never attached.
+                    kept[task] = value
+                elif not prune or (isinstance(value.get("at"), (int, float)) and value["at"] >= read_at):
+                    kept[task] = value
+            for task, entry in current.items():
+                hold = entry.get(held_tasks.HOLD)
+                covering = sorted(name for name, covers in (entry.get(held_tasks.WAKERS) or {}).items() if covers)
+                if not covering or hold is None:
+                    continue
+                value = kept.get(task)
+                if value is None:
+                    value = {"since": entry["since"], "hold": hold, "at": now}
+                elif task not in matching:
+                    continue          # kept for another hold: left as it is
+                seen = _names(value.get("woken"))
+                if not set(covering) <= set(seen):
+                    matching[task] = kept[task] = {**value, "woken": sorted({*seen, *covering})}
             if kept != data:
                 try:
                     self._write(kept)
                 except OSError as error:
                     logger.warning("The held tasks' asks cannot be saved (%s)", error)
-        return [{**entry, "ask": matching[entry["task"]]["ask"]} if entry["task"] in matching else entry
-                for entry in held]
+
+        def annotated(entry: dict[str, Any]) -> dict[str, Any]:
+            value = matching.get(entry["task"])
+            if value is None:
+                return entry
+            extra: dict[str, Any] = {}
+            if isinstance(value.get("ask"), dict):
+                extra["ask"] = value["ask"]
+            if value.get("shown") is True:
+                extra[held_tasks.SHOWN] = True
+            if _names(value.get("woken")):
+                extra[held_tasks.SEEN] = tuple(_names(value.get("woken")))
+            return {**entry, **extra}
+
+        return [annotated(entry) for entry in held]
+
+    def record(self, shown: dict[str, tuple[Any, Any]]) -> None:
+        """Records that the holds of `shown` (by task, each `(since, hold)`)
+        were in the last list the bridge took, and no other: `attach` then
+        reads them `held_tasks.SHOWN`, in this process or after a restart.
+        A task's entry kept for another hold is left as it is. Raises when
+        the asks cannot be read, and then writes nothing."""
+        with self._lock:
+            data = self._read()
+            now = time.time()
+            kept: dict[str, Any] = {}
+            for task, value in data.items():
+                if isinstance(value, dict) and "shown" in value and task not in shown:
+                    value = {key: item for key, item in value.items() if key != "shown"}
+                    if not ({"ask", "woken"} & set(value)):
+                        continue      # nothing else was kept for it
+                kept[task] = value
+            for task, (since, hold) in shown.items():
+                value = kept.get(task)
+                if value is None:
+                    kept[task] = {"since": since, **_hold(hold), "at": now, "shown": True}
+                elif (isinstance(value, dict) and value.get("since") == since and value.get("hold") == hold
+                      and value.get("shown") is not True):
+                    kept[task] = {**value, "shown": True}
+            if kept != data:
+                self._write(kept)
+
+
+def _names(value: Any) -> list[str]:
+    return [name for name in value if isinstance(name, str)] if isinstance(value, list) else []
+
+
+def _hold(hold: Optional[int]) -> dict[str, int]:
+    return {} if hold is None else {"hold": hold}
+
+
+def _same_hold(kept: dict[str, Any], since: Any, hold: Optional[int], alone: bool = False) -> bool:
+    """Whether what `kept` holds was kept for the hold since `since` whose
+    event is `hold`. One that names its hold's event is told by it. One kept
+    without (before asks named it, or for a hold the board gave no event)
+    is told by `since` alone, which cannot tell two holds of one second
+    apart: for a hold that has an event, only while no other hold of the
+    task began or ended in that second (`alone`, `held_tasks.ALONE`)."""
+    if kept.get("since") != since:
+        return False
+    if "hold" in kept:
+        return kept["hold"] == hold
+    return hold is None or alone is True
 
 
 class _quiet:
@@ -209,7 +324,7 @@ def register(ctx, adapters: list, current_agent: Callable[[], Optional[str]]) ->
             task, wanted = validate(args)
             adapter = channel()
             entry = held_now(adapter, task)
-            adapter._asks.put(task, entry["since"], wanted)
+            adapter._asks.put(task, entry["since"], wanted, hold=entry.get(held_tasks.HOLD))
             adapter._loop.call_soon_threadsafe(adapter._held.poke)
             logger.info("Held task %s: handed to the person", task)
             return json.dumps({"status": "asked", "message": (
@@ -225,7 +340,8 @@ def register(ctx, adapters: list, current_agent: Callable[[], Optional[str]]) ->
             task = _line(args.get("task"), "the task's id", 256)
             adapter = channel()
             entry = held_now(adapter, task)
-            adapter._asks.settle(task, entry["since"], entry.get("title", ""), entry.get("reason", ""))
+            adapter._asks.settle(task, entry["since"], entry.get("title", ""), entry.get("reason", ""),
+                                 hold=entry.get(held_tasks.HOLD), alone=entry.get(held_tasks.ALONE, False))
             adapter._loop.call_soon_threadsafe(adapter._held.poke)
             return json.dumps({"status": "answered", "message": "The task's card no longer waits on the person."})
         except Exception as error:
