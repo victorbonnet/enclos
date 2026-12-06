@@ -60,7 +60,7 @@ h1 { font-size: clamp(30px, 9.2vw, 66px); line-height: 1.05; letter-spacing: -0.
    serif sentence is its own block. Below 720 px the serif sentence takes a
    second, set break after "from", so the last line is "your phone.", never
    "phone." alone. Sizes: 29 px below 720, 25 px below 360 (sized for Arial,
-   the widest face the stack loads), 48 px up to 960, at most 40 px beside the
+   the widest face the stack loads), 48 px below 1144, at most 40 px beside the
    phone and terminal. */
 .hero h1 { font-size: 29px; line-height: 1.1; letter-spacing: -0.05em; }
 .serif-word { font-family: var(--serif); font-weight: 400; font-style: italic; color: var(--accent); letter-spacing: -0.04em; }
@@ -71,14 +71,8 @@ h1 { font-size: clamp(30px, 9.2vw, 66px); line-height: 1.05; letter-spacing: -0.
 .install code { color: var(--lime); overflow-wrap: anywhere; }
 .copy-button:focus-visible { outline-color: var(--lime); }
 .copy-button { min-height: 44px; padding: 4px 14px; font-family: var(--mono); font-size: 12px; color: var(--panel-text); background: transparent; border: 1px solid var(--panel-line); }
-/* On a phone the order is headline, lead, phone frame, install line, Today
-   line, terminal: the phone is above the fold, the install line is not
-   buried under the terminal. */
-.hero-copy, .hero-visual { display: contents; }
-.hero .phone-figure { order: 3; margin-top: 28px; }
-.hero .install { order: 4; }
-.hero .today { order: 5; }
-.hero .terminal { order: 6; margin-top: 20px; }
+.hero .phone-figure { width: min(100%, 358px); margin-top: 28px; }
+.hero .terminal { margin-top: 20px; }
 
 /* The phone frame: HTML and CSS only, from the page's tokens. Decorative;
    its figcaption carries what it shows. */
@@ -242,7 +236,12 @@ th { color: var(--text); font-weight: 600; border-top: 0; }
 @media (min-width: 720px) {
   .wrap { width: min(1080px, 100% - 64px); }
   h1 { font-size: 56px; }
-  .hero h1 { font-size: 48px; }
+  .hero h1 { font-size: 48px; white-space: normal; }
+  .hero-copy { grid-area: copy; }
+  .hero .phone-figure { grid-area: phone; }
+  .hero .install { grid-area: install; }
+  .hero .today { grid-area: today; }
+  .hero .terminal { grid-area: terminal; }
   .terminal pre { padding: 20px; font-size: 13px; }
   .terminal figcaption { padding-inline: 20px; }
   .machines-pair { grid-template-columns: 300px minmax(0, 1fr); gap: 40px; }
@@ -254,19 +253,43 @@ th { color: var(--text); font-weight: 600; border-top: 0; }
   .cheatsheet > div { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 24px; }
 }
 
+@media (720px <= width < 1144px) {
+  .hero {
+    grid-template-columns: 280px minmax(0, 1fr);
+    grid-template-rows: auto auto 1fr auto;
+    grid-template-areas:
+      "copy copy"
+      "phone install"
+      "phone today"
+      "terminal terminal";
+    column-gap: 32px;
+    align-items: start;
+  }
+}
+
 @media (min-width: 960px) {
-  /* The copy in the first column; the phone (220 px) and the terminal share the second. */
-  .hero { grid-template-columns: minmax(0, 1.06fr) minmax(0, 1fr); align-items: start; gap: 56px; padding-block: 64px 80px; }
-  .hero-copy { display: block; }
-  .hero-visual { display: grid; grid-template-columns: 220px minmax(0, 1fr); gap: 20px; align-items: start; }
-  .hero .phone-figure, .hero .terminal { margin-top: 0; }
-  /* Each line of the headline stays whole in its column. */
   h1 { font-size: min(3.85vw, 44px); white-space: nowrap; }
-  .hero h1 { font-size: min(3.2vw, 40px); }
   .start { grid-template-columns: 0.8fr 1.2fr; align-items: center; gap: 56px; padding-block: 88px; }
   .policy { padding-block: 72px 88px; }
   .policy-compile { grid-template-columns: minmax(0, 0.8fr) auto minmax(0, 1.2fr); align-items: center; gap: 16px; }
   .compiles-to { transform: none; }
+}
+
+@media (min-width: 1144px) {
+  /* The 1080px wrap plus 64px of gutters gives the 220px phone a 257px terminal. */
+  .hero {
+    grid-template-columns: calc((100% - 56px) * 0.51456) 56px 220px 20px minmax(0, 1fr);
+    grid-template-rows: auto auto 1fr;
+    grid-template-areas:
+      "copy    . phone . terminal"
+      "install . phone . terminal"
+      "today   . phone . terminal";
+    align-items: start;
+    padding-block: 64px 80px;
+  }
+  .hero .phone-figure, .hero .terminal { margin-top: 0; }
+  /* Each line of the headline stays whole in its column. */
+  .hero h1 { font-size: min(3.2vw, 40px); white-space: nowrap; }
 }
 
 @media (prefers-reduced-motion: reduce) {
