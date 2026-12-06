@@ -7,10 +7,11 @@ route to the host. Text and unsolicited output are baseline. Typing, native
 command discovery, files, exact tool events and sandbox policy requests are negotiated
 only when their native adapters/hooks have been registered.
 
-CI targets **OpenClaw 2026.12.3** for the native SDK tests. The channel requires
-OpenClaw 2026.11.5 or newer and checks the native interfaces at account startup.
-CI covers only the tested release. Source observations cited for 2026.11.5
-remain unverified for later releases. The SDK is experimental.
+CI runs the native SDK tests on Linux and macOS with **OpenClaw 2026.12.3**
+(tested) and **OpenClaw 2026.11.5** (minimum). The channel requires the minimum
+release or newer and checks the native interfaces at account startup.
+Source observations cited for 2026.11.5 remain unverified for later releases.
+The SDK is experimental.
 The installer-as-served policy still applies.
 There are no runtime dependencies besides Node's standard library and the host's
 public `openclaw/plugin-sdk` entry points.
@@ -241,8 +242,13 @@ ENCLOS_OPENCLAW_PACKAGE=/path/to/installed/openclaw node --test channels/opencla
 The build uses Node's type stripper to emit `index.js` from `index.ts`; the emitted
 JavaScript ships with enclos. No TypeScript compiler or upstream development
 dependencies are installed. The transport tests use disposable Unix sockets and
-fake secrets, and read the Rust/Hermes wire fixtures. Native SDK registration and
-session-key checks are optional when the exact installed package is unavailable.
+fake secrets, and read the Rust/Hermes wire fixtures. Set `ENCLOS_OPENCLAW_PACKAGE`
+to the installed OpenClaw package directory to enable the native SDK probes.
+The installed version must match `TESTED_OPENCLAW` by default. To probe another
+supported release, set `ENCLOS_OPENCLAW_EXPECTED_VERSION` to its exact version.
+The native SDK tests fail if that variable is set without `ENCLOS_OPENCLAW_PACKAGE`
+or if the installed version differs from the expected version. With both variables
+unset, the native SDK probes are skipped.
 The approval test harness uses public SDK lifecycle calls and an in-memory
 canonical resolver transport: it verifies native action sets, exact reviewer
 parameters and receipts without starting a gateway client or executing a command.
