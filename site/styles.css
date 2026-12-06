@@ -56,13 +56,9 @@ code { font-family: var(--mono); font-size: 13px; }
 .hero { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0; padding-block: 40px 56px; }
 .hero figure { min-width: 0; }
 h1 { font-size: clamp(30px, 9.2vw, 66px); line-height: 1.05; letter-spacing: -0.05em; }
-/* The headline: the break after "running." holds at every width, since the
-   serif sentence is its own block. Below 720 px the serif sentence takes a
-   second, set break after "from", so the last line is "your phone.", never
-   "phone." alone. Sizes: 29 px below 720, 25 px below 360 (sized for Arial,
-   the widest face the stack loads), 48 px below 1144, at most 40 px beside the
-   phone and terminal. */
-.hero h1 { font-size: 29px; line-height: 1.1; letter-spacing: -0.05em; }
+/* The serif sentence starts on its own line. Narrow screens add a break
+   after "from". Each line can still wrap as the text size increases. */
+.hero h1 { font-size: 1.75rem; line-height: 1.1; letter-spacing: -0.05em; overflow-wrap: anywhere; }
 .serif-word { font-family: var(--serif); font-weight: 400; font-style: italic; color: var(--accent); letter-spacing: -0.04em; }
 .serif-line { display: block; margin-top: 0.06em; }
 .br-narrow { display: none; }
@@ -224,12 +220,15 @@ th { color: var(--text); font-weight: 600; border-top: 0; }
 .site-footer div { display: flex; flex-wrap: wrap; gap: 0 20px; }
 .site-footer a { display: inline-flex; align-items: center; min-height: 44px; color: var(--text-muted); }
 
-/* Narrow screens: the headline's set break, and one step down at 320 px. */
+/* Keep the set lines within the narrow column with wider fallback fonts. */
 @media (max-width: 719px) {
   .br-narrow { display: inline; }
 }
+@media (max-width: 383px) {
+  .hero h1 { font-size: 1.625rem; }
+}
 @media (max-width: 359px) {
-  .hero h1 { font-size: 25px; }
+  .hero h1 { font-size: 1.4rem; }
 }
 
 /* Wider screens */
@@ -288,8 +287,7 @@ th { color: var(--text); font-weight: 600; border-top: 0; }
     padding-block: 64px 80px;
   }
   .hero .phone-figure, .hero .terminal { margin-top: 0; }
-  /* Each line of the headline stays whole in its column. */
-  .hero h1 { font-size: min(3.2vw, 40px); white-space: nowrap; }
+  .hero h1 { font-size: min(3.2vw, 40px); white-space: normal; }
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -106,6 +106,7 @@ work  stopped   Hermes 0.23.2, logged in              1.7 GB
 <span class="command">enclos app serve</span>
 
 <span class="comment"># in another terminal</span>
+<span class="command">export PATH="$HOME/.local/bin:$PATH"</span>
 <span class="command">tailscale serve --bg 47100</span>
 <span class="command">enclos app pair</span></code></pre>
             <figcaption>Scan the pairing code in the app, then confirm the device in the terminal.</figcaption>
@@ -146,7 +147,7 @@ work  stopped   Hermes 0.23.2, logged in              1.7 GB
             </div>
             <div class="ask-copy">
               <h3>Review a command.</h3>
-              <p class="body">The app can show the full command and its reason. Only the host’s person can decide, and the app needs a bridge and channel that support Hermes’s exact approval API. Older Hermes versions without that API show the request as text only.</p>
+              <p class="body">The app can show the full command and its reason. In the app, only the host’s person can decide. Hermes can also receive decisions through the runtime’s own interfaces while it is still waiting. App approval controls require a bridge and channel that support Hermes’s exact approval API. If the request appears as text only, nothing in the app can decide it.</p>
               <p class="host-line">The bridge refuses typed approval commands in app conversations.</p>
             </div>
           </article>
@@ -192,7 +193,7 @@ work  stopped   Hermes 0.23.2, logged in              1.7 GB
         <div class="policy-intro">
           <h2 id="policy-heading">One policy, compiled for each backend.</h2>
           <p class="policy-lead">The phone reaches an agent you left running; the policy on its machine decides what that agent can do.</p>
-          <p>You write one small file. enclos compiles it to what your sandbox’s backend enforces, and refuses what that backend cannot. Changes limited to the network mode, lists or logging can go live without a restart. The <code>network.listen</code> setting is fixed at launch.</p>
+          <p>You write one small file. enclos compiles it for your sandbox’s backend. Changes limited to the network mode, lists or logging can go live without a restart. The <code>network.listen</code> setting is fixed at launch. On Linux with bubblewrap, <code>listen = false</code> is accepted and listed as unenforced in the compiled policy. Other sessions in the same sandbox can still reach a listener.</p>
         </div>
         <div class="policy-compile">
           <figure class="terminal">
@@ -223,7 +224,7 @@ allow_add = ["api.telegram.org"]</code></pre>
             <figcaption>What Seatbelt enforces on macOS, shortened.</figcaption>
           </figure>
         </div>
-        <p class="policy-after">While affected sessions run, an edit that changes filesystem rules, <code>network.listen</code>, secret grants or limits waits as pending, including any network allowlist changes in that edit. Run <code>enclos policy apply lab</code> to restart into a pending policy. Use <code>enclos --yes policy apply lab</code> when the restart ends a session you started. With <code>enclos --yes policy edit lab</code>, the restart happens during the edit if it introduces changed launch-time rules and affected sessions are running. Read the proxy’s log on the machine with <code>enclos net log lab</code>.</p>
+        <p class="policy-after">While affected sessions run, an edit that changes filesystem rules, <code>network.listen</code>, secret grants or limits waits as pending, including any network changes in that edit. Run <code>enclos policy apply lab</code> to restart into a pending policy. Use <code>enclos --yes policy apply lab</code> when the restart ends a session you started. With <code>enclos --yes policy edit lab</code>, the restart happens during the edit if it introduces changed launch-time rules and affected sessions are running. Read the proxy’s log on the machine with <code>enclos net log lab</code>.</p>
         <p class="today">Today: Seatbelt on macOS and bubblewrap on Linux. Moving a policy from one to the other is not yet shown.</p>
         <a class="text-link" href="./policy-compilation.html">How a policy compiles <span aria-hidden="true">→</span></a> <a class="text-link" href="./policy-compilation.html#settings">Every setting <span aria-hidden="true">→</span></a>
       </section>
@@ -236,8 +237,8 @@ allow_add = ["api.telegram.org"]</code></pre>
         <dl class="commands">
           <div><dt><code>enclos status</code></dt><dd>every sandbox on this machine and its agents</dd></div>
           <div><dt><code>enclos sandbox list</code></dt><dd>every sandbox, its policy version and state</dd></div>
-          <div><dt><code>enclos net log lab</code></dt><dd>every connection</dd></div>
-          <div><dt><code>enclos net denied lab</code></dt><dd>what was refused</dd></div>
+          <div><dt><code>enclos net log lab</code></dt><dd>recorded proxy events, with gaps if recording fails</dd></div>
+          <div><dt><code>enclos net denied lab</code></dt><dd>recorded proxy refusals</dd></div>
           <div><dt><code>enclos audit</code></dt><dd>audit entries for state-changing enclos commands, including failed or unfinished attempts</dd></div>
           <div><dt><code>enclos app serve</code></dt><dd>the bridge a phone pairs with</dd></div>
           <div><dt><code>enclos app pair</code></dt><dd>a code to scan, then your confirmation</dd></div>
@@ -251,12 +252,13 @@ allow_add = ["api.telegram.org"]</code></pre>
           <p>You need an Apple silicon Mac on macOS 15 or later, or Linux on x86_64 or arm64 (Ubuntu 24.04 or 26.04, Debian 13, 64-bit Raspberry Pi OS) with systemd 254 or later, bubblewrap and user namespaces. You also need an account with a model provider Hermes supports, and about 2.5 GB free per sandbox.</p>
           <p>On Linux, install bubblewrap first (<code>sudo apt install bubblewrap</code>); Ubuntu 24.04 also needs an AppArmor rule for it. See the <a href="./getting-started.html#linux">Linux requirements</a>.</p>
           <p>To reach it from your phone: the <a href="https://github.com/victorbonnet/enclos-app">enclos app</a> on Android, and Tailscale on the phone and on each machine. The app is built from source with <code>just android</code> for now: no release build is configured, and iOS is not started.</p>
-          <p>Use OpenSSL to generate a token for <code>lab/main</code> and grant it before configuring the <a href="https://github.com/victorbonnet/enclos/blob/main/docs/release-notes/0.5.0.md#the-mobile-app-and-its-bridge">app channel</a>. The commands with <code>--yes</code> confirm any required sandbox or Hermes service restarts. The bridge discovers channels at startup, so if it’s already running, stop it with Ctrl-C and start it again after configuring the channel.</p>
+          <p>Use OpenSSL to generate a token for <code>lab/main</code> and grant it before configuring the <a href="https://github.com/victorbonnet/enclos/blob/main/docs/release-notes/0.5.0.md#the-mobile-app-and-its-bridge">app channel</a>. The commands with <code>--yes</code> confirm any required sandbox or Hermes service restarts. In enclos 0.5.0, if the bridge is already running, stop it with Ctrl-C and start it again after configuring the channel. The development version refreshes its channel list while running.</p>
           <a class="text-link" href="./getting-started.html">Getting started guide <span aria-hidden="true">→</span></a> <a class="text-link" href="./cheatsheet.html">Every command <span aria-hidden="true">→</span></a>
           <p>The <a href="https://github.com/victorbonnet/enclos/tree/main/plugins/enclos">enclos plugin</a> can walk you through setup. Use <code>/enclos:setup</code> in Claude Code or <code>$setup</code> in Codex.</p>
         </div>
         <div class="terminal">
           <pre><code><span class="command">curl -fsSL https://enclos.dev/install.sh | bash</span>
+<span class="command">export PATH="$HOME/.local/bin:$PATH"</span>
 <span class="command">enclos init</span>
 
 <span class="comment"># Seatbelt on macOS, bubblewrap on Linux</span>
@@ -280,6 +282,7 @@ allow_add = ["api.telegram.org"]</code></pre>
 <span class="command">enclos app serve</span>
 
 <span class="comment"># in another terminal, with the bridge running</span>
+<span class="command">export PATH="$HOME/.local/bin:$PATH"</span>
 <span class="command">tailscale serve --bg 47100</span>
 <span class="command">enclos app pair</span>
 
