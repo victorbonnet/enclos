@@ -116,6 +116,9 @@ impl Engine {
     ) -> Result<Planned<PolicyApplied>> {
         self.require_sandbox(name)?;
         let target = self.version_snapshot(name, to)?;
+        // A runtime's destinations come back with the runtime recorded,
+        // never from history; checked again under the lock.
+        self.refuse_layer_without_its_runtime(name, &target, &format!("v{to}"))?;
         let text = target.overrides_text().to_owned();
         // Checked again as any policy stored: its paths as they are now, and
         // the secrets it grants, one of which may have been removed since.
