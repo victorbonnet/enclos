@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { realpathSync } from 'node:fs';
 import { finished } from 'node:stream/promises';
 import { run } from 'node:test';
 import { spec } from 'node:test/reporters';
@@ -24,13 +25,35 @@ const requiredProbes = [
   ]],
 ].map(([file, names]) => [fileURLToPath(new URL(`../tests/${file}`, import.meta.url)), names]);
 
+function canonicalFile(file) {
+  try {
+    return realpathSync.native(file);
+  } catch (error) {
+    if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') throw error;
+    return undefined;
+  }
+}
+
 export async function runRequiredSdk(files, probes) {
+  // Node can inherit test filters from startup options and omit tests without
+  // emitting skip events. Option files can also supply filters indirectly.
+  const optionSource = process.env.NODE_OPTIONS ? 'NODE_OPTIONS'
+    : process.execArgv.length ? 'Node CLI options' : undefined;
+  if (optionSource) {
+    console.error(`Required OpenClaw SDK run does not support ${optionSource}. Run plain node with NODE_OPTIONS unset.`);
+    return 1;
+  }
+
   assert.ok(files.length, 'Pass the channel test files to run');
   assert.notEqual(process.env.ENCLOS_OPENCLAW_EXPECTED_VERSION, undefined,
     'ENCLOS_OPENCLAW_EXPECTED_VERSION is required for the SDK test run');
   expectedOpenClawVersion();
 
-  const missing = new Map(probes.map(([file, names]) => [file, new Set(names)]));
+  const missing = probes.map(([file, names]) => ({
+    file,
+    canonical: canonicalFile(file),
+    names: new Set(names),
+  }));
   let success = false;
   const results = run({ files });
   results.on('test:summary', summary => {
@@ -49,8 +72,13 @@ export async function runRequiredSdk(files, probes) {
       invalidResult = true;
     } else if (!passed) {
       invalidResult = true;
-    } else if (details.type === 'test') {
-      missing.get(file)?.delete(name);
+    } else if (details.type === 'test' && file !== undefined) {
+      const canonical = canonicalFile(file);
+      if (canonical !== undefined) {
+        for (const probe of missing) {
+          if (probe.canonical === canonical) probe.names.delete(name);
+        }
+      }
     }
   }
   results.on('test:pass', result => recordResult(result, true));
@@ -59,7 +87,7 @@ export async function runRequiredSdk(files, probes) {
   report.pipe(process.stdout, { end: false });
   await finished(report, { cleanup: true });
 
-  for (const [file, names] of missing) {
+  for (const { file, names } of missing) {
     for (const name of names) {
       console.error(`Required OpenClaw SDK probe did not pass: ${file}: ${name}`);
       invalidResult = true;

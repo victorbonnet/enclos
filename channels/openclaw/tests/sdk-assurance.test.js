@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -12,18 +12,20 @@ const importMarker = 'SDK fixture evaluated';
 const runner = fileURLToPath(new URL('../scripts/test-required-sdk.mjs', import.meta.url));
 
 function scratch(t) {
-  const dir = mkdtempSync(path.join(tmpdir(), 'enclos-sdk-assurance-'));
+  const dir = mkdtempSync(path.join(realpathSync(tmpdir()), 'enclos-sdk-assurance-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   return dir;
 }
 
-function runNode(args, { installed, expected, input } = {}) {
+function runNode(args, { installed, expected, input, nodeOptions } = {}) {
   const env = { ...process.env };
+  delete env.NODE_OPTIONS;
   delete env.NODE_TEST_CONTEXT;
   delete env.ENCLOS_OPENCLAW_PACKAGE;
   delete env.ENCLOS_OPENCLAW_EXPECTED_VERSION;
   if (installed !== undefined) env.ENCLOS_OPENCLAW_PACKAGE = installed;
   if (expected !== undefined) env.ENCLOS_OPENCLAW_EXPECTED_VERSION = expected;
+  if (nodeOptions !== undefined) env.NODE_OPTIONS = nodeOptions;
   const result = spawnSync(process.execPath, args, { env, input, encoding: 'utf8', timeout: 30_000 });
   assert.ifError(result.error);
   assert.equal(result.signal, null);
@@ -97,14 +99,16 @@ test('required SDK runner enforces test outcomes and individual probe coverage',
   const approvals = path.join(fixture, 'native-approvals.test.cjs');
   const files = [sdk, approvals];
   const probes = [[sdk, ['SDK one', 'SDK two']], [approvals, ['approval probe']]];
-  const run = (selected = files) => runNode(['-', runner, ...selected], {
-    expected: TESTED_OPENCLAW,
-    input: `
-      import { pathToFileURL } from 'node:url';
-      const { runRequiredSdk } = await import(pathToFileURL(process.argv[2]));
-      process.exitCode = await runRequiredSdk(process.argv.slice(3), ${JSON.stringify(probes)});
-    `,
-  });
+  const run = (selected = files, { required = probes, nodeOptions, nodeArgs = [] } = {}) =>
+    runNode([...nodeArgs, '-', runner, ...selected], {
+      expected: TESTED_OPENCLAW,
+      nodeOptions,
+      input: `
+        import { pathToFileURL } from 'node:url';
+        const { runRequiredSdk } = await import(pathToFileURL(process.argv[2]));
+        process.exitCode = await runRequiredSdk(process.argv.slice(3), ${JSON.stringify(required)});
+      `,
+    });
   const writeTests = (file, names, extra = '') => writeFileSync(file,
     "const { describe, test } = require('node:test');\n" +
     names.map(name => `test(${JSON.stringify(name)}, () => {});\n`).join('') + extra);
@@ -113,6 +117,14 @@ test('required SDK runner enforces test outcomes and individual probe coverage',
 
   await t.test('all probes pass', () => {
     const result = run();
+    assert.equal(result.status, 0, result.output);
+  });
+
+  await t.test('all probes pass through a symlinked test directory', () => {
+    const alias = path.join(scratch(t), 'alias');
+    symlinkSync(fixture, alias, 'dir');
+    const aliasedProbes = probes.map(([file, names]) => [path.join(alias, path.basename(file)), names]);
+    const result = run(aliasedProbes.map(([file]) => file), { required: aliasedProbes });
     assert.equal(result.status, 0, result.output);
   });
 
@@ -137,6 +149,26 @@ test('required SDK runner enforces test outcomes and individual probe coverage',
       assert.doesNotMatch(result.output, /probe did not pass/);
     });
   }
+  const failingTest = "test('other', () => { throw new Error('ordinary test failure'); });";
+  await t.test('rejects Node options that could filter out an ordinary failure', () => {
+    writeTests(sdk, probes[0][1], failingTest);
+    const unfiltered = run();
+    assert.equal(unfiltered.status, 1, unfiltered.output);
+    assert.match(unfiltered.output, /ordinary test failure/);
+    assert.doesNotMatch(unfiltered.output, /probe did not pass/);
+
+    const filtered = run(files, { nodeOptions: '--test-skip-pattern=other' });
+    assert.equal(filtered.status, 1, filtered.output);
+    assert.match(filtered.output, /Required OpenClaw SDK run does not support NODE_OPTIONS/);
+  });
+
+  await t.test('rejects Node CLI flags that could filter out an ordinary failure', () => {
+    writeTests(sdk, probes[0][1], failingTest);
+    const result = run(files, { nodeArgs: ['--test-skip-pattern=other'] });
+    assert.equal(result.status, 1, result.output);
+    assert.match(result.output, /Required OpenClaw SDK run does not support Node CLI options/);
+  });
+
   writeTests(sdk, probes[0][1]);
 
   for (const [requiredFile, names] of probes) {
