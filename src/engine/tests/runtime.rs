@@ -5875,10 +5875,8 @@ fn configure_stops_a_service_that_refuses_its_commands_meanwhile() {
 
 /// Stand-in adapter for `enclos runtime update` tests: runs a shell script
 /// as its updater and reads/reports a version through `version_command`.
-/// An empty `update_script` or `version_script` stands for "the command has
-/// no program", which is how a session that cannot start is arranged: it is
-/// the reviewer's probe (`reports/t_edc84e67/probe-updater-session-failure.diff`)
-/// turned into a test.
+/// An empty `update_script` or `version_script` creates a command with no
+/// program, so tests can exercise a session startup failure.
 struct UpdatingRuntime {
     inner: TestRuntime,
     update_script: String,
@@ -6056,10 +6054,8 @@ fn a_running_sandbox_whose_updater_session_cannot_start_keeps_its_services() {
     // it would tell the update the sandbox had nothing installed. The stop in
     // step 6 removes these units, so a start afterwards is a real one.
 
-    // The updater has no program, so its session cannot start: F1 path (a),
-    // the reviewer's probe (`reports/t_edc84e67/probe-updater-session-failure.diff`)
-    // as a test. Before the fix this recorded the sandbox `Failed`, the state
-    // re-read said "not running", and the services were never started again.
+    // The updater has no program, so its session cannot start. The sandbox
+    // must stay recorded as running so its services can be restored.
     let rt = UpdatingRuntime {
         inner: TestRuntime::new(lab._dir.path(), INSTALLS),
         update_script: String::new(),
@@ -10161,12 +10157,9 @@ fn a_runtime_update_installs_no_services_for_a_sandbox_recorded_stopped() {
     assert!(open.is_empty(), "open sessions left behind: {open:?}");
 }
 
-/// The plan `--dry-run` prints and the one the confirmation question lists
-/// (`Would …` lines, src/cli/runtime.rs) both come from
-/// `update_runtime(.., Confirm::DryRun)`: its last step must say what step 9
-/// then does. A sandbox recorded stopped with stray units installed is not
-/// started again, so its plan must not promise a start (reviewer finding 1,
-/// t_373f2fa3). A running sandbox with services is the positive control.
+/// The plan shown by `--dry-run` and at confirmation must match how the
+/// update leaves services. A stopped sandbox with stray units stays stopped,
+/// while a running sandbox with services has those services restored.
 #[test]
 fn a_runtime_update_plan_promises_the_services_the_run_leaves() {
     use crate::engine::ServicesAfter;

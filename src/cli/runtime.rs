@@ -422,12 +422,11 @@ fn update(
     sandbox: SandboxName,
     limit: Option<Duration>,
 ) -> Result<u8> {
-    // Note 6, as Victor settled it on 2026-11-24: the command asks before it
-    // stops anything in a terminal, and never on the bridge's call — a tap on
-    // the phone must never wait on a prompt, and that call passes
-    // `--time-limit` from a process with no terminal. `--yes` therefore
-    // answers the question instead of being a no-op, and `--dry-run` already
-    // ends below without asking.
+    // The command prompts before stopping services when stdin is a terminal
+    // and no time limit is set. The bridge passes `--time-limit` and runs
+    // without a terminal, so it can proceed without prompting. `--yes`
+    // confirms the update in advance, and `--dry-run` returns the plan
+    // without prompting.
     //
     // With JSON (`--json`, or stdout piped), what is said to the person at
     // the terminal — the preflight's warnings, the plan, the question and
@@ -633,17 +632,12 @@ fn update(
         ));
     }
     if !end.succeeded {
-        // §3.3 as Victor settled it on 2026-11-24: the line names the ending,
-        // the log's path and the version that stays recorded, exactly as the
-        // `--json` document's `error.message` does — the two modes say the
-        // same, so there is no deviation left to disclose. A stop at the time
-        // limit or by a signal is said in the line itself, so it stands alone
-        // with the log path; "its output above says why" was untrue for those.
+        // Text output and the JSON `error.message` use the same failure
+        // message. It describes how the updater ended, including a time
+        // limit or signal, and gives the log path and recorded version.
         //
-        // CodeQL's alert 56 follows the `Engine` — which holds the policy's
-        // secrets — into any log, and it fired on this line for the whole
-        // message. The path it names is now the layout's, built from the
-        // validated sandbox name, rather than read off the engine.
+        // The log path comes from the layout and the validated sandbox name,
+        // keeping the path lookup independent of the secret-bearing engine.
         eprintln!("enclos: {}", failure_message());
         return Ok(exit::ERROR);
     }
