@@ -233,6 +233,7 @@ pub struct AgentEndpoint {
 
 /// An open plugin connection.
 struct Plugin {
+    endpoint: Option<AgentEndpoint>,
     capabilities: Vec<Capability>,
     /// Tells this connection from a later one to the same agent.
     generation: u64,
@@ -1332,6 +1333,7 @@ impl Hub {
             plugins.insert(
                 agent.to_owned(),
                 Plugin {
+                    endpoint: Some(endpoint.clone()),
                     capabilities: known(hello.capabilities),
                     generation,
                     out: Arc::new(Mutex::new(PluginOut {

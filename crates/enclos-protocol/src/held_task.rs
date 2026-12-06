@@ -328,12 +328,16 @@ pub struct HeldTask {
     /// Explicit classification from a source that negotiated decision snapshots.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision_owner: Option<DecisionOwner>,
+    /// Omitted or `null` is `None`; present but not readable as an
+    /// episode is `Some(Err(_))`, never a real episode, and the bridge
+    /// refuses it as evidence rather than read it as omitted.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "read_episode"
+        deserialize_with = "read_episode",
+        serialize_with = "write_episode"
     )]
-    pub episode: Option<HoldEpisode>,
+    pub episode: Option<Result<HoldEpisode, MalformedEpisode>>,
     /// What the agent wrote for the person when it handed this hold to
     /// them (ADR 0073), if it did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -359,11 +363,35 @@ impl<'de> Deserialize<'de> for DecisionOwner {
     }
 }
 
+/// An `episode` a source sent that does not read as one, kept as sent so
+/// the task encodes back unchanged. Only decoding makes one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MalformedEpisode(serde_json::Value);
+
 fn read_episode<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
-) -> Result<Option<HoldEpisode>, D::Error> {
+) -> Result<Option<Result<HoldEpisode, MalformedEpisode>>, D::Error> {
+    // Lenient like `decision_owner`: refusing it would refuse the whole
+    // snapshot. Only an omitted or `null` episode reads as absent.
     let value = serde_json::Value::deserialize(deserializer)?;
-    Ok(serde_json::from_value(value).ok())
+    if value.is_null() {
+        return Ok(None);
+    }
+    Ok(Some(match HoldEpisode::deserialize(&value) {
+        Ok(episode) => Ok(episode),
+        Err(_) => Err(MalformedEpisode(value)),
+    }))
+}
+
+fn write_episode<S: serde::Serializer>(
+    episode: &Option<Result<HoldEpisode, MalformedEpisode>>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match episode {
+        Some(Ok(episode)) => episode.serialize(serializer),
+        Some(Err(MalformedEpisode(value))) => value.serialize(serializer),
+        None => serializer.serialize_none(),
+    }
 }
 /// `resumable` where a plugin, bridge or card did not say.
 fn resumable() -> bool {
@@ -371,6 +399,11 @@ fn resumable() -> bool {
 }
 
 impl HeldTask {
+    /// The episode, when one was sent and reads as one.
+    pub fn episode(&self) -> Option<&HoldEpisode> {
+        self.episode.as_ref()?.as_ref().ok()
+    }
+
     /// The task as a person may read it: hidden characters dropped
     /// ([`crate::visible`]), each field cut to its bound, a blank title
     /// read as the task's id and a blank reason as [`NO_REASON`]. The
@@ -544,7 +577,8 @@ mod tests {
             snapshot.tasks[0].decision_owner,
             Some(DecisionOwner::Unknown)
         );
-        assert_eq!(snapshot.tasks[0].episode, None);
+        assert!(matches!(snapshot.tasks[0].episode, Some(Err(_))));
+        assert_eq!(snapshot.tasks[0].episode(), None);
         let response: ToDevice = serde_json::from_value(serde_json::json!({
             "type": "held_tasks.status", "of": "request", "agent": "lab/main",
             "availability": "future", "episodes": true, "reminders": false,
@@ -797,6 +831,69 @@ mod tests {
             assert_eq!(tasks[0].waits_on, *expected, "given {given:?}");
             let again: serde_json::Value = serde_json::to_value(&decoded).unwrap();
             assert_eq!(again["tasks"][0]["waits_on"], *wire, "given {given:?}");
+        }
+    }
+
+    /// `episode` reads three ways: omitted or `null` is absent, a readable
+    /// one is the episode, and anything else present is malformed, never
+    /// absent; each encodes back as it was sent.
+    #[test]
+    fn an_episode_reads_as_absent_valid_or_malformed() {
+        let read = |episode: Option<serde_json::Value>| {
+            let mut task = serde_json::json!({"task":"t_1","title":"t","reason":"r","since":1,
+                "revision":"e:42","resume":"","decision_owner":"person"});
+            if let Some(value) = episode {
+                task["episode"] = value;
+            }
+            let line = serde_json::json!({"v":1,"id":"h","type":"held_tasks.snapshot",
+                "revision":1,"observed_at":2000,"tasks":[task]});
+            let decoded = decode_from_plugin(line.to_string().as_bytes())
+                .unwrap_or_else(|e| panic!("{line}: {e}"));
+            let again: serde_json::Value = serde_json::to_value(&decoded).unwrap();
+            let FromPlugin::HeldTaskSnapshot(snapshot) = decoded.body else {
+                panic!("a decision snapshot");
+            };
+            let task = snapshot.tasks.into_iter().next().unwrap();
+            (task, again["tasks"][0].get("episode").cloned())
+        };
+
+        let (omitted, wire) = read(None);
+        assert_eq!(omitted.episode, None);
+        assert_eq!(wire, None);
+        let (null, wire) = read(Some(serde_json::Value::Null));
+        assert_eq!(null.episode, None);
+        assert_eq!(wire, None);
+
+        let valid = serde_json::json!({"id":"episode","started_at":1000,"reminder_eligible":true});
+        let (task, wire) = read(Some(valid.clone()));
+        let expected = HoldEpisode {
+            id: HeldTaskRevision::new("episode").unwrap(),
+            started_at: 1000,
+            reminder_eligible: true,
+        };
+        assert_eq!(task.episode, Some(Ok(expected.clone())));
+        assert_eq!(task.episode(), Some(&expected));
+        assert_eq!(wire, Some(valid));
+
+        for malformed in [
+            serde_json::json!({"id":"episode","started_at":"yesterday"}),
+            serde_json::json!({"id":"episode"}),
+            serde_json::json!({"id":"","started_at":1000}),
+            serde_json::json!({"id":"episode","started_at":1000,"reminder_eligible":"yes"}),
+            serde_json::json!("episode"),
+            serde_json::json!(0),
+            serde_json::json!(false),
+            serde_json::json!([]),
+            serde_json::json!({}),
+        ] {
+            let (task, wire) = read(Some(malformed.clone()));
+            assert!(
+                matches!(task.episode, Some(Err(_))),
+                "{malformed} read as {:?}",
+                task.episode
+            );
+            assert_eq!(task.episode(), None, "{malformed}");
+            assert_eq!(wire, Some(malformed));
         }
     }
 
