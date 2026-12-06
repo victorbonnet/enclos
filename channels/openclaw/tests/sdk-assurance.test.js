@@ -17,14 +17,14 @@ function scratch(t) {
   return dir;
 }
 
-function runNode(args, { installed, expected } = {}) {
+function runNode(args, { installed, expected, input } = {}) {
   const env = { ...process.env };
   delete env.NODE_TEST_CONTEXT;
   delete env.ENCLOS_OPENCLAW_PACKAGE;
   delete env.ENCLOS_OPENCLAW_EXPECTED_VERSION;
   if (installed !== undefined) env.ENCLOS_OPENCLAW_PACKAGE = installed;
   if (expected !== undefined) env.ENCLOS_OPENCLAW_EXPECTED_VERSION = expected;
-  const result = spawnSync(process.execPath, args, { env, encoding: 'utf8', timeout: 30_000 });
+  const result = spawnSync(process.execPath, args, { env, input, encoding: 'utf8', timeout: 30_000 });
   assert.ifError(result.error);
   assert.equal(result.signal, null);
   return { status: result.status, output: result.stdout + result.stderr };
@@ -91,21 +91,90 @@ for (const name of ['native-sdk', 'native-approvals']) {
   });
 }
 
-test('required SDK runner accepts passes and rejects both failures and skips', t => {
-  const file = path.join(scratch(t), 'suite.cjs');
-  const run = () => runNode([runner, file], { expected: TESTED_OPENCLAW });
-  const header = "const { test } = require('node:test');\n";
-  writeFileSync(file, header + "test('passes', () => {});\n");
-  let result = run();
-  assert.equal(result.status, 0, result.output);
+test('required SDK runner enforces test outcomes and individual probe coverage', async t => {
+  const fixture = scratch(t);
+  const sdk = path.join(fixture, 'native-sdk.test.cjs');
+  const approvals = path.join(fixture, 'native-approvals.test.cjs');
+  const files = [sdk, approvals];
+  const probes = [[sdk, ['SDK one', 'SDK two']], [approvals, ['approval probe']]];
+  const run = (selected = files) => runNode(['-', runner, ...selected], {
+    expected: TESTED_OPENCLAW,
+    input: `
+      import { pathToFileURL } from 'node:url';
+      const { runRequiredSdk } = await import(pathToFileURL(process.argv[2]));
+      process.exitCode = await runRequiredSdk(process.argv.slice(3), ${JSON.stringify(probes)});
+    `,
+  });
+  const writeTests = (file, names, extra = '') => writeFileSync(file,
+    "const { describe, test } = require('node:test');\n" +
+    names.map(name => `test(${JSON.stringify(name)}, () => {});\n`).join('') + extra);
+  writeTests(sdk, probes[0][1]);
+  writeTests(approvals, probes[1][1]);
 
-  writeFileSync(file, header + "test('fails', () => { throw new Error('ordinary test failure'); });\n");
-  result = run();
-  assert.equal(result.status, 1, result.output);
-  assert.match(result.output, /ordinary test failure/);
+  await t.test('all probes pass', () => {
+    const result = run();
+    assert.equal(result.status, 0, result.output);
+  });
 
-  writeFileSync(file, header + "test('parent passes', async t => { await t.test('skipped fixture', { skip: true }, () => {}); });\n");
-  result = run();
-  assert.equal(result.status, 1, result.output);
-  assert.match(result.output, /Required OpenClaw SDK run skipped 1 test/);
+  for (const [label, source, diagnostic] of [
+    ['ordinary failure', "test('fails', () => { throw new Error('ordinary test failure'); });",
+      /ordinary test failure/],
+    ['test skip with an empty reason', "test('skipped with empty reason', { skip: '' }, () => {});",
+      /reported skip: .*: skipped with empty reason/],
+    ['nested test skip', "test('parent', async t => { await t.test('skipped test', { skip: true }, () => {}); });",
+      /reported skip: .*: skipped test/],
+    ['top-level suite skip', "describe.skip('skipped suite', () => { test('child', () => {}); });",
+      /reported skip: .*: skipped suite/],
+    ['nested suite skip', "describe('parent', () => { describe.skip('nested suite', () => {}); });",
+      /reported skip: .*: nested suite/],
+    ['todo', "test('unfinished test', { todo: '' }, () => {});", /reported todo: .*: unfinished test/],
+  ]) {
+    await t.test(label, () => {
+      writeTests(sdk, probes[0][1], source);
+      const result = run();
+      assert.equal(result.status, 1, result.output);
+      assert.match(result.output, diagnostic);
+      assert.doesNotMatch(result.output, /probe did not pass/);
+    });
+  }
+  writeTests(sdk, probes[0][1]);
+
+  for (const [requiredFile, names] of probes) {
+    const otherFile = files.find(file => file !== requiredFile);
+    await t.test(`missing ${path.basename(requiredFile)}`, () => {
+      const result = run([otherFile]);
+      assert.equal(result.status, 1, result.output);
+      for (const name of names) {
+        assert.ok(result.output.includes(`probe did not pass: ${requiredFile}: ${name}`), result.output);
+      }
+    });
+
+    for (const name of names) {
+      await t.test(`missing individual probe ${name} despite passing tests in both files`, () => {
+        writeTests(requiredFile, [...names.filter(probe => probe !== name), 'unrelated passing test']);
+        writeTests(otherFile, [...probes.find(([file]) => file === otherFile)[1], name]);
+        const result = run();
+        assert.equal(result.status, 1, result.output);
+        assert.ok(result.output.includes(`probe did not pass: ${requiredFile}: ${name}`), result.output);
+      });
+      for (const [file, probeNames] of probes) writeTests(file, probeNames);
+    }
+  }
+
+  await t.test('empty probe file', () => {
+    writeFileSync(sdk, '');
+    const result = run();
+    assert.equal(result.status, 1, result.output);
+    for (const name of probes[0][1]) {
+      assert.ok(result.output.includes(`probe did not pass: ${sdk}: ${name}`), result.output);
+    }
+  });
+
+  await t.test('CLI requires the repository probes', () => {
+    writeTests(sdk, probes[0][1]);
+    const result = runNode([runner, ...files], { expected: TESTED_OPENCLAW });
+    assert.equal(result.status, 1, result.output);
+    assert.match(result.output, /probe did not pass: .*native-sdk\.test\.js:/);
+    assert.match(result.output, /probe did not pass: .*native-approvals\.test\.js:/);
+  });
 });
