@@ -259,13 +259,13 @@ impl Drop for Dashboard {
     }
 }
 
-/// What `GET /` at 127.0.0.1:`port` answers this user, whole.
-fn page(port: u16) -> String {
+/// What `GET <path>` at 127.0.0.1:`port` with `Host: <host>` answers this user, whole.
+fn page(port: u16, path: &str, host: &str) -> String {
     let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
-    write!(stream, "GET / HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\n\r\n").unwrap();
+    write!(stream, "GET {path} HTTP/1.1\r\nHost: {host}\r\n\r\n").unwrap();
     let mut answer = String::new();
     stream.read_to_string(&mut answer).unwrap();
     answer
@@ -326,9 +326,41 @@ fn on_a_runner_the_dashboard_serves_its_user_alone_until_ctrl_c() {
     let lab = Lab::new();
     let port = lab.proxy_port();
     let mut first = lab.dashboard();
-    assert_eq!(first.url, format!("http://127.0.0.1:{port}/"));
+    let origin = format!("http://127.0.0.1:{port}");
+    let path = first
+        .url
+        .strip_prefix(&origin)
+        .expect("dashboard url starts with http://127.0.0.1:<port>");
+    let capability = path
+        .strip_prefix('/')
+        .and_then(|rest| rest.strip_suffix('/'))
+        .expect("dashboard url carries a capability prefix");
+    assert_eq!(capability.len(), 64, "{}", first.url);
+    assert!(
+        capability.bytes().all(|b| b.is_ascii_hexdigit()),
+        "{}",
+        first.url
+    );
 
-    let answer = page(port);
+    let host = format!("127.0.0.1:{port}");
+    let without_capability = page(port, "/", &host);
+    assert!(
+        without_capability.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+        "{without_capability}"
+    );
+    assert!(
+        !without_capability.contains("token"),
+        "{without_capability}"
+    );
+
+    let rebound_host = page(port, path, &format!("evil.example:{port}"));
+    assert!(
+        rebound_host.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+        "{rebound_host}"
+    );
+    assert!(!rebound_host.contains("token"), "{rebound_host}");
+
+    let answer = page(port, path, &host);
     assert!(answer.starts_with("HTTP/1.0 200"), "{answer}");
     assert!(answer.contains("stand-in dashboard, token "), "{answer}");
 
@@ -371,7 +403,8 @@ fn on_a_runner_the_dashboard_serves_its_user_alone_until_ctrl_c() {
     assert_eq!(second.status.code(), Some(1), "{second:?}");
     assert!(why.contains("already has a dashboard"), "{why}");
     assert!(why.contains(&format!("pid {}", first.child.id())), "{why}");
-    assert!(page(port).contains("stand-in dashboard"));
+    assert!(!why.contains(capability), "{why}");
+    assert!(page(port, path, &host).contains("stand-in dashboard"));
 
     let exit = first.interrupt();
     let said = first.said();

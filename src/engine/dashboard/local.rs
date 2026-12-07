@@ -54,10 +54,7 @@ impl Local {
                 .map(TcpListener::local_addr)
                 .transpose()?
                 .map_or(0, |a| a.port());
-            let mut random = [0u8; 32];
-            getrandom::fill(&mut random).map_err(io::Error::other)?;
-            let capability: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
-            let prefix = format!("/{capability}/");
+            let prefix = super::http::random_prefix()?;
             let socket = engine.layout.dashboard_socket(name.as_str());
             match std::fs::symlink_metadata(&socket) {
                 Ok(found) if found.file_type().is_socket() => std::fs::remove_file(&socket)?,

@@ -50,7 +50,7 @@ pub struct DashboardOpen {
     /// A host loopback port: the sandbox's reserved proxy-range port on
     /// Linux, a kernel-chosen port outside that range on macOS.
     pub port: u16,
-    /// The host-verified URL. On macOS its random path is a credential.
+    /// The host-verified URL. Its random path is a credential.
     pub url: String,
     /// The uid it serves alone: the user running it.
     pub user: u32,
@@ -184,7 +184,7 @@ impl Engine {
             runtime.as_ref(),
             &super::listener::HostServices::default(),
         )?;
-        let mut url = format!("http://127.0.0.1:{}{}", record.proxy_port, dashboard.page);
+        let mut url = String::new();
         self.layout
             .create_sandbox_run_dir(name.as_str())
             .map_err(|source| crate::layout::LayoutError::Io {
@@ -215,6 +215,20 @@ impl Engine {
                 })?,
                 !task_board,
             )?)
+        } else {
+            None
+        };
+        let namespace_prefix = if local.is_none() {
+            let prefix = http::random_prefix().map_err(|error| Error::Dashboard {
+                what: format!("cannot prepare the dashboard capability of sandbox {name}: {error}"),
+            })?;
+            url = format!(
+                "http://127.0.0.1:{}{}{}",
+                record.proxy_port,
+                prefix,
+                dashboard.page.trim_start_matches('/')
+            );
+            Some(prefix)
         } else {
             None
         };
@@ -349,6 +363,9 @@ impl Engine {
                             host_listener::owner_on_host,
                             way_in,
                             port,
+                            namespace_prefix
+                                .clone()
+                                .expect("prepared namespace capability"),
                         )
                         .map_err(|e| {
                             format!(
