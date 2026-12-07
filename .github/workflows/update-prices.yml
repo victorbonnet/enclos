@@ -5,10 +5,13 @@ name: update-prices
 # pull request when a rate changed. A person reviews every price change before
 # it ships; enclos fetches no price when it runs.
 #
-# Uses the built-in GITHUB_TOKEN only. The repository must let GitHub Actions
-# create pull requests (Settings → Actions → General). A pull request opened
-# with GITHUB_TOKEN starts no other workflow, so this job runs the script's own
-# tests first; re-run `ci` from the pull request to check the Rust side.
+# Uses the built-in GITHUB_TOKEN only. When the repository lets GitHub Actions
+# create pull requests (Settings → Actions → General) the job opens or updates
+# one. When that setting is off it writes a warning with the pushed branch and
+# a compare link to the job summary instead of failing the run. A pull request
+# opened with GITHUB_TOKEN starts no other workflow, so this job runs the
+# script's own tests first; re-run `ci` from the pull request to check the Rust
+# side.
 on:
   schedule:
     - cron: "23 5 * * 1" # Mondays 05:23 UTC
