@@ -933,8 +933,9 @@ mod tests {
     #[test]
     fn an_update_asks_in_a_terminal_and_never_on_the_bridge_call() {
         // Note 6: the person's own call in a terminal asks; `--yes` answers it
-        // and `--dry-run` ends before it; the bridge's call passes
-        // `--time-limit` and reads no answer, so it must never reach a prompt.
+        // and `--dry-run` ends before it. The bridge's install call is
+        // time-limited (`runtime install --time-limit`) and reads no answer, so
+        // it cannot reach a prompt. No bridge update caller is established here.
         let terminal = true;
         assert!(asks_before_updating(Confirm::Ask, None, terminal));
         assert!(!asks_before_updating(Confirm::Yes, None, terminal));
