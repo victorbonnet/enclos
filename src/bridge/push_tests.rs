@@ -7,6 +7,30 @@ use ring::signature::{KeyPair as _, RSA_PKCS1_2048_8192_SHA256, UnparsedPublicKe
 use super::*;
 use crate::bridge::store::Device;
 
+#[test]
+fn message_coalescing_preserves_independent_decision_reminders() {
+    let job = |seq, decision| Job {
+        device: "phone".into(),
+        person: "person".into(),
+        token: "synthetic-token".into(),
+        push_key: vec![],
+        seq,
+        preview: vec![],
+        decision_is_current: if decision {
+            Some(Box::new(|| true))
+        } else {
+            None
+        },
+    };
+    let kept = batch([job(10, true), job(30, false), job(20, false), job(12, true)]);
+    assert_eq!(
+        kept.iter()
+            .map(|job| (job.seq, job.decision_is_current.is_some()))
+            .collect::<Vec<_>>(),
+        [(10, true), (12, true), (30, false)],
+    );
+}
+
 /// A PEM PKCS #8 RSA key of `bits`, made by `openssl` for the test: no
 /// private key is kept in the repository.
 fn rsa_pem(bits: u32) -> String {
@@ -223,6 +247,7 @@ fn fcm_answers_are_sorted_into_sent_gone_and_failed() {
 
 fn job(device: &str, seq: i64) -> Job {
     Job {
+        decision_is_current: None,
         device: device.to_owned(),
         person: "alice@example.com".to_owned(),
         token: format!("token-{device}"),
@@ -309,6 +334,59 @@ impl PushService for Fake {
         } else {
             answers.remove(0)
         }
+    }
+}
+
+#[test]
+fn batched_chat_preserves_each_decisions_pre_transport_check() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("app.db");
+    let store = Store::open(&path).unwrap();
+    store.add_device(&device("d-1")).unwrap();
+    store.add_device(&device("d-2")).unwrap();
+    for chat_first in [false, true] {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let checks = Arc::new(Mutex::new(Vec::new()));
+        let decision = |seq, current| {
+            let checks = Arc::clone(&checks);
+            Job {
+                decision_is_current: Some(Box::new(move || {
+                    checks.lock().unwrap().push(seq);
+                    current
+                })),
+                ..job("d-1", seq)
+            }
+        };
+        let (sender, receiver) = channel();
+        let mut jobs = vec![decision(1, false), job("d-1", 2), decision(3, true)];
+        if chat_first {
+            jobs.swap(0, 1);
+        }
+        jobs.extend([job("d-1", 4), job("d-2", 5)]);
+        for job in jobs {
+            sender.send(job).unwrap();
+        }
+        drop(sender);
+        work(
+            receiver,
+            Box::new(Fake {
+                answers: Arc::new(Mutex::new(Vec::new())),
+                sent: Arc::clone(&sent),
+            }),
+            "mac",
+            &path,
+        );
+        assert_eq!(*checks.lock().unwrap(), [1, 3]);
+        let mut sent = sent.lock().unwrap().clone();
+        sent.sort_unstable();
+        assert_eq!(
+            sent,
+            [
+                ("token-d-1".into(), 3),
+                ("token-d-1".into(), 4),
+                ("token-d-2".into(), 5)
+            ]
+        );
     }
 }
 

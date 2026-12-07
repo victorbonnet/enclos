@@ -27,6 +27,8 @@ mod task_event_tests;
 mod agent_names;
 #[path = "approvals.rs"]
 mod approvals;
+#[path = "artefacts.rs"]
+mod artefacts;
 #[path = "audit.rs"]
 mod audit;
 #[path = "authority.rs"]
@@ -34,6 +36,8 @@ mod authority;
 #[path = "avatars.rs"]
 mod avatars;
 pub(crate) use avatars::normalize as normalize_photo;
+#[path = "decision_projection.rs"]
+mod decision_projection;
 #[path = "deletions.rs"]
 mod deletions;
 #[path = "forget.rs"]
@@ -229,6 +233,7 @@ pub struct AgentEndpoint {
 
 /// An open plugin connection.
 struct Plugin {
+    endpoint: Option<AgentEndpoint>,
     capabilities: Vec<Capability>,
     /// Tells this connection from a later one to the same agent.
     generation: u64,
@@ -257,6 +262,11 @@ fn known(capabilities: Vec<Capability>) -> Vec<Capability> {
         .filter(|c| *c != Capability::Unknown && (*c != Capability::IncomingImages || files))
         .collect()
 }
+
+/// Test-only: what a test runs on each message a session reads, before it
+/// is handled ([`Hub`]'s `received`).
+#[cfg(test)]
+type ReceivedHook = Box<dyn Fn(&FromDevice) + Send>;
 
 /// What every connection shares.
 struct Hub {
@@ -301,6 +311,7 @@ struct Hub {
     open_item_devices: Mutex<HashSet<String>>,
     /// Resumes of held tasks sent to plugins, and each agent's connection.
     held_tasks: Mutex<held_tasks::HeldTaskRequests>,
+    decision_projection: Mutex<decision_projection::Projection>,
     task_boards: task_boards::TaskBoards,
     /// The last read of what the agents' runtimes recorded of their usage
     /// (issue #366).
@@ -349,6 +360,20 @@ struct Hub {
     waiting: AtomicUsize,
     /// Refusals logged per caller address in the current minute.
     refusals: Mutex<HashMap<String, (i64, u32)>>,
+    /// Artefact walk refusals already written to stderr during this bridge
+    /// run, keyed by `(sandbox, file, reason)` with the file's name as the
+    /// folder holds it, so repeated walks stay quiet.
+    artefact_refusals: artefacts::Refusals,
+    /// Test-only stand-in for the sharing rule ADR 0043 (proposed) will
+    /// bring: a person here is shown exactly the agents recorded for them,
+    /// whatever the bridge serves. `None` in a run.
+    #[cfg(test)]
+    audience: Mutex<Option<HashMap<String, HashSet<String>>>>,
+    /// Test-only: called with each message a device's session reads, after
+    /// `receive` and before the message is handled, so a test can change
+    /// what the bridge holds in exactly that window. `None` in a run.
+    #[cfg(test)]
+    received: Mutex<Option<ReceivedHook>>,
     silence: Duration,
     /// The key the bridge signs each runtime-approval decision with (ADR
     /// 0060, proposed), which the plugin checks; without it the bridge
@@ -821,6 +846,7 @@ impl Hub {
             open_items: Mutex::new(HashMap::new()),
             open_item_devices: Mutex::new(HashSet::new()),
             held_tasks: Mutex::new(Default::default()),
+            decision_projection: Mutex::new(Default::default()),
             task_boards: task_boards::TaskBoards::default(),
             runtime_usage: Default::default(),
             task_details: Mutex::new(Default::default()),
@@ -836,6 +862,11 @@ impl Hub {
             presentation_revisions: Mutex::new(HashMap::new()),
             waiting: AtomicUsize::new(0),
             refusals: Mutex::new(HashMap::new()),
+            artefact_refusals: Mutex::new(HashSet::new()),
+            #[cfg(test)]
+            audience: Mutex::new(None),
+            #[cfg(test)]
+            received: Mutex::new(None),
             silence,
             approval_key: None,
             push: None,
@@ -879,6 +910,18 @@ impl Hub {
         *agents = Arc::new(served::sorted(list));
     }
 
+    /// Shows `person` exactly `agents` and nothing else: a test's stand-in
+    /// for a narrowed sharing rule (ADR 0043, proposed). A person with no
+    /// entry keeps today's audience, every served agent.
+    #[cfg(test)]
+    fn show_to(&self, person: &str, agents: impl IntoIterator<Item = &'static str>) {
+        let mut audience = self.audience.lock().expect("not poisoned");
+        audience.get_or_insert_with(HashMap::new).insert(
+            person.to_owned(),
+            agents.into_iter().map(str::to_owned).collect(),
+        );
+    }
+
     /// The hub, pushing through `pusher` as host `host`.
     fn with_push(self, pusher: super::push::Pusher, host: String) -> Hub {
         Hub {
@@ -900,6 +943,19 @@ impl Hub {
         seq: i64,
         text: &str,
     ) {
+        self.push_conversation_if_away(store, person, agent, conversation, (seq, text), false);
+    }
+
+    fn push_conversation_if_away(
+        &self,
+        store: &Store,
+        person: &str,
+        agent: &str,
+        conversation: &str,
+        message: (i64, &str),
+        legacy_decisions_only: bool,
+    ) {
+        let (seq, text) = message;
         let Some((pusher, _)) = &self.push else {
             return;
         };
@@ -930,6 +986,10 @@ impl Hub {
             if device.person != person {
                 continue;
             }
+            if legacy_decisions_only && !store.quiet_decisions(&device.id).is_ok_and(|quiet| !quiet)
+            {
+                continue;
+            }
             let Some(token) = device.push_token else {
                 continue;
             };
@@ -940,6 +1000,7 @@ impl Hub {
                 push_key: device.push_key,
                 seq,
                 preview: preview.clone(),
+                decision_is_current: None,
             });
         }
     }
@@ -1272,6 +1333,7 @@ impl Hub {
             plugins.insert(
                 agent.to_owned(),
                 Plugin {
+                    endpoint: Some(endpoint.clone()),
                     capabilities: known(hello.capabilities),
                     generation,
                     out: Arc::new(Mutex::new(PluginOut {
@@ -1413,6 +1475,30 @@ impl Hub {
                     }
                     FromPlugin::HeldTaskResumed { of } => {
                         hub.held_task_resumed(&store, &agent, &routine_connection, &of);
+                    }
+                    FromPlugin::HeldTaskAnswered { .. } => {}
+                    FromPlugin::HeldTaskSnapshot(snapshot) => {
+                        if !hub.agents().contains(&endpoint) {
+                            break;
+                        }
+                        let result = hub.held_task_snapshot(
+                            &store,
+                            &agent,
+                            &routine_connection,
+                            generation,
+                            snapshot,
+                        );
+                        if result.is_ok() && hub.remind_held(&store, &agent).is_err() {
+                            eprintln!("enclos app: could not evaluate delayed decision reminders");
+                        }
+                        held_tasks::acknowledge_report(&mut acks, &message.id, result);
+                    }
+                    FromPlugin::FeatureProgress(snapshot) => {
+                        if !hub.agents().contains(&endpoint) {
+                            break;
+                        }
+                        let result = hub.report_feature_progress(&agent, generation, snapshot);
+                        held_tasks::acknowledge_report(&mut acks, &message.id, result);
                     }
                     FromPlugin::QuestionAsk {
                         conversation,
@@ -3199,6 +3285,12 @@ fn connection(
         .lock()
         .expect("not poisoned")
         .remove(&device.id);
+    store
+        .set_quiet_decisions(
+            &device.id,
+            device_capabilities.contains(&Capability::HeldTaskDecisions),
+        )
+        .map_err(|error| error.to_string())?;
     link.send(ToDevice::Authenticated {
         person: person.clone(),
         capabilities: hub.capabilities(&person),
@@ -3410,6 +3502,23 @@ pub(super) fn kept_token(
     None
 }
 
+/// Whether `device` is still paired with the key it connected with: false
+/// once it was unpaired, or paired again with another key.
+fn still_paired(store: &Store, device: &Device) -> Result<bool, String> {
+    Ok(store
+        .device(&device.id)
+        .map_err(|e| e.to_string())?
+        .is_some_and(|d| d.noise_key == device.noise_key))
+}
+
+/// Closes the connection of a device unpaired while it was connected, and
+/// says why it ended.
+fn cut_off(link: &mut Link) -> String {
+    let _ = link.socket.close(None);
+    let _ = link.socket.flush();
+    UNPAIRED.to_owned()
+}
+
 fn run_session(
     hub: &Arc<Hub>,
     store: &Store,
@@ -3429,14 +3538,8 @@ fn run_session(
             return Err(SILENT.to_owned());
         }
         // Unpaired since the last message: it gets nothing more
-        if store
-            .device(&device.id)
-            .map_err(|e| e.to_string())?
-            .is_none_or(|d| d.noise_key != device.noise_key)
-        {
-            let _ = link.socket.close(None);
-            let _ = link.socket.flush();
-            return Err(UNPAIRED.to_owned());
+        if !still_paired(store, device)? {
+            return Err(cut_off(link));
         }
         drain(hub, store, link, &device.id, person, outbox, &mut sent)?;
         let message = match link.receive() {
@@ -3452,6 +3555,10 @@ fn run_session(
             }
             Err(Unread::Ended(why)) => return Err(why),
         };
+        #[cfg(test)]
+        if let Some(hook) = hub.received.lock().expect("not poisoned").as_ref() {
+            hook(&message.body);
+        }
         match message.body {
             FromDevice::UsageGet {
                 since,
@@ -3725,6 +3832,12 @@ fn run_session(
                 ) {
                     link.send(ToDevice::Error(error))?;
                 }
+            }
+            FromDevice::FeatureProgressGet { agent } => {
+                link.send(hub.feature_progress(store, device, person, message.id, agent))?;
+            }
+            FromDevice::HeldTaskStatusGet { agent } => {
+                link.send(hub.held_task_status(store, device, person, message.id, agent))?;
             }
             FromDevice::HeldTaskResume {
                 agent,
@@ -4319,6 +4432,30 @@ fn run_session(
             FromDevice::AttachmentGet { attachment, offset } => {
                 send_attachment(hub, store, link, person, &attachment, offset, message.id)?;
             }
+            FromDevice::Artefacts { sandbox } => {
+                // As for a fetch below: pairing is read again now the
+                // request is in, so an unpaired device's list request gets
+                // no answer, neither the list nor its refusal.
+                if !still_paired(store, device)? {
+                    return Err(cut_off(link));
+                }
+                artefacts::list(hub, link, person, &sandbox, message.id)?;
+            }
+            // No bridge fetches artefacts yet: the offset is never read.
+            FromDevice::ArtefactGet {
+                sandbox,
+                artefact,
+                offset: _,
+            } => {
+                // Pairing is read again now the request is in: the check at
+                // the top of the loop ran before `receive`, which may have
+                // waited while the device was unpaired. An unpaired device's
+                // fetch gets no answer, not even its refusal.
+                if !still_paired(store, device)? {
+                    return Err(cut_off(link));
+                }
+                artefacts::get(hub, link, person, &sandbox, &artefact, message.id)?;
+            }
             FromDevice::PushTokenUpdate(push) => {
                 if let Some(token) = kept_token(store, &device.id, person, push) {
                     store
@@ -4486,6 +4623,11 @@ const INCOMING: &str = ".incoming";
 /// home: `.enclos-app/media`, beside its socket
 /// (`Layout::agent_app_socket`).
 const INBOX: [&str; 2] = [".enclos-app", "media"];
+
+/// Where any process of a sandbox may drop files for the bridge to list to
+/// paired devices (ADR 0078, proposed): `.enclos-app/artefacts`, beside the
+/// plugin's `media` folder.
+const ARTEFACTS: [&str; 2] = [".enclos-app", "artefacts"];
 
 /// The sandbox home of an agent's app socket, which is
 /// `<sandbox home>/.enclos-app/<agent>.sock`.
@@ -5337,6 +5479,8 @@ mod connection_end_tests {
     pub(super) const PERSON: &str = "victor@example.com";
     const TOKEN: &str = "t0ken";
 
+    #[path = "../../artefacts_tests.rs"]
+    mod artefacts_tests;
     mod incoming_tests;
     mod restart_tests;
 

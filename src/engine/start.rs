@@ -26,6 +26,7 @@ use std::time::Duration;
 
 use super::Engine;
 use super::proxy::abandon;
+use super::service::awaits_repair;
 use crate::backend::{Launch, LaunchLimits};
 use crate::error::{Error, Result};
 use crate::layout::LayoutError;
@@ -120,6 +121,18 @@ pub(super) enum Starting<'a> {
         listener: Option<&'a UnixListener>,
         reads: &'a [PathBuf],
     },
+    /// The runtime's updater, for `enclos runtime update` (ADR 0074): as an
+    /// exec session in a group of its own and in no terminal, with no input
+    /// and its stdout and stderr sent to `out` for a host pump that streams
+    /// to stderr and keeps the last 64 KiB in `logs/update.log`.
+    /// `spawned` is set once its program started, before its session is
+    /// recorded: a failure after that is one whose program, and what it
+    /// started, may outlive the error.
+    Update {
+        out: &'a io::PipeWriter,
+        reads: &'a [PathBuf],
+        spawned: &'a std::cell::Cell<bool>,
+    },
     /// A service of the sandbox's runtime, for the service manager. Its
     /// proxy already runs, and its secrets are as `service_secrets` says.
     Service { service: &'a str },
@@ -136,8 +149,9 @@ impl Starting<'_> {
     /// The staged files the program reads.
     fn reads(self) -> Vec<PathBuf> {
         match self {
-            Starting::Command { reads, .. } => reads.to_vec(),
-            Starting::Dashboard { reads, .. } => reads.to_vec(),
+            Starting::Command { reads, .. }
+            | Starting::Dashboard { reads, .. }
+            | Starting::Update { reads, .. } => reads.to_vec(),
             Starting::Service { .. } => Vec::new(),
         }
     }
@@ -145,7 +159,9 @@ impl Starting<'_> {
     fn group(self) -> Group {
         match self {
             Starting::Command { group, .. } => group,
-            Starting::Dashboard { .. } | Starting::Service { .. } => Group::Own,
+            Starting::Dashboard { .. } | Starting::Update { .. } | Starting::Service { .. } => {
+                Group::Own
+            }
         }
     }
 
@@ -153,14 +169,17 @@ impl Starting<'_> {
     /// proxy and namespace holder started if need be, its runtime's service
     /// reached, and its secrets as variables.
     fn starts_as_a_command(self) -> bool {
-        matches!(self, Starting::Command { .. } | Starting::Dashboard { .. })
+        matches!(
+            self,
+            Starting::Command { .. } | Starting::Dashboard { .. } | Starting::Update { .. }
+        )
     }
 
     /// The session's kind, and its service if it is one.
     fn recorded_as(self) -> (SessionKind, Option<String>) {
         match self {
             Starting::Command { kind, .. } => (kind.into(), None),
-            Starting::Dashboard { .. } => (SessionKind::Exec, None),
+            Starting::Dashboard { .. } | Starting::Update { .. } => (SessionKind::Exec, None),
             Starting::Service { service } => (SessionKind::Service, Some(service.to_owned())),
         }
     }
@@ -170,6 +189,7 @@ impl Starting<'_> {
         match self {
             Starting::Command { .. } => "the program",
             Starting::Dashboard { .. } => "the dashboard",
+            Starting::Update { .. } => "the updater",
             Starting::Service { .. } => "the service",
         }
     }
@@ -348,7 +368,7 @@ impl Engine {
         let tmp = ctx.home.join("tmp");
         fresh_tmp(&tmp).map_err(|source| LayoutError::Io { path: tmp, source })?;
         let (service_port, unreachable, env, named) = match starting {
-            Starting::Command { .. } | Starting::Dashboard { .. } => {
+            Starting::Command { .. } | Starting::Dashboard { .. } | Starting::Update { .. } => {
                 // The runtime's clients reach its service on the port it
                 // holds now (ADR 0028), or the session says why it cannot.
                 let (port, unreachable) = match self.service_port(&record) {
@@ -405,11 +425,26 @@ impl Engine {
             crate::notes::say(&line);
         }
         let (mut wrapped, mut scope) = self.in_scope(name, wrapped, &launch.limits)?;
-        if let Starting::Dashboard { log, .. } = starting {
-            output_to(&mut wrapped, log).map_err(|source| LayoutError::Io {
-                path: log.to_owned(),
-                source,
-            })?;
+        match starting {
+            Starting::Dashboard { log, .. } => {
+                output_to(&mut wrapped, log).map_err(|source| LayoutError::Io {
+                    path: log.to_owned(),
+                    source,
+                })?;
+            }
+            Starting::Update { out, .. } => {
+                let stdout = out.try_clone().map_err(|e| Error::Session {
+                    what: format!("cannot pipe updater output: {e}"),
+                })?;
+                let stderr = out.try_clone().map_err(|e| Error::Session {
+                    what: format!("cannot pipe updater output: {e}"),
+                })?;
+                wrapped
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::from(stdout))
+                    .stderr(Stdio::from(stderr));
+            }
+            _ => {}
         }
         let group = starting.group();
         if group == Group::Own {
@@ -449,12 +484,36 @@ impl Engine {
                     what: failed_spawn(&named, scope.as_ref().map(Scope::systemd_run), &e),
                 })?;
         *spawned = true;
+        if let Starting::Update {
+            spawned: update_spawned,
+            ..
+        } = starting
+        {
+            update_spawned.set(true);
+        }
+        let mut marked = Some(marked);
         let recorded = (|| -> Result<(SessionRecord, T)> {
             let prepared = before_recording()?;
             // Read even if the program already exited: it is still a
             // session, with an exit status to report.
             let root = reference_of_child(&child)?;
-            self.name_marker(name, marked, &root)?;
+            let unnamed = marked.take().expect("the marker is named once");
+            match starting {
+                // One that cannot be named stays where it is, never named,
+                // and is not removed: what the updater started before it
+                // was ended holds it, and the fence its update keeps is
+                // cleared only once nothing does
+                // ([`Engine::clear_unfinished_update`]).
+                Starting::Update { .. } => {
+                    unnamed
+                        .name_or_keep(&root)
+                        .map_err(|source| LayoutError::Io {
+                            path: self.markers(name),
+                            source,
+                        })?;
+                }
+                _ => self.name_marker(name, unnamed, &root)?,
+            }
             let cgroup = match &mut scope {
                 Some(scope) => Some(scope.cgroup_of(child.id())?),
                 None => None,
@@ -475,9 +534,9 @@ impl Engine {
                 started_at: now(),
                 ended_at: None,
             };
-            // Running again, also after a `launch` that failed and that the
-            // service manager starts again.
-            record.state = SandboxState::Running;
+            if records_running(&starting, &record.state) {
+                record.state = SandboxState::Running;
+            }
             session.id = self.state.start_session(lock, &session, &record)?;
             Ok((session, prepared))
         })();
@@ -488,14 +547,41 @@ impl Engine {
                 unreachable,
                 prepared,
             }),
-            Err(e) => Err(match &scope {
-                Some(scope) => {
-                    end_unrecorded(child, || scope.end(SCOPE_END_WAIT), e, starting.program())
+            Err(e) => Err({
+                // The updater's marker stays, never named: what its program
+                // started before it was ended holds it, and the fence its
+                // update keeps is cleared only once nothing does
+                // ([`Engine::clear_unfinished_update`]).
+                if let (Starting::Update { .. }, Some(unnamed)) = (starting, marked.take()) {
+                    unnamed.keep();
                 }
-                None => abandon(child, e, starting.program()),
+                match &scope {
+                    Some(scope) => {
+                        end_unrecorded(child, || scope.end(SCOPE_END_WAIT), e, starting.program())
+                    }
+                    None => abandon(child, e, starting.program()),
+                }
             }),
         }
     }
+}
+
+/// Whether a session started as `starting` records its sandbox, now in
+/// `state`, running. It does, also after a `launch` that failed and that
+/// the service manager starts again, but not:
+///
+/// - for the updater's own session: a runtime update leaves the recorded
+///   state as it was, so a sandbox the person had stopped stays stopped
+///   (ADR 0074);
+/// - over a failure a put-back after a failed step 6 of `runtime update`
+///   recorded ([`awaits_repair`]): services the sandbox ran are not all
+///   back, and a session that runs, or a service the put-back did install
+///   starting, puts none of them back. Recorded running again, the sandbox
+///   would be taken by the next update for one whose services are whole, and
+///   its updater would run before they are put back. A whole `sandbox start`
+///   or a `sandbox stop` replaces it.
+fn records_running(starting: &Starting<'_>, state: &SandboxState) -> bool {
+    !matches!(starting, Starting::Update { .. }) && !awaits_repair(state)
 }
 
 #[cfg(test)]
@@ -654,6 +740,39 @@ mod tests {
             SERVICE.recorded_as(),
             (SessionKind::Service, Some("gateway".to_owned()))
         );
+    }
+
+    /// Every session but the updater's records its sandbox running, over any
+    /// state, a failure included, but over a failure a put-back after a
+    /// failed step 6 recorded: services it ran are not all back, and no
+    /// session puts them back, so the next update must still refuse it.
+    #[test]
+    fn a_session_records_the_sandbox_running_but_over_services_not_all_put_back() {
+        let (_reader, out) = io::pipe().unwrap();
+        let spawned = std::cell::Cell::new(false);
+        let update = Starting::Update {
+            out: &out,
+            reads: &[],
+            spawned: &spawned,
+        };
+        let repair = super::super::service::not_all_put_back("start failed: x");
+        let other_failure = SandboxState::Failed {
+            reason: "launch failed: the gateway exited".to_owned(),
+        };
+        for starting in [COMMAND, SERVICE, dashboard()] {
+            for state in [
+                SandboxState::Created,
+                SandboxState::Stopped,
+                SandboxState::Running,
+                other_failure.clone(),
+            ] {
+                assert!(records_running(&starting, &state), "{state:?}");
+            }
+            assert!(!records_running(&starting, &repair), "{repair:?}");
+        }
+        for state in [SandboxState::Stopped, SandboxState::Running, repair] {
+            assert!(!records_running(&update, &state), "{state:?}");
+        }
     }
 
     #[test]

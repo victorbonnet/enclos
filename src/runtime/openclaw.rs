@@ -1,6 +1,6 @@
 //! OpenClaw's native CLI, configuration and protected-file consumers.
-//! Source contracts were checked against the installed 2026.11.5 package;
-//! all native mutations remain SandboxCommands executed by the engine.
+//! Source observations cited for 2026.11.5 remain unverified for later releases.
+//! All native mutations remain SandboxCommands executed by the engine.
 
 use std::ffi::OsString;
 use std::path::Path;
@@ -12,8 +12,8 @@ use super::settings::{Held, SettingsFile, SettingsFinding, dotenv_line, names_a_
 use super::{
     AgentDeleteMode, AgentFacts, AppChannel, DiskPart, FreshDefaults, FreshSettings, HomeFile,
     HomePath, Installer, ListenerPorts, NotRead, RuntimeAdapter, RuntimeAgentName, RuntimeFacts,
-    RuntimeListener, RuntimeRequirement, RuntimeService, SandboxCommand, SecretFileFormat,
-    SecretFiles, SecretTarget, ServiceName, Unreadable, ValueAt,
+    RuntimeListener, RuntimeRequirement, RuntimeService, RuntimeUpdate, SandboxCommand,
+    SecretFileFormat, SecretFiles, SecretTarget, ServiceName, Unreadable, ValueAt,
 };
 use crate::model::agent::AgentName;
 use crate::model::channel::{Channel, ChannelUser};
@@ -28,7 +28,14 @@ const LATEST_RELEASE: &str = "https://registry.npmjs.org/openclaw/latest";
 /// The OpenClaw releases enclos's runtime tests passed with before this
 /// enclos release (ADR 0074, proposed): `TESTED_OPENCLAW`, which CI
 /// installs, among them.
-const CHECKED_RELEASES: &[&str] = &["2026.11.5", "2026.11.12"];
+const CHECKED_RELEASES: &[&str] = &[
+    "2026.11.5",
+    "2026.11.10",
+    "2026.11.12",
+    "2026.12.1",
+    "2026.12.2",
+    "2026.12.3",
+];
 const CONFIG: &str = ".openclaw/openclaw.json";
 /// The sandbox-wide setting a fresh install turns off: OpenClaw's legacy
 /// (v1) browser-relay login.
@@ -253,6 +260,17 @@ impl RuntimeAdapter for OpenClaw {
     fn endpoints(&self) -> &'static str {
         include_str!("openclaw/endpoints.toml")
     }
+    fn update(&self) -> RuntimeUpdate {
+        RuntimeUpdate {
+            installer: true,
+            commands: vec![SandboxCommand::from_words(&[
+                "openclaw",
+                "doctor",
+                "--fix",
+                "--non-interactive",
+            ])],
+        }
+    }
     fn installer(&self) -> Installer {
         Installer {
             url: INSTALLER_URL.into(),
@@ -331,13 +349,12 @@ impl RuntimeAdapter for OpenClaw {
         AgentDeleteMode::RuntimeService
     }
     fn configure_pauses(&self, backend: BackendKind) -> bool {
-        // While its gateway runs, OpenClaw admits a config or plugin write
-        // only from the gateway's own PID namespace, which it forwards to
-        // the gateway, and refuses one from another, whatever its owner
-        // heartbeat says; a clean stop releases the gateway's lock at once
-        // (read in 2026.11.5's `local-state-owner` and `gateway-state-owner`,
-        // #337). A session of any backend but Seatbelt has a PID namespace
-        // of its own (ADR 0039), so there the gateway stops meanwhile.
+        // In 2026.11.5's `local-state-owner` and `gateway-state-owner`
+        // (#337), config and plugin writes forward to a running gateway
+        // only from its own PID namespace. Writes from another namespace
+        // are refused regardless of heartbeat age. A clean stop releases
+        // the lock immediately. A session of any backend but Seatbelt has a
+        // PID namespace of its own (ADR 0039), so the adapter pauses the gateway there.
         backend != BackendKind::Seatbelt
     }
     fn delete_agent(&self, name: &AgentName) -> Option<SandboxCommand> {
@@ -376,11 +393,10 @@ impl RuntimeAdapter for OpenClaw {
         since: i64,
         report: &Path,
     ) -> Option<SandboxCommand> {
-        // OpenClaw counts each agent's model calls in its own databases,
-        // which its gateway sums (`sessions.usage`, read in 2026.11.5's
-        // `server-methods/usage.ts`); the reader asks the sandbox's running
-        // gateway, authenticated as `enclos-openclaw-delete.mjs` is, so a
-        // stopped gateway is "cannot tell".
+        // In 2026.11.5's `server-methods/usage.ts`, the gateway sums each
+        // agent's model usage via `sessions.usage`. The reader asks the
+        // sandbox's running gateway, authenticating the same way as
+        // `enclos-openclaw-delete.mjs`. A stopped gateway is "cannot tell".
         let mut words: Vec<OsString> = vec![
             "/bin/sh".into(),
             "-c".into(),
@@ -1807,6 +1823,8 @@ mod tests {
         for (printed, expected) in [
             ("OpenClaw 2026.11.5 (e13cf15)", Some(0)),
             ("2026.11.10", Some(0)),
+            ("2026.12.1", Some(0)),
+            ("2026.12.2", Some(0)),
             ("v2026.12.0", Some(0)),
             ("2027.1.1", Some(0)),
             ("OpenClaw 2026.11.5+build.1", Some(0)),

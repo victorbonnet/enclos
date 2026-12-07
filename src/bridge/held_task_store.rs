@@ -4,7 +4,8 @@
 //! stored together.
 use super::*;
 use enclos_protocol::held_task::{
-    ANSWERED_IN_CONVERSATION, HeldTask, HeldTaskAsk, HeldTaskInfo, HeldTaskState, WaitsOn,
+    ANSWERED_IN_CONVERSATION, DecisionOwner, HeldTask, HeldTaskAsk, HeldTaskInfo, HeldTaskState,
+    HoldEpisode, WaitsOn,
 };
 use enclos_protocol::{ConversationId, HeldTaskId, HeldTaskRevision};
 
@@ -18,20 +19,77 @@ pub struct StoredHeldTask {
     /// The raw task's own `waits_on`, the plugin legs' to read, which a
     /// device never sees on the card.
     pub waits_on: WaitsOn,
+    pub decision_owner: Option<DecisionOwner>,
+    pub episode: Option<HoldEpisode>,
     pub runtime_revision: HeldTaskRevision,
     pub owner: String,
+    recipient: Option<String>,
+    /// An unresolved answer recorded by an earlier development build.
+    pub prior_answer_unresolved: bool,
+    alert_fence: Option<AlertFence>,
 }
 
+/// Only source-owned episode identity is eligible for a reminder. The
+/// observation token proves continuity between reports. Episode identity
+/// comes from the source.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct AlertFence {
+    person: String,
+    observation: String,
+    source: String,
+    episode: Option<(HeldTaskRevision, i64)>,
+    reminder_compatible: bool,
+    released: bool,
+}
+
+pub struct HeldAlertAdmission<'a> {
+    pub reminders: bool,
+    pub observation: &'a str,
+    pub source: &'a str,
+    pub person: Option<&'a str>,
+    pub invalid_episodes: Option<&'a std::collections::HashSet<HeldTaskId>>,
+}
+
+impl StoredHeldTask {
+    fn person_decision(&self, person: &str) -> bool {
+        self.decision_owner == Some(DecisionOwner::Person) && self.visible_to(person)
+    }
+
+    pub fn same_alert_fence(&self, expected: &Self) -> bool {
+        self.alert_fence.is_some() && self.alert_fence == expected.alert_fence
+    }
+
+    pub fn matches_alert_episode(&self, person: &str, episode: &HoldEpisode) -> bool {
+        self.person_decision(person)
+            && self.episode.as_ref() == Some(episode)
+            && self.alert_fence.as_ref().is_some_and(|fence| {
+                fence.person == person
+                    && fence.reminder_compatible
+                    && !fence.released
+                    && fence.episode.as_ref().is_some_and(|(id, start)| {
+                        *id == episode.id && *start == episode.started_at
+                    })
+            })
+    }
+
+    pub fn visible_to(&self, person: &str) -> bool {
+        self.owner == person
+            && (self.decision_owner.is_none() || self.recipient.as_deref() == Some(person))
+    }
+}
 /// A card that changed, and the history message the change added, if any.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeldTaskChange {
     pub card: StoredHeldTask,
     pub message: Option<Message>,
+    pub quiet_fallback: bool,
 }
 
 const HELD_COLUMNS: &str =
-    "SELECT h.agent, h.conversation, h.body, h.state, h.revision, c.owner, h.task, h.answer
-     FROM held_tasks h JOIN conversations c ON c.id = h.conversation";
+    "SELECT h.agent, h.conversation, h.body, h.state, h.revision, c.owner, h.task, h.answer, r.person,
+            h.conditional_answer_revision IS NOT NULL, h.alert_fence
+     FROM held_tasks h JOIN conversations c ON c.id = h.conversation
+     LEFT JOIN held_decision_recipients r ON r.agent=h.agent AND r.task=h.task";
 
 /// A state a card is stored in: never [`HeldTaskState::Unknown`], which
 /// only a device reads, for a state from a newer bridge.
@@ -73,6 +131,10 @@ fn read_card(row: &rusqlite::Row) -> rusqlite::Result<Row> {
         Ok(task) => task,
         Err(e) => return Ok(Err(format!("its body does not read: {e}"))),
     };
+    let key: String = row.get(6)?;
+    if task.task.as_str() != key {
+        return Ok(Err("its task does not match the stored key".into()));
+    }
     let Some(state) = state_of(&state) else {
         return Ok(Err(format!("its state {state:?} is unknown")));
     };
@@ -101,8 +163,16 @@ fn read_card(row: &rusqlite::Row) -> rusqlite::Result<Row> {
             revision,
         },
         waits_on: task.waits_on,
+        decision_owner: task.decision_owner,
+        episode: task.episode.and_then(Result::ok),
         runtime_revision: task.revision,
         owner,
+        recipient: row.get(8)?,
+        prior_answer_unresolved: row.get(9)?,
+        alert_fence: match row.get_ref(10)? {
+            rusqlite::types::ValueRef::Text(text) => serde_json::from_slice(text).ok(),
+            _ => None,
+        },
     }))
 }
 
@@ -149,6 +219,9 @@ fn card_in(db: &Connection, agent: &str, task: &str) -> rusqlite::Result<Option<
 /// What a card's first history message says: readable on its own, so an
 /// app that does not know held tasks still tells the person.
 pub fn held_text(task: &HeldTask) -> String {
+    if task.decision_owner.is_some() {
+        return "A task is held. Open its card for details.".into();
+    }
     // What the agent wrote for the person comes first (ADR 0073).
     if let Some(ask) = task.ask.as_ref().filter(|ask| !ask.settled) {
         return ask.text(&task.title);
@@ -228,28 +301,152 @@ fn leave(
     ));
     let info = &card.info;
     tx.execute(
-        "UPDATE held_tasks SET state = ?3, revision = revision + 1 WHERE agent = ?1 AND task = ?2",
+        "UPDATE held_tasks SET state = ?3, revision = revision + 1, alert_fence = NULL WHERE agent = ?1 AND task = ?2",
         params![info.agent, info.task.as_str(), state_text(state)],
     )?;
-    let message = add_message(
-        tx,
-        info.conversation.as_str(),
-        &info.task,
-        &left_text(state, &info.title),
-        "status",
-    )?;
+    let message = if card.decision_owner.is_none() {
+        Some(add_message(
+            tx,
+            info.conversation.as_str(),
+            &info.task,
+            &left_text(state, &info.title),
+            "status",
+        )?)
+    } else {
+        None
+    };
     let card = card_in(tx, &info.agent, info.task.as_str())?
         .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
     Ok(HeldTaskChange {
         card,
-        message: Some(message),
+        message,
+        quiet_fallback: false,
     })
 }
 
+fn write_alert_fence(
+    tx: &Connection,
+    agent: &str,
+    task: &str,
+    fence: Option<&AlertFence>,
+) -> rusqlite::Result<()> {
+    let encoded = fence
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+    tx.execute(
+        "UPDATE held_tasks SET alert_fence=?3 WHERE agent=?1 AND task=?2
+         AND alert_fence IS NOT ?3",
+        params![agent, task, encoded],
+    )?;
+    Ok(())
+}
+
 impl Store {
+    pub fn quiet_decisions(&self, device: &str) -> rusqlite::Result<bool> {
+        self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM quiet_decision_devices WHERE device=?1)",
+            [device],
+            |row| row.get(0),
+        )
+    }
+
+    pub fn set_quiet_decisions(&self, device: &str, enabled: bool) -> rusqlite::Result<()> {
+        let query = if enabled {
+            "INSERT OR IGNORE INTO quiet_decision_devices(device) VALUES (?1)"
+        } else {
+            "DELETE FROM quiet_decision_devices WHERE device=?1"
+        };
+        self.db.execute(query, [device]).map(drop)
+    }
+
+    pub fn held_notice_seq(&self, conversation: &str, task: &str) -> rusqlite::Result<Option<i64>> {
+        self.db.query_row(
+            "SELECT MAX(seq) FROM messages WHERE conversation=?1 AND held_task=?2 AND kind='notify'",
+            params![conversation, task],
+            |row| row.get(0),
+        )
+    }
+
+    pub fn claim_hold_reminder(
+        &self,
+        person: &str,
+        agent: &str,
+        task: &str,
+        episode: &HoldEpisode,
+        revision: u64,
+        host_now: i64,
+    ) -> rusqlite::Result<bool> {
+        const RETENTION: i64 = 30 * 24 * 60 * 60;
+        let revision = i64::try_from(revision).map_err(|_| rusqlite::Error::InvalidQuery)?;
+        if self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM hold_reminder_claims WHERE person=?1 AND agent=?2 AND task=?3 AND episode=?4)",
+            params![person, agent, task, episode.id.as_str()],
+            |row| row.get::<_, bool>(0),
+        )? {
+            return Ok(false);
+        }
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.db,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        // A high-water mark prevents old, pruned episodes from becoming
+        // eligible again after a wall-clock rollback or restart.
+        if !episode.reminder_eligible
+            || !card_in(&tx, agent, task)?.is_some_and(|card| {
+                !card.prior_answer_unresolved
+                    && card.matches_alert_episode(person, episode)
+                    && self
+                        .home_of(agent)
+                        .is_ok_and(|home| home.as_deref() == Some(card.info.conversation.as_str()))
+            })
+        {
+            return Ok(false);
+        }
+        let newest = tx
+            .query_row(
+                "SELECT CAST(value AS INTEGER) FROM settings WHERE name='hold_reminder_clock'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+        // Use the host clock here. Different sources can report in any
+        // timestamp order, but the retention clock must never go backwards.
+        if host_now <= 0 || host_now < newest {
+            return Ok(false);
+        }
+        let cutoff = host_now.saturating_sub(RETENTION);
+        if episode.started_at <= cutoff {
+            return Ok(false);
+        }
+        tx.execute(
+            "INSERT INTO settings (name, value) VALUES ('hold_reminder_clock', ?1)
+             ON CONFLICT(name) DO UPDATE SET value=excluded.value",
+            [host_now],
+        )?;
+        tx.execute(
+            "DELETE FROM hold_reminder_claims WHERE started_at<=?1",
+            [cutoff],
+        )?;
+        let count = tx.execute(
+            "INSERT OR IGNORE INTO hold_reminder_claims(person,agent,task,episode,started_at)
+             SELECT ?1,?2,?3,?4,?6 WHERE (SELECT COUNT(*) FROM hold_reminder_claims) < 8192
+             AND EXISTS (SELECT 1 FROM settings WHERE name='host_person' AND value=?1)
+             AND EXISTS (SELECT 1 FROM held_tasks h JOIN conversations c ON c.id=h.conversation
+                 JOIN held_decision_recipients r ON r.agent=h.agent AND r.task=h.task
+                 WHERE c.owner=?1 AND r.person=?1 AND h.agent=?2 AND h.task=?3 AND h.revision=?5 AND h.state='held')",
+            params![person, agent, task, episode.id.as_str(), revision, episode.started_at],
+        )?;
+        if count == 0 {
+            return Ok(false);
+        }
+        tx.commit()?;
+        Ok(true)
+    }
     /// Agent `agent`'s card for `task`.
     pub fn held_task(&self, agent: &str, task: &str) -> rusqlite::Result<Option<StoredHeldTask>> {
-        card_in(&self.db, agent, task)
+        Ok(card_in(&self.db, agent, task)?.filter(|card| card.visible_to(&card.owner)))
     }
 
     /// The card a history message of conversation `conversation` links to.
@@ -267,7 +464,7 @@ impl Store {
             )
             .optional()?
         {
-            Some(row) => usable(Ok(row)),
+            Some(row) => Ok(usable(Ok(row))?.filter(|card| card.visible_to(&card.owner))),
             None => Ok(None),
         }
     }
@@ -275,7 +472,9 @@ impl Store {
     /// Every card still `held` in `person`'s conversations, oldest first:
     /// what each sync sends, whatever its `since`.
     pub fn held_tasks_for(&self, person: &str) -> rusqlite::Result<Vec<StoredHeldTask>> {
-        cards(&self.db, "c.owner = ?1 AND h.state = 'held'", person)
+        let mut held = cards(&self.db, "c.owner = ?1 AND h.state = 'held'", person)?;
+        held.retain(|card| card.visible_to(person));
+        Ok(held)
     }
 
     /// What each sync sends: every card still `held` in `person`'s
@@ -283,11 +482,13 @@ impl Store {
     /// agent (ADR 0073), so a device that missed an answer's reply learns
     /// it was taken. "Needs you" reads only the held ones.
     pub fn synced_held_tasks_for(&self, person: &str) -> rusqlite::Result<Vec<StoredHeldTask>> {
-        cards(
+        let mut held = cards(
             &self.db,
             "c.owner = ?1 AND h.state IN ('held', 'answered')",
             person,
-        )
+        )?;
+        held.retain(|card| card.visible_to(person));
+        Ok(held)
     }
 
     /// Skip unreadable historical cards just as native card sync does;
@@ -296,19 +497,43 @@ impl Store {
         self.held_tasks_for(person)
     }
 
-    /// Takes `tasks`, every task `agent`'s runtime holds now, already
-    /// accepted ([`enclos_protocol::held_task::accept`]), into the cards of
-    /// `home`, its Home, in one transaction: a task newly held (or held
-    /// again) gets a `held` card and its message; a held card whose task
-    /// changed is updated with no message; a held card whose task is not
-    /// listed is released, with its quiet line. A resumed card listed at
-    /// the revision it was resumed at is a report read before the resume,
-    /// and changes nothing. The changes, for the devices.
+    #[cfg(test)]
     pub fn report_held_tasks(
         &self,
         agent: &str,
         home: &str,
         tasks: &[HeldTask],
+    ) -> rusqlite::Result<Vec<HeldTaskChange>> {
+        self.project_held_tasks(agent, home, tasks, false)
+    }
+
+    /// Projects the held tasks the runtime reported for `agent`, already
+    /// accepted ([`enclos_protocol::held_task::accept`]), into the cards of
+    /// `home`, its Home, in one transaction: a task newly held (or held
+    /// again) gets a `held` card and its message; a held card whose task
+    /// changed is updated with no message; a held card whose task is not
+    /// listed is released after a complete report or expired after a truncated
+    /// report. A resumed card listed at
+    /// the revision it was resumed at is a report read before the resume,
+    /// and changes nothing. The changes, for the devices.
+    #[cfg(test)]
+    pub fn project_held_tasks(
+        &self,
+        agent: &str,
+        home: &str,
+        tasks: &[HeldTask],
+        truncated: bool,
+    ) -> rusqlite::Result<Vec<HeldTaskChange>> {
+        self.project_held_report(agent, home, tasks, truncated, None)
+    }
+
+    pub fn project_held_report(
+        &self,
+        agent: &str,
+        home: &str,
+        tasks: &[HeldTask],
+        truncated: bool,
+        alert: Option<HeldAlertAdmission<'_>>,
     ) -> rusqlite::Result<Vec<HeldTaskChange>> {
         let tx = rusqlite::Transaction::new_unchecked(
             &self.db,
@@ -316,12 +541,118 @@ impl Store {
         )?;
         let mut changes = Vec::new();
         let mut listed = std::collections::HashSet::new();
+        let owner = self.host_person()?;
+        if let Some(alert) = &alert
+            && (alert.person != owner.as_deref()
+                || self.home_of(agent)?.as_deref() != Some(home)
+                || !self
+                    .conversation_of(home)?
+                    .is_some_and(|(sandbox, name, home_owner)| {
+                        agent.split_once('/') == Some((sandbox.as_str(), name.as_str()))
+                            && home_owner == owner.as_deref().unwrap_or("")
+                    }))
+        {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
         for task in tasks {
             listed.insert(task.task.as_str());
             let body = serde_json::to_string(task)
                 .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
             let current = card_in(&tx, agent, task.task.as_str())?;
             let settled = task.ask.as_ref().is_some_and(|ask| ask.settled);
+            let exists = current.is_some()
+                || tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM held_tasks WHERE agent=?1 AND task=?2)",
+                    params![agent, task.task.as_str()],
+                    |row| row.get::<_, bool>(0),
+                )?;
+            let person = owner.as_deref().filter(|_| {
+                task.decision_owner == Some(DecisionOwner::Person)
+                    && alert.as_ref().is_some_and(|alert| {
+                        !alert
+                            .invalid_episodes
+                            .is_some_and(|invalid| invalid.contains(&task.task))
+                    })
+            });
+            let previous = current.as_ref().filter(|card| {
+                card.info.conversation.as_str() == home
+                    && person.is_some_and(|person| card.person_decision(person))
+            });
+            let prior_fence = previous
+                .and_then(|card| card.alert_fence.as_ref())
+                .filter(|fence| {
+                    Some(fence.person.as_str()) == person
+                        && alert
+                            .as_ref()
+                            .is_some_and(|alert| alert.source == fence.source)
+                });
+            let fresh = !exists
+                || previous.zip(prior_fence).zip(alert.as_ref()).is_some_and(
+                    |((card, fence), alert)| {
+                        card.info.state == HeldTaskState::Released
+                            && fence.released
+                            && fence.observation == alert.observation
+                            && !truncated
+                    },
+                );
+            let reask = previous.zip(prior_fence).is_some_and(|(card, fence)| {
+                !fence.released
+                    && matches!(
+                        card.info.state,
+                        HeldTaskState::Held | HeldTaskState::Answered
+                    )
+                    && task.ask.as_ref().is_some_and(|ask| {
+                        !ask.settled
+                            && !card.info.ask.as_ref().is_some_and(|before| {
+                                before.same_question(&ask.clone().for_device())
+                            })
+                    })
+            });
+            let fence = alert.as_ref().zip(person).map(|(alert, person)| {
+                let episode = task
+                    .episode()
+                    .filter(|_| alert.reminders)
+                    .map(|episode| (episode.id.clone(), episode.started_at));
+                let established = prior_fence.and_then(|fence| fence.episode.as_ref());
+                let (episode, reminder_compatible) = if fresh {
+                    let is_new_episode = episode
+                        .as_ref()
+                        .is_some_and(|(id, _)| established.is_none_or(|(before, _)| before != id));
+                    // A settled card cannot claim a reminder, but it can
+                    // establish a known source episode for later reports.
+                    (episode, is_new_episode)
+                } else {
+                    // Only comparable source evidence can advance a known
+                    // lineage. A changed ask alone supplies no such evidence.
+                    let compatible = previous
+                        .zip(prior_fence)
+                        .zip(established.zip(episode.as_ref()))
+                        .is_some_and(|((card, fence), (before, next))| {
+                            fence.reminder_compatible
+                                && !fence.released
+                                && card.episode.as_ref().is_some_and(|episode| {
+                                    episode.id == before.0 && episode.started_at == before.1
+                                })
+                                && (before == next
+                                    || (before.0 != next.0
+                                        && fence.observation == alert.observation
+                                        && !truncated))
+                        });
+                    if compatible {
+                        (episode, true)
+                    } else {
+                        (established.cloned(), false)
+                    }
+                };
+                AlertFence {
+                    person: person.to_owned(),
+                    observation: alert.observation.to_owned(),
+                    source: alert.source.to_owned(),
+                    episode,
+                    reminder_compatible,
+                    released: false,
+                }
+            });
             let message = match &current {
                 // Still held, or answered and waiting on the agent: new
                 // details, and a message only when the agent asks (again)
@@ -329,22 +660,30 @@ impl Store {
                 // body an earlier build wrote without a field that now
                 // reads as its default is no change.
                 Some(card)
-                    if matches!(
+                    if (matches!(
                         card.info.state,
                         HeldTaskState::Held | HeldTaskState::Answered
-                    ) =>
+                    ) || (card.info.state == HeldTaskState::Expired
+                        && card.decision_owner.is_some()))
+                        && (card.decision_owner.is_none() || card.recipient == owner) =>
                 {
-                    let stored: String = tx.query_row(
-                        "SELECT body FROM held_tasks WHERE agent = ?1 AND task = ?2",
+                    let omitted = card.info.state == HeldTaskState::Expired;
+                    let (stored, has_answer): (String, bool) = tx.query_row(
+                        "SELECT body, answer IS NOT NULL FROM held_tasks WHERE agent = ?1 AND task = ?2",
                         params![agent, task.task.as_str()],
-                        |row| row.get(0),
+                        |row| Ok((row.get(0)?, row.get(1)?)),
                     )?;
                     let stored = serde_json::from_str::<HeldTask>(&stored).ok();
-                    if stored.as_ref() == Some(task) {
+                    if !omitted
+                        && stored.as_ref() == Some(task)
+                        && (task.decision_owner.is_none() || card.recipient == owner)
+                    {
+                        write_alert_fence(&tx, agent, task.task.as_str(), fence.as_ref())?;
                         continue;
                     }
                     let conversation = card.info.conversation.as_str();
-                    let answered = card.info.state == HeldTaskState::Answered;
+                    let answered =
+                        card.info.state == HeldTaskState::Answered || (omitted && has_answer);
                     // The agent asks, and not what the card already asked.
                     let asks = task.ask.as_ref().is_some_and(|ask| {
                         !ask.settled
@@ -353,8 +692,21 @@ impl Store {
                                 .and_then(|stored| stored.ask.as_ref())
                                 .is_some_and(|before| before.same_question(ask))
                     });
-                    let new_hold = stored.as_ref().is_some_and(|s| s.since != task.since);
-                    if answered && (asks || new_hold) {
+                    let new_hold =
+                        stored
+                            .as_ref()
+                            .is_some_and(|s| match (s.episode(), task.episode()) {
+                                (Some(before), Some(now)) => before.id != now.id,
+                                (_, None)
+                                    if task.decision_owner == Some(DecisionOwner::Unknown) =>
+                                {
+                                    s.since < task.since
+                                }
+                                _ if task.decision_owner.is_some() => false,
+                                _ => s.since != task.since,
+                            });
+                    if answered && (asks || new_hold) && (!settled || task.decision_owner.is_none())
+                    {
                         tx.execute(
                             "UPDATE held_tasks SET body = ?3, state = 'held', answer = NULL,
                              revision = revision + 1 WHERE agent = ?1 AND task = ?2",
@@ -373,18 +725,27 @@ impl Store {
                              revision = revision + 1 WHERE agent = ?1 AND task = ?2",
                             params![agent, task.task.as_str(), body, ANSWERED_IN_CONVERSATION],
                         )?;
-                        Some(add_message(
-                            &tx,
-                            conversation,
-                            &task.task,
-                            &format!("Answered in the conversation: {}", task.title),
-                            "status",
-                        )?)
+                        if task.decision_owner.is_some() {
+                            None
+                        } else {
+                            Some(add_message(
+                                &tx,
+                                conversation,
+                                &task.task,
+                                &format!("Answered in the conversation: {}", task.title),
+                                "status",
+                            )?)
+                        }
                     } else {
                         tx.execute(
-                            "UPDATE held_tasks SET body = ?3, revision = revision + 1
+                            "UPDATE held_tasks SET body = ?3, state = ?4, revision = revision + 1
                              WHERE agent = ?1 AND task = ?2",
-                            params![agent, task.task.as_str(), body],
+                            params![
+                                agent,
+                                task.task.as_str(),
+                                body,
+                                if answered { "answered" } else { "held" }
+                            ],
                         )?;
                         if asks && !answered {
                             Some(add_message(
@@ -439,17 +800,59 @@ impl Store {
                     )?)
                 }
             };
+            if task.decision_owner.is_some() {
+                tx.execute(
+                    "INSERT INTO held_decision_recipients(agent,task,person) VALUES (?1,?2,?3)
+                     ON CONFLICT(agent,task) DO UPDATE SET person=excluded.person",
+                    params![agent, task.task.as_str(), owner.as_deref().unwrap_or("")],
+                )?;
+            }
+            write_alert_fence(&tx, agent, task.task.as_str(), fence.as_ref())?;
             let card = card_in(&tx, agent, task.task.as_str())?
                 .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
-            changes.push(HeldTaskChange { card, message });
+            changes.push(HeldTaskChange {
+                quiet_fallback: person.is_some()
+                    && alert.as_ref().is_some_and(|alert| !alert.reminders)
+                    && (fresh || reask)
+                    && !card.prior_answer_unresolved,
+                card,
+                message,
+            });
         }
-        for card in cards(
-            &tx,
-            "h.agent = ?1 AND h.state IN ('held', 'answered')",
-            agent,
-        )? {
+        let absent = if truncated {
+            "h.agent = ?1 AND h.state IN ('held', 'answered')"
+        } else {
+            "h.agent = ?1 AND (h.state IN ('held', 'answered')
+               OR (h.state = 'expired' AND EXISTS (
+                   SELECT 1 FROM held_decision_recipients r WHERE r.agent=h.agent AND r.task=h.task
+               )))"
+        };
+        for card in cards(&tx, absent, agent)? {
             if !listed.contains(card.info.task.as_str()) {
-                changes.push(leave(&tx, &card, HeldTaskState::Released)?);
+                let state = if truncated {
+                    HeldTaskState::Expired
+                } else {
+                    HeldTaskState::Released
+                };
+                changes.push(leave(&tx, &card, state)?);
+                if !truncated
+                    && let Some(fence) = &card.alert_fence
+                    && !fence.released
+                    && alert.as_ref().is_some_and(|alert| {
+                        fence.observation == alert.observation && fence.source == alert.source
+                    })
+                    && owner.as_deref() == Some(&fence.person)
+                    && card.person_decision(&fence.person)
+                    && card.info.conversation.as_str() == home
+                    && matches!(
+                        card.info.state,
+                        HeldTaskState::Held | HeldTaskState::Answered
+                    )
+                {
+                    let mut release = fence.clone();
+                    release.released = true;
+                    write_alert_fence(&tx, agent, card.info.task.as_str(), Some(&release))?;
+                }
             }
         }
         tx.commit()?;
@@ -503,7 +906,9 @@ impl Store {
             "h.agent = ?1 AND h.state IN ('held', 'answered')",
             agent,
         )? {
-            changes.push(leave(&tx, &card, HeldTaskState::Expired)?);
+            if card.decision_owner.is_none() {
+                changes.push(leave(&tx, &card, HeldTaskState::Expired)?);
+            }
         }
         tx.commit()?;
         Ok(changes)
@@ -539,6 +944,7 @@ impl Store {
         let card = card_in(&tx, agent, task)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
         tx.commit()?;
         Ok(Some(HeldTaskChange {
+            quiet_fallback: false,
             card,
             message: None,
         }))
@@ -568,6 +974,7 @@ impl Store {
         let card = card_in(&tx, agent, task)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
         tx.commit()?;
         Ok(Some(HeldTaskChange {
+            quiet_fallback: false,
             card,
             message: None,
         }))
@@ -600,8 +1007,686 @@ mod tests {
             resume: "Runs it again with a fresh retry budget.".into(),
             resumable: true,
             waits_on: WaitsOn::Person,
+            decision_owner: None,
+            episode: None,
             ask: None,
         }
+    }
+
+    fn admission<'a>(
+        reminders: bool,
+        observation: &'a str,
+        source: &'a str,
+    ) -> HeldAlertAdmission<'a> {
+        HeldAlertAdmission {
+            reminders,
+            observation,
+            source,
+            person: Some(OWNER),
+            invalid_episodes: None,
+        }
+    }
+
+    fn decision(id: &str, supported: bool) -> HeldTask {
+        let mut held = asked(id, "Approve the draft?", false);
+        held.decision_owner = Some(DecisionOwner::Person);
+        held.episode = supported.then(|| {
+            Ok(HoldEpisode {
+                id: HeldTaskRevision::new("source-episode").unwrap(),
+                started_at: 1_000,
+                reminder_eligible: true,
+            })
+        });
+        held
+    }
+
+    #[test]
+    fn fallback_fence_handles_both_capability_switches_and_observed_release() {
+        for initially_supported in [false, true] {
+            let (dir, store, home) = store();
+            store.claim_host(OWNER).unwrap();
+            let first = decision("held", initially_supported);
+            let opposite = decision("held", !initially_supported);
+            let project =
+                |store: &Store, reports: &[HeldTask], supported, observation, truncated| {
+                    store
+                        .project_held_report(
+                            AGENT,
+                            &home,
+                            reports,
+                            truncated,
+                            Some(admission(supported, observation, "same-source")),
+                        )
+                        .unwrap()
+                };
+            let claim = |store: &Store, task: &HeldTask| {
+                let card = store.held_task(AGENT, "held").unwrap().unwrap();
+                store
+                    .claim_hold_reminder(
+                        OWNER,
+                        AGENT,
+                        "held",
+                        task.episode().unwrap(),
+                        card.info.revision,
+                        2_000,
+                    )
+                    .unwrap()
+            };
+            let changes = project(
+                &store,
+                std::slice::from_ref(&first),
+                initially_supported,
+                "first",
+                false,
+            );
+            assert_eq!(changes[0].quiet_fallback, !initially_supported);
+            assert_eq!(
+                claim(
+                    &store,
+                    if initially_supported {
+                        &first
+                    } else {
+                        &opposite
+                    }
+                ),
+                initially_supported
+            );
+            drop(store);
+            let store = Store::open(&dir.path().join("app.db")).unwrap();
+
+            // A continuous hold and a release/rehold entirely inside a gap
+            // produce the same input here. Switching modes cannot admit it.
+            let changes = project(
+                &store,
+                std::slice::from_ref(&opposite),
+                !initially_supported,
+                "second",
+                false,
+            );
+            assert!(changes.iter().all(|change| !change.quiet_fallback));
+            assert!(!claim(
+                &store,
+                if initially_supported {
+                    &first
+                } else {
+                    &opposite
+                }
+            ));
+
+            let mut reask = opposite.clone();
+            reask.ask.as_mut().unwrap().decision = "Approve the revised draft?".into();
+            let changes = project(&store, &[reask], !initially_supported, "second", false);
+            assert_eq!(changes[0].quiet_fallback, initially_supported);
+            assert!(!claim(
+                &store,
+                if initially_supported {
+                    &first
+                } else {
+                    &opposite
+                }
+            ));
+
+            project(&store, &[], !initially_supported, "truncated", true);
+            let changes = project(
+                &store,
+                std::slice::from_ref(&opposite),
+                !initially_supported,
+                "third",
+                false,
+            );
+            assert!(changes.iter().all(|change| !change.quiet_fallback));
+
+            project(&store, &[], !initially_supported, "third", false);
+            let mut rearmed = opposite;
+            if let Some(Ok(episode)) = &mut rearmed.episode {
+                episode.id = HeldTaskRevision::new("new-source-episode").unwrap();
+            }
+            let changes = project(
+                &store,
+                std::slice::from_ref(&rearmed),
+                !initially_supported,
+                "third",
+                false,
+            );
+            assert_eq!(changes[0].quiet_fallback, initially_supported);
+            if !initially_supported {
+                assert!(claim(&store, &rearmed));
+            }
+        }
+    }
+
+    #[test]
+    fn fallback_fence_cannot_rearm_after_a_release_in_another_observation_or_source() {
+        for (next_observation, next_source) in
+            [("after-gap", "original"), ("continuous", "replacement")]
+        {
+            let (_dir, store, home) = store();
+            store.claim_host(OWNER).unwrap();
+            let held = decision("held", false);
+            let project = |reports: &[HeldTask], observation, source| {
+                store
+                    .project_held_report(
+                        AGENT,
+                        &home,
+                        reports,
+                        false,
+                        Some(admission(false, observation, source)),
+                    )
+                    .unwrap()
+            };
+            assert!(
+                project(std::slice::from_ref(&held), "continuous", "original")[0].quiet_fallback
+            );
+            assert_eq!(
+                project(&[], "continuous", "original")[0].card.info.state,
+                HeldTaskState::Released
+            );
+            let changes = project(&[held], next_observation, next_source);
+            assert!(changes[0].message.is_some());
+            assert!(!changes[0].quiet_fallback);
+        }
+    }
+
+    #[test]
+    fn fallback_fence_migrates_old_cards_and_fails_closed_for_unreadable_history() {
+        let (dir, store, home) = store();
+        store.claim_host(OWNER).unwrap();
+        let held = decision("held", false);
+        store
+            .report_held_tasks(AGENT, &home, std::slice::from_ref(&held))
+            .unwrap();
+        store
+            .db
+            .execute("ALTER TABLE held_tasks DROP COLUMN alert_fence", [])
+            .unwrap();
+        drop(store);
+        let store = Store::open(&dir.path().join("app.db")).unwrap();
+        let project = |task: HeldTask, reminders| {
+            store
+                .project_held_report(
+                    AGENT,
+                    &home,
+                    &[task],
+                    false,
+                    Some(admission(reminders, "fresh", "source")),
+                )
+                .unwrap()
+        };
+        let supported = decision("held", true);
+        let card = project(supported.clone(), true)[0].card.clone();
+        let episode = supported.episode().unwrap();
+        assert!(
+            !store
+                .claim_hold_reminder(OWNER, AGENT, "held", episode, card.info.revision, 2_000)
+                .unwrap()
+        );
+        for sql in [
+            "UPDATE held_tasks SET alert_fence='invalid json'",
+            "UPDATE held_tasks SET body='invalid json'",
+            r#"UPDATE held_tasks SET body=replace(body, '"task":"held"', '"task":"other"')"#,
+        ] {
+            store.db.execute(sql, []).unwrap();
+            if sql.contains(" SET body=") {
+                assert!(store.held_task(AGENT, "held").unwrap().is_none());
+            }
+            let changes = project(held.clone(), false);
+            assert!(changes.iter().all(|change| !change.quiet_fallback));
+            assert!(store.held_task(AGENT, "held").unwrap().is_some());
+        }
+    }
+
+    #[test]
+    fn fallback_fence_projection_and_notice_roll_back_together_on_failed_fence_write() {
+        let (dir, store, home) = store();
+        store.claim_host(OWNER).unwrap();
+        store
+            .db
+            .execute(
+                "CREATE TRIGGER reject_fence BEFORE UPDATE OF alert_fence ON held_tasks
+             BEGIN SELECT RAISE(ABORT, 'fence write failed'); END",
+                [],
+            )
+            .unwrap();
+        let held = decision("held", false);
+        let project = |store: &Store, supported| {
+            store.project_held_report(
+                AGENT,
+                &home,
+                std::slice::from_ref(&held),
+                false,
+                Some(admission(supported, "fresh", "source")),
+            )
+        };
+        assert!(project(&store, false).is_err());
+        assert!(store.held_task(AGENT, "held").unwrap().is_none());
+        assert_eq!(store.held_notice_seq(&home, "held").unwrap(), None);
+        store.db.execute("DROP TRIGGER reject_fence", []).unwrap();
+
+        // Simulate process loss after commit, before any enqueue.
+        assert!(project(&store, false).unwrap()[0].quiet_fallback);
+        drop(store);
+        let store = Store::open(&dir.path().join("app.db")).unwrap();
+        let supported = decision("held", true);
+        let changes = store
+            .project_held_report(
+                AGENT,
+                &home,
+                std::slice::from_ref(&supported),
+                false,
+                Some(admission(true, "after-restart", "source")),
+            )
+            .unwrap();
+        assert!(
+            !store
+                .claim_hold_reminder(
+                    OWNER,
+                    AGENT,
+                    "held",
+                    supported.episode().unwrap(),
+                    changes[0].card.info.revision,
+                    2_000
+                )
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn fallback_fence_is_revoked_on_host_transfer_and_deleted_on_forget() {
+        let (_dir, store, home) = store();
+        store.claim_host(OWNER).unwrap();
+        let held = decision("held", true);
+        let episode = held.episode().unwrap();
+        store
+            .project_held_report(
+                AGENT,
+                &home,
+                std::slice::from_ref(&held),
+                false,
+                Some(admission(true, "first", "source")),
+            )
+            .unwrap();
+        assert!(
+            !store
+                .claim_hold_reminder("guest@example.com", AGENT, "held", episode, 0, 2_000)
+                .unwrap()
+        );
+        assert!(
+            store
+                .claim_hold_reminder(OWNER, AGENT, "held", episode, 0, 2_000)
+                .unwrap()
+        );
+
+        store.set_host("guest@example.com").unwrap();
+        store.set_host(OWNER).unwrap();
+        let card = store.held_task(AGENT, "held").unwrap().unwrap();
+        assert!(!card.matches_alert_episode(OWNER, episode));
+
+        store.forget_agent(AGENT, OWNER, "phone").unwrap();
+        assert!(store.held_task(AGENT, "held").unwrap().is_none());
+        assert!(
+            store
+                .project_held_report(
+                    AGENT,
+                    &home,
+                    std::slice::from_ref(&held),
+                    false,
+                    Some(admission(true, "stale", "source"))
+                )
+                .is_err()
+        );
+        let next_home = store.claim_home(AGENT).unwrap();
+        assert_ne!(home, next_home);
+        store.ensure_home(AGENT, OWNER, true).unwrap();
+        let changes = store
+            .project_held_report(
+                AGENT,
+                &next_home,
+                &[held],
+                false,
+                Some(admission(true, "recreated", "source")),
+            )
+            .unwrap();
+        let card = &changes[0].card;
+        let episode = card.episode.as_ref().unwrap();
+        assert!(card.matches_alert_episode(OWNER, episode));
+        // Existing claim retention is independent of forgetting the card.
+        assert!(
+            !store
+                .claim_hold_reminder(OWNER, AGENT, "held", episode, card.info.revision, 2_000)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn release_projection_and_reminder_claim_share_the_card_transaction() {
+        let (dir, store, home) = store();
+        store.claim_host(OWNER).unwrap();
+        let held = decision("held", true);
+        let admit = || Some(admission(true, "continuous", "source"));
+        let changes = store
+            .project_held_report(AGENT, &home, std::slice::from_ref(&held), false, admit())
+            .unwrap();
+        let revision = changes[0].card.info.revision;
+        let episode = held.episode().unwrap();
+        let other = Store::open(&dir.path().join("app.db")).unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        let claimed = std::thread::scope(|scope| {
+            let barrier = &barrier;
+            let claim = scope.spawn(move || {
+                barrier.wait();
+                other
+                    .claim_hold_reminder(OWNER, AGENT, "held", episode, revision, 2_000)
+                    .unwrap()
+            });
+            barrier.wait();
+            let released = store
+                .project_held_report(AGENT, &home, &[], false, admit())
+                .unwrap();
+            assert_eq!(released[0].card.info.state, HeldTaskState::Released);
+            claim.join().unwrap()
+        });
+        let card = store.held_task(AGENT, "held").unwrap().unwrap();
+        assert!(!card.matches_alert_episode(OWNER, episode));
+        assert!(
+            !store
+                .claim_hold_reminder(OWNER, AGENT, "held", episode, card.info.revision, 2_000)
+                .unwrap()
+        );
+        let claims: i64 = store
+            .db
+            .query_row("SELECT COUNT(*) FROM hold_reminder_claims", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(claims, i64::from(claimed));
+    }
+
+    #[test]
+    fn a_settled_report_can_preserve_a_known_episode_for_a_later_ask() {
+        for known in [true, false] {
+            let (_dir, store, home) = store();
+            store.claim_host(OWNER).unwrap();
+            let mut held = decision("held", true);
+            let episode = held.episode.take().unwrap().unwrap();
+            held.episode = known.then(|| Ok(episode.clone()));
+            held.ask.as_mut().unwrap().settled = true;
+            let admit = || Some(admission(true, "continuous", "source"));
+            let changes = store
+                .project_held_report(AGENT, &home, std::slice::from_ref(&held), false, admit())
+                .unwrap();
+            assert_eq!(changes[0].card.info.state, HeldTaskState::Answered);
+            assert!(
+                !store
+                    .claim_hold_reminder(
+                        OWNER,
+                        AGENT,
+                        "held",
+                        &episode,
+                        changes[0].card.info.revision,
+                        2_000
+                    )
+                    .unwrap()
+            );
+            let ask = held.ask.as_mut().unwrap();
+            ask.settled = false;
+            ask.asked = Some(2);
+            held.episode = Some(Ok(episode.clone()));
+            let changes = store
+                .project_held_report(AGENT, &home, &[held], false, admit())
+                .unwrap();
+            let card = &changes[0].card;
+            assert_eq!(card.info.state, HeldTaskState::Held);
+            assert!(!changes[0].quiet_fallback);
+            assert_eq!(
+                store
+                    .claim_hold_reminder(OWNER, AGENT, "held", &episode, card.info.revision, 2_000)
+                    .unwrap(),
+                known
+            );
+        }
+    }
+
+    #[test]
+    fn fallback_fence_reminder_claim_serializes_and_preserves_host_quota() {
+        let (dir, store, home) = store();
+        store.claim_host(OWNER).unwrap();
+        let held = decision("held", true);
+        store
+            .project_held_report(
+                AGENT,
+                &home,
+                std::slice::from_ref(&held),
+                false,
+                Some(admission(true, "fresh", "source")),
+            )
+            .unwrap();
+
+        let path = dir.path().join("app.db");
+        let barrier = std::sync::Barrier::new(2);
+        let episode = held.episode.unwrap().unwrap();
+        std::thread::scope(|scope| {
+            let claim = || {
+                let store = Store::open(&path).unwrap();
+                barrier.wait();
+                store
+                    .claim_hold_reminder(OWNER, AGENT, "held", &episode, 0, 2_000)
+                    .unwrap()
+            };
+            let first = scope.spawn(claim);
+            let second = scope.spawn(claim);
+            assert_ne!(first.join().unwrap(), second.join().unwrap());
+        });
+
+        store
+            .db
+            .execute(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<8191)
+             INSERT INTO hold_reminder_claims(person,agent,task,episode,started_at)
+             SELECT ?1,?2,CAST(i AS TEXT),'episode',1000 FROM n",
+                params![OWNER, AGENT],
+            )
+            .unwrap();
+        let other = "lab/other";
+        let other_home = home_id(other);
+        store.ensure_home(other, OWNER, true).unwrap();
+        store
+            .project_held_report(
+                other,
+                &other_home,
+                &[decision("held", true)],
+                false,
+                Some(admission(true, "fresh", "other-source")),
+            )
+            .unwrap();
+        assert!(
+            !store
+                .claim_hold_reminder(OWNER, other, "held", &episode, 0, 2_000)
+                .unwrap()
+        );
+        assert_eq!(
+            store
+                .db
+                .query_row("SELECT COUNT(*) FROM hold_reminder_claims", [], |row| row
+                    .get::<_, i64>(
+                    0
+                ))
+                .unwrap(),
+            8192
+        );
+    }
+
+    #[test]
+    fn reminder_claims_share_host_time_without_rewinding_retention() {
+        let (_dir, store, home) = store();
+        let other = "lab/other";
+        store.claim_host(OWNER).unwrap();
+        store.ensure_home(other, OWNER, true).unwrap();
+        let mut held = task("held", "Synthetic decision");
+        held.decision_owner = Some(DecisionOwner::Person);
+        let episode = HoldEpisode {
+            id: HeldTaskRevision::new("source-episode").unwrap(),
+            started_at: 1_000,
+            reminder_eligible: true,
+        };
+        held.episode = Some(Ok(episode.clone()));
+        for (agent, home) in [(AGENT, home), (other, home_id(other))] {
+            store
+                .project_held_report(
+                    agent,
+                    &home,
+                    std::slice::from_ref(&held),
+                    false,
+                    Some(admission(true, "current", "fixture")),
+                )
+                .unwrap();
+        }
+        let claim = |agent, at| {
+            store
+                .claim_hold_reminder(OWNER, agent, "held", &episode, 0, at)
+                .unwrap()
+        };
+        assert!(claim(AGENT, 1_910));
+        assert!(!claim(AGENT, 1_920));
+        assert!(!claim(other, 1_905));
+        assert!(claim(other, 1_910));
+        let high_water: i64 = store
+            .db
+            .query_row(
+                "SELECT CAST(value AS INTEGER) FROM settings WHERE name='hold_reminder_clock'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(high_water, 1_910);
+    }
+
+    #[test]
+    fn truncated_projection_expires_omitted_cards_and_can_restore_them() {
+        let (_dir, store, home) = store();
+        store.claim_host(OWNER).unwrap();
+        let decision = |id| {
+            let mut held = task(id, "Synthetic decision");
+            held.decision_owner = Some(DecisionOwner::Person);
+            held
+        };
+        let old = decision("old");
+        let new = decision("new");
+        let answered = decision("answered");
+        let absent = decision("absent");
+        store
+            .report_held_tasks(AGENT, &home, std::slice::from_ref(&answered))
+            .unwrap();
+        store
+            .answer_held_task(AGENT, "answered", 0, "Synthetic answer")
+            .unwrap();
+
+        store
+            .report_held_tasks(AGENT, &home, &[old.clone(), answered.clone(), absent])
+            .unwrap();
+        let changes = store
+            .project_held_tasks(AGENT, &home, &[new], true)
+            .unwrap();
+        assert!(
+            changes
+                .iter()
+                .any(|change| change.card.info.task.as_str() == "old"
+                    && change.card.info.state == HeldTaskState::Expired
+                    && change.message.is_none())
+        );
+        assert_eq!(store.held_tasks_for(OWNER).unwrap().len(), 1);
+        let restored = store
+            .report_held_tasks(AGENT, &home, &[old, answered])
+            .unwrap();
+        assert!(restored.iter().all(|change| change.message.is_none()));
+        assert!(restored.iter().any(|change| {
+            change.card.info.task.as_str() == "absent"
+                && change.card.info.state == HeldTaskState::Released
+        }));
+        assert_eq!(
+            store
+                .held_task(AGENT, "answered")
+                .unwrap()
+                .unwrap()
+                .info
+                .state,
+            HeldTaskState::Answered
+        );
+        assert_eq!(
+            store.held_task(AGENT, "old").unwrap().unwrap().info.state,
+            HeldTaskState::Held
+        );
+        assert_eq!(
+            store.held_task(AGENT, "new").unwrap().unwrap().info.state,
+            HeldTaskState::Released
+        );
+    }
+
+    #[test]
+    fn newer_hold_time_can_restore_an_unknown_card_without_creating_an_episode() {
+        let (_dir, store, home) = store();
+        store.claim_host(OWNER).unwrap();
+        let mut held = asked("held", "Synthetic decision", true);
+        held.decision_owner = Some(DecisionOwner::Person);
+        store
+            .report_held_tasks(AGENT, &home, std::slice::from_ref(&held))
+            .unwrap();
+        held.ask = None;
+        held.decision_owner = Some(DecisionOwner::Unknown);
+        store
+            .report_held_tasks(AGENT, &home, std::slice::from_ref(&held))
+            .unwrap();
+        assert!(store.held_tasks_for(OWNER).unwrap().is_empty());
+        held.since += 1;
+        store.report_held_tasks(AGENT, &home, &[held]).unwrap();
+        let card = store.held_tasks_for(OWNER).unwrap().pop().unwrap();
+        assert_eq!(card.decision_owner, Some(DecisionOwner::Unknown));
+        assert!(card.episode.is_none());
+    }
+
+    #[test]
+    fn expired_reminder_claims_cannot_reappear_after_a_clock_rollback() {
+        let (_dir, store, home) = store();
+        store.claim_host(OWNER).unwrap();
+        let mut old = task("old", "Synthetic decision");
+        old.decision_owner = Some(DecisionOwner::Person);
+        let mut new = task("new", "Synthetic decision");
+        new.decision_owner = Some(DecisionOwner::Person);
+        let old_episode = HoldEpisode {
+            id: HeldTaskRevision::new("source-old").unwrap(),
+            started_at: 1_000,
+            reminder_eligible: true,
+        };
+        let new_episode = HoldEpisode {
+            id: HeldTaskRevision::new("source-new").unwrap(),
+            started_at: 1_000 + 31 * 24 * 60 * 60,
+            reminder_eligible: true,
+        };
+        old.episode = Some(Ok(old_episode.clone()));
+        new.episode = Some(Ok(new_episode.clone()));
+        store
+            .project_held_report(
+                AGENT,
+                &home,
+                &[old, new],
+                false,
+                Some(admission(true, "current", "fixture")),
+            )
+            .unwrap();
+        let claim = |task, episode: &HoldEpisode| {
+            store
+                .claim_hold_reminder(OWNER, AGENT, task, episode, 0, episode.started_at + 900)
+                .unwrap()
+        };
+        assert!(claim("old", &old_episode));
+        assert!(claim("new", &new_episode));
+        let count = store
+            .db
+            .query_row("SELECT COUNT(*) FROM hold_reminder_claims", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap();
+        assert_eq!(count, 1);
+        assert!(!claim("old", &old_episode));
     }
 
     #[test]

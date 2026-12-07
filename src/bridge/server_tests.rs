@@ -1118,6 +1118,7 @@ fn group_stop_targets_the_original_ingress_only_when_the_plugin_can_abort() {
         hub.plugins.lock().unwrap().insert(
             "lab/main".into(),
             Plugin {
+                endpoint: None,
                 capabilities: if supports_abort {
                     vec![Capability::Abort]
                 } else {

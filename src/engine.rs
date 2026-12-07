@@ -75,7 +75,10 @@ pub use policy::{ChangeOutcome, PendingEnd, PolicyApplied, PolicyView, policy_di
 pub use portable::{AgentImportOptions, ImportedAgentExport};
 pub use probe::TestReport;
 pub use releases::Releases;
-pub use runtime::{FreshDefaultSeen, INSTALL_STOP_TIME, InstallEnd};
+pub use runtime::{
+    FreshDefaultSeen, INSTALL_STOP_TIME, InstallEnd, RunningWork, ServicesAfter, UpdateEnd,
+    UpdatePreflight,
+};
 pub use sandbox::{SandboxSpec, SandboxView, SessionView, StopReport};
 pub use secrets::{Grant, SecretLeft, SecretSet, SecretView};
 pub use service::{PROXY_WAIT, SandboxStarted, Unit};
@@ -139,7 +142,45 @@ pub struct Engine {
     /// The fields this command accepts running not enforced where the host
     /// does not enforce them (`--accept-unenforced`, ADR 0038).
     accepting: Vec<crate::model::unenforced::UnenforcedField>,
+    /// For a test, a barrier `runtime update` calls at each of its steps
+    /// ([`runtime::UpdateAt`]), where the test runs another command of the
+    /// same sandbox in between, on this thread.
+    #[cfg(test)]
+    update_at: Option<UpdateBarrier>,
+    /// For a test, what starts the updater's process and records its
+    /// session, under the state lock, in place of the backend's: the rest
+    /// of the session (its audit entry, the wait, the end) is the real one.
+    #[cfg(test)]
+    update_spawn: Option<UpdateSpawn>,
+    /// For a test, what tells which processes may hold an update's output
+    /// pipe, in place of the host's look ([`crate::lifecycle::proc::pipe_holders`]):
+    /// a process that cannot be read, stood in, would be one for every test
+    /// that looks meanwhile.
+    #[cfg(test)]
+    pipe_look: Option<PipeLook>,
 }
+
+#[cfg(test)]
+type UpdateBarrier = Box<dyn Fn(&Engine, runtime::UpdateAt)>;
+
+/// Given a pipe's inode and when its maker started.
+#[cfg(test)]
+type PipeLook = Box<
+    dyn Fn(u64, Option<u64>) -> std::result::Result<crate::lifecycle::proc::PipeHolders, String>,
+>;
+
+/// Given the update's output pipe, and what to set once its process
+/// started (`Starting::Update`'s `spawned`).
+#[cfg(test)]
+type UpdateSpawn = Box<
+    dyn Fn(
+        &Engine,
+        &StateLock,
+        &SandboxName,
+        &std::io::PipeWriter,
+        &std::cell::Cell<bool>,
+    ) -> Result<start::Started<()>>,
+>;
 
 /// This system's own backend.
 const SYSTEM_BACKEND: BackendKind = if cfg!(target_os = "macos") {
@@ -263,6 +304,12 @@ impl Engine {
             secrets: Box::new(crate::secrets::Unavailable {
                 why: "this engine has no secret store".to_owned(),
             }),
+            #[cfg(test)]
+            update_at: None,
+            #[cfg(test)]
+            update_spawn: None,
+            #[cfg(test)]
+            pipe_look: None,
         }
     }
 
@@ -478,6 +525,39 @@ impl Engine {
         outcome: Outcome,
     ) -> Result<()> {
         let lock = self.state.lock()?;
+        let intent = Intent {
+            by: by.clone(),
+            command: command.to_owned(),
+            target,
+        };
+        let ticket = self.audit.begin(&lock, intent)?;
+        self.audit.finish(ticket, outcome)?;
+        Ok(())
+    }
+
+    /// As [`Engine::note`], waiting for the state lock only until `until`
+    /// (looked at once when that has passed), for a command whose own wait
+    /// ends then: past it, the lock held is an error, and nothing is written.
+    fn note_until(
+        &self,
+        by: &Actor,
+        command: &str,
+        target: Option<String>,
+        outcome: Outcome,
+        until: std::time::Instant,
+    ) -> Result<()> {
+        let lock = loop {
+            match self.state.try_lock()? {
+                Some(lock) => break lock,
+                None if std::time::Instant::now() < until => std::thread::sleep(LOCK_POLL),
+                None => {
+                    return Err(crate::state::StateError::Locked {
+                        path: self.layout.state_lock(),
+                    }
+                    .into());
+                }
+            }
+        };
         let intent = Intent {
             by: by.clone(),
             command: command.to_owned(),

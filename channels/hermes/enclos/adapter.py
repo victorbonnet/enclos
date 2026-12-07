@@ -88,6 +88,30 @@ class EnclosAdapter(BasePlatformAdapter):
     # By conversation: the session keys Hermes sent its runtime approvals with, so
     # that a bare approval word is refused while one of them blocks.
     _approval_sessions: Optional[dict[str, set[str]]] = None
+    # Once the channel stops, how long its writes may wait for the bridge to read them.
+    STOP_DRAIN_SECONDS = 5.0
+    # How long stopping waits for an incoming-files cleanup pass or a native
+    # admission under way before it ends early, its teardown not done.
+    STOP_JOIN_SECONDS = 5.0
+    # The `disconnect` calls under way. While one is, no bridge is taken (`_on_connection`),
+    # and `connect` waits (`_teardown_ended`) for `_stopped`, set once none is.
+    _stops = 0
+    _stopped: Optional[asyncio.Event] = None
+    # Whether the channel serves: from `connect` until a stop passes the point where it
+    # closes the bridge. A stop that ends before then restores what it stopped.
+    _serving = False
+    # The connections the listener handed over and their handlers still hold, a hello
+    # still awaited among them: a stop closes them, as `Server.wait_closed` waits on each.
+    _connections: frozenset = frozenset()
+    # The server's bounded closing (`_close_server`) while it runs: every stop under way
+    # waits for it. `_server_waiters` counts those stops.
+    _server_closing: Optional[asyncio.Task] = None
+    _server_waiters = 0
+    # The start under way (`connect`), which every `connect` waits for before its own, and
+    # the part of it that binds and starts the listener (`_binding`), past every stop that
+    # began before it: a stop that begins then waits for it, then stops what it started.
+    _starting: Optional[asyncio.Task] = None
+    _binding: Optional[asyncio.Future] = None
 
     def __init__(self, config: PlatformConfig):
         super().__init__(config=config, platform=Platform(PLATFORM))
@@ -103,6 +127,11 @@ class EnclosAdapter(BasePlatformAdapter):
         self._bridge_usage = False
         self._bridge_agent_usage = False
         self._lock = asyncio.Lock()
+        # The bound on each write's wait for the bridge to read it (`_drain`), and
+        # when those waits end: never while the channel runs; once it stops, at
+        # `STOP_DRAIN_SECONDS` after `disconnect` began, a time on the loop's clock.
+        self._drains: set[asyncio.Timeout] = set()
+        self._drain_deadline: Optional[float] = None
         # By conversation: the title last sent to the bridge, and the pending look.
         self._titles: dict[str, str] = {}
         self._title_checks: dict[str, asyncio.Task] = {}
@@ -132,7 +161,10 @@ class EnclosAdapter(BasePlatformAdapter):
         self._questions = questions.Manager(
             self._outbox, self._write, self.send,
             decisions=decisions.load(_setting(config, "bridge_key", "MOBILE_APP_BRIDGE_KEY"),
-                                     os.environ.get("ENCLOS_SANDBOX", ""), self._agent))
+                                     os.environ.get("ENCLOS_SANDBOX", ""), self._agent),
+            # Where Hermes reads who administers this platform's chats, as its own
+            # button adapters pass it when they resolve a runtime approval.
+            approval_extra=getattr(config, "extra", None))
         # By message id: a policy request's tool call waiting for the bridge.
         self._answers: dict[str, asyncio.Future] = {}
         self._interrupts = interrupts.Manager(self, self._interrupt_session_key,
@@ -155,9 +187,46 @@ class EnclosAdapter(BasePlatformAdapter):
         self._bridge_task_events = False
 
     async def connect(self, *, is_reconnect: bool = False) -> bool:
+        """Listens for the bridge. Starts run one at a time: a `connect` waits for the one
+        under way, then finds the channel serving and keeps its listener, or starts one
+        where a stop closed it meanwhile. A start runs as a task of its own, so a caller
+        cancelled does not cut it off half bound: the channel then serves, and the next
+        `disconnect` stops it."""
         if not (self._path and self._token):
             logger.warning("[%s] MOBILE_APP_SOCKET or MOBILE_APP_TOKEN not set", self.name)
             return False
+        # No await between finding no start under way and recording this one.
+        while (starting := self._starting) is not None and not starting.done():
+            await asyncio.wait({starting})
+        starting = self._starting = asyncio.create_task(self._start())
+        starting.add_done_callback(self._start_ended)
+        return await asyncio.shield(starting)
+
+    def _start_ended(self, starting: asyncio.Task) -> None:
+        if self._starting is starting:
+            self._starting = None
+
+    async def _start(self) -> bool:
+        await self._teardown_ended()
+        if self._serving and self._server is not None:
+            # A stop that ended before it closed the bridge restored the channel, its
+            # listener, socket and bridge included (`disconnect`), or a start just before
+            # this one started it: it goes on serving them. Binding again would remove the
+            # socket that listener serves and leave it open.
+            logger.info("[%s] Already listening for the bridge", self.name)
+            return True
+        # No stop is under way, and none awaits between that check and this: a stop that
+        # begins from here waits for the listener to be bound and started (`_binding`),
+        # then closes it, rather than find no server and remove the socket it is bound to.
+        binding = self._binding = asyncio.get_running_loop().create_future()
+        try:
+            return await self._listen()
+        finally:
+            binding.set_result(None)
+            if self._binding is binding:
+                self._binding = None
+
+    async def _listen(self) -> bool:
         try:
             os.makedirs(os.path.dirname(self._path), mode=0o700, exist_ok=True)
             if os.path.exists(self._path):
@@ -177,9 +246,13 @@ class EnclosAdapter(BasePlatformAdapter):
         except OSError as e:
             logger.error("[%s] Cannot listen on %s: %s", self.name, self._path, e)
             return False
+        if not self._stops:
+            # The bound a past stop left. One under way, which waits for this start, keeps its own.
+            self._drain_deadline = None
         self._incoming_cleanup = asyncio.create_task(self._expire_incoming())
         self._mark_connected()
         self._loop = asyncio.get_running_loop()
+        self._serving = True
         _ADAPTERS.add(self)
         self._reporter.start()
         # Hermes's approval words in every language it has: their catalogs load once,
@@ -191,16 +264,98 @@ class EnclosAdapter(BasePlatformAdapter):
         logger.info("[%s] Listening for the bridge", self.name)
         return True
 
+    async def _teardown_ended(self) -> None:
+        """Waits until no stop is under way and no server closing a stop began still
+        runs, one every stop gave up included. Until then a stop owns the socket path,
+        which it removes, and the connections the listener handed over, which it cuts
+        off: a listener bound before would lose both to it. This waits no longer than
+        those stops, whose waits on the bridge and the server are bounded
+        (`STOP_DRAIN_SECONDS`, `STOP_JOIN_SECONDS`)."""
+        while True:
+            closing = self._server_closing
+            if self._stops:
+                await self._stopped.wait()
+            elif closing is not None and not closing.done():
+                await asyncio.wait({closing})
+            else:
+                return
+
     async def _expire_incoming(self):
         while True:
             try:
-                self._incoming_cleanup_pass = asyncio.create_task(asyncio.to_thread(self._incoming.cleanup))
+                # A pass a stop gave up waiting for is still running: restarted after that
+                # stop, this waits for it rather than start a second beside it.
+                if self._incoming_cleanup_pass is None or self._incoming_cleanup_pass.done():
+                    self._incoming_cleanup_pass = asyncio.create_task(asyncio.to_thread(self._incoming.cleanup))
                 await asyncio.shield(self._incoming_cleanup_pass)
             except Exception:
                 logger.exception("Incoming expiry pass failed")
             await asyncio.sleep(60)
 
     async def disconnect(self) -> None:
+        # A bridge that stops reading would hold every write, each waiting on the
+        # lock the stalled one holds, and so the channel's stopping: from here, a
+        # write waits for the bridge to read it until STOP_DRAIN_SECONDS from now
+        # at most, those already waiting included. What the outbox keeps is
+        # written again at the next connection; nothing is decided again.
+        if self._drain_deadline is None:
+            self._drain_deadline = asyncio.get_running_loop().time() + self.STOP_DRAIN_SECONDS
+            for bound in tuple(self._drains):
+                bound.reschedule(self._drain_deadline)
+        if not self._stops:
+            self._stopped = asyncio.Event()
+        self._stops += 1
+        try:
+            # A start binding the listener (`_binding`) is let finish, so that this stop
+            # closes what it starts. A start not yet binding waits for this stop instead
+            # (`_teardown_ended`), as does any `connect` from here: neither waits on the other.
+            while (binding := self._binding) is not None and not binding.done():
+                await asyncio.wait({binding})
+            await self._stop()
+        except BaseException:
+            # A stop cancelled, or ended early (a join below timed out, a step
+            # raised), before it closed the bridge leaves the bridge connected and
+            # the channel listening: its writes then wait for the bridge as while it
+            # runs, not up to a deadline that would give each up at its first wait,
+            # and what the stop had stopped is restarted (`_resume`). The next
+            # `disconnect` sets a new deadline. Another stop still under way keeps
+            # the deadline and goes on stopping.
+            if self._stops == 1:
+                self._lift_drain_bound()
+                self._resume()
+            raise
+        finally:
+            self._stops -= 1
+            if not self._stops:
+                self._stopped.set()
+
+    def _resume(self) -> None:
+        """The last stop under way ended before it closed the bridge (`_serving` still
+        holds): the channel goes on serving it as before that stop, the plugin hooks'
+        routing to this adapter (`_ADAPTERS`), the board reporter's watch and the
+        incoming-files expiry restarted. After a stop that closed the bridge, nothing."""
+        if not self._serving:
+            return
+        _ADAPTERS.add(self)
+        self._reporter.start()
+        if self._incoming_cleanup is None:
+            self._incoming_cleanup = asyncio.create_task(self._expire_incoming())
+
+    def _lift_drain_bound(self) -> None:
+        self._drain_deadline = None
+        for bound in tuple(self._drains):
+            # One already expired has cancelled its write, which gives it up.
+            if not bound.expired():
+                bound.reschedule(None)
+
+    async def _stop(self) -> None:
+        # Two parts. Up to the questions channel's close, a stop that ends early
+        # (cancelled at an await, a join timed out, a step raised) has not stopped the
+        # channel: the bridge, the listening socket and the watchers of cards `close` had
+        # not reached stay, cards it reached stay closed, and `disconnect` restarts what
+        # was stopped (`_resume`). Past that close the stop completes its teardown: nothing
+        # awaits until the bridge is closed (the held tasks' close awaits nothing), and a
+        # stop cancelled while the server closes still forgets it and removes the socket.
         if self._incoming_cleanup is not None:
             self._incoming_cleanup.cancel()
             await asyncio.gather(self._incoming_cleanup, return_exceptions=True)
@@ -208,18 +363,20 @@ class EnclosAdapter(BasePlatformAdapter):
         if self._incoming_cleanup_pass is not None:
             # Cancellation of to_thread does not join its worker. Keep ownership
             # on timeout and fail before lifecycle teardown; a caller may retry.
-            await asyncio.wait_for(asyncio.shield(self._incoming_cleanup_pass), 5)
+            await asyncio.wait_for(asyncio.shield(self._incoming_cleanup_pass), self.STOP_JOIN_SECONDS)
             self._incoming_cleanup_pass = None
         admissions = tuple(getattr(self, "_native_admissions", ()))
         if admissions:
             # Join actual capture/admission, even if its original waiter was
             # cancelled. Timeout preserves ownership and defers resource teardown.
             await asyncio.wait_for(
-                asyncio.shield(asyncio.gather(*admissions)), 5)
+                asyncio.shield(asyncio.gather(*admissions)), self.STOP_JOIN_SECONDS)
         _ADAPTERS.discard(self)
-        self._interrupts.close()
         await self._reporter.stop()
         await self._questions.close()
+        # No return from here: a stop that ends early no longer restores anything.
+        self._serving = False
+        self._interrupts.close()
         await self._held.close()
         self._mark_disconnected()
         if self._bridge:
@@ -228,16 +385,85 @@ class EnclosAdapter(BasePlatformAdapter):
             self._bridge_usage = False
             self._bridge_agent_usage = False
             self._bridge_task_events = False
-        if self._server:
-            self._server.close()
-            await self._server.wait_closed()
-            self._server = None
-        if self._path and os.path.exists(self._path):
-            os.unlink(self._path)
+        # A connection still waiting for its hello would hold `wait_closed` until its
+        # timeout, and one past it is refused while a stop is under way (`_on_connection`):
+        # each is closed now.
+        for writer in self._connections:
+            writer.close()
+        # The server's bounded closing runs once, as a task of its own: a stop that enters
+        # while another waits for it, the server already forgotten, waits for that same
+        # closing rather than return before it ends. Cancelling one stop does not cut it
+        # off for another still waiting; once every stop waiting for it is cancelled, it is
+        # given up, as a cancelled stop gave up its own wait before. A stop that enters
+        # while a closing given up still unwinds lets it end without joining it: its
+        # cancellation is not that stop's.
+        server, self._server = self._server, None
+        try:
+            if server:
+                server.close()
+                self._server_closing = asyncio.create_task(self._close_server(server))
+                self._server_closing.add_done_callback(self._server_closed)
+            closing = self._server_closing
+            if closing is not None and closing.cancelling():
+                await asyncio.wait({closing})
+            elif closing is not None:
+                self._server_waiters += 1
+                try:
+                    await asyncio.shield(closing)
+                finally:
+                    self._server_waiters -= 1
+                    if not self._server_waiters and not closing.done():
+                        closing.cancel()
+        finally:
+            if self._path and os.path.exists(self._path):
+                os.unlink(self._path)
+
+    def _server_closed(self, closing: asyncio.Task) -> None:
+        if self._server_closing is closing:
+            self._server_closing = None
+
+    async def _close_server(self, server: asyncio.base_events.Server) -> None:
+        """Waits for `server`, closed, to end: at most `STOP_JOIN_SECONDS`, then cuts its
+        connections off and waits that long again at most."""
+        try:
+            # It waits for every connection to end, the bridge's included, whose
+            # close waits for the bridge to read what is left: bounded, as writes are,
+            # and the wait after cutting them off too.
+            await asyncio.wait_for(server.wait_closed(), self.STOP_JOIN_SECONDS)
+        except TimeoutError:
+            logger.warning("[%s] A connection did not end as the channel stopped; it was cut off",
+                           self.name)
+            for writer in self._connections:
+                writer.transport.abort()
+            # A connection whose handler has ended while its close still waits for
+            # a peer that stopped reading is no longer among those: the server's own
+            # sweep (Python 3.13 on) reaches it. Where something still holds the
+            # server, the stop does not wait for it past a second bound.
+            abort_clients = getattr(server, "abort_clients", None)
+            if callable(abort_clients):
+                abort_clients()
+            try:
+                await asyncio.wait_for(server.wait_closed(), self.STOP_JOIN_SECONDS)
+            except TimeoutError:
+                logger.error("[%s] A connection still had not ended once cut off; the channel stopped "
+                             "without waiting for it", self.name)
 
     async def _on_connection(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        if self._bridge is not None:
-            writer.close()  # one bridge at a time
+        # Kept while its handler runs, for a stop to close (`_stop`).
+        self._connections = self._connections | {writer}
+        try:
+            await self._serve(reader, writer)
+        finally:
+            self._connections = self._connections - {writer}
+
+    def _accepts_bridge(self) -> bool:
+        """Whether a connection may become the bridge: none holds the slot, the channel
+        serves (`connect`, not yet stopped) and no stop is under way."""
+        return self._bridge is None and self._serving and not self._stops
+
+    async def _serve(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        if not self._accepts_bridge():
+            writer.close()  # one bridge at a time, and none while the channel stops
             return
         try:
             first = await asyncio.wait_for(reader.readline(), HELLO_TIMEOUT_SECONDS)
@@ -252,9 +478,13 @@ class EnclosAdapter(BasePlatformAdapter):
             writer.close()
             return
         # Checked again once the hello is in: two connections may both have
-        # passed the first check while waiting for theirs. Nothing awaits
-        # between this check and taking the slot, so only one takes it.
-        if self._bridge is not None:
+        # passed the first check while waiting for theirs, and a stop may have
+        # begun meanwhile, one that has closed the bridge already among them,
+        # which waits for this connection to end. Nothing awaits between this
+        # check and taking the slot, so only one takes it, and none while a stop
+        # is under way or has stopped the channel: such a bridge connects again
+        # once the channel serves.
+        if not self._accepts_bridge():
             writer.close()
             return
         self._bridge = writer
@@ -263,6 +493,8 @@ class EnclosAdapter(BasePlatformAdapter):
         self._questions.bridge_supports = "questions" in hello.get("capabilities", [])
         self._questions.bridge_runtime_supports = "runtime_approvals" in hello.get("capabilities", [])
         self._held.bridge_supports = "held_tasks" in hello.get("capabilities", [])
+        self._held.decision_snapshots = "held_task_decisions" in hello.get("capabilities", [])
+        self._held.snapshot_limits = "hold_snapshot_limits" in hello.get("capabilities", [])
         self._reporter.bridge = frozenset(hello.get("capabilities", []))
         # An older bridge would answer each `usage` as an unknown type.
         self._bridge_usage = "usage" in hello.get("capabilities", [])
@@ -289,6 +521,10 @@ class EnclosAdapter(BasePlatformAdapter):
                 capabilities.append("abort")
             if self._held.native:
                 capabilities.append("held_tasks")
+                if self._held.decision_snapshots:
+                    capabilities.append("held_task_decisions")
+                    if self._held.snapshot_limits:
+                        capabilities.append("hold_snapshot_limits")
             if self._pings is not None:
                 capabilities.append("task_events")
             capabilities.extend(self._reporter.capabilities)
@@ -311,6 +547,11 @@ class EnclosAdapter(BasePlatformAdapter):
                     continue
                 await self._write(protocol.for_bridge(message, self._bridge_task_events))
             await self._questions.fallback_cards()
+            # The replay may have set records aside, which frees room as an ack does: an
+            # update the replay's own retry found no room for is saved and written now,
+            # then a runtime approval's notice its send saved nothing of (an outbox full)
+            # goes, beside the connection. Each is saved once (`outbox_freed`).
+            await self._questions.outbox_freed()
             # The board is read beside the connection, so the bridge's
             # messages are read meanwhile.
             report = asyncio.create_task(self._reporter.connected())
@@ -386,10 +627,35 @@ class EnclosAdapter(BasePlatformAdapter):
         async with self._lock:
             try:
                 writer.write(protocol.encode_line(message))
-                await writer.drain()
-                return True
+                return await self._drain(writer, message)
             except ConnectionError:
                 return False
+
+    async def _drain(self, writer: asyncio.StreamWriter, message: dict[str, Any]) -> bool:
+        """Waits for the bridge to read what `_write` wrote: as long as it takes while
+        the channel runs, and once it stops, until `_drain_deadline` at most. A wait
+        that reaches it is given up, and False says so: the message is not known to
+        have reached the bridge. One the outbox keeps is written again at the next
+        connection. The deadline is a time on the loop's clock (`loop.time()`), not a
+        delay: a write begun after the channel stopped keeps the deadline stopping set,
+        and one begun past it is given up at its first wait."""
+        bound = None
+        try:
+            async with asyncio.timeout_at(self._drain_deadline) as bound:
+                # `disconnect` reschedules the waits under way to the same loop time
+                # (`Timeout.reschedule` takes one too); none awaits before this.
+                self._drains.add(bound)
+                try:
+                    await writer.drain()
+                finally:
+                    self._drains.discard(bound)
+            return True
+        except TimeoutError:
+            if bound is None or not bound.expired():
+                raise
+            logger.warning("[%s] The bridge did not read %s %s before the channel stopped; the write was given up",
+                           self.name, message.get("type"), message.get("id"))
+            return False
 
     async def _on_line(self, line: bytes) -> bool:
         """Acts on one line; False when the connection is to end."""
@@ -406,10 +672,16 @@ class EnclosAdapter(BasePlatformAdapter):
             return e.code != "version"
         kind = message["type"]
         if kind == "ack":
-            self._outbox.acknowledge(message["of"])
+            freed = self._outbox.acknowledge(message["of"])
             self._questions.acknowledge(message["of"])
             approvals.answered(self._answers, message)
             self._reporter.acknowledged(message["of"])
+            # A held tasks' list the bridge stored: its holds are shown.
+            self._held.acknowledged(message["of"])
+            if freed:
+                # Room in the outbox: what it could not take goes now, on this connection,
+                # not at the next one.
+                await self._questions.outbox_freed()
         elif kind == "policy.context":
             approvals.save_context(self._path, message["text"])
             await self._write(protocol.ack(message["id"]))
@@ -482,6 +754,9 @@ class EnclosAdapter(BasePlatformAdapter):
             if message["code"] == "bad_message" and of and self._outbox.set_aside(of):
                 # The bridge cannot read it: sent again, it would be refused again
                 logger.warning("[%s] Outbox: %s was refused by the bridge; it was set aside", self.name, of)
+                # Set aside, it frees room as an ack does: what the outbox could not
+                # take goes now, on this connection.
+                await self._questions.outbox_freed()
         else:
             await self._write(protocol.error("bad_message", "hello comes once", message["id"]))
         return True
@@ -573,17 +848,29 @@ class EnclosAdapter(BasePlatformAdapter):
             # runs, handed over as a message no gateway control reads, since Hermes
             # reads it later, when an approval may block. A reply to a command
             # confirmation the channel then answers itself. When nothing runs, it
-            # passes on untouched.
+            # passes on untouched. Where Hermes's words could not all be read, any
+            # message that is no command is taken for one.
             keys = self._approval_session_keys(event, conversation)
             if runtime_approvals.blocking(keys):
                 refusal = runtime_approvals.TYPED_WORD
             elif self._session_busy(keys):
                 if await self._questions.answer_typed_confirm(conversation, keys, event.text):
-                    await self._write(protocol.ack(message["id"]))
+                    await _settled(self, message["id"])
                     return
                 event.allow_gateway_control = False
         if refusal is not None:
-            await self.send(conversation, refusal, reply_to=message["id"])
+            # Settled here, as one the runtime has, before the person is told: sent again
+            # once its ack is lost, or after telling them failed, it is acknowledged, never
+            # read afresh, when the gate may have changed.
+            _remember(self, message["id"])
+            try:
+                sent = await self.send(conversation, refusal, reply_to=message["id"])
+                if not getattr(sent, "success", True):
+                    logger.warning("[%s] Why a message was not passed to the agent could not be sent: %s",
+                                   self.name, getattr(sent, "error", None))
+            except Exception:
+                logger.warning("[%s] Why a message was not passed to the agent could not be sent",
+                               self.name, exc_info=True)
             await self._write(protocol.ack(message["id"]))
             return
         try:
@@ -611,10 +898,7 @@ class EnclosAdapter(BasePlatformAdapter):
                 self._incoming.release(event.media_urls)
         # Only once the runtime has it: if handle_message raised, the bridge
         # sends it again and it must not read as a duplicate
-        self._seen[message["id"]] = None
-        while len(self._seen) > SEEN_MESSAGES:
-            self._seen.popitem(last=False)
-        await self._write(protocol.ack(message["id"]))
+        await _settled(self, message["id"])
 
     def _files_available(self):
         try:
@@ -742,15 +1026,22 @@ class EnclosAdapter(BasePlatformAdapter):
     def _approval_command_answer(self, event, conversation: str, command: str) -> str:
         """Why a typed approval command was not passed on: `/approve` or `/deny` sent
         to answer a command confirmation, while no runtime approval blocks, gets the
-        way to answer that instead."""
+        way to answer that instead. It is never passed on, whichever answer it gets: one
+        that cannot be read (a check that raises) gets the plain one, so that the
+        command is still refused and acknowledged."""
         if command in ("approve", "deny"):
-            keys = self._approval_session_keys(event, conversation)
-            native = self._questions.confirms_native()
-            entry = next((slash_confirms.pending(native, key) for key in keys
-                          if native is not None and slash_confirms.pending(native, key)), None)
-            if entry is not None and not runtime_approvals.blocking(keys):
-                choices = slash_confirms.offered(str(entry.get("command") or ""))
-                return runtime_approvals.TYPED_CONFIRM.format(words=slash_confirms.reply_words(choices))
+            try:
+                keys = self._approval_session_keys(event, conversation)
+                native = self._questions.confirms_native()
+                entry = next((slash_confirms.pending(native, key) for key in keys
+                              if native is not None and slash_confirms.pending(native, key)), None)
+                # `blocking` counts a check it cannot read as a block.
+                if entry is not None and not runtime_approvals.blocking(keys):
+                    choices = slash_confirms.offered(str(entry.get("command") or ""))
+                    return runtime_approvals.TYPED_CONFIRM.format(words=slash_confirms.reply_words(choices))
+            except Exception:
+                _warn_once("typed-approval-command", "[%s] A typed approval command's pending confirmation "
+                           "could not be read; it is refused as an approval command", self.name, exc_info=True)
         return runtime_approvals.TYPED_ANSWER
 
     def _approval_seen(self, chat_id, session_key) -> None:
@@ -821,7 +1112,7 @@ class EnclosAdapter(BasePlatformAdapter):
         self._approval_seen(prompt.chat_id, prompt.session_key)
         saved, question_id = await self._questions.ask_approval(prompt)
         return SendResult(success=saved, message_id=question_id,
-                          error=None if saved else "The runtime approval could not be saved.")
+                          error=None if saved else "The runtime approval could not be saved or sent.")
 
     async def send_exec_approval(self, *args, **kwargs):
         # The session a typed reply could decide, whichever way the prompt is shown:
@@ -964,6 +1255,15 @@ class EnclosAdapter(BasePlatformAdapter):
         event = None if literal_approval or notice or reply_to else await self._task_event(chat_id, content)
         message = protocol.message_out(chat_id, content, reply_to, kind="status" if notice else None,
                                        task_event=event)
+        # A part of a runtime approval held as text (`questions.Manager._send_held`): kept
+        # under the id it was held with, and said kept as soon as the outbox keeps it, before
+        # the write below lets the bridge acknowledge it.
+        held_part = questions.HELD_PART.get()
+        if held_part is not None and not (literal_approval and reply_to is None and held_part.chat_id == chat_id
+                                          and held_part.text == content):
+            held_part = None
+        if held_part is not None:
+            message["id"] = held_part.id
         notice = notice or event is not None
         pending_replies = None
         if not notice and not literal_approval:
@@ -976,8 +1276,19 @@ class EnclosAdapter(BasePlatformAdapter):
             # the outbox after every hello
             logger.warning("[%s] A message for %r was not sent: %s", self.name, chat_id, reason)
             return SendResult(success=False, error=f"the enclos app cannot carry this message: {reason}")
-        if not self._outbox.put(message):
+        try:
+            saved = self._outbox.put(message)
+        except OSError:
+            # The outbox raises only before it keeps anything (`Outbox.put`): a failure
+            # that saved nothing, as a full one is, which a caller may try again without
+            # sending the message twice. Raised past here, the message is saved.
+            logger.warning("[%s] A message for %r could not be saved for the bridge", self.name, chat_id,
+                           exc_info=True)
+            return SendResult(success=False, error="the message could not be saved for the bridge")
+        if not saved:
             return SendResult(success=False, error="too many messages waiting for the bridge")
+        if held_part is not None:
+            held_part.kept()
         suggested_replies.consume(self, chat_id, pending_replies)
         # If it is not connected, it gets the message on its next hello
         await self._write(protocol.for_bridge(message, self._bridge_task_events))
@@ -1285,6 +1596,21 @@ def _current_agent() -> Optional[str]:
     home Hermes has for it, which a gateway serving several sets per turn."""
     from hermes_constants import get_hermes_home, profile_name_for_home
     return profile_name_for_home(get_hermes_home())
+
+
+def _remember(adapter, message_id: str) -> None:
+    """Remembers a person's message the channel is done with (the runtime has it, or
+    the channel answered it), so that one sent again goes no further."""
+    adapter._seen[message_id] = None
+    while len(adapter._seen) > SEEN_MESSAGES:
+        adapter._seen.popitem(last=False)
+
+
+async def _settled(adapter, message_id: str) -> None:
+    """Acknowledges a person's message the channel is done with (`_remember`): sent
+    again after a lost ack, it is acknowledged and goes no further."""
+    _remember(adapter, message_id)
+    await adapter._write(protocol.ack(message_id))
 
 
 _WARNED: set = set()

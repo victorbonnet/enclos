@@ -3,9 +3,11 @@ test doubles that keep the agent's settings in memory; with a Hermes
 installed (CI's `hermes-latest`), the real ones too."""
 import asyncio
 import contextvars
+import functools
 import importlib.util
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import types
@@ -17,6 +19,52 @@ from enclos import model, protocol
 
 HOME = contextvars.ContextVar("home", default=None)
 HERMES = importlib.util.find_spec("hermes_constants") is not None
+IN_HERMES_WORKER = __name__ == "_hermes_model_worker"
+HERMES_WORKER_TIMEOUT = 60
+
+HERMES_WORKER = """
+import json
+import runpy
+import sys
+import unittest
+
+path, import_paths, class_name, method_name = sys.argv[1:]
+sys.path[:] = json.loads(import_paths)
+tests = runpy.run_path(path, run_name="_hermes_model_worker")
+if not tests["HERMES"]:
+    raise RuntimeError("The test runner found Hermes but the worker could not import it")
+case = tests[class_name](method_name)
+result = unittest.TextTestRunner().run(case)
+if result.skipped and result.wasSuccessful():
+    print(result.skipped[0][1])
+    sys.exit(77)
+sys.exit(0 if result.wasSuccessful() else 1)
+"""
+
+
+def in_hermes_process(test):
+    @functools.wraps(test)
+    def run(self):
+        if IN_HERMES_WORKER or not HERMES:
+            return test(self)
+        # Hermes may start background catalog refreshes. Give them a process
+        # of their own so they cannot import the suite's later settings stubs.
+        # Keep the temporary home until the worker has exited or been killed.
+        with tempfile.TemporaryDirectory() as home:
+            flags = ["-I", "-B"]
+            if sys.flags.no_site:
+                flags.append("-S")
+            result = subprocess.run(
+                [sys.executable, *flags, "-c", HERMES_WORKER, __file__,
+                 json.dumps(sys.path), type(self).__name__, test.__name__],
+                env={"HOME": home, "HERMES_HOME": home,
+                     "XDG_CONFIG_HOME": home, "XDG_CACHE_HOME": home},
+                capture_output=True, text=True, errors="replace", timeout=HERMES_WORKER_TIMEOUT,
+            )
+        if result.returncode == 77:
+            self.skipTest(result.stdout.strip())
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+    return run
 
 
 class FakeHermes:
@@ -210,6 +258,7 @@ class ModelTest(unittest.TestCase):
         on = model.Manager("coder", home=self.home, functions=self.hermes.functions(profile=lambda home: "coder"))
         self.assertTrue(on.available)
 
+    @in_hermes_process
     def test_the_capability_follows_the_functions_the_installed_hermes_has(self):
         # With a Hermes installed (CI's `hermes-latest`), the latest release
         # must still have every function the plugin uses; without one, the
@@ -267,15 +316,14 @@ class WithTheInstalledHermes(unittest.TestCase):
     """Hermes's own inventory and save, in a temporary Hermes home."""
 
     def setUp(self):
-        self.dir = tempfile.TemporaryDirectory()
-        self.home = Path(self.dir.name).resolve()
+        if not IN_HERMES_WORKER:
+            return
+        self.home = Path(os.environ["HERMES_HOME"]).resolve()
         import hermes_constants
-        self.token = hermes_constants.set_hermes_home_override(str(self.home))
-        self.addCleanup(hermes_constants.reset_hermes_home_override, self.token)
+        token = hermes_constants.set_hermes_home_override(str(self.home))
+        self.addCleanup(hermes_constants.reset_hermes_home_override, token)
 
-    def tearDown(self):
-        self.dir.cleanup()
-
+    @in_hermes_process
     def test_with_no_login_hermes_lists_model_providers_the_agent_cannot_use(self):
         # A temporary home is no profile's: the check of the adapter's own
         # home is left out here.
@@ -289,6 +337,7 @@ class WithTheInstalledHermes(unittest.TestCase):
         self.assertTrue(unusable, "with no login, some model provider is not usable")
         self.assertTrue(all(p.get("setup") for p in unusable))
 
+    @in_hermes_process
     def test_hermes_save_changes_the_model_block_alone(self):
         from hermes_cli import model_switch
         config = self.home / "config.yaml"

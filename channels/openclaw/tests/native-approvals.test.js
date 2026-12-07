@@ -5,7 +5,9 @@ import { pathToFileURL } from 'node:url';
 import path from 'node:path';
 import { createNativeApprovals } from '../native-approvals.js';
 import { message } from '../protocol.js';
+import { openClawTestPackage } from './openclaw-version.js';
 
+const { installed } = openClawTestPackage();
 const modern = { capabilities: ['runtime_approvals', 'runtime_approval_scopes'] };
 const bridgeKey = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
 const { x, y } = bridgeKey.publicKey.export({ format: 'jwk' });
@@ -327,7 +329,6 @@ test('retained-card capacity preserves evidence and sends complete native fallba
   assert.equal(last(f.wire).state, 'expired'); assert.equal(f.calls(), 0);
 });
 
-const installed = process.env.ENCLOS_OPENCLAW_PACKAGE;
 test('installed public SDK delivers authoritative views and canonical resolver preserves exact reviewer', { skip: !installed }, async t => {
   const load = name => import(pathToFileURL(path.join(installed, `dist/plugin-sdk/${name}.js`)));
   const [delivery, handler, gateway, contexts] = await Promise.all(['approval-delivery-runtime', 'approval-handler-runtime',

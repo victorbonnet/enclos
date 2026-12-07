@@ -292,7 +292,7 @@ pub enum Outcome {
     /// FCM no longer knows the token: the app was removed, or its data
     /// cleared. The bridge forgets it until the device gives a new one.
     Unregistered,
-    /// Not sent, and why, in a line for `app status` and `app log`.
+    /// Failed submission or missing confirmation, for `app status` and `app log`.
     Failed(String),
 }
 
@@ -507,7 +507,7 @@ impl Fcm {
             Ok(answer) => answer,
             Err(e) => {
                 return (
-                    Outcome::Failed(reason(&format!("cannot reach FCM: {e}"))),
+                    Outcome::Failed(reason(&format!("FCM submission was not confirmed: {e}"))),
                     0,
                 );
             }
@@ -551,7 +551,6 @@ impl PushService for Fcm {
 
 /// One push to make: a device, the token it gave, its `push_key`, and the
 /// preview's plaintext (`docs/protocol.md`, Notifications).
-#[derive(Clone, PartialEq, Eq)]
 pub struct Job {
     pub device: String,
     pub person: String,
@@ -559,6 +558,8 @@ pub struct Job {
     pub push_key: Vec<u8>,
     pub seq: i64,
     pub preview: Vec<u8>,
+    /// Optional final check for a quiet decision alert.
+    pub decision_is_current: Option<Box<dyn Fn() -> bool + Send>>,
 }
 
 impl std::fmt::Debug for Job {
@@ -617,20 +618,30 @@ impl Pusher {
     }
 }
 
-fn work(waiting: Receiver<Job>, mut service: Box<dyn PushService>, host: &str, store: &Path) {
-    while let Ok(first) = waiting.recv() {
-        // The newest for each device of those waiting: a phone shows the
-        // last message, then syncs the rest, so one push per device does.
-        let mut newest: HashMap<String, Job> = HashMap::new();
-        for job in std::iter::once(first).chain(waiting.try_iter()) {
-            match newest.get(&job.device) {
-                Some(kept) if kept.seq >= job.seq => {}
-                _ => {
-                    newest.insert(job.device.clone(), job);
-                }
+/// Chat previews share a per-device message cursor. Keep every quiet
+/// decision alert for its own currentness check, independent of chat.
+fn batch(jobs: impl IntoIterator<Item = Job>) -> Vec<Job> {
+    let mut newest: HashMap<String, Job> = HashMap::new();
+    let mut decisions = Vec::new();
+    for job in jobs {
+        if job.decision_is_current.is_some() {
+            decisions.push(job);
+            continue;
+        }
+        match newest.get(&job.device) {
+            Some(kept) if kept.seq >= job.seq => {}
+            _ => {
+                newest.insert(job.device.clone(), job);
             }
         }
-        for job in newest.into_values() {
+    }
+    decisions.extend(newest.into_values());
+    decisions
+}
+
+fn work(waiting: Receiver<Job>, mut service: Box<dyn PushService>, host: &str, store: &Path) {
+    while let Ok(first) = waiting.recv() {
+        for job in batch(std::iter::once(first).chain(waiting.try_iter())) {
             // A device unpaired, or that gave another token, while its push
             // waited gets none: the push was for the device as it was.
             if !still_paired(store, &job) {
@@ -638,7 +649,16 @@ fn work(waiting: Receiver<Job>, mut service: Box<dyn PushService>, host: &str, s
             }
             let sent = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 match payload(host, &job) {
-                    Ok(payload) => service.send(&job.token, &payload),
+                    Ok(payload) => {
+                        if job
+                            .decision_is_current
+                            .as_ref()
+                            .is_some_and(|check| !check())
+                        {
+                            return None;
+                        }
+                        service.send(&job.token, &payload)
+                    }
                     Err(why) => Some(Outcome::Failed(why)),
                 }
             }));
@@ -659,7 +679,11 @@ fn work(waiting: Receiver<Job>, mut service: Box<dyn PushService>, host: &str, s
 /// bridge cannot vouch for.
 fn still_paired(path: &Path, job: &Job) -> bool {
     match Store::open(path).and_then(|store| store.device(&job.device)) {
-        Ok(Some(device)) => device.push_token.as_deref() == Some(job.token.as_str()),
+        Ok(Some(device)) => {
+            device.person == job.person
+                && device.push_key == job.push_key
+                && device.push_token.as_deref() == Some(job.token.as_str())
+        }
         Ok(None) => false,
         Err(e) => {
             eprintln!(
