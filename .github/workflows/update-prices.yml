@@ -84,7 +84,30 @@ jobs:
           fi
           title="chore(prices): update the generated prices from LiteLLM"
           if [ -n "$(gh pr list --head "$BRANCH" --state open --json number --jq '.[].number')" ]; then
-            gh pr edit "$BRANCH" --title "$title" --body-file "$RUNNER_TEMP/body.md"
+            pr_cmd=(gh pr edit "$BRANCH" --title "$title" --body-file "$RUNNER_TEMP/body.md")
           else
-            gh pr create --head "$BRANCH" --title "$title" --body-file "$RUNNER_TEMP/body.md"
+            pr_cmd=(gh pr create --head "$BRANCH" --title "$title" --body-file "$RUNNER_TEMP/body.md")
           fi
+          pr_status=0
+          pr_out=$("${pr_cmd[@]}" 2>&1) || pr_status=$?
+          if [ "$pr_status" -eq 0 ]; then
+            if [ -n "$pr_out" ]; then
+              printf '%s\n' "$pr_out"
+            fi
+            exit 0
+          fi
+          if [[ "$pr_out" == *"GitHub Actions is not permitted to create or approve pull requests"* ]]; then
+            compare_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/compare/main...${BRANCH}?expand=1"
+            {
+              echo
+              echo "> [!WARNING]"
+              echo "> Branch \`$BRANCH\` was pushed, but GitHub Actions is not permitted to create or approve pull requests while the repository setting is off."
+              echo "> Open the pull request by hand: [Open PR for \`$BRANCH\`]($compare_url)"
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::warning::Branch $BRANCH was pushed, but GitHub Actions is not permitted to create or approve pull requests; open it at $compare_url"
+            exit 0
+          fi
+          if [ -n "$pr_out" ]; then
+            printf '%s\n' "$pr_out" >&2
+          fi
+          exit "$pr_status"
