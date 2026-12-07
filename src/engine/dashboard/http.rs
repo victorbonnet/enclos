@@ -89,29 +89,56 @@ fn is_valid_port(port: &str) -> bool {
         && port.parse::<u16>().is_ok_and(|value| value != 0)
 }
 
-fn is_loopback_host(value: &[u8]) -> bool {
-    let Ok(text) = std::str::from_utf8(value.trim_ascii()) else {
-        return false;
-    };
+/// Parses an exact (untrimmed) loopback `host[:port]` into its canonical
+/// lowercase host and port (defaulting to 80 for plain HTTP).
+fn parse_loopback_host(value: &[u8]) -> Option<(&'static str, u16)> {
+    let text = std::str::from_utf8(value).ok()?;
     if let Some(rest) = text.strip_prefix("[::1]") {
-        return rest.is_empty() || rest.strip_prefix(':').is_some_and(is_valid_port);
+        let port = if rest.is_empty() {
+            80
+        } else {
+            let port = rest.strip_prefix(':')?;
+            if !is_valid_port(port) {
+                return None;
+            }
+            port.parse().ok()?
+        };
+        return Some(("[::1]", port));
     }
     let (host, port) = match text.split_once(':') {
-        Some((host, port)) => (host, Some(port)),
-        None => (text, None),
+        Some((host, port)) => {
+            if !is_valid_port(port) {
+                return None;
+            }
+            (host, port.parse().ok()?)
+        }
+        None => (text, 80),
     };
-    let loopback = host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost");
-    loopback && port.is_none_or(is_valid_port)
+    if host == "127.0.0.1" {
+        Some(("127.0.0.1", port))
+    } else if host.eq_ignore_ascii_case("localhost") {
+        Some(("localhost", port))
+    } else {
+        None
+    }
 }
 
-fn is_loopback_origin(value: &[u8]) -> bool {
-    let Ok(text) = std::str::from_utf8(value.trim_ascii()) else {
-        return false;
-    };
-    if text.len() < 7 || !text[..7].eq_ignore_ascii_case("http://") {
-        return false;
+/// Parses a loopback `http://host[:port]` `Origin` header value.
+/// Operates on bytes first so non-ASCII UTF-8 never panics on slice boundaries,
+/// and forbids whitespace after `http://`.
+fn parse_loopback_origin(value: &[u8]) -> Option<(&'static str, u16)> {
+    let trimmed = value.trim_ascii();
+    let scheme = trimmed.get(..7)?;
+    if !scheme.eq_ignore_ascii_case(b"http://") {
+        return None;
     }
-    is_loopback_host(&text.as_bytes()[7..])
+    parse_loopback_host(&trimmed[7..])
+}
+
+fn has_upgrade_token(value: &[u8]) -> bool {
+    value
+        .split(|byte| *byte == b',')
+        .any(|token| token.trim_ascii().eq_ignore_ascii_case(b"upgrade"))
 }
 
 fn rewrite(bytes: &[u8], headers_end: usize, prefix: &str) -> io::Result<Request> {
@@ -154,9 +181,11 @@ fn rewrite(bytes: &[u8], headers_end: usize, prefix: &str) -> io::Result<Request
     result.push(b' ');
     result.extend_from_slice(words[2]);
     result.extend_from_slice(b"\r\n");
-    let mut upgrade = false;
-    let mut host_count = 0usize;
-    let mut origin_count = 0usize;
+    let mut upgrade_websocket = false;
+    let mut upgrade_count = 0usize;
+    let mut connection_upgrade = false;
+    let mut host: Option<(&'static str, u16)> = None;
+    let mut origin: Option<(&'static str, u16)> = None;
     for line in lines {
         if line.is_empty() {
             continue;
@@ -179,31 +208,31 @@ fn rewrite(bytes: &[u8], headers_end: usize, prefix: &str) -> io::Result<Request
             return Err(invalid());
         }
         if key.eq_ignore_ascii_case(b"host") {
-            host_count += 1;
-            if host_count > 1 {
+            if host.is_some() {
                 return Err(invalid());
             }
-            if !is_loopback_host(value) {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "dashboard host refused",
-                ));
-            }
+            host = Some(parse_loopback_host(value.trim_ascii()).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::PermissionDenied, "dashboard host refused")
+            })?);
         }
         if key.eq_ignore_ascii_case(b"origin") {
-            origin_count += 1;
-            if origin_count > 1 {
+            if origin.is_some() {
                 return Err(invalid());
             }
-            if !is_loopback_origin(value) {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "dashboard origin refused",
-                ));
-            }
+            origin = Some(parse_loopback_origin(value).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::PermissionDenied, "dashboard origin refused")
+            })?);
+        }
+        if key.eq_ignore_ascii_case(b"connection") && has_upgrade_token(value) {
+            connection_upgrade = true;
         }
         if key.eq_ignore_ascii_case(b"upgrade") {
-            upgrade = value.trim_ascii().eq_ignore_ascii_case(b"websocket");
+            upgrade_count += 1;
+            if upgrade_count > 1 {
+                return Err(invalid());
+            }
+            upgrade_websocket = value.trim_ascii().eq_ignore_ascii_case(b"websocket");
+            continue;
         }
         if ![
             b"connection".as_slice(),
@@ -217,8 +246,21 @@ fn rewrite(bytes: &[u8], headers_end: usize, prefix: &str) -> io::Result<Request
             result.extend_from_slice(b"\r\n");
         }
     }
-    if words[2] == b"HTTP/1.1" && host_count == 0 {
+    if words[2] == b"HTTP/1.1" && host.is_none() {
         return Err(invalid());
+    }
+    if let Some(origin) = origin
+        && host != Some(origin)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "dashboard origin refused",
+        ));
+    }
+    let upgrade =
+        words[0] == b"GET" && words[2] == b"HTTP/1.1" && upgrade_websocket && connection_upgrade;
+    if upgrade {
+        result.extend_from_slice(b"Upgrade: websocket\r\n");
     }
     result.extend_from_slice(
         format!(
@@ -270,9 +312,52 @@ fn respond(client: &mut TcpStream, status: &str) {
     }
 }
 
+/// Strips any upstream `Referrer-Policy` header and appends
+/// `Referrer-Policy: no-referrer` so the URL capability path is never sent
+/// in outgoing `Referer` headers. Leaves `1xx` interim responses untouched.
+fn with_no_referrer(answer: &[u8]) -> Vec<u8> {
+    let Some(end) = header_end(answer) else {
+        return answer.to_vec();
+    };
+    let mut lines = answer[..end - 2].split(|byte| *byte == b'\n');
+    let Some(status) = lines.next().and_then(|line| line.strip_suffix(b"\r")) else {
+        return answer.to_vec();
+    };
+    if status.starts_with(b"HTTP/1.1 1") || status.starts_with(b"HTTP/1.0 1") {
+        return answer.to_vec();
+    }
+    let mut out = Vec::with_capacity(answer.len() + 32);
+    out.extend_from_slice(status);
+    out.extend_from_slice(b"\r\n");
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let Some(line) = line.strip_suffix(b"\r") else {
+            return answer.to_vec();
+        };
+        if line.is_empty() {
+            continue;
+        }
+        let is_referrer_policy = line
+            .iter()
+            .position(|byte| *byte == b':')
+            .is_some_and(|colon| line[..colon].eq_ignore_ascii_case(b"referrer-policy"));
+        if !is_referrer_policy {
+            out.extend_from_slice(line);
+            out.extend_from_slice(b"\r\n");
+        }
+    }
+    out.extend_from_slice(b"Referrer-Policy: no-referrer\r\n\r\n");
+    out.extend_from_slice(&answer[end..]);
+    out
+}
+
 /// Do not tunnel an Upgrade attempt until the runtime actually switches.
 /// A rejected handshake gets a complete error response and closes, even if
-/// the runtime tries to keep that connection alive.
+/// the runtime tries to keep that connection alive. Ordinary HTTP responses
+/// always receive `Referrer-Policy: no-referrer` so the URL capability stays
+/// out of outgoing navigation headers on both Linux and macOS.
 pub(super) fn begin(
     client: &mut TcpStream,
     upstream: &mut UnixStream,
@@ -294,6 +379,15 @@ pub(super) fn begin(
         client.set_write_timeout(Some(HEADER_WAIT))?;
         client.write_all(&answer)?;
         upstream.set_read_timeout(None)?;
+        client.set_write_timeout(None)?;
+    } else {
+        upstream.set_read_timeout(Some(crate::proxy::IDLE_TIMEOUT))?;
+        let answer = read_headers(upstream)?;
+        let rewritten = with_no_referrer(&answer);
+        client.set_write_timeout(Some(HEADER_WAIT))?;
+        client.write_all(&rewritten)?;
+        upstream.set_read_timeout(None)?;
+        client.set_write_timeout(None)?;
     }
     Ok(())
 }
@@ -402,7 +496,7 @@ mod tests {
             );
         });
         let bytes =
-            b"GET /capability/ws HTTP/1.1\r\nHost: 127.0.0.1:41003\r\nUpgrade: websocket\r\n\r\n";
+            b"GET /capability/ws HTTP/1.1\r\nHost: 127.0.0.1:41003\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n";
         let request = rewrite(bytes, bytes.len(), "/capability/").unwrap();
         browser
             .write_all(b"GET /capability/later HTTP/1.1\r\n\r\n")
@@ -526,21 +620,22 @@ mod tests {
             io::ErrorKind::InvalidData,
             "duplicate Host must be rejected"
         );
-        for origin in [
-            "http://127.0.0.1:41003",
-            "http://localhost:8080",
-            "http://[::1]:41003",
-            "HTTP://127.0.0.1",
+        for (host, origin) in [
+            ("127.0.0.1:41003", "http://127.0.0.1:41003"),
+            ("localhost:8080", "http://LOCALHOST:8080"),
+            ("[::1]:41003", "http://[::1]:41003"),
+            ("127.0.0.1", "HTTP://127.0.0.1"),
+            ("127.0.0.1:80", "http://127.0.0.1"),
         ] {
             assert!(
                 request(
                     format!(
-                        "GET /capability/ HTTP/1.1\r\nHost: 127.0.0.1:41003\r\nOrigin: {origin}\r\n\r\n"
+                        "GET /capability/ HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\n\r\n"
                     )
                     .as_bytes()
                 )
                 .is_ok(),
-                "expected loopback origin {origin} to be accepted"
+                "expected matching loopback origin {origin} for host {host} to be accepted"
             );
         }
         for origin in [
@@ -549,6 +644,10 @@ mod tests {
             "https://127.0.0.1:41003",
             "http://127.0.0.1.evil.example",
             "http://127.0.0.1:41003/path",
+            "http:// 127.0.0.1:41003",
+            "http://127.0.0.1:3000",
+            "http://localhost:41003",
+            "éééé",
             "null",
             "",
         ] {
@@ -565,5 +664,54 @@ mod tests {
                 "expected cross-origin {origin:?} to be refused"
             );
         }
+        assert_eq!(
+            request(
+                b"GET /capability/ HTTP/1.1\r\nHost: 127.0.0.1:41003\r\nOrigin: http://127.0.0.1:41003\r\nOrigin: http://127.0.0.1:41003\r\n\r\n"
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::InvalidData,
+            "duplicate Origin must be rejected"
+        );
+        assert_eq!(
+            request(
+                b"GET /capability/ws HTTP/1.1\r\nHost: 127.0.0.1:41003\r\nOrigin: https://evil.example\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::PermissionDenied,
+            "cross-origin WebSocket upgrade must be refused"
+        );
+        assert_eq!(
+            request(
+                b"GET /capability/ws HTTP/1.1\r\nHost: 127.0.0.1:41003\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nUpgrade: other\r\n\r\n"
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::InvalidData,
+            "duplicate Upgrade must be rejected"
+        );
+        // Non-GET or missing Connection: Upgrade must not trigger upgrade relay.
+        let post_upgrade = b"POST /capability/ws HTTP/1.1\r\nHost: 127.0.0.1:41003\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n";
+        let out = rewrite(post_upgrade, post_upgrade.len(), "/capability/").unwrap();
+        assert!(!out.upgrade);
+        let text = String::from_utf8(out.bytes).unwrap();
+        assert!(!text.contains("Upgrade:"));
+        assert!(text.contains("Connection: close\r\n"));
+    }
+
+    #[test]
+    fn responses_always_carry_no_referrer_policy() {
+        let rewritten = with_no_referrer(
+            b"HTTP/1.1 200 OK\r\nReferrer-Policy: unsafe-url\r\nContent-Length: 2\r\n\r\nok",
+        );
+        let text = String::from_utf8(rewritten).unwrap();
+        assert!(!text.contains("unsafe-url"));
+        assert!(text.contains("Referrer-Policy: no-referrer\r\n\r\nok"));
+        assert_eq!(
+            text.matches("Referrer-Policy:").count(),
+            1,
+            "must replace existing Referrer-Policy"
+        );
     }
 }

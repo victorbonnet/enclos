@@ -3,11 +3,12 @@
 //! macOS inherits a host-bound private Unix listener (ADR 0063, proposed).
 //! The runtime's dashboard runs as a recorded session under the sandbox's
 //! policy, its port read from the host as the runtime's service's is
-//! (`listener`), and the host's 127.0.0.1 at the sandbox's reserved port is
-//! opened to this user alone (`host_listener`), each connection passed to
-//! that port through the namespace holder's way in. It lives as long as the
-//! command: told to end, it ends the session and the listener and records
-//! the end. One runs per sandbox at a time (`lock`).
+//! (`listener`), and the host's 127.0.0.1 is opened to this user alone
+//! (`host_listener`), gating each connection on a random 256-bit URL
+//! capability, loopback `Host`, and matching loopback `Origin` (`http`) and
+//! adding `Referrer-Policy: no-referrer` to responses before relaying. It
+//! lives as long as the command: told to end, it ends the session and the
+//! listener and records the end. One runs per sandbox at a time (`lock`).
 
 mod host_listener;
 mod http;

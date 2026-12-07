@@ -52,13 +52,16 @@ server.serve_forever()
 "#;
 
 /// A client, in Python, run as the second user: connects to 127.0.0.1 at
-/// the port given, asks for the page, and prints how many bytes came back.
+/// the port given, asks for the path given, and prints how many bytes came back.
 const CLIENT: &str = r#"
 import socket, sys
-c = socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=10)
+port = int(sys.argv[1])
+path = sys.argv[2]
+c = socket.create_connection(("127.0.0.1", port), timeout=10)
 got = b""
 try:
-    c.sendall(b"GET / HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n")
+    req = f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n".encode()
+    c.sendall(req)
     while True:
         chunk = c.recv(4096)
         if not chunk:
@@ -284,11 +287,12 @@ fn other_user() {
     }
 }
 
-/// What [`CLIENT`], run as the second user, says of 127.0.0.1:`port`.
-fn as_other_user(port: u16) -> String {
+/// What [`CLIENT`], run as the second user, says of 127.0.0.1:`port` at `path`.
+fn as_other_user(port: u16, path: &str) -> String {
     let out = Command::new("sudo")
         .args(["-n", "-u", OTHER, "/usr/bin/python3", "-I", "-c", CLIENT])
         .arg(port.to_string())
+        .arg(path)
         .current_dir("/")
         .output()
         .unwrap();
@@ -362,9 +366,13 @@ fn on_a_runner_the_dashboard_serves_its_user_alone_until_ctrl_c() {
 
     let answer = page(port, path, &host);
     assert!(answer.starts_with("HTTP/1.0 200"), "{answer}");
+    assert!(
+        answer.contains("Referrer-Policy: no-referrer\r\n"),
+        "{answer}"
+    );
     assert!(answer.contains("stand-in dashboard, token "), "{answer}");
 
-    let refused = as_other_user(port);
+    let refused = as_other_user(port, path);
     assert!(refused.contains("bytes 0"), "{refused}");
     assert!(!refused.contains("token"), "{refused}");
     // The control: the second user reaches this user's other servers.
@@ -375,7 +383,7 @@ fn on_a_runner_the_dashboard_serves_its_user_alone_until_ctrl_c() {
             let _ = stream.write_all(b"control\n");
         }
     });
-    let served = as_other_user(control_port);
+    let served = as_other_user(control_port, "/");
     assert!(served.contains("bytes 8"), "{served}");
     let uid = String::from_utf8(
         Command::new("id")

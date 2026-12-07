@@ -388,7 +388,8 @@ mod tests {
                         .next()
                         .unwrap_or_default()
                         .to_owned();
-                    let answer = format!("{port} {first_line}");
+                    let answer =
+                        format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{port} {first_line}");
                     let _ = stream.write_all(answer.as_bytes());
                 });
             }
@@ -436,7 +437,9 @@ mod tests {
     #[test]
     fn the_user_running_it_reaches_the_dashboards_port() {
         let (_listening, port, _folder) = listening(|_, _| Some(ME));
-        assert_eq!(fetched(port), b"37000 GET / HTTP/1.1");
+        let answer = String::from_utf8(fetched(port)).unwrap();
+        assert!(answer.contains("Referrer-Policy: no-referrer\r\n"));
+        assert!(answer.ends_with("\r\n\r\n37000 GET / HTTP/1.1"));
     }
 
     #[test]
@@ -515,9 +518,9 @@ mod tests {
         RELEASE.store(true, Ordering::SeqCst);
         assert_eq!(count, 2, "owner lookups were serialized");
         for client in [&mut first, &mut second] {
-            let mut answer = Vec::new();
-            client.read_to_end(&mut answer).unwrap();
-            assert_eq!(answer, b"37000 GET / HTTP/1.1");
+            let mut answer = String::new();
+            client.read_to_string(&mut answer).unwrap();
+            assert!(answer.ends_with("\r\n\r\n37000 GET / HTTP/1.1"));
         }
     }
 
@@ -555,9 +558,13 @@ mod tests {
     #[test]
     fn dropped_it_stops_listening() {
         let (listening, port, _folder) = listening(|_, _| Some(ME));
-        assert_eq!(fetched(port), b"37000 GET / HTTP/1.1");
+        assert!(
+            String::from_utf8(fetched(port))
+                .unwrap()
+                .ends_with("\r\n\r\n37000 GET / HTTP/1.1")
+        );
         drop(listening);
-        assert_ne!(fetched(port), b"37000 GET / HTTP/1.1");
+        assert!(fetched(port).is_empty());
     }
 
     #[test]
