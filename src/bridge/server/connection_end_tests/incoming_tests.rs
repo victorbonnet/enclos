@@ -454,7 +454,17 @@ fn missing_files_settle_before_later_text_across_forwards() {
     for _ in 0..2 {
         bridge.hub.forward(&store, "lab/main").unwrap();
     }
-    assert!(eventually(|| !got.lock().unwrap().is_empty()));
+    assert!(eventually(|| {
+        let messages = got.lock().unwrap();
+        let texts: Vec<_> = messages
+            .iter()
+            .filter_map(|body| match body {
+                FromBridge::MessageIn { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        texts == ["later", "other"]
+    }));
     let messages = got.lock().unwrap();
     let texts: Vec<_> = messages
         .iter()
