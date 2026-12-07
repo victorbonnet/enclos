@@ -117,6 +117,12 @@ class AppMadeRoutines(unittest.TestCase):
         self.addCleanup(self.temporary.cleanup)
         with patch.dict(sys.modules, {"cron": None}), self.assertLogs("enclos.routines", "WARNING"):
             self.manager = routines.Manager(str(Path(self.temporary.name) / "main.sock"))
+        # This fake manager has no home override. Keep optional catalog
+        # discovery off even when Hermes is installed or already imported.
+        self.enterContext(patch.dict(sys.modules, {
+            "hermes_time": None, "tools.skills_tool": None, "toolsets": None,
+            "hermes_cli.inventory": None,
+        }))
         self.manager.jobs = FakeJobs()
         self.manager.constants = types.SimpleNamespace(set_hermes_home_override=lambda home: None,
                                                        reset_hermes_home_override=lambda token: None)
@@ -198,6 +204,52 @@ class AppMadeRoutines(unittest.TestCase):
             self.manager.handle(request("update", routine="native-1", revision=updated["routine"]["revision"],
                                         definition=definition(prompt="New", script="/opt/other.py", schedule=FIVE)))
         self.assertIn("relative", str(error.exception))
+
+
+class RoutineCatalogIsolation(unittest.TestCase):
+    def test_a_routine_list_cannot_start_a_refresh_that_reads_later_authority_settings(self):
+        from test_runtime_approvals import AuthorityFixture
+
+        release = threading.Event()
+        workers = []
+
+        def delayed_read():
+            if release.wait(timeout=10):
+                try:
+                    importlib.import_module("hermes_cli.config").load_config()
+                except AssertionError:
+                    # The authority fixture records the read even if the caller handles it.
+                    pass
+
+        def build_models_payload(context, *, non_blocking_catalogs=False):
+            if non_blocking_catalogs:
+                worker = threading.Thread(target=delayed_read, name="synthetic routine refresh", daemon=True)
+                worker.start()
+                workers.append(worker)
+            return {"providers": []}
+
+        inventory = types.ModuleType("hermes_cli.inventory")
+        inventory.load_picker_context = lambda: None
+        inventory.build_models_payload = build_models_payload
+
+        class LaterAuthority(AuthorityFixture):
+            async def runTest(self):
+                release.set()
+                for worker in workers:
+                    worker.join(timeout=2)
+                    self.assertFalse(worker.is_alive())
+
+        # Run the existing pagination case, including its fixture cleanup,
+        # before installing the authority stub that a stray refresh would see.
+        with patch.dict(sys.modules, {
+            "hermes_time": None, "tools.skills_tool": None, "toolsets": None,
+            "hermes_cli.inventory": inventory,
+        }):
+            result = AppMadeRoutines("test_a_page_cursor_skips_the_jobs_left_out").run()
+        self.assertTrue(result.wasSuccessful(), result.failures + result.errors)
+        result = LaterAuthority().run()
+        self.assertTrue(result.wasSuccessful(), result.failures + result.errors)
+        self.assertEqual(workers, [])
 
 
 class CronExpressions(unittest.TestCase):

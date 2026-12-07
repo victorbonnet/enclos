@@ -1,8 +1,10 @@
 # OpenClaw on a Mac
 
-This guide uses the M5 OpenClaw CLI adapter, checked against OpenClaw 2026.11.5.
-It creates sandbox `claw` with agents `main` and `scout`. Use the Mac requirements
-and enclos installation steps in [Getting started](getting-started.md). Allow disk
+This guide uses the M5 OpenClaw CLI adapter. CI targets OpenClaw 2026.12.3
+for channel SDK tests. Source observations cited for 2026.11.5 remain
+unverified for later releases.
+The steps below create sandbox `claw` with agents `main` and `scout`. Use the Mac
+requirements and enclos installation steps in [Getting started](getting-started.md). Allow disk
 space for a private Node/runtime, package downloads and provider runtime packages.
 
 These are operator instructions for the implemented stack, not a declaration that

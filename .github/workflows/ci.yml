@@ -414,7 +414,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: EmbarkStudios/cargo-deny-action@81891abc19297b21343b15ef67dc61e4aea74fda # v2.1.4
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
 
   # enclos-protocol also builds into the Android app (victorbonnet/enclos-app):
   # catch a dependency that does not build for Android here, first
@@ -481,7 +481,7 @@ jobs:
       # Hermes installs with uv, as Hermes itself does: from its own lock and
       # the overrides in its `[tool.uv]` (pip cannot resolve its pins without
       # them), with the Python its `.python-version` names.
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - run: uv sync --frozen --no-dev --project hermes-agent
       # `shell: bash` adds pipefail: without it the step took tee's status,
       # and passed while tests failed. No test may skip here: the summary
@@ -512,7 +512,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
       - run: node --test src/runtime/openclaw/*.test.mjs
@@ -527,35 +527,46 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
       - run: node --test src/bridge/*.test.mjs
 
-  # The exact native SDK is the channel's tested contract. Install it only in
-  # a disposable prefix; no package lifecycle scripts or onboarding run.
+  # Test the current and minimum supported native SDK releases in disposable
+  # prefixes without package lifecycle scripts or onboarding.
   openclaw-channel:
     strategy:
       fail-fast: false
       matrix:
         os: [macos-26, ubuntu-24.04]
+        openclaw: [tested, minimum]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
           check-latest: true
       - name: Check generated channel JavaScript
         run: node channels/openclaw/scripts/build.mjs --check
-      # The version is the channel's `TESTED_OPENCLAW`, so moving to a new
-      # OpenClaw release edits no workflow.
       - name: Install the supported public SDK without running package scripts
         shell: bash
+        env:
+          OPENCLAW_MATRIX_RELEASE: ${{ matrix.openclaw }}
         run: |
-          version=$(sed -n "s/^export const TESTED_OPENCLAW = '\([0-9][0-9.]*\)';\$/\1/p" channels/openclaw/channel.js)
-          if [ -z "$version" ]; then
-            echo "::error::No TESTED_OPENCLAW version found in channels/openclaw/channel.js"
+          case "$OPENCLAW_MATRIX_RELEASE" in
+            tested)
+              version=$(sed -n "s/^export const TESTED_OPENCLAW = '\([0-9][0-9.]*\)';\$/\1/p" channels/openclaw/channel.js)
+              ;;
+            minimum)
+              version=$(sed -n "s/^const MINIMUM_OPENCLAW = '\([0-9][0-9.]*\)';\$/\1/p" channels/openclaw/channel.js)
+              ;;
+            *) version='' ;;
+          esac
+          if [[ ! "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::Expected exactly one OpenClaw release version"
             exit 1
           fi
           echo "OpenClaw $version"
@@ -563,9 +574,17 @@ jobs:
           npm install --prefix "$sdk_prefix" --cache "$RUNNER_TEMP/enclos-openclaw-npm-cache" \
             --registry=https://registry.npmjs.org --ignore-scripts --omit=dev \
             --no-audit --no-fund --package-lock=false "openclaw@$version"
-          echo "ENCLOS_OPENCLAW_PACKAGE=$sdk_prefix/node_modules/openclaw" >>"$GITHUB_ENV"
+          sdk_package="$sdk_prefix/node_modules/openclaw"
+          node -e '
+            const { readFileSync } = require("node:fs");
+            const { version } = JSON.parse(readFileSync(process.argv[1], "utf8"));
+            require("node:assert/strict").equal(version, process.argv[2]);
+          ' \
+            "$sdk_package/package.json" "$version"
+          echo "ENCLOS_OPENCLAW_PACKAGE=$sdk_package" >>"$GITHUB_ENV"
+          echo "ENCLOS_OPENCLAW_EXPECTED_VERSION=$version" >>"$GITHUB_ENV"
       - name: Channel tests including installed SDK probes
-        run: node --test channels/openclaw/tests/*.test.js
+        run: node channels/openclaw/scripts/test-required-sdk.mjs channels/openclaw/tests/*.test.js
 
   ci-ok:
     if: always()
