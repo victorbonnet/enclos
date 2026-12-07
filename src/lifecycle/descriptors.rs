@@ -156,18 +156,42 @@ fn in_folder(folder: &Path) -> io::Result<Descriptors> {
 /// itself cannot be read shows nothing it can be trusted for, so it is an
 /// error, as `process::processes` treats its own.
 pub fn every_process(proc: &Path) -> io::Result<Vec<(u32, Vec<Descriptor>)>> {
+    every_process_and_unread(proc).map(|listing| listing.open)
+}
+
+/// One look at every process `/proc` lists ([`every_process_and_unread`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listing {
+    /// The descriptors of each process this user can read, by pid.
+    pub open: Vec<(u32, Vec<Descriptor>)>,
+    /// Each process listed whose descriptors this user cannot read: another
+    /// user's, a zombie, or one of this user's that is not dumpable. What
+    /// they hold is not seen, so a caller that must know that nothing holds
+    /// a file looks at them ([`super::host::pipe_holders`]).
+    pub unread: Vec<u32>,
+}
+
+/// [`every_process`], with the processes it left out because they cannot
+/// be read, from the same pass: one that became readable, or not, between
+/// two passes is never missed by both.
+pub fn every_process_and_unread(proc: &Path) -> io::Result<Listing> {
     let me = std::process::id();
-    let mut found = Vec::new();
+    let mut listing = Listing {
+        open: Vec::new(),
+        unread: Vec::new(),
+    };
     for entry in std::fs::read_dir(proc)? {
         let Some(pid) = entry?.file_name().to_str().and_then(|n| n.parse().ok()) else {
             continue;
         };
-        if let Descriptors::Open(open) = of(proc, pid)? {
-            found.push((pid, open));
+        match of(proc, pid)? {
+            Descriptors::Open(open) => listing.open.push((pid, open)),
+            Descriptors::Unreadable => listing.unread.push(pid),
+            Descriptors::Gone => {}
         }
     }
-    match found.iter().any(|(pid, _)| *pid == me) {
-        true => Ok(found),
+    match listing.open.iter().any(|(pid, _)| *pid == me) {
+        true => Ok(listing),
         false => Err(io::Error::other(format!(
             "{} does not show pid {me}, the caller",
             proc.display()

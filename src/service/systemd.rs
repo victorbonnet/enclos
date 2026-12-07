@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-use super::{HandStop, ServiceError, ServiceLabel, ServiceManager, ServiceStatus, ServiceUnit};
+use super::{
+    HandStop, RunState, ServiceError, ServiceLabel, ServiceManager, ServiceStatus, ServiceUnit,
+};
 
 pub struct Systemd {
     /// The folder unit files go in.
@@ -125,6 +127,11 @@ impl Shown {
     /// Nothing of the unit runs and no restart is pending.
     fn ended(&self) -> bool {
         matches!(self.active_state.as_str(), "inactive" | "failed")
+    }
+
+    /// Not loaded, or ended with no restart pending.
+    fn stopped(&self) -> bool {
+        self.status() == ServiceStatus::NotLoaded || self.ended()
     }
 
     fn status(&self) -> ServiceStatus {
@@ -368,7 +375,19 @@ impl ServiceManager for Systemd {
     /// stopped by hand, or given up on after failing too often in a row.
     fn stopped_by_hand(&self, label: &ServiceLabel) -> Result<bool, ServiceError> {
         let shown = self.show(label)?;
-        Ok(shown.status() == ServiceStatus::NotLoaded || shown.ended())
+        Ok(shown.stopped())
+    }
+
+    /// As `stopped_by_hand`, and `deactivating` as being stopped: a
+    /// `systemctl stop` that failed (a timeout of its own, the bus lost)
+    /// may leave the job running, and the unit ends once it has.
+    fn run_state(&self, label: &ServiceLabel) -> Result<RunState, ServiceError> {
+        let shown = self.show(label)?;
+        Ok(match (shown.stopped(), shown.active_state.as_str()) {
+            (true, _) => RunState::Stopped,
+            (false, "deactivating") => RunState::Stopping,
+            (false, _) => RunState::Runs,
+        })
     }
 
     /// An enabled unit starts again when the user's manager does.
@@ -572,12 +591,21 @@ WantedBy=default.target
 
     impl Stub {
         fn new(unit_path: &str, shown: &str) -> Stub {
+            Stub::failing(unit_path, shown, None)
+        }
+
+        /// The same, with the commands that hold `failing`, but those it
+        /// answers as above, exiting 1.
+        fn failing(unit_path: &str, shown: &str, failing: Option<&str>) -> Stub {
             let dir = tempfile::tempdir().unwrap();
             let units_dir = dir.path().join("units");
             let log = dir.path().join("calls");
             let script = dir.path().join("systemctl");
+            let fails = failing
+                .map(|f| format!("*{f}*) exit 1 ;;\n"))
+                .unwrap_or_default();
             let text = format!(
-                "echo \"$*\" >>'{log}'\ncase \"$*\" in\n*UnitPath*) {unit_path} ;;\n*show*) printf '%s\\n' '{shown}' ;;\nesac",
+                "echo \"$*\" >>'{log}'\ncase \"$*\" in\n*UnitPath*) {unit_path} ;;\n*show*) printf '%s\\n' '{shown}' ;;\n{fails}esac",
                 log = log.display(),
                 unit_path = answer(unit_path, &units_dir),
             );
@@ -668,6 +696,31 @@ WantedBy=default.target
         assert!(!stub.systemd.unit_path(&unit.label).exists());
     }
 
+    /// `stop` stops the unit before it disables and removes it, so a
+    /// `disable` that fails leaves a unit that no longer runs installed:
+    /// what `installed` lists cannot tell it from a running one, and
+    /// `stopped_by_hand` can. The stub
+    /// answers `show` as systemd does after `systemctl stop`.
+    #[test]
+    fn a_stop_whose_disable_fails_leaves_a_stopped_unit_installed() {
+        let stub = Stub::failing("UnitPath=UNITS", LOADED, Some("disable"));
+        let unit = proxy();
+        std::fs::create_dir_all(&stub.systemd.units_dir).unwrap();
+        std::fs::write(stub.systemd.unit_path(&unit.label), "").unwrap();
+        let err = stub.systemd.stop(&unit.label).unwrap_err();
+        assert!(err.what.contains("disable"), "{err}");
+        assert!(
+            stub.calls().iter().any(|c| c.starts_with("--user stop ")),
+            "{:?}",
+            stub.calls()
+        );
+        assert_eq!(
+            stub.systemd.installed("enclos.").unwrap(),
+            std::slice::from_ref(&unit.label)
+        );
+        assert!(stub.systemd.stopped_by_hand(&unit.label).unwrap());
+    }
+
     /// A unit that ended with no restart pending, or that the manager has
     /// not loaded, does not run until the manager starts it again; one that
     /// runs, or waits to be started again, does.
@@ -679,11 +732,70 @@ WantedBy=default.target
             ("LoadState=loaded\nActiveState=failed\nMainPID=0", true),
             ("LoadState=loaded\nActiveState=activating\nMainPID=0", false),
             ("LoadState=loaded\nActiveState=active\nMainPID=42", false),
+            (DEACTIVATING, false),
         ] {
             let stub = Stub::new("UnitPath=UNITS", shown);
             let found = stub.systemd.stopped_by_hand(&proxy().label).unwrap();
             assert_eq!(found, stopped, "{shown}");
         }
+    }
+
+    /// What systemd shows while a stop job still runs: the program has its
+    /// stop timeout to end.
+    const DEACTIVATING: &str = "LoadState=loaded\nActiveState=deactivating\nMainPID=42";
+
+    /// A unit systemd is still stopping is neither running nor stopped: it
+    /// ends once the job has.
+    #[test]
+    fn a_unit_systemd_is_still_stopping_reads_as_stopping() {
+        for (shown, state) in [
+            (LOADED, RunState::Stopped),
+            (NOT_FOUND, RunState::Stopped),
+            (
+                "LoadState=loaded\nActiveState=failed\nMainPID=0",
+                RunState::Stopped,
+            ),
+            (DEACTIVATING, RunState::Stopping),
+            (
+                "LoadState=loaded\nActiveState=activating\nMainPID=0",
+                RunState::Runs,
+            ),
+            (
+                "LoadState=loaded\nActiveState=active\nMainPID=42",
+                RunState::Runs,
+            ),
+        ] {
+            let stub = Stub::new("UnitPath=UNITS", shown);
+            assert_eq!(
+                stub.systemd.run_state(&proxy().label).unwrap(),
+                state,
+                "{shown}"
+            );
+        }
+    }
+
+    /// `systemctl stop` that fails while systemd goes on ending the unit (a
+    /// timeout of its own, the bus lost): the unit stays installed, and
+    /// reads as being stopped, not as running.
+    #[test]
+    fn a_stop_that_fails_while_the_unit_deactivates_leaves_it_stopping() {
+        // `?` for the space, which a `case` pattern cannot hold bare.
+        let stub = Stub::failing("UnitPath=UNITS", DEACTIVATING, Some("--user?stop?"));
+        let unit = proxy();
+        std::fs::create_dir_all(&stub.systemd.units_dir).unwrap();
+        std::fs::write(stub.systemd.unit_path(&unit.label), "").unwrap();
+        let err = stub.systemd.stop(&unit.label).unwrap_err();
+        assert!(err.what.contains("did not stop"), "{err}");
+        assert!(!stub.called("disable"), "{:?}", stub.calls());
+        assert_eq!(
+            stub.systemd.installed("enclos.").unwrap(),
+            std::slice::from_ref(&unit.label)
+        );
+        assert_eq!(
+            stub.systemd.run_state(&unit.label).unwrap(),
+            RunState::Stopping
+        );
+        assert!(!stub.systemd.stopped_by_hand(&unit.label).unwrap());
     }
 
     #[test]

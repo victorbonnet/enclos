@@ -2748,7 +2748,6 @@ fn the_rarer_commands_print_one_document_piped() {
 /// and gives back a way to make a Hermes profile in the sandbox home as
 /// `hermes profile create` would, so the agent commands have something to
 /// report without a Hermes install.
-#[cfg(target_os = "macos")]
 fn record_hermes(home: &Home, name: &str) -> impl Fn(&str) {
     use enclos::state::StateStore;
     let layout = enclos::layout::Layout::at(&home.root);
@@ -2766,6 +2765,678 @@ fn record_hermes(home: &Home, name: &str) -> impl Fn(&str) {
         std::fs::create_dir_all(profiles.join(agent)).unwrap();
         std::fs::write(profiles.join(agent).join("config.yaml"), "").unwrap();
     }
+}
+
+/// This host's bubblewrap as it is, but for its probe, which says it runs:
+/// for a test that records a sandbox on a host that cannot start one, and
+/// then runs only commands that start nothing in it.
+#[cfg(target_os = "linux")]
+struct SaidToRun(enclos::backend::bubblewrap::Bubblewrap);
+
+#[cfg(target_os = "linux")]
+impl enclos::backend::Backend for SaidToRun {
+    fn kind(&self) -> enclos::model::sandbox::BackendKind {
+        self.0.kind()
+    }
+    fn probe(&self) -> enclos::backend::Probe {
+        enclos::backend::Probe::Available
+    }
+    fn try_run(&self) -> enclos::backend::Probe {
+        enclos::backend::Probe::Available
+    }
+    fn capabilities(&self) -> enclos::backend::Capabilities {
+        self.0.capabilities()
+    }
+    fn own_places(&self) -> enclos::policy::own_places::OwnPlaces {
+        self.0.own_places()
+    }
+    fn compile(
+        &self,
+        policy: &enclos::model::policy::Policy,
+        ctx: &enclos::backend::SandboxContext,
+    ) -> Result<enclos::backend::Compiled, enclos::backend::CompileError> {
+        self.0.compile(policy, ctx)
+    }
+    fn wrap(
+        &self,
+        _compiled: &Path,
+        _ctx: &enclos::backend::SandboxContext,
+        _launch: &enclos::backend::Launch,
+    ) -> Result<Command, enclos::backend::WrapError> {
+        Err(enclos::backend::WrapError(
+            "this test starts nothing".into(),
+        ))
+    }
+    fn not_enforced_here(
+        &self,
+        policy: &enclos::model::policy::Policy,
+    ) -> Vec<enclos::model::unenforced::NotEnforcedHere> {
+        self.0.not_enforced_here(policy)
+    }
+    fn own_probes(
+        &self,
+        compiled: Option<&str>,
+    ) -> Result<Box<dyn enclos::probes::OwnProbes>, String> {
+        self.0.own_probes(compiled)
+    }
+}
+
+/// Records sandbox `name` from the `assistant` template on bubblewrap, as
+/// `sandbox create` does, without asking this host whether it runs it.
+#[cfg(target_os = "linux")]
+fn record_sandbox_said_to_run(home: &Home, name: &str) {
+    use enclos::engine::{Engine, SandboxSpec};
+    let layout = enclos::layout::Layout::at(&home.root);
+    let state = enclos::state::sqlite::SqliteStateStore::new(
+        layout.state_db(),
+        layout.state_lock(),
+        enclos::state::Wait::Command,
+    );
+    let audit = enclos::audit::jsonl::JsonlAuditLog::new(layout.audit_log());
+    let engine = Engine::new(
+        layout,
+        Box::new(state),
+        Box::new(audit),
+        vec![Box::new(SaidToRun(
+            enclos::backend::bubblewrap::Bubblewrap::on_host(),
+        ))],
+    );
+    let by = enclos::model::audit::Actor {
+        user: "test".into(),
+        host: "test".into(),
+    };
+    engine
+        .create_sandbox(
+            &by,
+            SandboxSpec {
+                name: name.parse().unwrap(),
+                backend: enclos::model::sandbox::BackendKind::Bubblewrap,
+                template: "assistant".parse().unwrap(),
+            },
+            enclos::model::plan::Confirm::Yes,
+        )
+        .unwrap();
+}
+
+/// `runtime update` asked at a terminal, its output piped or with `--json`
+/// (design §10): the plan and the question go to stderr, and stdout holds
+/// one JSON document, the result, whatever the answer. The update log's
+/// place is a folder, so a confirmed update fails
+/// before it stops anything and no updater runs on this host. On Linux, as
+/// the sandbox is recorded on bubblewrap.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_update_asked_at_a_terminal_prints_one_json_document() {
+    use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+    let home = Home::new();
+    home.init(1);
+    record_sandbox_said_to_run(&home, "home");
+    let _ = record_hermes(&home, "home");
+    let log = enclos::layout::Layout::at(&home.root).update_log("home");
+    std::fs::create_dir_all(&log).unwrap();
+    // The mobile app's store is there, but whether its bridge runs cannot
+    // be read (its lock is a link to itself): the preflight cannot count the
+    // running tasks the update interrupts, and says so (ADR 0074).
+    let store = enclos::layout::Layout::at(&home.root).app_store();
+    std::fs::write(&store, b"").unwrap();
+    std::os::unix::fs::symlink("app.db.live", store.with_file_name("app.db.live")).unwrap();
+    let cannot_count = "Cannot tell how many running tasks this interrupts";
+    // Said before the question, so the person reads it before answering.
+    let before_question = |said: &str| {
+        let warned = said.find(cannot_count);
+        let asked = said.find("Update sandbox home now? [y/N]");
+        assert!(
+            warned.is_some() && asked.is_some() && warned < asked,
+            "{said}"
+        );
+    };
+
+    let at_terminal = |args: &[&str], answer: &[u8]| {
+        let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+        grantpt(&master).unwrap();
+        unlockpt(&master).unwrap();
+        let path = ptsname(&master, Vec::new()).unwrap();
+        let slave = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path.to_str().unwrap())
+            .unwrap();
+        // Typed ahead: the terminal holds the line until enclos reads it.
+        rustix::io::write(&master, answer).unwrap();
+        let out = home
+            .piped(args)
+            .stdin(slave)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        drop(master);
+        Run(out)
+    };
+    let one_document = |out: &Run| -> serde_json::Value {
+        let stdout = out.stdout();
+        let docs: Vec<serde_json::Value> = serde_json::Deserializer::from_str(&stdout)
+            .into_iter()
+            .collect::<Result<_, _>>()
+            .unwrap_or_else(|e| panic!("{e}\nstdout: {stdout}\nstderr: {}", out.stderr()));
+        assert_eq!(docs.len(), 1, "stdout: {stdout}\nstderr: {}", out.stderr());
+        docs.into_iter().next().unwrap()
+    };
+
+    for args in [
+        &["runtime", "update", "home"][..],
+        &["--json", "runtime", "update", "home"][..],
+    ] {
+        // Declined: nothing changes, and the document says so.
+        let out = at_terminal(args, b"n\n");
+        let doc = one_document(&out);
+        assert_eq!(out.code(), 0, "{args:?}: {doc}\n{}", out.stderr());
+        assert_eq!(doc["declined"], true, "{args:?}: {doc}");
+        assert!(doc.get("error").is_none(), "{args:?}: {doc}");
+        assert!(
+            out.stderr().contains("Update sandbox home now? [y/N]"),
+            "{args:?}: {}",
+            out.stderr()
+        );
+        assert!(
+            out.stderr().contains("Would "),
+            "{args:?}: {}",
+            out.stderr()
+        );
+        // The preflight's warnings too, before the question.
+        before_question(&out.stderr());
+        assert!(!out.stdout().contains(cannot_count), "{args:?}");
+        assert!(log.is_dir());
+
+        // Confirmed: the update's own failure is the one document.
+        let out = at_terminal(args, b"y\n");
+        let doc = one_document(&out);
+        assert_eq!(out.code(), 1, "{args:?}: {doc}\n{}", out.stderr());
+        assert_eq!(doc["error"]["exit_code"], 1, "{args:?}: {doc}");
+        // The update itself went ahead and failed at its log, not before.
+        assert!(
+            doc["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("update.log")),
+            "{args:?}: {doc}"
+        );
+        assert!(doc.get("dry_run").is_none(), "{args:?}: {doc}");
+        before_question(&out.stderr());
+    }
+
+    // Text, as a person reads it: the plan, the question and its answer
+    // stay on stdout, and no JSON is printed.
+    let out = at_terminal(&["--text", "runtime", "update", "home"], b"n\n");
+    assert_eq!(out.code(), 0, "{}\n{}", out.stdout(), out.stderr());
+    let said = out.stdout();
+    assert!(said.contains("Would "), "{said}");
+    before_question(&said);
+    assert!(said.contains("Nothing was changed."), "{said}");
+    assert!(!said.contains('{'), "{said}");
+}
+
+/// The same question at a terminal with stderr a pipe whose reader has left:
+/// the warnings, the plan and the question cannot be written, so the
+/// person did not read them and the "y" typed ahead answers nothing. No
+/// panic: stdout still holds one JSON document, a failure saying the update
+/// did not start, and the update never ran (had it, it would fail at its
+/// log, a folder here, as in the test above).
+#[cfg(target_os = "linux")]
+#[test]
+fn an_update_whose_question_cannot_be_written_starts_nothing_and_prints_one_json_document() {
+    use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+    let home = Home::new();
+    home.init(1);
+    record_sandbox_said_to_run(&home, "home");
+    let _ = record_hermes(&home, "home");
+    let log = enclos::layout::Layout::at(&home.root).update_log("home");
+    std::fs::create_dir_all(&log).unwrap();
+
+    for args in [
+        &["runtime", "update", "home"][..],
+        &["--json", "runtime", "update", "home"][..],
+    ] {
+        let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+        grantpt(&master).unwrap();
+        unlockpt(&master).unwrap();
+        let path = ptsname(&master, Vec::new()).unwrap();
+        let slave = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path.to_str().unwrap())
+            .unwrap();
+        rustix::io::write(&master, b"y\n").unwrap();
+        // The reader is gone before enclos starts: each write to stderr
+        // fails with a broken pipe.
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let out = Run(home
+            .piped(args)
+            .stdin(slave)
+            .stdout(Stdio::piped())
+            .stderr(writer)
+            .output()
+            .unwrap());
+        drop(master);
+
+        let stdout = out.stdout();
+        let docs: Vec<serde_json::Value> = serde_json::Deserializer::from_str(&stdout)
+            .into_iter()
+            .collect::<Result<_, _>>()
+            .unwrap_or_else(|e| panic!("{args:?}: {e}\nstdout: {stdout}"));
+        assert_eq!(docs.len(), 1, "{args:?}: {stdout}");
+        let doc = &docs[0];
+        assert_eq!(out.code(), 1, "{args:?}: {doc}");
+        assert_eq!(doc["updated"], false, "{args:?}: {doc}");
+        assert!(doc.get("declined").is_none(), "{args:?}: {doc}");
+        assert_eq!(doc["error"]["exit_code"], 1, "{args:?}: {doc}");
+        let message = doc["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains("could not be written to stderr"),
+            "{args:?}: {doc}"
+        );
+        assert!(
+            message.contains("sandbox home was not updated and nothing was changed"),
+            "{args:?}: {doc}"
+        );
+        // The update did not go ahead: it would have failed at its log.
+        assert!(!message.contains("update.log"), "{args:?}: {doc}");
+        assert!(!stdout.contains("panicked"), "{args:?}: {stdout}");
+        assert!(log.is_dir());
+    }
+}
+
+/// The same question at a terminal with where it is said closed when enclos
+/// starts, or the null device: Rust reopens a closed descriptor 0, 1 or 2 on
+/// `/dev/null` before `main`, so each write there succeeds and no one reads
+/// it. The "y" typed ahead answers nothing: the update does not start, and
+/// the one failure says why. With JSON the question goes to stderr, and
+/// stdout holds the document; in text it goes to stdout, and the error to
+/// stderr. A shell closes the descriptor before it runs enclos, as a person
+/// or a script running `enclos runtime update home 2>&-` would.
+/// `args` run at a terminal (stdin a pty holding a "y" typed ahead) by a
+/// shell that first applies `redirect`, with what the test's `piped`
+/// command sets in its environment; stdout and stderr are pipes unless
+/// `redirect` says otherwise.
+#[cfg(target_os = "linux")]
+fn update_at_terminal(home: &Home, args: &[&str], redirect: &str) -> Run {
+    use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+    let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+    grantpt(&master).unwrap();
+    unlockpt(&master).unwrap();
+    let path = ptsname(&master, Vec::new()).unwrap();
+    let slave = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path.to_str().unwrap())
+        .unwrap();
+    rustix::io::write(&master, b"y\n").unwrap();
+    let enclos = home.piped(args);
+    let mut shell = Command::new("/bin/sh");
+    shell
+        .arg("-c")
+        .arg(format!("exec \"$0\" \"$@\" {redirect}"))
+        .arg(enclos.get_program())
+        .args(enclos.get_args());
+    for (key, value) in enclos.get_envs() {
+        match value {
+            Some(value) => shell.env(key, value),
+            None => shell.env_remove(key),
+        };
+    }
+    let out = shell
+        .stdin(slave)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    drop(master);
+    Run(out)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_update_whose_question_goes_nowhere_starts_nothing() {
+    let home = Home::new();
+    home.init(1);
+    record_sandbox_said_to_run(&home, "home");
+    let _ = record_hermes(&home, "home");
+    let log = enclos::layout::Layout::at(&home.root).update_log("home");
+    std::fs::create_dir_all(&log).unwrap();
+    let at_terminal = |args: &[&str], redirect: &str| update_at_terminal(&home, args, redirect);
+
+    for redirect in ["2>&-", "2>/dev/null"] {
+        for args in [
+            &["runtime", "update", "home"][..],
+            &["--json", "runtime", "update", "home"][..],
+        ] {
+            let out = at_terminal(args, redirect);
+            let stdout = out.stdout();
+            let docs: Vec<serde_json::Value> = serde_json::Deserializer::from_str(&stdout)
+                .into_iter()
+                .collect::<Result<_, _>>()
+                .unwrap_or_else(|e| panic!("{redirect} {args:?}: {e}\nstdout: {stdout}"));
+            assert_eq!(docs.len(), 1, "{redirect} {args:?}: {stdout}");
+            let doc = &docs[0];
+            assert_eq!(out.code(), 1, "{redirect} {args:?}: {doc}");
+            assert_eq!(doc["updated"], false, "{redirect} {args:?}: {doc}");
+            assert!(doc.get("declined").is_none(), "{redirect} {args:?}: {doc}");
+            let message = doc["error"]["message"].as_str().unwrap_or_default();
+            assert!(
+                message.contains("could not be written to stderr (it is the null device"),
+                "{redirect} {args:?}: {doc}"
+            );
+            assert!(
+                message.contains("sandbox home was not updated and nothing was changed"),
+                "{redirect} {args:?}: {doc}"
+            );
+            assert!(message.contains("--yes"), "{redirect} {args:?}: {doc}");
+            // The update did not go ahead: it would have failed at its log.
+            assert!(
+                !message.contains("update.log"),
+                "{redirect} {args:?}: {doc}"
+            );
+            assert!(!stdout.contains("Update sandbox home now?"), "{stdout}");
+            assert!(out.stderr().is_empty(), "{}", out.stderr());
+            assert!(log.is_dir());
+        }
+    }
+
+    // Text: the question goes to stdout, and the failure to stderr.
+    for redirect in ["1>&-", "1>/dev/null"] {
+        let out = at_terminal(&["--text", "runtime", "update", "home"], redirect);
+        let said = out.stderr();
+        assert_eq!(out.code(), 1, "{redirect}: {said}");
+        assert!(
+            said.contains("could not be written to stdout (it is the null device"),
+            "{redirect}: {said}"
+        );
+        assert!(
+            said.contains("sandbox home was not updated and nothing was changed"),
+            "{redirect}: {said}"
+        );
+        assert!(!said.contains("update.log"), "{redirect}: {said}");
+        assert!(out.stdout().is_empty(), "{}", out.stdout());
+        assert!(log.is_dir());
+    }
+}
+
+/// With JSON, the update's result is its document on stdout. At a terminal
+/// whose stdout was closed when enclos started (`1>&-`), which Rust reopens
+/// on `/dev/null` before `main`, that document would reach no one, though
+/// stderr can show the question: so nothing is asked, the "y" typed ahead
+/// answers nothing, the update does not start, and the failure is said on
+/// stderr, as for a document that could not be written. The same without a
+/// question (`--yes`), with `--dry-run`, whose plan would be lost, and with a
+/// stdout given as the null device open both ways (`1<>/dev/null`), which
+/// cannot be told from a closed one and is said as what it is. A stdout
+/// sent to `/dev/null` for writing on purpose drops the
+/// document by choice: the question is asked and the update goes ahead
+/// (failing at its log, a folder here). A stdout whose reader left before
+/// enclos started still gets the update's result said on stderr when the
+/// document's write fails.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_update_whose_json_document_would_reach_no_one_starts_nothing() {
+    let home = Home::new();
+    home.init(1);
+    record_sandbox_said_to_run(&home, "home");
+    let _ = record_hermes(&home, "home");
+    let log = enclos::layout::Layout::at(&home.root).update_log("home");
+    std::fs::create_dir_all(&log).unwrap();
+    // Each a whole line, as a line-oriented reader of JSON takes it: one
+    // that shares the question's line, which ends with no newline, is not.
+    let error_lines = |stderr: &str| -> Vec<serde_json::Value> {
+        stderr
+            .lines()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .filter(|v| v.get("error").is_some())
+            .collect()
+    };
+
+    // Closed (`1>&-`), or given as the null device open both ways
+    // (`1<>/dev/null`), which cannot be told apart: the reason says what is
+    // seen, never that stdout was closed. A dry run's document is its plan,
+    // lost the same way, so it is refused too.
+    for redirect in ["1>&-", "1<>/dev/null"] {
+        for args in [
+            &["runtime", "update", "home"][..],
+            &["--json", "runtime", "update", "home"][..],
+            &["--json", "runtime", "update", "home", "--yes"][..],
+            &["--json", "runtime", "update", "home", "--dry-run"][..],
+        ] {
+            let out = update_at_terminal(&home, args, redirect);
+            let stderr = out.stderr();
+            assert_eq!(out.code(), 1, "{redirect} {args:?}: {stderr}");
+            assert!(
+                out.stdout().is_empty(),
+                "{redirect} {args:?}: {}",
+                out.stdout()
+            );
+            // Not asked, and nothing said before the question either.
+            assert!(!stderr.contains("Update sandbox home now?"), "{stderr}");
+            assert!(!stderr.contains("Would "), "{stderr}");
+            let errors = error_lines(&stderr);
+            assert_eq!(errors.len(), 1, "{redirect} {args:?}: {stderr}");
+            let message = errors[0]["error"]["message"].as_str().unwrap_or_default();
+            assert!(
+                message.starts_with(
+                    "cannot write the JSON document (stdout is the null device open for reading and writing, as a stdout closed when enclos started is reopened, so no one reads it); the command itself failed, with exit code 1: "
+                ),
+                "{redirect} {args:?}: {message}"
+            );
+            assert!(
+                !message.contains("was closed"),
+                "{redirect} {args:?}: {message}"
+            );
+            assert!(
+                message.contains("sandbox home was not updated and nothing was changed"),
+                "{redirect} {args:?}: {message}"
+            );
+            // The update did not go ahead: it would have failed at its log.
+            assert!(
+                !message.contains("update.log"),
+                "{redirect} {args:?}: {message}"
+            );
+            assert!(log.is_dir());
+        }
+    }
+
+    // A dry run with stdout open prints its plan as before.
+    let out = update_at_terminal(
+        &home,
+        &["--json", "runtime", "update", "home", "--dry-run"],
+        "",
+    );
+    let stdout = out.stdout();
+    let doc: serde_json::Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("{e}\nstdout: {stdout}\nstderr: {}", out.stderr()));
+    assert!(doc.get("error").is_none(), "{doc}");
+    assert_eq!(out.code(), 0, "{doc}");
+
+    // Sent to the null device on purpose: asked on stderr, answered, and
+    // the update goes ahead, its document dropped as asked.
+    let out = update_at_terminal(
+        &home,
+        &["--json", "runtime", "update", "home"],
+        "1>/dev/null",
+    );
+    let stderr = out.stderr();
+    assert_eq!(out.code(), 1, "{stderr}");
+    assert!(
+        stderr.contains("Update sandbox home now? [y/N]"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("would reach no one"), "{stderr}");
+    assert!(error_lines(&stderr).is_empty(), "{stderr}");
+    assert!(out.stdout().is_empty(), "{}", out.stdout());
+
+    // A pipe whose reader left before enclos started: the update goes
+    // ahead and fails at its log, and its document's write fails, so
+    // stderr says both.
+    use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+    let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+    grantpt(&master).unwrap();
+    unlockpt(&master).unwrap();
+    let path = ptsname(&master, Vec::new()).unwrap();
+    let slave = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path.to_str().unwrap())
+        .unwrap();
+    rustix::io::write(&master, b"y\n").unwrap();
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let out = Run(home
+        .piped(&["--json", "runtime", "update", "home"])
+        .stdin(slave)
+        .stdout(writer)
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap());
+    drop(master);
+    let stderr = out.stderr();
+    assert_eq!(out.code(), 1, "{stderr}");
+    // The question was asked and answered, and the failure starts a line of
+    // its own after it.
+    assert!(
+        stderr.contains("Update sandbox home now? [y/N] \n{"),
+        "{stderr:?}"
+    );
+    let errors = error_lines(&stderr);
+    assert_eq!(errors.len(), 1, "{stderr}");
+    let message = errors[0]["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.starts_with("cannot write the JSON document ("),
+        "{message}"
+    );
+    assert!(message.contains("update.log"), "{message}");
+}
+
+/// A command that did its work, whose JSON document cannot be written as
+/// its stdout's reader left before enclos started: stderr says so on one
+/// line that holds the whole result, every field kept, with an `error`
+/// beside it, and the command fails. `sandbox list` stands in for any
+/// command that completes, `runtime update` included, which writes its
+/// document the same way.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_result_whose_document_cannot_be_written_is_said_whole_on_stderr() {
+    let home = Home::new();
+    home.init(1);
+    record_sandbox_said_to_run(&home, "home");
+    let (code, listed) = home.json(&["sandbox", "list"]);
+    assert_eq!(code, 0, "{listed}");
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let out = Run(home
+        .piped(&["--json", "sandbox", "list"])
+        .stdout(writer)
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap());
+    let stderr = out.stderr();
+    assert_eq!(out.code(), 1, "{stderr}");
+    let lines: Vec<serde_json::Value> = stderr
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    let [said] = lines.as_slice() else {
+        panic!("{stderr}");
+    };
+    assert_eq!(said["sandboxes"], listed["sandboxes"], "{said}");
+    assert_eq!(said["schema_version"], listed["schema_version"], "{said}");
+    let message = said["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.starts_with("cannot write the JSON document ("),
+        "{message}"
+    );
+    assert!(
+        message.ends_with("; the command itself succeeded"),
+        "{message}"
+    );
+}
+
+/// A sandbox recorded stopped with a stray unit of it installed, as an
+/// earlier enclos can leave: `runtime update --dry-run`, and the plan the
+/// question at a terminal shows, say the services are stopped and the
+/// sandbox stays stopped with none installed, as the run leaves it (ADR
+/// 0074), never that they start again. The unit is an empty file in the
+/// user's units folder, which is all systemd's listing reads, so no service
+/// manager is reached, and neither the dry run nor the declined question
+/// removes it. On Linux, as the sandbox is recorded on bubblewrap.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_update_plan_keeps_a_stopped_sandbox_with_a_stray_unit_stopped() {
+    use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+    let home = Home::new();
+    home.init(1);
+    record_sandbox_said_to_run(&home, "home");
+    let _ = record_hermes(&home, "home");
+    let layout = enclos::layout::Layout::at(&home.root);
+    let label = format!(
+        "{}{}.home.gateway",
+        enclos::service::LABEL_PREFIX,
+        layout.install_id().unwrap()
+    );
+    std::fs::create_dir_all(layout.units_dir()).unwrap();
+    let unit = layout.units_dir().join(format!("{label}.service"));
+    std::fs::write(&unit, "").unwrap();
+    let stops = "Would stop the services of sandbox home";
+    let stays = "Would keep sandbox home stopped with no service installed.";
+    let starts = "start the services of sandbox home again";
+
+    // --dry-run, as text and as the plan's document. Its first change, to
+    // stop the services, shows the listing read the unit.
+    let out = home.run(&["runtime", "update", "home", "--dry-run"]);
+    assert_eq!(out.code(), 0, "{}\n{}", out.stdout(), out.stderr());
+    let said = out.stdout();
+    assert!(said.contains(stops), "{said}");
+    assert!(said.trim_end().ends_with(stays), "{said}");
+    assert!(!said.contains(starts), "{said}");
+    let (code, doc) = home.json(&["runtime", "update", "home", "--dry-run"]);
+    assert_eq!(code, 0, "{doc}");
+    assert_eq!(doc["dry_run"], true, "{doc}");
+    let changes = doc["changes"].as_array().unwrap();
+    assert_eq!(
+        changes.last().and_then(|c| c.as_str()),
+        Some("keep sandbox home stopped with no service installed"),
+        "{doc}"
+    );
+    assert!(unit.exists());
+
+    // The question at a terminal shows the same plan, declined.
+    let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+    grantpt(&master).unwrap();
+    unlockpt(&master).unwrap();
+    let path = ptsname(&master, Vec::new()).unwrap();
+    let slave = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path.to_str().unwrap())
+        .unwrap();
+    rustix::io::write(&master, b"n\n").unwrap();
+    let out = home
+        .piped(&["--text", "runtime", "update", "home"])
+        .stdin(slave)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    drop(master);
+    let out = Run(out);
+    assert_eq!(out.code(), 0, "{}\n{}", out.stdout(), out.stderr());
+    let said = out.stdout();
+    let asked = said.find("Update sandbox home now? [y/N]");
+    let planned = said.find(stays);
+    assert!(
+        planned.is_some() && asked.is_some() && planned < asked,
+        "{said}"
+    );
+    assert!(said.contains(stops), "{said}");
+    assert!(!said.contains(starts), "{said}");
+    assert!(said.contains("Nothing was changed."), "{said}");
+    assert!(unit.exists());
 }
 
 #[cfg(target_os = "macos")]

@@ -145,10 +145,136 @@ pub fn ephemeral_ports() -> Result<(u16, u16), String> {
     net::port_range(&text).ok_or_else(|| format!("{path} gave `{}`", text.trim()))
 }
 
-/// The processes holding each named marker in `dir`, whose `entries` are
-/// what the folder shows now.
-pub fn marker_holders(dir: &Path, entries: std::fs::ReadDir) -> Result<Held, MarkerError> {
-    marker_holders_under(Path::new(PROC), dir, entries)
+/// The processes holding each marker in `dir` whose file name `keep`
+/// picks, whose `entries` are what the folder shows now.
+pub fn marker_holders(
+    dir: &Path,
+    entries: std::fs::ReadDir,
+    keep: fn(&str) -> bool,
+) -> Result<Held, MarkerError> {
+    marker_holders_where(Path::new(PROC), dir, entries, keep)
+}
+
+/// Which processes may hold a pipe ([`pipe_holders`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PipeHolders {
+    /// The processes other than this one seen holding either end of it.
+    pub seen: BTreeSet<u32>,
+    /// The processes of this user whose descriptors cannot be read, as one
+    /// that is not dumpable, that are not zombies and did not start before
+    /// the pipe's maker did: each may hold it unseen.
+    pub unseen: BTreeSet<u32>,
+}
+
+/// When this process started, in clock ticks since boot, from its `stat`:
+/// a process that started before it cannot have inherited a pipe it made.
+pub fn started_ticks() -> Result<u64, String> {
+    let me = std::process::id();
+    let stat = Path::new(PROC).join(me.to_string()).join("stat");
+    let text = std::fs::read(&stat).map_err(|e| format!("{}: {e}", stat.display()))?;
+    begun(&String::from_utf8_lossy(&text))
+        .map(|b| b.ticks)
+        .ok_or_else(|| format!("{} does not read", stat.display()))
+}
+
+/// Who may hold either end of the pipe whose inode is `inode`, made by a
+/// process that started at `after` (clock ticks since boot, as
+/// [`started_ticks`] gives it), or at any time when `None`: those `/proc`
+/// shows holding it, other than this process, and those of this user it
+/// cannot show ([`PipeHolders::unseen`]).
+pub fn pipe_holders(inode: u64, after: Option<u64>) -> Result<PipeHolders, String> {
+    let uid = rustix::process::getuid().as_raw();
+    pipe_holders_under(Path::new(PROC), inode, after, uid)
+}
+
+/// [`pipe_holders`] under `proc`, for the user `uid`.
+fn pipe_holders_under(
+    proc: &Path,
+    inode: u64,
+    after: Option<u64>,
+    uid: u32,
+) -> Result<PipeHolders, String> {
+    let pipe = std::path::PathBuf::from(format!("pipe:[{inode}]"));
+    let me = std::process::id();
+    let listing = descriptors::every_process_and_unread(proc).map_err(|e| e.to_string())?;
+    let seen = listing
+        .open
+        .into_iter()
+        .filter(|(pid, open)| *pid != me && open.iter().any(|d| d.target == pipe))
+        .map(|(pid, _)| pid)
+        .collect();
+    let mut unseen = BTreeSet::new();
+    for pid in listing.unread {
+        if may_hold_unseen(proc, pid, after, uid)? {
+            unseen.insert(pid);
+        }
+    }
+    Ok(PipeHolders { seen, unseen })
+}
+
+/// Whether `pid`, a process under `proc` whose descriptors cannot be read,
+/// may hold a pipe made by a process that started at `after`. Not when it
+/// is gone or a zombie, which holds nothing; nor when it started before
+/// `after`, so before the pipe was made, and inherited none of it; nor when
+/// no uid of it (real, effective, saved, file system) is `uid`, another
+/// user's process, which got none of this user's descriptors unless one was
+/// passed to it. One whose `stat` or `status` is refused, as another user's
+/// on a `/proc` mounted with `hidepid`, is taken for another user's: this
+/// user's own that is not dumpable is refused there too, and so not told.
+fn may_hold_unseen(proc: &Path, pid: u32, after: Option<u64>, uid: u32) -> Result<bool, String> {
+    let folder = proc.join(pid.to_string());
+    let read = |file: &str| {
+        let path = folder.join(file);
+        match std::fs::read(&path) {
+            Ok(bytes) => Ok(Some(String::from_utf8_lossy(&bytes).into_owned())),
+            Err(e) if descriptors::is_gone(&e) || e.kind() == io::ErrorKind::PermissionDenied => {
+                Ok(None)
+            }
+            Err(e) => Err(format!("{}: {e}", path.display())),
+        }
+    };
+    let Some(stat) = read("stat")? else {
+        return Ok(false);
+    };
+    let begun = begun(&stat).ok_or_else(|| format!("{}/stat does not read", folder.display()))?;
+    if begun.over || after.is_some_and(|after| begun.ticks < after) {
+        return Ok(false);
+    }
+    let Some(status) = read("status")? else {
+        return Ok(false);
+    };
+    let uids = status
+        .lines()
+        .find_map(|line| line.strip_prefix("Uid:"))
+        .map(|ids| {
+            ids.split_whitespace()
+                .map(|id| id.parse::<u32>().ok())
+                .collect::<Option<Vec<u32>>>()
+        })
+        .and_then(|ids| ids.filter(|ids| !ids.is_empty()))
+        .ok_or_else(|| format!("{}/status shows no uid", folder.display()))?;
+    Ok(uids.contains(&uid))
+}
+
+/// What a process's `stat` says of when it started and whether it is over.
+struct Begun {
+    /// When it started, in clock ticks since boot.
+    ticks: u64,
+    /// A zombie, or dead, with no other thread left: it holds nothing.
+    over: bool,
+}
+
+/// [`Begun`] from a `stat`, whose name is between the first `(` and the
+/// last `)`, and whose state, thread count and start follow it.
+fn begun(text: &str) -> Option<Begun> {
+    let (_, rest) = text.trim_end().rsplit_once(')')?;
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+    let state = fields.first()?.chars().next()?;
+    let threads: u64 = fields.get(17)?.parse().ok()?;
+    Some(Begun {
+        ticks: fields.get(19)?.parse().ok()?,
+        over: matches!(state, 'Z' | 'X') && threads <= 1,
+    })
 }
 
 /// The command that names the program listening at `port`.
@@ -401,19 +527,31 @@ fn holders_among(
     Ok(found.into_iter().collect())
 }
 
-/// The processes under `proc` holding each named marker in `dir`, whose
-/// `entries` are what the folder shows now: as with `lsof +d`, a file already
-/// removed from it is not listed, and a process working in it holds nothing.
+/// The processes under `proc` holding each named marker in `dir`.
+#[cfg(test)]
 fn marker_holders_under(
     proc: &Path,
     dir: &Path,
     entries: std::fs::ReadDir,
 ) -> Result<Held, MarkerError> {
+    marker_holders_where(proc, dir, entries, super::marker::is_named)
+}
+
+/// The processes under `proc` holding each marker in `dir` that `keep`
+/// picks, whose `entries` are what the folder shows now: as with `lsof +d`,
+/// a file already removed from it is not listed, and a process working in
+/// it holds nothing.
+fn marker_holders_where(
+    proc: &Path,
+    dir: &Path,
+    entries: std::fs::ReadDir,
+    keep: fn(&str) -> bool,
+) -> Result<Held, MarkerError> {
     let folder_error = |e: io::Error| MarkerError::Folder(format!("{}: {e}", dir.display()));
     let mut markers = BTreeSet::new();
     for entry in entries {
         if let Some(name) = entry.map_err(folder_error)?.file_name().to_str()
-            && name.starts_with("root-")
+            && keep(name)
         {
             markers.insert(name.to_owned());
         }
