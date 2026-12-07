@@ -10,6 +10,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from enclos import asks, held_tasks  # noqa: E402
@@ -64,6 +65,25 @@ class Store(unittest.TestCase):
     def tearDown(self):
         self.folder.cleanup()
 
+    def test_removing_a_corrupt_store_does_not_make_it_first_use(self):
+        path = Path(self.path)
+        path.write_text("{bad json")
+        with self.assertRaises(OSError):
+            self.asks.attach([])
+        path.unlink()
+        _, ask = asks.validate(GOOD)
+        with self.assertRaises(OSError):
+            self.asks.put("t_1", 100, ask)
+        self.assertFalse(path.exists())
+
+    def test_updating_an_ask_preserves_acknowledgement_without_a_hold_event(self):
+        _, ask = asks.validate(GOOD)
+        self.asks.record({"t_1": (100, None)})
+        self.asks.put("t_1", 100, ask)
+        restarted = asks.Asks(self.path)
+        [listed] = restarted.attach([entry("t_1", 100)])
+        self.assertIs(listed.get(held_tasks.SHOWN), True)
+
     def test_an_ask_rides_its_hold_and_survives_a_restart(self):
         _, ask = asks.validate(GOOD)
         self.asks.put("t_1", 100, ask)
@@ -102,6 +122,37 @@ class Store(unittest.TestCase):
         self.assertNotIn("ask", listed[0])
         self.assertEqual(self.asks.attach([entry("t_1", 200)], read_at=read_at)[0]["ask"]["decision"],
                          GOOD["decision"])
+
+    def test_an_ask_kept_after_a_reading_began_outlives_it_whatever_the_wall_clock_did(self):
+        # Synthetic clock: the reading begins at 100; the wall clock is then
+        # set back, and the agent asks about a hold that reading lacks, at 50.
+        _, ask = asks.validate(GOOD)
+        with mock.patch.object(asks.time, "time", return_value=90.0):
+            self.asks.put("t_old", 90, ask, hold=3)
+        mark = self.asks.mark()
+        with mock.patch.object(asks.time, "time", return_value=50.0):
+            self.asks.put("t_1", 50, ask, hold=7)
+            settled_mark = self.asks.mark()
+            self.asks.settle("t_2", 50, "Task t_2", hold=8)
+        listed = self.asks.attach([entry("t_3", 100)], read_at=100.0, mark=mark)
+        self.assertEqual(listed, [entry("t_3", 100)])
+        # What was written after the mark is kept; what predates it is not.
+        self.assertEqual(set(json.loads(Path(self.path).read_text())), {"t_1", "t_2"})
+        # A later reading, begun after both writes, lacks them: forgotten.
+        self.asks.attach([entry("t_3", 100)], read_at=100.0, mark=self.asks.mark())
+        self.assertEqual(json.loads(Path(self.path).read_text()), {})
+        self.assertGreater(settled_mark, mark)
+
+    def test_malformed_boolean_timestamps_and_ids_are_preserved(self):
+        _, ask = asks.validate(GOOD)
+        corrupted = json.dumps({
+            "t_1": {"since": True, "hold": True, "at": True, "ask": {**ask, "asked": 5}, "shown": True},
+            "t_2": {"since": False, "at": True, "ask": {**ask, "asked": 6}},
+        })
+        Path(self.path).write_text(corrupted)
+        with self.assertRaises(OSError):
+            self.asks.attach([entry("t_1", since=1, hold=1), entry("t_2", since=0)])
+        self.assertEqual(Path(self.path).read_text(), corrupted)
 
     def test_settling_marks_the_ask_or_stands_for_the_task_when_there_was_none(self):
         _, ask = asks.validate(GOOD)
@@ -157,23 +208,19 @@ class Store(unittest.TestCase):
         self.assertNotIn("asked", listed["ask"])
 
     def test_what_is_recorded_for_a_hold_rides_it_and_goes_with_it(self):
-        # `record` and the subscriptions seen are kept with the hold, survive
+        # The shown marker is kept with the hold, survives
         # an ask, and are forgotten with the hold; a file that does not read
         # is left as it is.
-        wakers = {held_tasks.WAKERS: {"sub-a": True, "sub-b": False}}
-        [read] = self.asks.attach([entry("t_1", 100, hold=7, **wakers)])
-        self.assertEqual(read[held_tasks.SEEN], ("sub-a",))
         self.asks.record({"t_1": (100, 7), "t_2": (100, None)})
         _, ask = asks.validate(GOOD)
         self.asks.put("t_1", 100, ask, hold=7)
         [one, two] = self.asks.attach([entry("t_1", 100, hold=7), entry("t_2", 100)])
-        self.assertEqual((one[held_tasks.SHOWN], one[held_tasks.SEEN], one["ask"]["decision"]),
-                         (True, ("sub-a",), GOOD["decision"]))
+        self.assertEqual((one[held_tasks.SHOWN], one["ask"]["decision"]), (True, GOOD["decision"]))
         self.assertEqual((two[held_tasks.SHOWN], "ask" in two), (True, False))
         self.asks.record({"t_1": (100, 7)})
         self.assertNotIn("t_2", json.loads(Path(self.path).read_text()))
         [again] = self.asks.attach([entry("t_1", 100, hold=8)], read_at=time.time() + 1)
-        self.assertEqual({key for key in again if key in (held_tasks.SHOWN, held_tasks.SEEN, "ask")}, set())
+        self.assertEqual({key for key in again if key in (held_tasks.SHOWN, "ask")}, set())
         self.assertEqual(json.loads(Path(self.path).read_text()), {})
         Path(self.path).write_text("not json")
         with self.assertRaises(OSError):
@@ -189,13 +236,15 @@ class Store(unittest.TestCase):
         self.assertEqual(set(json.loads(Path(self.path).read_text())), {"t_1", "t_2"})
 
     def test_a_file_that_does_not_read_is_an_error_and_is_not_written_over(self):
-        Path(self.path).write_text("not json")
-        with self.assertRaises(OSError):
-            self.asks.attach([entry()])
         _, ask = asks.validate(GOOD)
-        with self.assertRaises(OSError):
-            self.asks.put("t_1", 100, ask)
-        self.assertEqual(Path(self.path).read_text(), "not json")
+        for contents in ("not json", '{"t_1":{"since":100,"ask":[]}}'):
+            with self.subTest(contents=contents):
+                Path(self.path).write_text(contents)
+                with self.assertRaises(OSError):
+                    self.asks.attach([entry()])
+                with self.assertRaises(OSError):
+                    self.asks.put("t_1", 100, ask)
+                self.assertEqual(Path(self.path).read_text(), contents)
 
 
 class Board:
@@ -282,7 +331,8 @@ class Tools(unittest.TestCase):
         said = self.call("enclos_ask_person", GOOD)
         self.assertIn("cannot be read", said["error"])
         self.assertEqual(self.main._loop.called, [])
-        Path(self.main._asks.path).unlink()
+        self.assertEqual(Path(self.main._asks.path).read_text(), "not json")
+        Path(self.main._asks.path).write_text("{}")
         self.assertEqual(self.main._asks.attach([entry("t_1", 100)]), [entry("t_1", 100)])
 
     def test_the_person_answered_in_the_conversation(self):
@@ -339,22 +389,24 @@ class List(unittest.TestCase):
         async def run():
             with self.assertLogs(held_tasks.logger, "ERROR"):
                 await manager.refresh()
-            # A list without the asks would withdraw them from the cards:
-            # with no list sent by this process, which cards have asks is
-            # not known, so the last list stands while no hold is new.
+            # A list without the asks would replace them on the cards: with
+            # no list acknowledged by this process, which cards have asks is
+            # not known, so the last list stands, a hold begun since too.
+            await manager.refresh()
+            held["main"].insert(0, entry("t_2", 200, hold=2))
             await manager.refresh()
             self.assertEqual(sent, [])
-            # A hold begun since cannot have an ask (nothing is written to an
-            # unreadable file): it is not kept from the person.
-            held["main"].insert(0, entry("t_2", 200, hold=2))
+            del held["main"][1]
+            await manager.refresh()
+            self.assertEqual(sent, [])
+            held["main"].clear()
             await manager.refresh()
 
         asyncio.run(run())
-        self.assertEqual([[(t["task"], "ask" in t) for t in m["tasks"]] for m in sent],
-                         [[("t_2", False), ("t_1", False)]])
+        self.assertEqual([m["tasks"] for m in sent], [[]])
         self.assertEqual(Path(path).read_text(), "[")
 
-    def test_asks_that_stop_reading_after_a_list_was_sent_keep_its_asks_and_list_new_holds(self):
+    def test_asks_that_stop_reading_after_a_list_was_sent_delay_new_holds(self):
         # Synthetic: the file stops reading as JSON once a list was sent.
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
@@ -362,6 +414,7 @@ class List(unittest.TestCase):
 
         async def write(message):
             sent.append(message)
+            manager.acknowledged(message["id"])       # as the bridge does once it stored the list
             return True
 
         held = {"main": [entry("t_1", 100, hold=1)]}
@@ -374,10 +427,14 @@ class List(unittest.TestCase):
 
         async def run():
             await manager.refresh()
+            saved = Path(path).read_text()
             Path(path).write_text("[")
             held["main"].insert(0, entry("t_2", 200, hold=2))
             with self.assertLogs(held_tasks.logger, "ERROR"):
                 await manager.refresh()
+            self.assertEqual(len(sent), 1)
+            Path(path).write_text(saved)
+            await manager.refresh()
 
         asyncio.run(run())
         self.assertEqual([[(t["task"], t.get("ask", {}).get("decision")) for t in m["tasks"]] for m in sent],

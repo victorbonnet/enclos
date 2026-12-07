@@ -17,9 +17,9 @@ created for itself already blocked among them, is listed at once, and an
 ask attached to it when given.
 
 The same file keeps, for the same hold, what `held_tasks.Manager` must still
-know after a restart: that a list the bridge took carried it (`shown`), and
-the subscriptions it saw before the hold's event (`woken`). A file that
-cannot be read is never written over: every call reads it first and raises.
+know after a restart: that a list the bridge acknowledged carried it (`shown`).
+A file that cannot be read is never written over: every call reads it first
+and raises.
 """
 
 import json
@@ -65,6 +65,24 @@ class Asks:
     def __init__(self, path: str):
         self.path = path
         self._lock = threading.Lock()
+        self._had_file = False
+        # This process's writes of asks, counted (`mark`), and the count at
+        # each task's latest one: what tells an ask kept after a reading
+        # began from one kept before, which no wall clock can (it can be set
+        # back). Writes of an earlier process came before any reading here.
+        self._writes = 0
+        self._written: dict[str, int] = {}
+
+    def mark(self) -> int:
+        """Where this process's writes of asks stand: given to `attach` for a
+        reading begun after it, so an ask written since is never forgotten
+        for a hold that reading lacks."""
+        with self._lock:
+            return self._writes
+
+    def _wrote(self, task: str) -> None:
+        self._writes += 1
+        self._written[task] = self._writes
 
     def _read(self) -> dict[str, Any]:
         """The asks kept, none when there is no file yet; raises when the
@@ -72,12 +90,18 @@ class Asks:
         try:
             with open(self.path, encoding="utf-8") as file:
                 data = json.load(file)
-        except FileNotFoundError:
+        except FileNotFoundError as error:
+            if self._had_file:
+                raise OSError("the held tasks' asks file disappeared") from error
             return {}
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, RecursionError) as error:
+            self._had_file = True
             raise OSError(f"the held tasks' asks cannot be read ({error})") from error
+        self._had_file = True
         if not isinstance(data, dict):
             raise OSError("the held tasks' asks are not a JSON object")
+        if not all(_valid_record(value) for value in data.values()):
+            raise OSError("the held tasks' asks contain a malformed record")
         return data
 
     def _write(self, data: dict[str, Any]) -> None:
@@ -88,6 +112,7 @@ class Asks:
                 json.dump(data, file)
             os.chmod(temporary, 0o600)
             os.replace(temporary, self.path)
+            self._had_file = True
         except BaseException:
             with _quiet():
                 os.unlink(temporary)
@@ -103,12 +128,13 @@ class Asks:
             now = time.time()
             before = data.get(task)
             # What else was kept for this very hold (`record`, `attach`) stays.
-            marks = ({key: before[key] for key in ("shown", "woken") if key in before}
-                     if isinstance(before, dict) and "hold" in before and before.get("since") == since
-                     and before["hold"] == hold else {})
+            marks = ({"shown": True}
+                     if before is not None and _same_hold(before, since, hold)
+                     and before.get("shown") is True else {})
             data[task] = {"since": since, **_hold(hold), "at": now, "ask": {**ask, "asked": int(now * 1000)},
                           **marks}
             self._write(data)
+            self._wrote(task)
 
     def settle(self, task: str, since: int, title: str, reason: str = "", hold: Optional[int] = None,
                alone: bool = False) -> None:
@@ -127,19 +153,22 @@ class Asks:
             kept["ask"]["settled"] = True
             data[task] = kept
             self._write(data)
+            self._wrote(task)
 
-    def attach(self, held: list[dict[str, Any]], read_at: float = 0.0, prune: bool = True) -> list[dict[str, Any]]:
-        """`held`, the agent's held tasks as read from `read_at` on, each with
-        what is kept for its hold: its ask, whether a list the bridge took
-        carried it (`held_tasks.SHOWN`, `record`) and the subscriptions seen
-        to wake the agent for it (`held_tasks.SEEN`). A hold read with a
-        subscription that will wake the agent for it (`held_tasks.WAKERS`)
-        has that subscription kept for it.
+    def attach(self, held: list[dict[str, Any]], read_at: float = 0.0, prune: bool = True,
+               mark: Optional[int] = None) -> list[dict[str, Any]]:
+        """`held`, the agent's held tasks as read from `read_at` on (and, when
+        given, after `mark`), each with what is kept for its hold: its ask,
+        whether a list the bridge acknowledged carried it
+        (`held_tasks.SHOWN`, `record`).
 
         What is kept for a task no longer held, or held anew, is forgotten,
         unless it was kept after that reading began: the reading may predate
-        the hold it is for. With `prune` false (a reading that lacks a
-        board's holds since its last good one), none is forgotten. An ask kept
+        the hold it is for. An ask this process wrote after `mark` was, as
+        is one stamped from `read_at` on, so a wall clock set back between
+        the reading and the ask never forgets it. With `prune` false (a
+        reading that lacks a board's holds since its last good one), none is
+        forgotten. An ask kept
         before asks named their hold's event is told by its `since` while no
         other hold of the task began or ended in that second
         (`held_tasks.ALONE`), and then pinned to that hold; while one did, it
@@ -148,43 +177,30 @@ class Asks:
         with self._lock:
             data = self._read()
             current = {entry["task"]: entry for entry in held}
-            now = time.time()
             matching: dict[str, dict[str, Any]] = {}
             kept: dict[str, Any] = {}
             for task, value in data.items():
                 entry = current.get(task)
-                if not isinstance(value, dict):
-                    if not prune:
-                        kept[task] = value
-                    continue
                 if entry is not None and _same_hold(value, entry["since"], entry.get(held_tasks.HOLD),
                                                     entry.get(held_tasks.ALONE, False)):
                     value = {**value, **_hold(entry.get(held_tasks.HOLD))}
                     matching[task] = kept[task] = value
-                elif entry is not None and "hold" not in value and value.get("since") == entry["since"]:
+                elif entry is not None and "hold" not in value and _same_int(value.get("since"), entry["since"]):
                     # An earlier plugin's, which may be this hold's or an
                     # earlier one of its second: kept, never attached.
                     kept[task] = value
-                elif not prune or (isinstance(value.get("at"), (int, float)) and value["at"] >= read_at):
+                elif (not prune or (mark is not None and self._written.get(task, 0) > mark)
+                      or (isinstance(value.get("at"), (int, float)) and not isinstance(value.get("at"), bool)
+                          and value["at"] >= read_at)):
                     kept[task] = value
-            for task, entry in current.items():
-                hold = entry.get(held_tasks.HOLD)
-                covering = sorted(name for name, covers in (entry.get(held_tasks.WAKERS) or {}).items() if covers)
-                if not covering or hold is None:
-                    continue
-                value = kept.get(task)
-                if value is None:
-                    value = {"since": entry["since"], "hold": hold, "at": now}
-                elif task not in matching:
-                    continue          # kept for another hold: left as it is
-                seen = _names(value.get("woken"))
-                if not set(covering) <= set(seen):
-                    matching[task] = kept[task] = {**value, "woken": sorted({*seen, *covering})}
             if kept != data:
                 try:
                     self._write(kept)
                 except OSError as error:
                     logger.warning("The held tasks' asks cannot be saved (%s)", error)
+                else:
+                    for task in data.keys() - kept.keys():
+                        self._written.pop(task, None)
 
         def annotated(entry: dict[str, Any]) -> dict[str, Any]:
             value = matching.get(entry["task"])
@@ -195,15 +211,13 @@ class Asks:
                 extra["ask"] = value["ask"]
             if value.get("shown") is True:
                 extra[held_tasks.SHOWN] = True
-            if _names(value.get("woken")):
-                extra[held_tasks.SEEN] = tuple(_names(value.get("woken")))
             return {**entry, **extra}
 
         return [annotated(entry) for entry in held]
 
     def record(self, shown: dict[str, tuple[Any, Any]]) -> None:
         """Records that the holds of `shown` (by task, each `(since, hold)`)
-        were in the last list the bridge took, and no other: `attach` then
+        were in the last list the bridge acknowledged, and no other: `attach` then
         reads them `held_tasks.SHOWN`, in this process or after a restart.
         A task's entry kept for another hold is left as it is. Raises when
         the asks cannot be read, and then writes nothing."""
@@ -221,19 +235,44 @@ class Asks:
                 value = kept.get(task)
                 if value is None:
                     kept[task] = {"since": since, **_hold(hold), "at": now, "shown": True}
-                elif (isinstance(value, dict) and value.get("since") == since and value.get("hold") == hold
-                      and value.get("shown") is not True):
+                elif (isinstance(value, dict) and _same_int(value.get("since"), since)
+                      and _same_int(value.get("hold"), hold) and value.get("shown") is not True):
                     kept[task] = {**value, "shown": True}
             if kept != data:
                 self._write(kept)
 
 
-def _names(value: Any) -> list[str]:
-    return [name for name in value if isinstance(name, str)] if isinstance(value, list) else []
-
-
 def _hold(hold: Optional[int]) -> dict[str, int]:
     return {} if hold is None else {"hold": hold}
+
+
+def _same_int(value: Any, wanted: Any) -> bool:
+    return (value is None and wanted is None) or (type(value) is int and value == wanted)
+
+
+def _valid_record(value: Any) -> bool:
+    if not isinstance(value, dict):
+        return False
+    since, hold, at = value.get("since"), value.get("hold"), value.get("at", 0)
+    return (
+        type(since) is int and 0 <= since <= held_tasks.MAX_SINCE
+        and (hold is None or type(hold) is int and hold >= 0)
+        and type(at) in (int, float) and float("-inf") < at < float("inf")
+        and ("shown" not in value or type(value["shown"]) is bool)
+        and ("ask" not in value or _valid_stored_ask(value["ask"]))
+    )
+
+
+def _valid_stored_ask(ask: Any) -> bool:
+    if not isinstance(ask, dict):
+        return False
+    choices = ask.get("choices")
+    return (isinstance(ask.get("decision"), str) and isinstance(ask.get("blocked"), str)
+            and isinstance(choices, list) and all(isinstance(choice, str) for choice in choices)
+            and ("asked" not in ask or type(ask["asked"]) is int and 0 <= ask["asked"] <= held_tasks.MAX_SINCE)
+            and ("settled" not in ask or type(ask["settled"]) is bool)
+            and ("recommended" not in ask or type(ask["recommended"]) is int
+                 and 0 <= ask["recommended"] < len(choices)))
 
 
 def _same_hold(kept: dict[str, Any], since: Any, hold: Optional[int], alone: bool = False) -> bool:
@@ -243,10 +282,10 @@ def _same_hold(kept: dict[str, Any], since: Any, hold: Optional[int], alone: boo
     is told by `since` alone, which cannot tell two holds of one second
     apart: for a hold that has an event, only while no other hold of the
     task began or ended in that second (`alone`, `held_tasks.ALONE`)."""
-    if kept.get("since") != since:
+    if not _same_int(kept.get("since"), since):
         return False
     if "hold" in kept:
-        return kept["hold"] == hold
+        return _same_int(kept["hold"], hold)
     return hold is None or alone is True
 
 

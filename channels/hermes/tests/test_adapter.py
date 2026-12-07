@@ -1413,6 +1413,37 @@ class HeldTasksOverTheSocket(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.adapter._outbox.pending(), [])
         writer.close()
 
+    async def acknowledged_in_order(self, reader, writer):
+        """A message the adapter acknowledges, read back: every line the bridge
+        sent before it was handled."""
+        writer.write(line("message.in", conversation="c-1", person="alice@example.com", text="hi"))
+        await writer.drain()
+        self.assertEqual((await self.next(reader))["type"], "ack")
+
+    async def test_only_the_bridge_s_ack_of_a_list_shows_its_holds(self):
+        reader, writer = await self.connect(["held_tasks"])
+        listed = await self.next(reader)
+        await self.acknowledged_in_order(reader, writer)
+        self.assertIsNone(self.adapter._held._shown)
+        writer.write(line("ack", of=listed["id"]))
+        await writer.drain()
+        await self.acknowledged_in_order(reader, writer)
+        self.assertEqual(set(self.adapter._held._shown), {"t_1"})
+        writer.close()
+
+    async def test_a_list_unanswered_when_the_connection_ends_shows_nothing(self):
+        reader, writer = await self.connect(["held_tasks"])
+        listed = await self.next(reader)
+        writer.close()
+        for _ in range(500):
+            if self.adapter._bridge is None:
+                break
+            await asyncio.sleep(0.01)
+        self.assertIsNone(self.adapter._bridge)
+        # An `ack` of it can no longer come; one made up for it shows nothing.
+        self.adapter._held.acknowledged(listed["id"])
+        self.assertIsNone(self.adapter._held._shown)
+
     async def test_a_bridge_without_the_capability_gets_no_list(self):
         reader, writer = await self.connect([])
         writer.write(line("message.in", conversation="c-1", person="alice@example.com", text="hi"))

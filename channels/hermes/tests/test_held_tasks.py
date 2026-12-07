@@ -1003,7 +1003,7 @@ class Sent(FakeBoardCase, unittest.IsolatedAsyncioTestCase):
         self.kb.hold("t_person", at=2000, payload={"kind": "dependency"})
         manager = self.manager()
         manager.decision_snapshots = True
-        manager.asks = SimpleNamespace(attach=lambda held, _: [
+        manager.asks = SimpleNamespace(attach=lambda held, *_, **__: [
             dict(entry, ask={"asked": 2000, "decision": "Synthetic question"})
             if entry["task"] == "t_person" else entry for entry in held
         ])
@@ -1257,14 +1257,23 @@ class AgentFirst(FakeBoardCase, unittest.IsolatedAsyncioTestCase):
         self.kb.create("t_1")
         self.kb.hold("t_1", payload={"reason": "Which client?", "kind": "needs_input"})
         self.asks_path = Path(self.temporary.name) / "main.sock.held-asks.json"
-        # Whether the bridge's writer says it took each message.
+        # Whether the bridge's writer says it took each message, and how the
+        # bridge answers a list it took: "ack" (stored), "refuse", or None (no
+        # answer yet). The answer comes while the list is being written, as
+        # the adapter's reader can take it before the write's drain returns.
         self.accept = True
+        self.answer = "ack"
         self.manager = held_tasks.Manager("main", self.write, board=self.board, refresh_seconds=3600)
         self.manager.bridge_supports = True
         self.manager.asks = asks.Asks(str(self.asks_path))
 
     async def write(self, message):
         self.sent.append(message)
+        if self.accept and message["type"] in ("held_tasks", "held_tasks.snapshot"):
+            if self.answer == "ack":
+                self.manager.acknowledged(message["id"])
+            elif self.answer == "refuse":
+                self.manager.refused(message["id"], "not_allowed")
         return self.accept
 
     def restart(self, store=True):
@@ -1413,7 +1422,7 @@ class AgentFirst(FakeBoardCase, unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(OSError):
             self.ask_about("t_q", at)
         # The file reads again; the agent, told of the failure, never asks again.
-        path.unlink()
+        path.write_text("{}")
         self.assertEqual(await self.tasks(), ["t_q", "t_1"])
 
     async def test_reassigning_a_held_task_never_withdraws_its_card(self):
@@ -1670,33 +1679,28 @@ class AgentFirst(FakeBoardCase, unittest.IsolatedAsyncioTestCase):
         self.manager.bridge_supports = True
         self.assertEqual(await self.tasks(), ["t_later", "t_q", "t_1"])
 
-    async def test_a_later_block_hermes_wakes_the_agent_for_stays_the_agent_s_once_seen_before_delivery(self):
-        # A subscription made before the hold (its cursor before the event),
-        # in an earlier second or the same one: the agent will be told, so
-        # the hold is not listed until it asks. Seen so, it stays the
-        # agent's once the notifier moved the cursor past it, in this process
-        # and after a restart (its record is kept with the asks).
+    async def test_ownership_after_a_claim_or_same_second_subscription_replacement(self):
+        self.manager.decision_snapshots = True
         at = int(self.now) + 10
         for task_id, kind, blocked_at in (("t_q", "needs_input", at + 5), ("t_same", "needs_input", at),
                                           ("t_team", "transient", at + 5)):
             self.kb.create(task_id, assignee="writer", at=at)
-            self.kb.subscribe(task_id, late=True)
+            self.kb.subscribe(task_id, late=True, at=at)
             self.kb.block(task_id, reason="Which client?", kind=kind, at=blocked_at)
         # Made with `t_1`, before its hold at 2 000.
         self.kb.subscribe("t_1", at=1_000)
         self.assertEqual(await self.tasks(), [])
-        for task_id in ("t_q", "t_same", "t_team", "t_1"):
+        for task_id in ("t_q", "t_team", "t_1"):
             self.kb.delivered(task_id)
+        with self.kb.db() as conn, conn:
+            conn.execute("DELETE FROM kanban_notify_subs WHERE task_id = 't_same'")
+        self.kb.subscribe("t_same", late=True, at=at)
         self.assertEqual({t["task"]: t.get(held_tasks.WOKEN, False) for t in self.board.read("main")},
                          dict.fromkeys(("t_q", "t_same", "t_team", "t_1"), False))
-        self.assertEqual(await self.tasks(), [])
+        owners = {"t_q": "unknown", "t_same": "unknown", "t_team": "team", "t_1": "unknown"}
+        self.assertEqual({t["task"]: t["decision_owner"] for t in await self.listed()}, owners)
         self.restart()
-        self.assertEqual(await self.tasks(), [])
-        # Hermes drops a subscription whose wakes keep failing: no longer
-        # shown to have woken the agent, the hold is the person's.
-        with self.kb.db() as conn, conn:
-            conn.execute("DELETE FROM kanban_notify_subs WHERE task_id = 't_q'")
-        self.assertEqual(await self.tasks(), ["t_q"])
+        self.assertEqual({t["task"]: t["decision_owner"] for t in await self.listed()}, owners)
 
     async def test_a_wake_delivered_before_this_plugin_saw_it_cannot_be_told_and_lists_the_hold(self):
         # The cursor past the hold: made after it, or made before it and
@@ -1749,117 +1753,263 @@ class AgentFirst(FakeBoardCase, unittest.IsolatedAsyncioTestCase):
         listed = {t["task"]: t.get("ask") for t in await self.listed()}
         self.assertEqual(listed, {"t_q": None, "t_1": before["t_1"]})
 
-    async def test_asks_that_cannot_be_read_after_a_list_was_sent_still_list_every_new_hold(self):
-        # Synthetic: the asks' file stops reading as JSON. The holds already
-        # sent keep their questions; a new one reaches the person bare.
+    async def test_asks_that_cannot_be_read_delay_new_holds_until_recovery(self):
         self.manager.decision_snapshots = True
         at = self.self_question()
         self.ask_about("t_q", at)
         self.kb.subscribe("t_1")
         self.ask_about("t_1", 2_000)
-        # Woken, never asked about while the asks read.
-        self.kb.create("t_quiet", assignee="writer", at=at)
-        self.kb.subscribe("t_quiet", late=True)
-        self.kb.block("t_quiet", kind="needs_input", at=at + 1)
-        before = {t["task"]: t["ask"] for t in await self.listed()}
-        self.assertEqual(set(before), {"t_q", "t_1"})
-        Path(self.manager.asks.path).write_text("not json")
+        # Woken, never asked about while the asks read: a bare input block,
+        # and an explicit team wait.
+        for task_id, kind in (("t_quiet", "needs_input"), ("t_team_quiet", "dependency")):
+            self.kb.create(task_id, assignee="writer", at=at)
+            self.kb.subscribe(task_id, late=True)
+            self.kb.block(task_id, kind=kind, at=at + 1)
+        # An explicit team wait no subscription wakes the agent for: listed, the team's.
+        self.later_block("t_team", at + 2, reason="Waiting for the API quota to reset.", kind="transient")
+        before = {t["task"]: t.get("ask") for t in await self.listed()}
+        self.assertEqual(set(before), {"t_q", "t_1", "t_team"})
+        saved = self.asks_path.read_text()
+        self.asks_path.write_text("not json")
+        sent = len(self.sent)
         with self.assertLogs("enclos.held_tasks", "ERROR"):
-            listed = {t["task"]: (t.get("ask"), t["decision_owner"]) for t in await self.listed()}
-        # `t_quiet` may have been handed over since the last list: whether it
-        # was cannot be read, so its ownership is unknown, and it is listed.
-        self.assertEqual(listed, {"t_quiet": (None, "unknown"), **{task: (ask, "person")
-                                                                  for task, ask in before.items()}})
-        # Holds begun since cannot have an ask (nothing is written to the
-        # file while it does not read): Hermes's wake keeps `t_woken` with
-        # the agent, as always.
+            await self.manager.refresh(force=True)
         self.self_question("t_new", at=at + 30)
         self.later_block("t_late", at + 31)
         self.kb.subscribe("t_late", late=True)
         self.kb.create("t_woken", assignee="writer", at=at)
         self.kb.subscribe("t_woken", late=True)
         self.kb.block("t_woken", kind="needs_input", at=at + 32)
-        listed = {t["task"]: t.get("ask") for t in await self.listed()}
-        self.assertEqual(listed, {"t_new": None, "t_late": None, "t_quiet": None, **before})
-        self.assertEqual(Path(self.manager.asks.path).read_text(), "not json")
+        await self.manager.refresh(force=True)
+        self.assertEqual(len(self.sent), sent)
+        self.assertEqual(self.asks_path.read_text(), "not json")
+        self.asks_path.write_text(saved)
+        listed = await self.listed()
+        self.assertEqual({t["task"]: t.get("ask") for t in listed}, {"t_new": None, "t_late": None, **before})
+        self.assertEqual(next(t["decision_owner"] for t in listed if t["task"] == "t_team"), "team")
 
-    async def test_asks_that_cannot_be_read_at_a_restart_leave_the_cards_until_a_new_hold_must_be_listed(self):
-        # Synthetic: the file of asks is corrupt when the gateway starts.
+    async def test_unreadable_asks_do_not_replace_a_list_awaiting_ack(self):
+        await self.listed()
+        self.answer = None
+        self.ask()
+        await self.manager.refresh(force=True)
+        pending = self.sent[-1]
+        self.assertIn("ask", pending["tasks"][0])
+        sent = len(self.sent)
+
+        self.asks_path.write_text("{not json")
+        with self.assertLogs("enclos.held_tasks", "ERROR"):
+            await self.manager.refresh(force=True)
+        self.assertEqual(len(self.sent), sent)
+        self.assertEqual(self.asks_path.read_text(), "{not json")
+        self.asks_path.unlink()
+        await self.manager.refresh(force=True)
+        self.assertEqual(len(self.sent), sent)
+        self.assertFalse(self.asks_path.exists())
+
+    async def test_legacy_projection_keeps_a_failure_team_owned_until_an_ask(self):
+        self.manager.decision_snapshots = False
+        self.kb.create("t_failed")
+        self.kb.hold("t_failed", kind="gave_up", payload={"failures": 3}, at=3_000)
+        failed = next(item for item in await self.listed() if item["task"] == "t_failed")
+        self.assertEqual(failed["waits_on"], "team")
+        self.ask_about("t_failed", 3_000)
+        failed = next(item for item in await self.listed() if item["task"] == "t_failed")
+        self.assertEqual(failed["waits_on"], "person")
+
+    async def test_unreadable_asks_freeze_even_an_acknowledged_projection(self):
+        at = self.self_question()
+        self.ask_about("t_q", at)
+        await self.listed()
+        sent = len(self.sent)
+
+        # A second question was saved but has not reached the bridge.
+        self.later_block("t_new", at + 30)
+        self.ask_about("t_new", at + 30)
+        saved = self.asks_path.read_text()
+        self.asks_path.write_text("{bad json")
+        self.kb.move("t_q", "ready", "unblocked")
+        with self.assertLogs("enclos.held_tasks", "WARNING"):
+            await self.manager.refresh(force=True)
+        self.assertEqual(len(self.sent), sent)
+
+        self.asks_path.write_text(saved)
+        found = {item["task"]: item.get("ask", {}).get("decision") for item in await self.listed()}
+        self.assertEqual(found, {"t_new": ASK["decision"], "t_1": None})
+
+    async def test_write_finishing_after_stop_does_not_seed_the_next_connection(self):
+        manager = self.manager
+        manager.bridge_supports = True
+        entered, finish = asyncio.Event(), asyncio.Event()
+        write = manager.write
+
+        async def stalled(message):
+            entered.set()
+            await finish.wait()
+            return True
+
+        manager.write = stalled
+        refresh = asyncio.create_task(manager.refresh())
+        await entered.wait()
+        manager.stop()
+        manager.write = write
+        finish.set()
+        await refresh
+
+        await manager.refresh()
+        self.assertEqual([item["task"] for item in self.sent[-1]["tasks"]], ["t_1"])
+
+    async def restarted_unreadable(self):
+        """Synthetic: a list with an asked card (`t_q`), a bare one (`t_1`)
+        and an explicit team wait (`t_team`) acknowledged, a woken hold never
+        asked about (`t_quiet`), then a gateway restart with the file of asks
+        corrupt. Returns the file as it was, and the number of messages sent."""
         self.manager.decision_snapshots = True
         at = self.self_question()
         self.ask_about("t_q", at)
         self.kb.create("t_quiet", assignee="writer", at=at)
         self.kb.subscribe("t_quiet", late=True)
         self.kb.block("t_quiet", kind="needs_input", at=at + 1)
-        self.assertEqual(await self.tasks(), ["t_q", "t_1"])
-        self.saved = json.loads(self.asks_path.read_text())
+        self.later_block("t_team", at + 2, reason="Waiting for the API quota to reset.", kind="transient")
+        owners = {t["task"]: (t.get("ask", {}).get("decision"), t["decision_owner"]) for t in await self.listed()}
+        self.assertEqual(owners, {"t_q": (ASK["decision"], "person"), "t_1": (None, "unknown"),
+                                  "t_team": (None, "team")})
+        saved = json.loads(self.asks_path.read_text())
         self.restart()
         self.asks_path.write_text("{not json")
-        sent = len(self.sent)
-        # Every hold may have a card whose ask cannot be read: the last list
-        # stands, said at ERROR, and the file is not written over.
-        with self.assertLogs("enclos.held_tasks", "ERROR"):
+        return at, saved, len(self.sent)
+
+    async def test_asks_that_cannot_be_read_at_a_restart_leave_the_cards_stale_and_never_replace_them(self):
+        at, _, sent = await self.restarted_unreadable()
+        # Any list would replace `t_q`'s card without its question, or release
+        # it: the cards stand as last sent, stale (ADR 0080), said once, and
+        # the file is not written over.
+        with self.assertLogs("enclos.held_tasks", "WARNING") as logs:
             await self.manager.refresh(force=True)
-        await self.manager.refresh(force=True)
-        self.assertEqual(len(self.sent), sent)
-        # A hold begun since must reach the person: the list goes, every hold
-        # in it, those whose asks cannot be read without them, of unknown
-        # ownership, `t_quiet` included. One Hermes wakes the agent for,
-        # begun since, stays the agent's.
+        self.assertTrue(any("stand as last sent" in line for line in logs.output))
+        with self.assertNoLogs("enclos.held_tasks", "WARNING"):
+            await self.manager.refresh(force=True)
+        # Holds begun since, one Hermes wakes the agent for among them, and a
+        # release of one of the cards: still nothing a list could say without
+        # replacing the others. No team wait is ever sent as the person's.
         self.later_block("t_new", at + 30)
         self.kb.create("t_woken", assignee="writer", at=at)
         self.kb.subscribe("t_woken", late=True)
         self.kb.block("t_woken", kind="needs_input", at=at + 31)
-        owners = {t["task"]: (t.get("ask"), t["decision_owner"]) for t in await self.listed()}
-        self.assertEqual(owners, {"t_new": (None, "unknown"), "t_q": (None, "unknown"),
-                                  "t_quiet": (None, "unknown"), "t_1": (None, "unknown")})
+        self.kb.move("t_quiet", "ready", "unblocked")
+        await self.manager.refresh(force=True)
+        self.assertEqual(len(self.sent), sent)
+        for task_id in ("t_q", "t_team", "t_1"):
+            self.kb.move(task_id, "ready", "unblocked")
+        await self.manager.refresh(force=True)
+        self.assertEqual(len(self.sent), sent)
         self.assertEqual(self.asks_path.read_text(), "{not json")
-        # The file reads again: the ask returns to its card, which every
-        # hold listed keeps.
-        self.asks_path.unlink()
-        self.asks_path.write_text(json.dumps(self.saved))
-        listed = {t["task"]: t.get("ask", {}).get("decision") for t in await self.listed()}
-        self.assertEqual(listed, {"t_new": None, "t_q": ASK["decision"], "t_quiet": None, "t_1": None})
 
-    async def test_a_list_the_writer_did_not_take_or_the_bridge_refused_shows_nothing(self):
-        # Synthetic: the writer fails, then the bridge refuses a list it took.
-        # A hold is shown only once a list carrying it was taken and not
-        # refused; then a subscription that will wake the agent leaves the
-        # others with it (a synthetic cursor before the hold).
+    async def test_asks_that_cannot_be_read_at_a_restart_release_the_last_card_once_its_hold_ends(self):
+        # Synthetic: the only held task's card was acknowledged, then the
+        # gateway restarts with the file of asks corrupt, and the hold ends.
+        self.manager.decision_snapshots = True
+        self.assertEqual(await self.tasks(), ["t_1"])
+        self.restart()
+        self.asks_path.write_text("{not json")
+        with self.assertLogs("enclos.held_tasks", "WARNING"):
+            await self.manager.refresh(force=True)
+        sent = len(self.sent)
+        self.kb.move("t_1", "ready", "unblocked")
+        await self.manager.refresh(force=True)
+        self.assertEqual(len(self.sent), sent + 1)
+        self.assertEqual((self.sent[-1]["type"], self.sent[-1]["tasks"]), ("held_tasks.snapshot", []))
+        # Without snapshots, alike.
+        self.kb.create("t_2")
+        self.kb.hold("t_2", payload={"kind": "needs_input"}, at=3_000)
+        self.manager.decision_snapshots = False
+        self.restart()
+        with self.assertLogs("enclos.held_tasks", "WARNING"):
+            await self.manager.refresh(force=True)
+        self.assertEqual(len(self.sent), sent + 1)
+        self.kb.move("t_2", "ready", "unblocked")
+        await self.manager.refresh(force=True)
+        self.assertEqual((self.sent[-1]["type"], self.sent[-1]["tasks"]), ("held_tasks", []))
+
+    async def test_asks_that_read_again_after_a_restart_restore_every_card_as_it_was(self):
+        at, saved, sent = await self.restarted_unreadable()
+        with self.assertLogs("enclos.held_tasks", "WARNING"):
+            await self.manager.refresh(force=True)
+        self.later_block("t_new", at + 30)
+        await self.manager.refresh(force=True)
+        self.assertEqual(len(self.sent), sent)
+        # The file is repaired: the cards come back as they were, the team
+        # wait still the team's, and the hold begun since is listed.
+        self.asks_path.unlink()
+        self.asks_path.write_text(json.dumps(saved))
+        owners = {t["task"]: (t.get("ask", {}).get("decision"), t["decision_owner"]) for t in await self.listed()}
+        self.assertEqual(owners, {"t_q": (ASK["decision"], "person"), "t_1": (None, "unknown"),
+                                  "t_team": (None, "team"), "t_new": (None, "unknown")})
+
+    async def test_only_a_list_the_bridge_acknowledged_shows_its_holds(self):
+        # Synthetic: the writer fails; the bridge refuses a list while it is
+        # being written; a connection ends before the bridge answers; then
+        # the bridge acknowledges. A hold is shown only by the bridge's `ack`
+        # (it stored the list; no claim of delivery to a device); then a
+        # subscription that will wake the agent leaves the others with it (a
+        # synthetic cursor before the hold).
         def shown(task):
-            return json.loads(self.asks_path.read_text()).get(task, {}).get("shown")
+            return json.loads(self.asks_path.read_text()).get(task, {}).get("shown") if self.asks_path.exists() \
+                else None
+
+        async def woken_leaves():
+            self.kb.subscribe("t_1")
+            listed = await self.tasks()
+            self.kb.unsubscribe_all()
+            return listed == []
 
         self.accept = False
         self.assertEqual(await self.tasks(), ["t_1"])
-        self.kb.subscribe("t_1")
-        self.assertEqual(await self.tasks(), [])
-        self.assertIsNone(shown("t_1"))
-        self.kb.unsubscribe_all()
-        self.accept = True
+        self.assertTrue(await woken_leaves())
+        self.accept, self.answer = True, "refuse"
         self.assertEqual(await self.tasks(), ["t_1"])
+        self.assertTrue(await woken_leaves())
+        self.assertIsNone(shown("t_1"))
+        # Taken by the writer, unanswered when the connection ends: an `ack`
+        # naming it then (another connection's id) shows nothing.
+        self.answer = None
+        self.assertEqual(await self.tasks(), ["t_1"])
+        unanswered = self.sent[-1]["id"]
+        self.manager.stop()
+        self.manager.acknowledged(unanswered)
+        self.assertTrue(await woken_leaves())
+        self.assertIsNone(shown("t_1"))
+        # Acknowledged once the write returned: shown, and recorded for a restart.
+        self.assertEqual(await self.tasks(), ["t_1"])
+        self.manager.acknowledged(self.sent[-1]["id"])
+        await self.manager._recording
         self.assertIs(shown("t_1"), True)
-        self.manager.refused(self.sent[-1]["id"], "not_allowed")
-        self.kb.subscribe("t_1")
-        self.assertEqual(await self.tasks(), [])
-        self.assertIsNone(shown("t_1"))
+        self.assertFalse(await woken_leaves())
         self.restart()
-        self.assertEqual(await self.tasks(), [])
-        # A refusal of an older list, after a newer one was taken, leaves the
-        # newer one shown; once every list carrying a hold was refused, the
-        # hold is no longer taken to be shown.
-        self.kb.unsubscribe_all()
-        self.assertEqual(await self.tasks(), ["t_1"])
+        self.assertFalse(await woken_leaves())
+        # The bridge answers in order: an older list's late `ack` never
+        # replaces a newer one's.
         self.later_block("t_2", 3_000)
         self.assertEqual(await self.tasks(), ["t_2", "t_1"])
-        first, second = self.sent[-2]["id"], self.sent[-1]["id"]
-        self.manager.refused(first, "internal")
-        self.kb.subscribe("t_1")
-        self.kb.subscribe("t_2")
-        self.assertEqual(await self.tasks(), ["t_2", "t_1"])
-        self.manager.refused(self.sent[-1]["id"], "bad_message")
-        self.manager.refused(second, "internal")
-        self.assertEqual(await self.tasks(), [])
-        self.assertEqual((shown("t_1"), shown("t_2")), (None, None))
+        older = self.sent[-1]["id"]
+        self.kb.move("t_2", "ready", "unblocked")
+        self.assertEqual(await self.tasks(), ["t_1"])
+        self.manager.acknowledged(self.sent[-1]["id"])
+        self.manager.acknowledged(older)
+        self.assertEqual(set(self.manager._shown), {"t_1"})
+        await self.manager._recording
+        self.assertEqual((shown("t_1"), shown("t_2")), (True, None))
+
+    async def test_a_list_refused_while_it_is_written_is_sent_again(self):
+        # Synthetic: the refusal reaches the manager before the write returns.
+        manager = self.manager
+        manager.bridge_supports = True
+        self.answer = "refuse"
+        await manager.refresh()
+        self.answer = "ack"
+        await manager.refresh()
+        self.assertEqual([[t["task"] for t in m["tasks"]] for m in self.sent], [["t_1"], ["t_1"]])
+        self.assertEqual(set(manager._shown), {"t_1"})
 
     async def test_an_incomplete_reading_forgets_no_ask_and_sends_no_snapshot(self):
         # Synthetic: the board's reading fails once the agent asked about a
@@ -1877,15 +2027,40 @@ class AgentFirst(FakeBoardCase, unittest.IsolatedAsyncioTestCase):
         # The board reads again: the card has its question.
         [question, _] = await self.listed()
         self.assertEqual((question["task"], question["ask"]["decision"]), ("t_q", ASK["decision"]))
-        # Without snapshots, the list read as last read is sent, and the ask kept alike.
+        # A legacy list also replaces the bridge's entire projection.
         self.manager.decision_snapshots = False
+        self.restart()
+        sent = len(self.sent)
         at = self.self_question("t_q2", at=at + 1)
         self.ask_about("t_q2", at)
         with patch.object(self.board, "_read_board", side_effect=OSError("synthetic: board unavailable")), \
                 self.assertLogs("enclos.held_tasks", "WARNING"):
-            self.assertEqual([t["task"] for t in await self.listed()], ["t_q", "t_1"])
+            await self.manager.refresh(force=True)
+        self.assertEqual(len(self.sent), sent)
         self.assertIn("t_q2", json.loads(Path(self.manager.asks.path).read_text()))
         self.assertEqual(await self.tasks(), ["t_q2", "t_q", "t_1"])
+
+    async def test_an_ask_saved_while_the_board_is_read_survives_a_wall_clock_set_back(self):
+        # Synthetic schedule and clock: while a reading is under way, a hold
+        # it lacks begins and the agent asks about it, with the wall clock
+        # set back an hour since the reading began.
+        read = self.board.read
+        at = int(self.now) + 10
+
+        def reading(profile):
+            found = read(profile)
+            self.self_question("t_q", at=at)
+            entry = next(e for e in read(profile) if e["task"] == "t_q")
+            task, ask = asks.validate({**ASK, "task": "t_q"})
+            with patch.object(asks.time, "time", return_value=time.time() - 3_600):
+                self.manager.asks.put(task, entry["since"], ask, hold=entry[held_tasks.HOLD])
+            return found
+
+        with patch.object(self.board, "read", reading):
+            self.assertEqual(await self.tasks(), ["t_1"])
+        self.assertIn("t_q", json.loads(self.asks_path.read_text()))
+        [question, _] = await self.listed()
+        self.assertEqual((question["task"], question["ask"]["decision"]), ("t_q", ASK["decision"]))
 
     async def test_an_ask_on_a_woken_hold_is_kept_while_the_hold_is_left_out(self):
         self.ask()
@@ -1902,6 +2077,60 @@ class AgentFirst(FakeBoardCase, unittest.IsolatedAsyncioTestCase):
         self.kb.hold("t_1", board="ops", at=3_000)
         self.kb.subscribe("t_1", board="ops")
         self.assertEqual([t["task"] for t in await self.listed()], ["t_1"])
+
+
+class ManagerAcrossEventLoops(FakeBoardCase):
+    """A manager reused across event loops never leaves an unretrieved lock error."""
+
+    def test_acknowledging_across_event_loops_records_without_loop_errors(self):
+        path = Path(self.temporary.name) / "main.sock.held-asks.json"
+        store = asks.Asks(str(path))
+        sent = []
+        ack_during_write = True
+
+        async def write(message):
+            sent.append(message)
+            if ack_during_write and message["type"] in ("held_tasks", "held_tasks.snapshot"):
+                manager.acknowledged(message["id"])
+            return True
+
+        manager = held_tasks.Manager("main", write, board=self.board, refresh_seconds=3600)
+        manager.bridge_supports = True
+        manager.asks = store
+
+        self.kb.create("t_1")
+        self.kb.hold("t_1", at=2_000)
+        errors = []
+
+        async def run(ack_after=False):
+            loop = asyncio.get_running_loop()
+            loop.set_exception_handler(lambda _loop, context: errors.append(context))
+            # A Lock binds to its loop only if acquiring it has to wait.
+            async with manager._loop_lock():
+                refresh = asyncio.create_task(manager.refresh(force=True))
+                await asyncio.sleep(0)
+            await refresh
+            if ack_after:
+                manager.acknowledged(sent[-1]["id"])
+                if manager._recording is not None:
+                    await manager._recording
+            await asyncio.sleep(0)
+
+        # First loop: ack while write runs; second loop: another hold, ack while write runs.
+        asyncio.run(run())
+        self.kb.create("t_2")
+        self.kb.hold("t_2", at=3_000)
+        asyncio.run(run())
+        # Third loop: ack after write returned, spawning `_record_now` on the new loop.
+        ack_during_write = False
+        self.kb.create("t_3")
+        self.kb.hold("t_3", at=4_000)
+        asyncio.run(run(ack_after=True))
+
+        self.assertEqual(errors, [])
+        recorded = json.loads(path.read_text())
+        self.assertEqual({task: entry.get("shown") for task, entry in recorded.items()},
+                         {"t_1": True, "t_2": True, "t_3": True})
 
 
 @unittest.skipUnless(os.environ.get("ENCLOS_HERMES_SOURCE"), "optional real Hermes checkout")
@@ -2600,11 +2829,14 @@ class NativeHermesHeldTasks(unittest.TestCase):
                        delivery_mode=mode)
 
     def manager(self, store=None, snapshots=False):
-        """A manager over this Hermes's board, and the messages it sent."""
+        """A manager over this Hermes's board, and the messages it sent, each
+        list acknowledged as the bridge does once it stored it."""
         sent = []
 
         async def write(message):
             sent.append(message)
+            if message["type"] in ("held_tasks", "held_tasks.snapshot"):
+                manager.acknowledged(message["id"])
             return True
 
         manager = held_tasks.Manager("main", write, board=self.board, refresh_seconds=3600)
@@ -2755,8 +2987,9 @@ class NativeHermesHeldTasks(unittest.TestCase):
         self.assertTrue(self.kb.block_task(self.conn, task_id, reason="Which client?", kind="needs_input"))
         return task_id
 
-    def test_a_hold_hermes_woke_the_agent_for_stays_the_agent_s_only_when_seen_before_delivery(self):
-        # Production board, notifier claim, manager and store; no injection.
+    def test_a_notifier_claim_does_not_prove_delivery_even_after_restart(self):
+        # Production board, notifier claim, manager and store. A claim
+        # without delivery is indistinguishable from a completed wake.
         store = asks.Asks(str(Path(self.temporary.name) / "main.sock.held-asks.json"))
         manager, sent = self.manager(store, snapshots=True)
         seen = self.woken_hold("Write the weekly report")
@@ -2773,11 +3006,10 @@ class NativeHermesHeldTasks(unittest.TestCase):
         self.claim(unseen)
         self.assertEqual({t["task"]: t.get(held_tasks.WOKEN, False) for t in self.board.read("main")},
                          {seen: False, unseen: False})
-        self.assertEqual(asyncio.run(run(manager)), {unseen: "unknown"})
-        # A restart with the same store: `seen` stays the agent's, `unseen`
-        # stays listed. One without the record lists both.
+        self.assertEqual(asyncio.run(run(manager)), {seen: "unknown", unseen: "unknown"})
+        # Older stores may still contain a marker for the subscription.
         manager, sent = self.manager(asks.Asks(store.path), snapshots=True)
-        self.assertEqual(asyncio.run(run(manager)), {unseen: "unknown"})
+        self.assertEqual(asyncio.run(run(manager)), {seen: "unknown", unseen: "unknown"})
         manager, sent = self.manager(None, snapshots=True)
         self.assertEqual(asyncio.run(run(manager)), {seen: "unknown", unseen: "unknown"})
 
@@ -2792,12 +3024,14 @@ class NativeHermesHeldTasks(unittest.TestCase):
         self.assertNotIn(held_tasks.WOKEN, self.entry(task_id))
         self.assertEqual(self.listed(self.board), {task_id: None})
 
-    def test_unreadable_asks_at_a_restart_leave_the_cards_until_a_new_hold_must_be_listed(self):
+    def test_unreadable_asks_at_a_restart_leave_the_cards_standing_until_recovery(self):
         # Production board and manager; the file's corruption is injected.
         path = Path(self.temporary.name) / "main.sock.held-asks.json"
         store = asks.Asks(str(path))
         question = self.created_blocked("Needs you: build it?")
         quiet = self.woken_hold("Write the weekly report")
+        team = self.kb.create_task(self.conn, title="Fetch the invoices", assignee="writer", created_by="main")
+        self.assertTrue(self.kb.block_task(self.conn, team, reason="Waiting for the API quota.", kind="transient"))
         manager, sent = self.manager(store, snapshots=True)
 
         async def first():
@@ -2806,23 +3040,31 @@ class NativeHermesHeldTasks(unittest.TestCase):
             task, ask = asks.validate({**ASK, "task": question})
             store.put(task, entry["since"], ask, hold=entry[held_tasks.HOLD])
             await manager.refresh()
-            return {t["task"]: t.get("ask", {}).get("decision") for t in sent[-1]["tasks"]}
+            return {t["task"]: (t.get("ask", {}).get("decision"), t["decision_owner"]) for t in sent[-1]["tasks"]}
 
-        self.assertEqual(asyncio.run(first()), {question: ASK["decision"]})
+        self.assertEqual(asyncio.run(first()), {question: (ASK["decision"], "person"), team: (None, "team")})
+        saved = path.read_text()
         path.write_text("{not json")
         manager, sent = self.manager(asks.Asks(str(path)), snapshots=True)
 
         async def restarted():
-            with self.assertLogs("enclos.held_tasks", "ERROR"):
+            with self.assertLogs("enclos.held_tasks", "WARNING"):
                 await manager.refresh()
-            self.assertEqual(sent, [])
             later = self.held(title="Needs you: keep holding?", assignee="main")
+            await manager.refresh()
+            # Any list would replace the question's card without it: none goes.
+            self.assertEqual(sent, [])
+            for task_id in (question, quiet, team):
+                self.assertTrue(self.kb.unblock_task(self.conn, task_id))
+            await manager.refresh()
+            self.assertEqual(sent, [])
+            self.assertEqual(path.read_text(), "{not json")
+            path.write_text(saved)
             await manager.refresh()
             return later, {t["task"]: (t.get("ask"), t["decision_owner"]) for t in sent[-1]["tasks"]}
 
         later, listed = asyncio.run(restarted())
-        self.assertEqual(listed, {later: (None, "unknown"), question: (None, "unknown"), quiet: (None, "unknown")})
-        self.assertEqual(path.read_text(), "{not json")
+        self.assertEqual(listed, {later: (None, "unknown")})
 
     def test_a_hold_begun_in_the_same_second_as_the_last_never_inherits_its_ask(self):
         # Production events; their times are set equal (synthetic schedule).

@@ -31,17 +31,20 @@ A hold goes to the agent first (ADR 0072): `Board.read` marks a hold that
 Hermes will wake the agent for (`WOKEN`: a subscription in its board's
 `kanban_notify_subs` whose cursor is still before the hold's own event,
 `_wakers`), and the list sent leaves such a hold out until the agent hands
-it to the person (`asks.py`). Once Hermes delivered the wake, the board no
-longer shows it: only this plugin's own record that it saw the cursor
-before the hold (`SEEN`, kept with the asks so a restart keeps it), while
-that same subscription stands, still leaves the hold with the agent. No
-timestamp is read as proof of order. Any other hold is the person's at once
+it to the person (`asks.py`). Once Hermes claims the event, the cursor no
+longer proves routing. The board cannot distinguish that claim from a
+completed wake or a new subscription. Any other hold is reported at once
 (ADR 0080: unknown ownership stays visible), among them a task the agent
 created for itself already blocked: that block's `actor` says who created
 the hold, not who must decide it, and a subscription made with the task
-starts after it. Once a list carrying a hold was taken by the bridge (and
-not refused), `Manager` keeps it listed, with the ask it carried, while it
-is the same hold (`_identity`), and records so with the asks (`SHOWN`).
+starts after it. Once the bridge acknowledged storing a list carrying a
+hold (its `ack`), `Manager` keeps it listed, with the ask it carried, while
+it is the same hold (`_identity`), and records so with the asks (`SHOWN`).
+
+An unreadable asks file may contain a question for any currently held
+task. A replacement could erase it or report a handoff without its ask.
+The last complete list stands until the file reads again or a complete
+board read confirms that no holds remain (ADR 0080).
 """
 
 import asyncio
@@ -81,9 +84,6 @@ MAX_REASON_CHARS = 1_000
 MAX_ERROR_CHARS = 2_000
 # The protocol's `since`, an i64 the bridge reads.
 MAX_SINCE = 2**63 - 1
-# How many lists of a connection a refusal (`Manager.refused`) may still name:
-# an older one is taken as taken.
-_REFUSABLE = 16
 # The events that hold a task: a block (a worker's, or `hermes kanban
 # block`), and the dispatcher giving up after its retry limit. The others
 # bound which of them holds it now.
@@ -127,8 +127,7 @@ _EDGES = tuple(sorted({*_HOLDS, *_TRIAGE_BOUNDS} - {"created"}))
 # The keys `Board.read` and `Manager` set on a hold, never sent
 # (`for_the_person` drops them):
 # - WOKEN, True on a hold that goes to the agent first: one Hermes will wake
-#   the agent for (a subscription whose cursor is before its event), or one
-#   this plugin saw so while that subscription stands. `Manager` leaves it
+#   the agent for (a subscription whose cursor is before its event). `Manager` leaves it
 #   out of the list until the agent asks.
 WOKEN = "woken"
 # - HOLD: the id of the event that holds the task (its latest `blocked` or
@@ -143,12 +142,9 @@ WAKERS = "wakers"
 #   (`_EDGES`) shares the hold's second: only then can an ask kept by `since`
 #   alone be told to be this hold's.
 ALONE = "alone"
-# - SEEN: the subscriptions this plugin saw before the hold's event, kept with
-#   the asks (`asks.Asks.attach`); SHOWN: True when a list the bridge took
-#   carried this hold, as kept there.
-SEEN = "seen"
+# - SHOWN: True when a list the bridge acknowledged carried this hold.
 SHOWN = "shown"
-_PRIVATE = (WOKEN, HOLD, WAKERS, ALONE, SEEN, SHOWN)
+_PRIVATE = (WOKEN, HOLD, WAKERS, ALONE, SHOWN)
 
 
 class Unavailable(Exception):
@@ -301,10 +297,11 @@ def _wakers(conn: Any, task_id: str, profile: str, hold: Optional[int]) -> dict[
     board alone cannot tell them apart. One that names no profile is not
     taken as `profile`'s."""
     rows = conn.execute(
-        f"SELECT platform, chat_id, thread_id, created_at, last_event_id < ? FROM {_SUBSCRIPTIONS} "
+        f"SELECT platform, chat_id, thread_id, created_at, last_event_id FROM {_SUBSCRIPTIONS} "
         f"WHERE task_id = ? AND notifier_profile = ? AND delivery_mode IN ({', '.join('?' for _ in _WAKING_MODES)})",
-        (hold, task_id, profile, *_WAKING_MODES)).fetchall()
-    return {_waker(*row[:4]): hold is not None and bool(row[4]) for row in rows}
+        (task_id, profile, *_WAKING_MODES)).fetchall()
+    return {_waker(*row[:4]): hold is not None and type(row[4]) is int and 0 <= row[4] < hold
+            for row in rows}
 
 
 def _alone(conn: Any, task_id: str, hold: Optional[int], since: int) -> bool:
@@ -348,10 +345,6 @@ def _identity(entry: dict[str, Any]) -> tuple[Any, Any]:
     """What tells one hold of a task from another: its `since`, and the id of
     its event (`HOLD`) where the board has one."""
     return entry.get("since"), entry.get(HOLD)
-
-
-def _key(entry: dict[str, Any]) -> tuple[Any, Any, Any]:
-    return (entry["task"], *_identity(entry))
 
 
 class Reading(list):
@@ -499,7 +492,7 @@ class Board:
         error = getattr(task, "last_failure_error", None) or (payload.get("error") if kind == "gave_up" else None)
         if isinstance(error, (str, bytes)) and _text(error).strip():
             entry["last_error"] = _cut(error, MAX_ERROR_CHARS)
-        entry[ALONE] = _alone(conn, task_id, hold, since)
+        entry[ALONE] = (bound is None or _epoch(at) is not None) and _alone(conn, task_id, hold, since)
         if subscriptions:
             # A hold with no event of its own (an outside writer's) is no
             # hold a subscription can be shown to cover.
@@ -636,37 +629,39 @@ class Manager:
         # The list last sent on this connection, and its message's id.
         self._sent: Optional[list[dict[str, Any]]] = None
         self._sent_id: Optional[str] = None
+        self._connection = 0
         self._runner: Optional[asyncio.Task] = None
         self._wake: Optional[asyncio.Event] = None
-        # One read or resume at a time, so a list read before a resume is
-        # never sent after the list read after it.
-        self._lock = asyncio.Lock()
+        # One read, record or resume at a time on the running loop, so a list
+        # read before a resume is never sent after the list read after it.
+        self._lock: Optional[asyncio.Lock] = None
+        self._lock_loop: Optional[asyncio.AbstractEventLoop] = None
         # When each kind of failure ("read", "asks") was last said at ERROR.
         self._failures_told: dict[str, float] = {}
         # The ids left out of the last list for being past MAX_TASKS.
         self._cut: frozenset[str] = frozenset()
-        # By task: each hold of the last list a bridge took (`write` said so,
-        # and no `error` refused it since), its `_identity` and the ask it
+        # By task: each hold of the latest list the bridge acknowledged
+        # storing (its `ack`, `acknowledged`), its `_identity` and the ask it
         # carried (None with none), over every connection of this process.
         # Such a hold stays listed with that ask while it is the same hold
         # (`_judge`): a card the person was given is never withdrawn because
         # its ask can no longer be read, or because the board now reads it
-        # otherwise. None until a list was taken. `_lists` holds the lists of
-        # this connection a refusal may still name, oldest first, each with
-        # its holds; `_shown_before` what was taken before them.
+        # otherwise. None until a list was acknowledged. A list written is
+        # `_pending` (by message id, with its place in `_order` and its holds)
+        # from before it is written until the bridge answers it or the
+        # connection ends: only its `ack` makes it shown, so a list refused,
+        # or one whose connection ended unanswered, never counts as shown.
         self._shown: Optional[dict[str, tuple[tuple[Any, Any], Optional[dict[str, Any]]]]] = None
-        self._lists: list[tuple[str, dict[str, tuple[tuple[Any, Any], Optional[dict[str, Any]]]]]] = []
-        self._shown_before: Optional[dict[str, tuple[tuple[Any, Any], Optional[dict[str, Any]]]]] = None
+        self._pending: dict[str, tuple[int, dict[str, tuple[tuple[Any, Any], Optional[dict[str, Any]]]]]] = {}
+        self._order = 0
+        self._shown_order = 0
+        self._recording: Optional[asyncio.Task] = None
+        # The id of the list being written, None once a refusal named it.
+        self._writing: Optional[str] = None
         # The holds `_shown` names as last recorded with the asks (`SHOWN`),
         # so a restart keeps them listed; None when not recorded by this process.
         self._recorded: Optional[dict[str, tuple[Any, Any]]] = None
         self._unrecorded: Optional[dict[str, tuple[Any, Any]]] = None
-        # By task: the hold whose cursor this process saw before its event,
-        # and the subscriptions it saw so (`SEEN`, also kept with the asks).
-        self._seen: dict[str, tuple[tuple[Any, Any], frozenset[str]]] = {}
-        # The holds (`_key`) read when the asks last stopped reading, any of
-        # which may carry an ask that cannot be read now; None while they read.
-        self._unreadable: Optional[set[tuple[Any, Any, Any]]] = None
         # Resumes in progress, kept so that none is collected early.
         self.tasks: set[asyncio.Task] = set()
         # What the agent wrote for the person on its held tasks (`asks.Asks`,
@@ -694,20 +689,24 @@ class Manager:
 
     def stop(self) -> None:
         """The connection ended: nothing more is sent on it."""
+        self._connection += 1
         if self._runner is not None:
             self._runner.cancel()
             self._runner = None
         self._wake = None
         self._sent = self._sent_id = None
         self._snapshot_revision = 0
-        # No bridge refuses a list of a connection that ended.
-        self._lists = []
-        self._shown_before = self._shown
+        # No bridge acknowledges a list of a connection that ended: one it
+        # did not answer is not known to have been stored.
+        self._pending.clear()
 
     async def close(self) -> None:
         self.stop()
         for task in list(self.tasks):
             task.cancel()
+        if self._recording is not None:
+            self._recording.cancel()
+            self._recording = None
 
     def poke(self) -> None:
         """Read the board again soon (a board hook, or Hermes's dispatcher ticked). On the loop."""
@@ -715,17 +714,56 @@ class Manager:
             self._wake.set()
 
     def refused(self, of: Optional[str], code: Optional[str]) -> None:
-        """The bridge refused the message `of`: a list it names was not taken,
-        so its holds count as shown only as the lists taken around it do (the
-        latest one not refused). When it was the last list, the next read
-        sends the list again, unless the bridge could not read it
-        (`bad_message`), which the same list would meet again."""
-        found = next((i for i, (sent, _) in enumerate(self._lists) if sent == of), None) if of else None
-        if found is not None:
-            del self._lists[found]
-            self._shown = self._lists[-1][1] if self._lists else self._shown_before
-        if of is not None and of == self._sent_id and code != "bad_message":
-            self._sent = self._sent_id = None
+        """The bridge refused the message `of`: a list it names was not
+        stored, and its holds are not shown by it. When it was the last list,
+        the next read sends the list again, unless the bridge could not read
+        it (`bad_message`), which the same list would meet again."""
+        if of is not None:
+            self._pending.pop(of, None)
+        if of is not None and code != "bad_message":
+            if of == self._sent_id:
+                self._sent = self._sent_id = None
+            elif of == self._writing:
+                # Refused before its write returned: not kept as sent.
+                self._writing = None
+
+    def acknowledged(self, of: Optional[str]) -> None:
+        """The bridge's `ack` of the message `of`: a list it names was
+        stored, and its holds are shown (`_shown`), unless a later list was
+        acknowledged first. Recorded with the asks soon (`_record`). On the
+        loop; the `ack` may come while `write` still waits for the list to
+        drain, which is why a list is pending before it is written."""
+        found = self._pending.pop(of, None) if of is not None else None
+        if found is None:
+            return
+        order, shown = found
+        # The bridge answers one connection's lists in order: none older is still to be answered.
+        self._pending = {key: value for key, value in self._pending.items() if value[0] > order}
+        if order <= self._shown_order:
+            return
+        self._shown, self._shown_order = shown, order
+        # When acknowledged while `write` still runs, `_refresh` records it
+        # right after under the lock it already holds.
+        if of != self._writing and (self._recording is None or self._recording.done()):
+            try:
+                self._recording = asyncio.get_running_loop().create_task(self._record_now())
+            except RuntimeError:
+                pass              # no loop: the next reading records it
+
+    def _loop_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        if self._lock is None or self._lock_loop is not loop:
+            self._lock, self._lock_loop = asyncio.Lock(), loop
+        return self._lock
+
+    async def _record_now(self) -> None:
+        async with self._loop_lock():
+            while True:
+                # Again when another list was acknowledged meanwhile.
+                shown = self._shown
+                await self._record()
+                if self._shown is shown:
+                    return
 
     def track(self, task: asyncio.Task) -> None:
         """Keeps a resume running beside the connection, and logs how it failed."""
@@ -771,13 +809,20 @@ class Manager:
     async def refresh(self, force: bool = False) -> None:
         """Reads the board and sends the list when it differs from the last
         one sent on this connection (or always, `force`)."""
-        async with self._lock:
+        async with self._loop_lock():
             await self._refresh(force)
 
     async def _refresh(self, force: bool) -> None:
         if not self.available:
             return
+        connection = self._connection
         read_at = time.time()
+        # Where the asks' writes stand before the board is read: one made
+        # after this is never forgotten for a hold this reading lacks, whatever
+        # the wall clock did (`asks.Asks.mark`).
+        mark = None
+        if self.asks is not None and callable(getattr(self.asks, "mark", None)):
+            mark = self.asks.mark()
         try:
             held = await asyncio.to_thread(_fresh, self.board.read, self.agent)
         except Exception:
@@ -791,45 +836,27 @@ class Manager:
         current = getattr(held, "current", None)
         if current is None:
             current = getattr(self.board, "current", None)
-        unreadable = False
-        if self.asks is not None:
-            # A refusal since the last reading may have changed what was shown.
-            await self._record()
-            try:
-                if current is False:
-                    # A board read as last read lacks the holds since: their
-                    # asks are kept, not forgotten, until it reads again.
-                    held = await asyncio.to_thread(self.asks.attach, held, read_at, prune=False)
-                else:
-                    held = await asyncio.to_thread(self.asks.attach, held, read_at)
-            except Exception:
-                # Nothing is written to the asks while they do not read
-                # (`asks.Asks._read` raises first), so no ask is added to them
-                # either: only a hold read now may carry one that cannot be read.
-                self._failed("The held tasks' asks could not be read; they are left as they are", "asks")
-                unreadable = True
-                if self._unreadable is None:
-                    self._unreadable = {_key(entry) for entry in held}
-            else:
-                self._unreadable = None
-                self._failures_told.pop("asks", None)
-        identities = {entry["task"]: _identity(entry) for entry in held}
-        held = for_the_person(self._judge(held, unreadable))
-        if unreadable:
-            if self._shown is None and all((entry["task"], *identities[entry["task"]]) in self._unreadable
-                                           for entry in held):
-                # Nothing this process sent was taken, and every hold may have
-                # a card whose ask cannot be read: the last list stands (ADR
-                # 0080: an unreadable source leaves last-known cards stale),
-                # since one without the asks would withdraw them, and their
-                # return would read as new questions. A hold begun since
-                # cannot have an ask yet: once one is to be listed, the list
-                # goes, every hold in it, without the asks this process
-                # cannot recall (`_judge`).
-                return
-        if self.decision_snapshots and not current:
-            # An incomplete snapshot must not authoritatively release a card.
+        if current is False or (self.decision_snapshots and not current):
+            # Both wire formats replace the projection. A cached board read
+            # can omit a card, especially after a restart.
             return
+        if self.asks is not None:
+            # An acknowledgement since the last reading may have changed what was shown.
+            await self._record()
+            extra = {} if mark is None else {"mark": mark}
+            try:
+                held = await asyncio.to_thread(self.asks.attach, held, read_at, **extra)
+            except Exception:
+                self._failed("The held tasks' asks could not be read; they are left as they are. "
+                             "While tasks are held, the cards stand as last sent", "asks")
+                if held:
+                    return
+            else:
+                self._failures_told.pop("asks", None)
+        if connection != self._connection:
+            return
+        identities = {entry["task"]: _identity(entry) for entry in held}
+        held = for_the_person(self._judge(held))
         if self.decision_snapshots and len(held) > MAX_TASKS and not self.snapshot_limits:
             return
         if self.decision_snapshots:
@@ -844,6 +871,9 @@ class Manager:
                            "no longer held: %s", len(held), MAX_TASKS, ", ".join(sorted(cut)))
         self._cut = cut
         if not self.decision_snapshots:
+            for entry in listed:
+                if entry.get("decision_owner") == "team":
+                    entry["waits_on"] = "team"
             listed = [{k: v for k, v in entry.items() if k != "decision_owner"} for entry in listed]
         if not self.decision_snapshots and not force and listed == self._sent:
             return
@@ -856,20 +886,32 @@ class Manager:
         if reason:
             logger.warning("The held tasks cannot be sent: %s", reason)
             return
-        if await self.write(message):
+        # Pending before it is written: the bridge's answer can come before
+        # `write` returns.
+        self._order += 1
+        order = self._order
+        self._pending[message["id"]] = (order, {entry["task"]: (identities[entry["task"]], entry.get("ask"))
+                                                for entry in listed})
+        written = False
+        self._writing = message["id"]
+        try:
+            written = await self.write(message)
+        finally:
+            if not written:
+                self._pending.pop(message["id"], None)
+            refused, self._writing = self._writing is None, None
+        if written and not refused and connection == self._connection:
             self._sent, self._sent_id = listed, message["id"]
-            self._shown = {entry["task"]: (identities[entry["task"]], entry.get("ask")) for entry in listed}
-            self._lists.append((message["id"], self._shown))
-            if len(self._lists) > _REFUSABLE:
-                self._shown_before = self._lists.pop(0)[1]
+        if self._shown_order == order:
+            # Acknowledged while it was written.
             await self._record()
 
     async def _record(self) -> None:
         """Records the holds of `_shown` with the asks (`asks.Asks.record`),
         so a restart keeps them listed: once, and again when they change (a
-        newer list, or a refusal). Nothing is recorded before this process
-        had a list taken, so a record of an earlier one stands until then;
-        one that cannot be written is tried again at the next reading."""
+        newer list acknowledged). Nothing is recorded before this process
+        had a list acknowledged, so a record of an earlier one stands until
+        then; one that cannot be written is tried again at the next reading."""
         if self.asks is None or not callable(getattr(self.asks, "record", None)):
             return
         if self._shown is None and self._recorded is None:
@@ -888,51 +930,33 @@ class Manager:
         self._recorded = wanted
         self._unrecorded = None
 
-    def _judge(self, held: list[dict[str, Any]], unreadable: bool = False) -> list[dict[str, Any]]:
+    def _judge(self, held: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """`held`, each hold left with the agent (`WOKEN`) or not, as far as
         this process can show it:
-        - one a subscription will wake the agent for (its cursor before the
-          hold's event, `Board.read`) is, and that subscription is remembered
-          for the hold (`_seen`, and `SEEN` with the asks across a restart);
-        - one a remembered subscription woke the agent for is, while that
-          subscription stands: its cursor past the event says Hermes
-          delivered it. Without such a memory, a cursor past the event cannot
-          be told from one made after the hold, and the hold is the person's;
-        - one a list the bridge took carried (`_shown`, or `SHOWN` with the
-          asks) is not, while it is the same hold, with the ask it was sent
-          with when none is attached now: an ask is forgotten only once its
-          hold ends or another begins, so one missing from a hold still the
-          same was lost (its file removed or replaced), not withdrawn;
-        - with the asks unreadable (`unreadable`), one read when they stopped
-          reading, which this process cannot recall, may have been handed to
-          the person: its ownership is unknown, and it stays visible (ADR 0080)."""
+        - a subscription still covering the hold's event routes it to the
+          agent. Once the cursor advances, a claim and a replacement
+          subscription are indistinguishable from a delivered wake;
+        - one a list the bridge acknowledged carried (`_shown`, or `SHOWN`
+          with the asks) is not, while it is the same hold, with the ask it
+          was sent with when none is attached now: an ask is forgotten only
+          once its hold ends or another begins, so one missing from a hold
+          still the same was lost (its file removed or replaced), not
+          withdrawn."""
         judged = []
         for entry in held:
             entry = dict(entry)
             task, identity = entry["task"], _identity(entry)
-            wakers = entry.get(WAKERS) or {}
-            covering = frozenset(name for name, covers in wakers.items() if covers)
-            kept = self._seen.get(task)
-            seen = (kept[1] if kept is not None and kept[0] == identity else frozenset()) | frozenset(
-                name for name in entry.get(SEEN) or () if isinstance(name, str)) | covering
-            if seen:
-                self._seen[task] = (identity, seen)
-            woken = bool(covering) or not seen.isdisjoint(wakers)
+            woken = entry.get(WOKEN) is True
             shown = self._shown.get(task) if self._shown else None
             shown = shown if shown is not None and shown[0] == identity else None
             if shown is not None or entry.get(SHOWN) is True:
                 woken = False
                 if "ask" not in entry and shown is not None and shown[1] is not None:
                     entry["ask"] = shown[1]
-            elif unreadable and _key(entry) in (self._unreadable or ()):
-                woken = False
-                entry["decision_owner"] = "unknown"
             entry.pop(WOKEN, None)
             if woken:
                 entry[WOKEN] = True
             judged.append(entry)
-        now = {entry["task"]: _identity(entry) for entry in held}
-        self._seen = {task: kept for task, kept in self._seen.items() if now.get(task) == kept[0]}
         return judged
 
     async def resume(self, message: dict[str, Any]) -> None:
@@ -942,7 +966,7 @@ class Manager:
         if not self.available:
             await self.write(protocol.error("unsupported", "This agent does not report held tasks.", of))
             return
-        async with self._lock:
+        async with self._loop_lock():
             logger.info("Held task %s: resume asked by %s from device %s", ref, message["person"], message["device"])
             try:
                 await asyncio.to_thread(_fresh, self.board.resume, self.agent, ref, message["revision"])
