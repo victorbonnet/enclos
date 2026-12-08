@@ -500,11 +500,16 @@ impl Hub {
                     of,
                     sandbox: sandbox.clone(),
                 },
-                Ok(Completed::Installed { runtime, login }) => ToDevice::RuntimeInstalled {
+                Ok(Completed::Installed {
+                    runtime,
+                    login,
+                    note,
+                }) => ToDevice::RuntimeInstalled {
                     of,
                     sandbox: sandbox.clone(),
                     runtime,
                     login,
+                    note,
                 },
                 Err(message) => operation_failed(of, &message),
             };
@@ -6418,7 +6423,7 @@ printf '%s\n' '{"sandbox":"lab","runtime":"hermes","installed":true,"login":"enc
         );
         std::fs::write(layout.data().join("release"), "").unwrap();
         assert!(
-            matches!(device.receive(), Some(ToDevice::RuntimeInstalled { of, sandbox, runtime, login }) if of.as_str() == "install-one" && sandbox == "lab" && runtime == "hermes" && login.contains("hermes setup"))
+            matches!(device.receive(), Some(ToDevice::RuntimeInstalled { of, sandbox, runtime, login, note: None }) if of.as_str() == "install-one" && sandbox == "lab" && runtime == "hermes" && login.contains("hermes setup"))
         );
         // The install's audit entry names the person and device that asked
         assert_eq!(

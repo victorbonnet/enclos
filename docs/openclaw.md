@@ -200,10 +200,12 @@ process identities for supervision. Interactive clients keep their terminal
 session.
 
 The `assistant` template permits the public web through the proxy. For an
-allowlist sandbox, use `--template minimal`; the adapter adds observed install
-and OpenAI login destinations. Other providers and tools can need additional
-hosts. Inspect refusals, then allow an intended destination with `enclos policy
-allow claw HOST`. An agent cannot grant itself network or filesystem access.
+allowlist sandbox, use `--template minimal`; it starts with no destinations, so
+allow what the installer needs with `enclos policy allow` before installing.
+OpenClaw's own destinations are added once it is recorded as installed; other
+providers and tools can need additional hosts. Inspect refusals, then allow an
+intended destination with `enclos policy allow claw HOST`. An agent cannot grant
+itself network or filesystem access.
 
 For a native dashboard handoff, run `enclos connect claw -- openclaw dashboard
 --json` and use its native `browserUrl` locally. This is privileged, short-lived
@@ -383,8 +385,11 @@ OpenClaw is not recorded.
 - a home that already had OpenClaw files.
 
 It also keeps any value you set, `true` included, through `agent add`, imports
-and upgrades. An export never carries the `browser` section, and one whose
-shared settings do is refused as host-owned configuration. OpenClaw 2026.11.6
+and upgrades. An upgrade runs `openclaw doctor --fix --non-interactive`, which
+may rewrite `openclaw.json`; the current OpenClaw release (2026.12.4, probed)
+keeps `allowLegacyAuth: false` through that rewrite. An export never carries the
+`browser` section, and one whose shared settings do is refused as host-owned
+configuration. OpenClaw 2026.11.6
 documents `true` as its default for a migration window, to be set to `false`
 once every relay client uses v2, and its `doctor` warns while it is on. To turn
 the legacy login off in such a sandbox, or back on with `true`, name any agent
