@@ -409,8 +409,11 @@ pub(super) fn begin(
         }
         client.set_write_timeout(Some(HEADER_WAIT))?;
         client.write_all(&answer)?;
-        upstream.set_read_timeout(None)?;
-        client.set_write_timeout(None)?;
+        // macOS refuses a timeout change once the peer has closed. That must
+        // not lose a response already written, and `carry` sets the limits it
+        // needs.
+        let _ = upstream.set_read_timeout(None);
+        let _ = client.set_write_timeout(None);
     } else {
         upstream.set_read_timeout(Some(crate::proxy::IDLE_TIMEOUT))?;
         client.set_write_timeout(Some(HEADER_WAIT))?;
@@ -435,8 +438,10 @@ pub(super) fn begin(
             client.write_all(&rewritten)?;
             break;
         }
-        upstream.set_read_timeout(None)?;
-        client.set_write_timeout(None)?;
+        // See the upgrade branch: a response already relayed survives a
+        // refused timeout reset.
+        let _ = upstream.set_read_timeout(None);
+        let _ = client.set_write_timeout(None);
     }
     Ok(())
 }
