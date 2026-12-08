@@ -284,6 +284,44 @@ impl fmt::Display for BuiltinAgent {
     }
 }
 
+/// What a fresh install finds, once its installer ran, where the settings
+/// it created ([`RuntimeAdapter::fresh_settings`]) set their default
+/// ([`RuntimeAdapter::fresh_defaults`]). Whoever changed them since, the
+/// installer or a person, enclos reads and says what is there, and never
+/// writes it back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FreshDefaults {
+    /// Not set any more.
+    Absent,
+    /// Still what the fresh settings set.
+    Applied,
+    /// Set to something else: kept as it is, and the install says so.
+    /// Names the setting and what it holds, never a secret.
+    Kept(String),
+}
+
+/// The settings file a fresh install of a runtime creates in the sandbox
+/// home before its installer runs, and only when nothing of the runtime's
+/// is there yet ([`RuntimeAdapter::fresh_settings`]): the folder `folder`,
+/// made by enclos, holding the file `file`, written by enclos whole, which
+/// holds `contents` and nothing else. Creating them shows only that enclos
+/// made that file with those bytes then, not who wrote what is there later.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FreshSettings {
+    /// One name in the home, such as `.openclaw`: the install creates it,
+    /// and an install that finds anything there creates nothing.
+    pub folder: &'static str,
+    /// The file's name in `folder`.
+    pub file: &'static str,
+    /// The file's whole contents.
+    pub contents: &'static str,
+    /// The setting they set, as a person reads it, such as
+    /// `browser.extensionRelay.allowLegacyAuth`.
+    pub setting: &'static str,
+    /// What they set it to, as a person reads it, such as `false`.
+    pub value: &'static str,
+}
+
 pub trait RuntimeAdapter {
     fn kind(&self) -> RuntimeKind;
     /// The adapter's version, recorded in policy snapshots (ADR 0018).
@@ -305,6 +343,21 @@ pub trait RuntimeAdapter {
     /// enclos shows it, never runs it (ADR 0024).
     fn login(&self) -> String;
     fn create_agent(&self, name: &AgentName) -> SandboxCommand;
+    /// The settings a first install creates in the home before its
+    /// installer runs, when no runtime is recorded and nothing is at their
+    /// folder yet. Never on a reinstall, nor in a home that already has
+    /// that folder, whatever it holds. `None` (the default): none.
+    fn fresh_settings(&self) -> Option<FreshSettings> {
+        None
+    }
+    /// What `home` holds, once a fresh install's installer ran, where
+    /// [`fresh_settings`](Self::fresh_settings) set their default: read with
+    /// bounded, link-safe host reads (ADR 0023), to say what is in force,
+    /// never to decide who wrote it. [`FreshDefaults::Applied`] (the
+    /// default): a runtime with no fresh settings has nothing to say.
+    fn fresh_defaults(&self, _home: &Path) -> Result<FreshDefaults, Unreadable> {
+        Ok(FreshDefaults::Applied)
+    }
     /// The runtime's own commands run in the sandbox right after
     /// [`create_agent`](Self::create_agent) made `name`, such as undoing
     /// what it copied from another agent that is that agent's alone. An

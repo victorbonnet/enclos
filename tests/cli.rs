@@ -2326,7 +2326,7 @@ fn a_runtime_install_dry_run_starts_nothing() {
     ]);
     let plan = out.ok().stdout();
     assert!(
-        plan.contains("Would allow the 14 destinations hermes needs"),
+        plan.contains("once hermes is recorded as installed, allow the 14 destinations it needs"),
         "{plan}"
     );
     assert!(

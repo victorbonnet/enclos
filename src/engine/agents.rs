@@ -278,28 +278,43 @@ impl Engine {
         let files = runtime.agent_files(&agent);
         // The runtime's services may serve only the agents that existed as
         // they started, as Hermes's gateway does: they start again once
-        // this one exists (design §9).
+        // this one exists (design §9). On backends where the running service
+        // refuses config writes from another session (such as OpenClaw on
+        // bubblewrap), stop it before native creation and install it again
+        // afterwards, even on failure.
         let restart = self.plan_restart(name)?;
+        let pause_before = matches!(adoption, Adoption::Create(_))
+            && runtime.configure_pauses(self.recorded_backend(name)?)
+            && !restart.is_empty();
         if confirm == Confirm::DryRun {
-            let mut changes: Vec<String> = match &adoption {
-                Adoption::Adopt => vec![format!(
+            let mut changes: Vec<String> = Vec::new();
+            if pause_before {
+                changes.extend(restart.stop_plan());
+            }
+            match &adoption {
+                Adoption::Adopt => changes.push(format!(
                     "record agent {name}/{agent}, which {shown} already has in the sandbox"
-                )],
+                )),
                 Adoption::Create(command) => {
                     let version = self.policy(name)?.version.version;
-                    std::iter::once(command)
-                        .chain(&runtime.after_create_agent(&agent))
-                        .map(|c| {
-                            format!(
-                                "run `{}` in sandbox {name} under policy v{version}",
-                                c.shown()
-                            )
-                        })
-                        .chain([format!("record agent {name}/{agent}")])
-                        .collect()
+                    changes.extend(
+                        std::iter::once(command)
+                            .chain(&runtime.after_create_agent(&agent))
+                            .map(|c| {
+                                format!(
+                                    "run `{}` in sandbox {name} under policy v{version}",
+                                    c.shown()
+                                )
+                            })
+                            .chain([format!("record agent {name}/{agent}")]),
+                    );
                 }
-            };
-            changes.extend(restart.plan(&format!("{name}/{agent}")));
+            }
+            if pause_before {
+                changes.extend(restart.start_plan(&format!("{name}/{agent}")));
+            } else {
+                changes.extend(restart.plan(&format!("{name}/{agent}")));
+            }
             return Ok(Planned::DryRun(Plan {
                 changes,
                 ..Plan::default()
@@ -308,38 +323,88 @@ impl Engine {
         if confirm == Confirm::Ask {
             restart.confirm(&format!("adding agent {name}/{agent}"))?;
         }
-        let how = match adoption {
-            Adoption::Adopt => Added::Adopted,
-            Adoption::Create(command) => {
-                let created = self.run_in_sandbox(by, name, command, "agent create")?;
-                if created.exit != 0 {
-                    return Err(Error::Session {
-                        what: format!(
-                            "{shown} could not create agent {agent} (exit {}): its output above says why. If it says the agent already exists, its files are in the sandbox home at {files}: remove them with {shown}'s own commands (`enclos connect {name}`) and add the agent again",
-                            created.exit
-                        ),
-                    });
-                }
-                for then in runtime.after_create_agent(&agent) {
-                    let shown_then = then.shown();
-                    let ended = self.run_in_sandbox(by, name, then, "agent create")?;
-                    if ended.exit != 0 {
-                        return Err(Error::FailedAfter {
-                            error: Box::new(Error::Session {
-                                what: format!(
-                                    "`{shown_then}` exited with {} in sandbox {name}: its output above says why. Run it with `enclos connect {name} -- {shown_then}`, then `enclos agent add {name}/{agent}`, which tracks the agent as it is",
-                                    ended.exit
-                                ),
-                            }),
-                            done: format!("creating agent {agent} in sandbox {name}"),
+        let paused = if pause_before {
+            Some(self.pause_runtime(by, name, &format!("for agent add {name}/{agent}"))?)
+        } else {
+            None
+        };
+        let created_how = (|| -> Result<Added> {
+            match adoption {
+                Adoption::Adopt => Ok(Added::Adopted),
+                Adoption::Create(command) => {
+                    let created = self.run_in_sandbox(by, name, command, "agent create")?;
+                    if created.exit != 0 {
+                        return Err(Error::Session {
+                            what: format!(
+                                "{shown} could not create agent {agent} (exit {}): its output above says why. If it says the agent already exists, its files are in the sandbox home at {files}: remove them with {shown}'s own commands (`enclos connect {name}`) and add the agent again",
+                                created.exit
+                            ),
                         });
                     }
+                    for then in runtime.after_create_agent(&agent) {
+                        let shown_then = then.shown();
+                        let ended = match self.run_in_sandbox(by, name, then, "agent create") {
+                            Ok(ended) => ended,
+                            Err(error) => {
+                                return Err(Error::FailedAfter {
+                                    error: Box::new(error),
+                                    done: format!("creating agent {agent} in sandbox {name}"),
+                                });
+                            }
+                        };
+                        if ended.exit != 0 {
+                            return Err(Error::FailedAfter {
+                                error: Box::new(Error::Session {
+                                    what: format!(
+                                        "`{shown_then}` exited with {} in sandbox {name}: its output above says why. Run it with `enclos connect {name} -- {shown_then}`, then `enclos agent add {name}/{agent}`, which tracks the agent as it is",
+                                        ended.exit
+                                    ),
+                                }),
+                                done: format!("creating agent {agent} in sandbox {name}"),
+                            });
+                        }
+                    }
+                    Ok(Added::Created(created))
                 }
-                Added::Created(created)
+            }
+        })();
+        let how = match created_how {
+            Ok(how) => how,
+            Err(error) => {
+                if let Some(paused) = paused
+                    && let Err(resumed) = self.resume_runtime(by, name, paused)
+                {
+                    return Err(Error::CleanupFailed {
+                        error: Box::new(error),
+                        left: resumed.to_string(),
+                    });
+                }
+                return Err(error);
             }
         };
-        let record = self.record_agent(by, name, &agent, kind, &how)?;
-        self.restart_for(by, name, &agent, restart, "adding")?;
+        let record = match self.record_agent(by, name, &agent, kind, &how) {
+            Ok(record) => record,
+            Err(error) => {
+                if let Some(paused) = paused
+                    && let Err(resumed) = self.resume_runtime(by, name, paused)
+                {
+                    return Err(Error::CleanupFailed {
+                        error: Box::new(error),
+                        left: resumed.to_string(),
+                    });
+                }
+                return Err(error);
+            }
+        };
+        if let Some(paused) = paused {
+            self.resume_runtime(by, name, paused)
+                .map_err(|error| Error::FailedAfter {
+                    error: Box::new(error),
+                    done: format!("adding agent {name}/{agent}"),
+                })?;
+        } else {
+            self.restart_for(by, name, &agent, restart, "adding")?;
+        }
         Ok(Planned::Done(AgentAdded {
             agent: record,
             kind,

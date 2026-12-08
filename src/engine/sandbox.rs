@@ -4,6 +4,7 @@
 use super::Engine;
 use super::secrets::SecretLeft;
 use super::service::{IfUnrecorded, Stops, awaits_repair, failed_keeping_repair};
+use crate::bridge::ids::new_id;
 use crate::error::{Error, Result};
 use crate::layout::LayoutError;
 use crate::lifecycle::stop::{GRACE, Stopped, Survivor, stop};
@@ -206,8 +207,12 @@ impl Engine {
                 let overrides = policy::initial_overrides(name, &spec.template);
                 let snapshot =
                     self.checked_policy_with(&spec.name, &overrides, None, spec.backend)?;
+                let instance_id = new_id().map_err(|e| Error::Session {
+                    what: format!("cannot name sandbox instance for {name}: {e}"),
+                })?;
                 let record = SandboxRecord {
                     name: spec.name.clone(),
+                    instance_id,
                     backend: spec.backend,
                     created_from: spec.template.clone(),
                     state: SandboxState::Created,
@@ -1033,9 +1038,10 @@ impl Engine {
                 format!("{what}{}{left}", ended_gone(gone))
             },
             |lock| {
-                // Checked again under the lock: a `connect` may have started
-                // while this command waited for it.
+                // Checked again under the lock: a `connect` or `runtime install`
+                // may have started while this command waited for it.
                 let gone = self.require_stopped(name)?;
+                self.ensure_no_install_in_progress(name)?;
                 let secrets = self.state.secrets(name)?;
                 let after_record = self.remove_sandbox_secrets(name, &secrets)?;
                 // The sessions' rows go with the record: only the audit
@@ -1058,6 +1064,13 @@ impl Engine {
                     && e.kind() != std::io::ErrorKind::NotFound
                 {
                     crate::notes::say(&format!("cannot remove {}: {e}", run.display()));
+                }
+                if keep_data {
+                    // Fresh-install provenance belongs to this removed sandbox
+                    // instance alone; clear it so a recreated sandbox never
+                    // inherits it (and instance_id checks fail closed if a
+                    // crash leaves it behind).
+                    self.clear_fresh_install_on_remove(name);
                 }
                 if !keep_data
                     && dir.exists()
