@@ -5,10 +5,13 @@ name: update-prices
 # pull request when a rate changed. A person reviews every price change before
 # it ships; enclos fetches no price when it runs.
 #
-# Uses the built-in GITHUB_TOKEN only. The repository must let GitHub Actions
-# create pull requests (Settings → Actions → General). A pull request opened
-# with GITHUB_TOKEN starts no other workflow, so this job runs the script's own
-# tests first; re-run `ci` from the pull request to check the Rust side.
+# Uses the built-in GITHUB_TOKEN only. When the repository lets GitHub Actions
+# create pull requests (Settings → Actions → General) the job opens or updates
+# one. When that setting is off it writes a warning with the pushed branch and
+# a compare link to the job summary instead of failing the run. A pull request
+# opened with GITHUB_TOKEN starts no other workflow, so this job runs the
+# script's own tests first; re-run `ci` from the pull request to check the Rust
+# side.
 on:
   schedule:
     - cron: "23 5 * * 1" # Mondays 05:23 UTC
@@ -84,7 +87,30 @@ jobs:
           fi
           title="chore(prices): update the generated prices from LiteLLM"
           if [ -n "$(gh pr list --head "$BRANCH" --state open --json number --jq '.[].number')" ]; then
-            gh pr edit "$BRANCH" --title "$title" --body-file "$RUNNER_TEMP/body.md"
+            pr_cmd=(gh pr edit "$BRANCH" --title "$title" --body-file "$RUNNER_TEMP/body.md")
           else
-            gh pr create --head "$BRANCH" --title "$title" --body-file "$RUNNER_TEMP/body.md"
+            pr_cmd=(gh pr create --head "$BRANCH" --title "$title" --body-file "$RUNNER_TEMP/body.md")
           fi
+          pr_status=0
+          pr_out=$("${pr_cmd[@]}" 2>&1) || pr_status=$?
+          if [ "$pr_status" -eq 0 ]; then
+            if [ -n "$pr_out" ]; then
+              printf '%s\n' "$pr_out"
+            fi
+            exit 0
+          fi
+          if [[ "$pr_out" == *"GitHub Actions is not permitted to create or approve pull requests"* ]]; then
+            compare_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/compare/main...${BRANCH}?expand=1"
+            {
+              echo
+              echo "> [!WARNING]"
+              echo "> Branch \`$BRANCH\` was pushed, but GitHub Actions is not permitted to create or approve pull requests while the repository setting is off."
+              echo "> Open the pull request by hand: [Open PR for \`$BRANCH\`]($compare_url)"
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::warning::Branch $BRANCH was pushed, but GitHub Actions is not permitted to create or approve pull requests; open it at $compare_url"
+            exit 0
+          fi
+          if [ -n "$pr_out" ]; then
+            printf '%s\n' "$pr_out" >&2
+          fi
+          exit "$pr_status"

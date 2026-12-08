@@ -81,6 +81,21 @@ pub enum ServiceStatus {
     NotLoaded,
 }
 
+/// What an installed unit is doing, as [`ServiceManager::run_state`] reads
+/// it: for a caller that must tell a unit a failed stop ended from one it
+/// left running, or one the manager is still ending.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunState {
+    /// It runs, or waits to be started again.
+    Runs,
+    /// The manager took a stop of it and has not finished it: it may not
+    /// run in a moment, or may still.
+    Stopping,
+    /// It does not run and will not on its own, as
+    /// [`ServiceManager::stopped_by_hand`] reads it.
+    Stopped,
+}
+
 /// How `state check` names an installed unit that does not run and will
 /// not on its own until later, as after a person stopped it by hand, in its
 /// manager's words.
@@ -152,6 +167,15 @@ pub trait ServiceManager {
     /// stopped it. By default, when the manager does not have it loaded.
     fn stopped_by_hand(&self, label: &ServiceLabel) -> Result<bool, ServiceError> {
         Ok(self.status(label)? == ServiceStatus::NotLoaded)
+    }
+    /// What `label`, installed, is doing now. By default from
+    /// [`ServiceManager::stopped_by_hand`]: a manager that cannot tell a
+    /// stop under way says such a unit runs.
+    fn run_state(&self, label: &ServiceLabel) -> Result<RunState, ServiceError> {
+        Ok(match self.stopped_by_hand(label)? {
+            true => RunState::Stopped,
+            false => RunState::Runs,
+        })
     }
     /// The words for a unit [`ServiceManager::stopped_by_hand`] finds.
     fn hand_stop(&self) -> HandStop {

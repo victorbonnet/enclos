@@ -244,6 +244,10 @@ impl Engine {
             );
         }
         self.wait_service_proxy(name)?;
+        // Until the session is recorded, which records the sandbox running,
+        // from before its namespace holder is made sure of: a lifecycle
+        // command that looked at the sandbox acts on what it read.
+        let turn = self.session_turn(name)?;
         let namespace = if let Some(holder) = holder
             && local.is_none()
         {
@@ -291,6 +295,7 @@ impl Engine {
                 self.failed_on_error(state, name, "dashboard", started)
             },
         )?;
+        drop(turn);
         running.session = Some(session.id.0);
         // What a second run names; without it, it names this process alone.
         let _ = lock.say(&running);

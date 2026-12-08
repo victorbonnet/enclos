@@ -10,6 +10,7 @@ use std::fs::File;
 use std::io::{IsTerminal, Write};
 use std::os::fd::AsFd;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use serde_json::{Value, json};
@@ -59,10 +60,13 @@ pub enum Sent {
     Nothing,
     Written,
     /// It could not be written, and why; `unsent` is what it said of a
-    /// failure, to be said on stderr instead, or it is lost.
+    /// failure, and `document` the whole of it, to be said on stderr
+    /// instead ([`unsent_line`]), or it is lost: a command that did its work,
+    /// such as an update that completed, keeps every field of its result.
     WriteFailed {
         why: String,
         unsent: Option<String>,
+        document: Value,
     },
     /// A second was refused. `first_failed` is why the first could not be
     /// written, if it could not; `unsent` what the documents said of a
@@ -78,6 +82,30 @@ static SENT: Mutex<Sent> = Mutex::new(Sent::Nothing);
 /// Where the JSON document goes: the stdout enclos was given, kept while
 /// its descriptor 1 points at stderr.
 static DOCUMENT: OnceLock<Mutex<File>> = OnceLock::new();
+
+/// Whether the last text enclos wrote to stderr ended with no newline, as a
+/// question waiting for its answer does: an answer typed ahead is echoed
+/// before the question is asked, so the stream itself has no newline after
+/// it, and a line written next would share the question's.
+static STDERR_MID_LINE: AtomicBool = AtomicBool::new(false);
+
+/// Notes that `text` was written to stderr, for [`fresh_stderr_line`].
+pub fn said_on_stderr(text: &str) {
+    if !text.is_empty() {
+        STDERR_MID_LINE.store(!text.ends_with('\n'), Ordering::Relaxed);
+    }
+}
+
+/// What starts a line written to stderr so that it starts a line of its
+/// own: a newline when the last text written there did not end with one,
+/// else nothing. A line-oriented reader of stderr, JSON Lines among them,
+/// then reads each line whole.
+pub fn fresh_stderr_line() -> &'static str {
+    match STDERR_MID_LINE.swap(false, Ordering::Relaxed) {
+        true => "\n",
+        false => "",
+    }
+}
 
 /// How `command`, by its word, prints: JSON with `--json`, which wins over
 /// `--text`; else text with `--text` or in a terminal, and JSON when piped,
@@ -120,7 +148,8 @@ pub fn output() -> Output {
 /// it says so, and the document stays on descriptor 1, with whatever else is
 /// printed there. (A stdout that was closed is `/dev/null` by then: Rust
 /// reopens it so before `main`, so a document there is lost unsaid, as with
-/// `>/dev/null`.)
+/// `>/dev/null`, unless the command asks [`document_unread`] first, as
+/// `runtime update` does before it changes anything.)
 fn keep_stdout_for_the_document() {
     let kept = rustix::io::fcntl_dupfd_cloexec(std::io::stdout(), 3).and_then(|kept| {
         rustix::stdio::dup2_stdout(std::io::stderr().as_fd())?;
@@ -144,14 +173,33 @@ pub fn json() -> bool {
 /// Prints `value` as the command's one JSON document. What became of it is
 /// kept, for [`sent`] to report as the command ends.
 pub fn emit(value: &Value) {
+    emit_with(value, write_document);
+}
+
+/// [`emit`], the document written by `write`.
+fn emit_with(value: &Value, write: impl FnOnce(&Value) -> std::io::Result<()>) {
     let mut sent = SENT.lock().unwrap_or_else(|e| e.into_inner());
+    *sent = sent_after(std::mem::replace(&mut *sent, Sent::Nothing), value, write);
+    let refused = matches!(*sent, Sent::SecondRefused { .. });
+    drop(sent);
+    debug_assert!(!refused, "a command writes one JSON document");
+}
+
+/// What became of the command's document once `value` is emitted, given
+/// what became of it before (`sent`): written by `write` when none was.
+fn sent_after(
+    sent: Sent,
+    value: &Value,
+    write: impl FnOnce(&Value) -> std::io::Result<()>,
+) -> Sent {
     let failure = || value["error"]["message"].as_str().map(str::to_owned);
-    *sent = match std::mem::replace(&mut *sent, Sent::Nothing) {
-        Sent::Nothing => match write_document(value) {
+    match sent {
+        Sent::Nothing => match write(value) {
             Ok(()) => Sent::Written,
             Err(e) => Sent::WriteFailed {
                 why: e.to_string(),
                 unsent: failure(),
+                document: value.clone(),
             },
         },
         // Two documents back to back are no JSON a reader takes.
@@ -159,15 +207,32 @@ pub fn emit(value: &Value) {
             first_failed: None,
             unsent: failure(),
         },
-        Sent::WriteFailed { why, unsent } => Sent::SecondRefused {
+        Sent::WriteFailed { why, unsent, .. } => Sent::SecondRefused {
             first_failed: Some(why),
             unsent: unsent.or_else(failure),
         },
         refused @ Sent::SecondRefused { .. } => refused,
-    };
-    let refused = matches!(*sent, Sent::SecondRefused { .. });
-    drop(sent);
-    debug_assert!(!refused, "a command writes one JSON document");
+    }
+}
+
+/// The line said on stderr for a document that could not be written: the
+/// document itself, every field of its result kept, with `message` as its
+/// `error`, which says why it is on stderr and what its own error said; or,
+/// with no document, that error alone. An `error` the document had of its
+/// own, whatever its shape, is kept whole in that error's `document_error`,
+/// never replaced.
+pub fn unsent_line(document: Option<Value>, message: &str, code: u8) -> String {
+    match document {
+        Some(Value::Object(mut fields)) => {
+            let mut error = error_body(message, kind(code), code);
+            if let Some(own) = fields.remove("error") {
+                error["document_error"] = own;
+            }
+            fields.insert("error".into(), error);
+            line(&Value::Object(fields))
+        }
+        _ => line(&error_text(message, code)),
+    }
 }
 
 fn write_document(value: &Value) -> std::io::Result<()> {
@@ -194,6 +259,72 @@ pub fn sent() -> Sent {
 /// command's are then the same by construction.
 pub fn conclude(result: Value, code: u8, message: impl FnOnce() -> String) -> u8 {
     emit(&with_error(result, code, message));
+    code
+}
+
+/// Why the command's JSON document would reach no one though its write
+/// succeeds, when that can be told before it is written: the stdout enclos
+/// was given is the null device open for reading and writing, or cannot be
+/// looked at. Rust reopens a descriptor 0, 1 or 2 closed at the start on
+/// the null device, for reading and writing, before `main`, so every write
+/// there succeeds and is read by no one. A stdout given so on purpose
+/// (`<>/dev/null`, or a parent that hands its children the null device
+/// open both ways) looks the same from here, so the reason says what is
+/// seen, not that stdout was closed. A shell's `>/dev/null` opens the null
+/// device for writing alone: a choice to drop the document, which this
+/// leaves alone. Only Linux is tested: that macOS reopens a closed stdout
+/// the same way is not checked.
+pub fn document_unread() -> Option<std::io::Error> {
+    match DOCUMENT.get() {
+        Some(document) => {
+            let document = document.lock().unwrap_or_else(|e| e.into_inner());
+            closed_at_start(document.as_fd())
+        }
+        None => closed_at_start(std::io::stdout().as_fd()),
+    }
+}
+
+/// Whether `fd` is the null device opened for reading and writing, as Rust
+/// reopens a standard descriptor closed when the program started; or why
+/// it cannot be looked at.
+fn closed_at_start(fd: std::os::fd::BorrowedFd<'_>) -> Option<std::io::Error> {
+    use rustix::fs::OFlags;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let looked = rustix::fs::fcntl_getfl(fd)
+        .map_err(std::io::Error::from)
+        .and_then(|flags| {
+            let at = File::from(fd.try_clone_to_owned()?).metadata()?;
+            Ok((flags, at))
+        });
+    let (flags, at) = match looked {
+        Ok(looked) => looked,
+        Err(why) => return Some(why),
+    };
+    // No null device to compare with: none to be.
+    let null = std::fs::metadata("/dev/null").ok()?;
+    let is_null = at.file_type().is_char_device()
+        && null.file_type().is_char_device()
+        && at.rdev() == null.rdev();
+    let both_ways = flags & OFlags::ACCMODE == OFlags::RDWR;
+    (is_null && both_ways).then(|| {
+        std::io::Error::other(
+            "stdout is the null device open for reading and writing, as a stdout closed when enclos started is reopened, so no one reads it",
+        )
+    })
+}
+
+/// As [`conclude`], for a document that [`document_unread`] says reaches no
+/// one (`why`): it is not written, and is kept as a document whose write
+/// failed, so that as the command ends what it says of a failure is said on
+/// stderr instead, as for any document that could not be written.
+pub fn conclude_unread(
+    result: Value,
+    code: u8,
+    message: impl FnOnce() -> String,
+    why: &std::io::Error,
+) -> u8 {
+    let unread = || std::io::Error::new(why.kind(), why.to_string());
+    emit_with(&with_error(result, code, message), |_| Err(unread()));
     code
 }
 
@@ -381,7 +512,7 @@ pub fn note(what: &str) {
         true => line(&json!({ "note": what })),
         false => format!("enclos: {what}"),
     };
-    let _ = writeln!(std::io::stderr(), "{shown}");
+    let _ = writeln!(std::io::stderr(), "{}{shown}", fresh_stderr_line());
 }
 
 fn kind(code: u8) -> &'static str {
@@ -559,6 +690,112 @@ mod tests {
         let mut versioned = value;
         versioned["schema_version"] = SCHEMA_VERSION.into();
         assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), versioned);
+    }
+
+    /// The null device opened for reading and writing is a descriptor
+    /// closed when the program started, as Rust reopens it; opened for
+    /// writing alone, as a shell's `>/dev/null` opens it, it is a choice to
+    /// drop the output. A file and a pipe are neither.
+    #[test]
+    fn only_the_null_device_open_both_ways_is_a_closed_stdout() {
+        use std::os::fd::AsFd;
+        let open = |read: bool| {
+            std::fs::OpenOptions::new()
+                .read(read)
+                .write(true)
+                .open("/dev/null")
+                .unwrap()
+        };
+        // Given so on purpose, it cannot be told from one closed at the
+        // start: the reason says what is seen, never that it was closed.
+        let why = closed_at_start(open(true).as_fd()).expect("as Rust reopens it");
+        let why = why.to_string();
+        assert!(
+            why.starts_with("stdout is the null device open for reading and writing"),
+            "{why}"
+        );
+        assert!(!why.contains("was closed"), "{why}");
+        assert!(closed_at_start(open(false).as_fd()).is_none());
+        let dir = tempfile::tempdir().unwrap();
+        let file = File::create(dir.path().join("doc")).unwrap();
+        assert!(closed_at_start(file.as_fd()).is_none());
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        assert!(closed_at_start(writer.as_fd()).is_none());
+    }
+
+    /// An update that completed, whose document's write fails as on a pipe
+    /// whose reader left: the whole document is kept, and the line said on
+    /// stderr instead holds every field of its result, with an `error` that
+    /// says why it is there. With no document, the error alone.
+    #[test]
+    fn a_completed_result_whose_write_fails_is_said_whole_on_stderr() {
+        let result = json!({
+            "sandbox": "home",
+            "runtime": "hermes",
+            "updated": true,
+            "version_before": "0.23.0",
+            "version_after": "0.24.0",
+            "services": "started_again",
+            "log": "/home/u/.enclos/sandboxes/home/logs/update.log",
+        });
+        let broken = |_: &Value| Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
+        let sent = sent_after(Sent::Nothing, &result, broken);
+        let Sent::WriteFailed {
+            why,
+            unsent,
+            document,
+        } = sent
+        else {
+            panic!("{sent:?}");
+        };
+        assert!(!why.is_empty());
+        // It succeeded: no error of its own to keep.
+        assert_eq!(unsent, None);
+        assert_eq!(document, result);
+        let message =
+            format!("cannot write the JSON document ({why}); the command itself succeeded");
+        let said = unsent_line(Some(document), &message, exit::ERROR);
+        assert!(!said.contains('\n'), "{said}");
+        let read: Value = serde_json::from_str(&said).unwrap();
+        for (field, value) in result.as_object().unwrap() {
+            assert_eq!(&read[field], value, "{field}: {said}");
+        }
+        assert_eq!(read["error"]["message"], message.as_str(), "{said}");
+        assert_eq!(read["error"]["exit_code"], exit::ERROR, "{said}");
+        assert_eq!(read["schema_version"], SCHEMA_VERSION, "{said}");
+
+        let alone: Value = serde_json::from_str(&unsent_line(None, "lost", exit::ERROR)).unwrap();
+        assert_eq!(alone, {
+            let mut v = error_text("lost", exit::ERROR);
+            v["schema_version"] = SCHEMA_VERSION.into();
+            v
+        });
+    }
+
+    /// A document that has an `error` of its own when its write fails, a
+    /// result field or a failed command's error: the line said on stderr
+    /// keeps it whole, apart from the error that says why the document is
+    /// there, which never replaces it.
+    #[test]
+    fn a_document_whose_write_fails_keeps_its_own_error() {
+        let message = "cannot write the JSON document (broken pipe); the command itself succeeded";
+        for own in [
+            json!("push key unreadable"),
+            error_body("it did not stop", "error", exit::ERROR),
+        ] {
+            let result = json!({"sandbox": "home", "error": own.clone()});
+            let said = unsent_line(Some(result), message, exit::ERROR);
+            let read: Value = serde_json::from_str(&said).unwrap();
+            assert_eq!(read["sandbox"], "home", "{said}");
+            assert_eq!(read["error"]["message"], message, "{said}");
+            assert_eq!(read["error"]["exit_code"], exit::ERROR, "{said}");
+            assert_eq!(read["error"]["document_error"], own, "{said}");
+        }
+        // With none of its own, none is added.
+        let said = unsent_line(Some(json!({"sandbox": "home"})), message, exit::ERROR);
+        let read: Value = serde_json::from_str(&said).unwrap();
+        assert!(read["error"].get("document_error").is_none(), "{said}");
     }
 
     /// A document and each line of JSON Lines say their shape.

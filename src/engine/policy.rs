@@ -390,6 +390,33 @@ impl Engine {
         Ok(self.record(name)?.backend)
     }
 
+    /// Refuses `snapshot`, `what` of sandbox `name`, as a policy to put in
+    /// force when it was resolved with a runtime's layer and the sandbox has
+    /// no such runtime recorded: those destinations come with a recorded
+    /// runtime alone, never back from history, a pending change or an
+    /// earlier enclos's interrupted install (design §7). The snapshot itself
+    /// is kept where it is.
+    pub(super) fn refuse_layer_without_its_runtime(
+        &self,
+        name: &SandboxName,
+        snapshot: &PolicySnapshot,
+        what: &str,
+    ) -> Result<()> {
+        let recorded = self.record(name)?.runtime;
+        let Some(runtime) = snapshot.layer_without_its_runtime(recorded) else {
+            return Ok(());
+        };
+        let has = match recorded {
+            None => "it has no runtime recorded".to_owned(),
+            Some(other) => format!("{other} is its runtime recorded, not {runtime}"),
+        };
+        Err(Error::Session {
+            what: format!(
+                "{what} of sandbox {name} was resolved with {runtime}'s destinations, and {has}: those destinations come only with {runtime} recorded as installed, so it is not put in force, and nothing was changed"
+            ),
+        })
+    }
+
     /// The limits `policy`'s programs run under in sandbox `record`: checked
     /// again against its backend, though stored checked, and against the
     /// hard limits enclos itself runs under, so a session is refused before
@@ -445,6 +472,31 @@ impl Engine {
         let record = self.record(name)?;
         self.launch_limits(&record, &self.active_policy(name)?.1.policy)?;
         Ok(())
+    }
+
+    /// Destinations `runtime`'s adapter declares that sandbox `name`'s active
+    /// policy cannot reach on port 443, decided with the proxy's own rule
+    /// ([`crate::proxy::decide::allowed`]): empty in public mode.
+    pub fn unreachable_destinations(
+        &self,
+        name: &SandboxName,
+        runtime: &dyn crate::runtime::RuntimeAdapter,
+    ) -> Result<Vec<String>> {
+        let (_, snapshot) = self.active_policy(name)?;
+        let layer = crate::policy::file::PolicyFile::parse(
+            &format!("{} adapter", runtime.kind()),
+            runtime.endpoints(),
+        )?;
+        let mut missing = Vec::new();
+        for host in layer.network.allow_add {
+            let Ok(dest) = crate::proxy::decide::Destination::parse(&host, 443) else {
+                continue;
+            };
+            if !crate::proxy::decide::allowed(&snapshot.policy, &dest) && !missing.contains(&host) {
+                missing.push(host);
+            }
+        }
+        Ok(missing)
     }
 
     /// Writes the file first, so the active version never runs ahead of it:
