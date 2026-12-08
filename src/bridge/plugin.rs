@@ -462,17 +462,10 @@ impl PluginCloser {
 /// commit `a59cb1c9` won about one attempt in three on Linux with a
 /// full-rate swap loop in a native program that repeats the same
 /// check-then-connect sequence; it did not measure this Rust code or macOS.
-/// The number of attempts is not what bounds the exposure.
 ///
-/// The race is accepted, not closed. If a sandbox wins it, the exposure is
-/// one fixed `hello` (the agent's own token, which the sandbox already holds,
-/// plus the bridge's capabilities) written to a socket the sandbox could not
-/// reach itself; the person's messages follow only if that listener answers
-/// with a well-formed plugin `hello`, and the bridge checks no token or
-/// agent name in it (the peer check is its own card). A directory descriptor
-/// alone would not close the race: the leaf `main.sock` stays followable, so
-/// closing it needs the peer checked after connect (its own card), not only
-/// a descriptor.
+/// The race is not closed. A directory descriptor alone would not
+/// close it: the leaf `main.sock` stays followable, so closing it needs the
+/// peer checked after connect (its own card), not only a descriptor.
 fn refuse_linked_folder(socket: &Path) -> Result<(), PluginError> {
     let Some(folder) = socket.parent() else {
         return Ok(());
