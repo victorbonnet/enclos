@@ -4,7 +4,7 @@ status: accepted
 
 # On Linux, `enclos dashboard` opens a sandbox's dashboard to the user running it
 
-Proposed amendment: [0063](0063-a-dashboard-on-macos-uses-a-private-inherited-socket.md) supersedes this decision's macOS exception. It implements `enclos dashboard` there through a private inherited socket; this decision's Linux namespace relay remains in force.
+Proposed amendment: [0063](0063-a-dashboard-on-macos-uses-a-private-inherited-socket.md) supersedes this decision's macOS exception. It implements `enclos dashboard` there through a private inherited socket; this decision's Linux namespace relay remains in force, and now also enforces the same random 256-bit URL capability, loopback `Host`/matching `Origin` HTTP gate, and `Referrer-Policy: no-referrer` header against DNS rebinding and cross-origin requests from a same-uid browser.
 
 Amends [0028](0028-a-runtime-listens-and-its-sessions-reach-its-service.md) for the bubblewrap backend.
 

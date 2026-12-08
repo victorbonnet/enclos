@@ -3,11 +3,12 @@
 //! macOS inherits a host-bound private Unix listener (ADR 0063, proposed).
 //! The runtime's dashboard runs as a recorded session under the sandbox's
 //! policy, its port read from the host as the runtime's service's is
-//! (`listener`), and the host's 127.0.0.1 at the sandbox's reserved port is
-//! opened to this user alone (`host_listener`), each connection passed to
-//! that port through the namespace holder's way in. It lives as long as the
-//! command: told to end, it ends the session and the listener and records
-//! the end. One runs per sandbox at a time (`lock`).
+//! (`listener`), and the host's 127.0.0.1 is opened to this user alone
+//! (`host_listener`), gating each connection on a random 256-bit URL
+//! capability, loopback `Host`, and matching loopback `Origin` (`http`) and
+//! adding `Referrer-Policy: no-referrer` to responses before relaying. It
+//! lives as long as the command: told to end, it ends the session and the
+//! listener and records the end. One runs per sandbox at a time (`lock`).
 
 mod host_listener;
 mod http;
@@ -50,7 +51,7 @@ pub struct DashboardOpen {
     /// A host loopback port: the sandbox's reserved proxy-range port on
     /// Linux, a kernel-chosen port outside that range on macOS.
     pub port: u16,
-    /// The host-verified URL. On macOS its random path is a credential.
+    /// The host-verified URL. Its random path is a credential.
     pub url: String,
     /// The uid it serves alone: the user running it.
     pub user: u32,
@@ -184,7 +185,7 @@ impl Engine {
             runtime.as_ref(),
             &super::listener::HostServices::default(),
         )?;
-        let mut url = format!("http://127.0.0.1:{}{}", record.proxy_port, dashboard.page);
+        let mut url = String::new();
         self.layout
             .create_sandbox_run_dir(name.as_str())
             .map_err(|source| crate::layout::LayoutError::Io {
@@ -215,6 +216,20 @@ impl Engine {
                 })?,
                 !task_board,
             )?)
+        } else {
+            None
+        };
+        let namespace_prefix = if local.is_none() {
+            let prefix = http::random_prefix().map_err(|error| Error::Dashboard {
+                what: format!("cannot prepare the dashboard capability of sandbox {name}: {error}"),
+            })?;
+            url = format!(
+                "http://127.0.0.1:{}{}{}",
+                record.proxy_port,
+                prefix,
+                dashboard.page.trim_start_matches('/')
+            );
+            Some(prefix)
         } else {
             None
         };
@@ -354,6 +369,9 @@ impl Engine {
                             host_listener::owner_on_host,
                             way_in,
                             port,
+                            namespace_prefix
+                                .clone()
+                                .expect("prepared namespace capability"),
                         )
                         .map_err(|e| {
                             format!(

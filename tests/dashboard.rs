@@ -52,13 +52,16 @@ server.serve_forever()
 "#;
 
 /// A client, in Python, run as the second user: connects to 127.0.0.1 at
-/// the port given, asks for the page, and prints how many bytes came back.
+/// the port given, asks for the path given, and prints how many bytes came back.
 const CLIENT: &str = r#"
 import socket, sys
-c = socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=10)
+port = int(sys.argv[1])
+path = sys.argv[2]
+c = socket.create_connection(("127.0.0.1", port), timeout=10)
 got = b""
 try:
-    c.sendall(b"GET / HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n")
+    req = f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n".encode()
+    c.sendall(req)
     while True:
         chunk = c.recv(4096)
         if not chunk:
@@ -259,13 +262,13 @@ impl Drop for Dashboard {
     }
 }
 
-/// What `GET /` at 127.0.0.1:`port` answers this user, whole.
-fn page(port: u16) -> String {
+/// What `GET <path>` at 127.0.0.1:`port` with `Host: <host>` answers this user, whole.
+fn page(port: u16, path: &str, host: &str) -> String {
     let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
-    write!(stream, "GET / HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\n\r\n").unwrap();
+    write!(stream, "GET {path} HTTP/1.1\r\nHost: {host}\r\n\r\n").unwrap();
     let mut answer = String::new();
     stream.read_to_string(&mut answer).unwrap();
     answer
@@ -284,11 +287,12 @@ fn other_user() {
     }
 }
 
-/// What [`CLIENT`], run as the second user, says of 127.0.0.1:`port`.
-fn as_other_user(port: u16) -> String {
+/// What [`CLIENT`], run as the second user, says of 127.0.0.1:`port` at `path`.
+fn as_other_user(port: u16, path: &str) -> String {
     let out = Command::new("sudo")
         .args(["-n", "-u", OTHER, "/usr/bin/python3", "-I", "-c", CLIENT])
         .arg(port.to_string())
+        .arg(path)
         .current_dir("/")
         .output()
         .unwrap();
@@ -326,13 +330,49 @@ fn on_a_runner_the_dashboard_serves_its_user_alone_until_ctrl_c() {
     let lab = Lab::new();
     let port = lab.proxy_port();
     let mut first = lab.dashboard();
-    assert_eq!(first.url, format!("http://127.0.0.1:{port}/"));
+    let origin = format!("http://127.0.0.1:{port}");
+    let path = first
+        .url
+        .strip_prefix(&origin)
+        .expect("dashboard url starts with http://127.0.0.1:<port>");
+    let capability = path
+        .strip_prefix('/')
+        .and_then(|rest| rest.strip_suffix('/'))
+        .expect("dashboard url carries a capability prefix");
+    assert_eq!(capability.len(), 64, "{}", first.url);
+    assert!(
+        capability.bytes().all(|b| b.is_ascii_hexdigit()),
+        "{}",
+        first.url
+    );
 
-    let answer = page(port);
+    let host = format!("127.0.0.1:{port}");
+    let without_capability = page(port, "/", &host);
+    assert!(
+        without_capability.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+        "{without_capability}"
+    );
+    assert!(
+        !without_capability.contains("token"),
+        "{without_capability}"
+    );
+
+    let rebound_host = page(port, path, &format!("evil.example:{port}"));
+    assert!(
+        rebound_host.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+        "{rebound_host}"
+    );
+    assert!(!rebound_host.contains("token"), "{rebound_host}");
+
+    let answer = page(port, path, &host);
     assert!(answer.starts_with("HTTP/1.0 200"), "{answer}");
+    assert!(
+        answer.contains("Referrer-Policy: no-referrer\r\n"),
+        "{answer}"
+    );
     assert!(answer.contains("stand-in dashboard, token "), "{answer}");
 
-    let refused = as_other_user(port);
+    let refused = as_other_user(port, path);
     assert!(refused.contains("bytes 0"), "{refused}");
     assert!(!refused.contains("token"), "{refused}");
     // The control: the second user reaches this user's other servers.
@@ -343,7 +383,7 @@ fn on_a_runner_the_dashboard_serves_its_user_alone_until_ctrl_c() {
             let _ = stream.write_all(b"control\n");
         }
     });
-    let served = as_other_user(control_port);
+    let served = as_other_user(control_port, "/");
     assert!(served.contains("bytes 8"), "{served}");
     let uid = String::from_utf8(
         Command::new("id")
@@ -371,7 +411,8 @@ fn on_a_runner_the_dashboard_serves_its_user_alone_until_ctrl_c() {
     assert_eq!(second.status.code(), Some(1), "{second:?}");
     assert!(why.contains("already has a dashboard"), "{why}");
     assert!(why.contains(&format!("pid {}", first.child.id())), "{why}");
-    assert!(page(port).contains("stand-in dashboard"));
+    assert!(!why.contains(capability), "{why}");
+    assert!(page(port, path, &host).contains("stand-in dashboard"));
 
     let exit = first.interrupt();
     let said = first.said();
