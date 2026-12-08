@@ -15,9 +15,25 @@ const MAX_HEADERS: usize = 64 * 1024;
 const MAX_INTERIM_RESPONSES: usize = 8;
 const HEADER_WAIT: Duration = Duration::from_secs(5);
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Body {
+    /// No body follows the headers.
+    None,
+    /// This many body bytes still have to be moved from the client.
+    Length(u64),
+    /// A chunked body; relay until the terminating zero-length chunk.
+    Chunked,
+    /// Framing the proxy cannot bound (conflicting `Content-Length`, a
+    /// transfer coding other than chunked): relay nothing and leave the
+    /// exchange to the runtime.
+    Unknown,
+}
+
 pub(super) struct Request {
     pub bytes: Vec<u8>,
     pub upgrade: bool,
+    pub body: Body,
+    pub expect_continue: bool,
 }
 
 /// Generates a random 256-bit URL capability prefix (`/<64-hex>/`).
@@ -141,10 +157,14 @@ fn parse_loopback_origin(value: &[u8]) -> Option<(&'static str, u16)> {
     parse_loopback_host(&trimmed[7..])
 }
 
-fn has_upgrade_token(value: &[u8]) -> bool {
+fn has_token(value: &[u8], expected: &[u8]) -> bool {
     value
         .split(|byte| *byte == b',')
-        .any(|token| token.trim_ascii().eq_ignore_ascii_case(b"upgrade"))
+        .any(|token| token.trim_ascii().eq_ignore_ascii_case(expected))
+}
+
+fn has_upgrade_token(value: &[u8]) -> bool {
+    has_token(value, b"upgrade")
 }
 
 fn rewrite(bytes: &[u8], headers_end: usize, prefix: &str) -> io::Result<Request> {
@@ -190,6 +210,10 @@ fn rewrite(bytes: &[u8], headers_end: usize, prefix: &str) -> io::Result<Request
     let mut upgrade_websocket = false;
     let mut upgrade_count = 0usize;
     let mut connection_upgrade = false;
+    let mut expect_continue = false;
+    let mut content_length: Option<u64> = None;
+    let mut content_length_invalid = false;
+    let mut transfer_encoding_chunked: Option<bool> = None;
     let mut host: Option<(&'static str, u16)> = None;
     let mut origin: Option<(&'static str, u16)> = None;
     for line in lines {
@@ -231,6 +255,35 @@ fn rewrite(bytes: &[u8], headers_end: usize, prefix: &str) -> io::Result<Request
         }
         if key.eq_ignore_ascii_case(b"connection") && has_upgrade_token(value) {
             connection_upgrade = true;
+        }
+        if key.eq_ignore_ascii_case(b"expect") && has_token(value, b"100-continue") {
+            expect_continue = true;
+        }
+        if key.eq_ignore_ascii_case(b"content-length") {
+            if content_length.is_some() || content_length_invalid {
+                content_length_invalid = true;
+            } else {
+                let trimmed = value.trim_ascii();
+                let parsed = (!trimmed.is_empty() && trimmed.iter().all(u8::is_ascii_digit))
+                    .then(|| {
+                        std::str::from_utf8(trimmed)
+                            .ok()
+                            .and_then(|s| s.parse().ok())
+                    })
+                    .flatten();
+                match parsed {
+                    Some(length) => content_length = Some(length),
+                    None => content_length_invalid = true,
+                }
+            }
+        }
+        if key.eq_ignore_ascii_case(b"transfer-encoding") {
+            let last = value
+                .split(|byte| *byte == b',')
+                .next_back()
+                .map(<[u8]>::trim_ascii)
+                .unwrap_or_default();
+            transfer_encoding_chunked = Some(last.eq_ignore_ascii_case(b"chunked"));
         }
         if key.eq_ignore_ascii_case(b"upgrade") {
             upgrade_count += 1;
@@ -276,10 +329,26 @@ fn rewrite(bytes: &[u8], headers_end: usize, prefix: &str) -> io::Result<Request
         )
         .as_bytes(),
     );
+    let already_read = bytes[headers_end..].len() as u64;
+    let body = if let Some(chunked) = transfer_encoding_chunked {
+        if chunked {
+            Body::Chunked
+        } else {
+            Body::Unknown
+        }
+    } else if content_length_invalid {
+        Body::Unknown
+    } else if let Some(length) = content_length {
+        Body::Length(length.saturating_sub(already_read))
+    } else {
+        Body::None
+    };
     result.extend_from_slice(&bytes[headers_end..]);
     Ok(Request {
         bytes: result,
         upgrade,
+        body,
+        expect_continue,
     })
 }
 
@@ -384,6 +453,278 @@ fn with_no_referrer(answer: &[u8]) -> Vec<u8> {
     out
 }
 
+enum SizePart {
+    Digits,
+    Bws,
+    Ext,
+}
+
+enum ChunkState {
+    Size {
+        size: u64,
+        has_digits: bool,
+        part: SizePart,
+        expect_lf: bool,
+        line_len: usize,
+    },
+    Data {
+        remaining: u64,
+    },
+    DataEnd {
+        expect_lf: bool,
+    },
+    Trailer {
+        line_len: usize,
+        expect_lf: bool,
+    },
+    Done,
+}
+
+/// Incremental HTTP/1.1 chunked transfer-coding scanner. Reports `Ok(true)`
+/// once the terminating zero-length chunk, any trailer lines, and the final
+/// empty line have been seen.
+struct ChunkedScanner {
+    state: ChunkState,
+}
+
+impl ChunkedScanner {
+    fn new() -> Self {
+        Self {
+            state: Self::size_state(),
+        }
+    }
+
+    fn size_state() -> ChunkState {
+        ChunkState::Size {
+            size: 0,
+            has_digits: false,
+            part: SizePart::Digits,
+            expect_lf: false,
+            line_len: 0,
+        }
+    }
+
+    fn feed(&mut self, bytes: &[u8]) -> io::Result<bool> {
+        let mut pos = 0;
+        while pos < bytes.len() {
+            match &mut self.state {
+                ChunkState::Done => return Ok(true),
+                ChunkState::Data { remaining } => {
+                    let skip = (*remaining).min((bytes.len() - pos) as u64) as usize;
+                    pos += skip;
+                    *remaining -= skip as u64;
+                    if *remaining == 0 {
+                        self.state = ChunkState::DataEnd { expect_lf: false };
+                    }
+                }
+                ChunkState::DataEnd { expect_lf } => {
+                    let byte = bytes[pos];
+                    pos += 1;
+                    if *expect_lf {
+                        if byte != b'\n' {
+                            return Err(invalid());
+                        }
+                        self.state = Self::size_state();
+                    } else if byte == b'\r' {
+                        *expect_lf = true;
+                    } else if byte == b'\n' {
+                        self.state = Self::size_state();
+                    } else {
+                        return Err(invalid());
+                    }
+                }
+                ChunkState::Size {
+                    size,
+                    has_digits,
+                    part,
+                    expect_lf,
+                    line_len,
+                } => {
+                    let byte = bytes[pos];
+                    pos += 1;
+                    if *expect_lf {
+                        if byte != b'\n' {
+                            return Err(invalid());
+                        }
+                        if !*has_digits || matches!(part, SizePart::Bws) {
+                            return Err(invalid());
+                        }
+                        self.state = if *size == 0 {
+                            ChunkState::Trailer {
+                                line_len: 0,
+                                expect_lf: false,
+                            }
+                        } else {
+                            ChunkState::Data { remaining: *size }
+                        };
+                        continue;
+                    }
+                    if byte == b'\r' {
+                        *expect_lf = true;
+                    } else if byte == b'\n' {
+                        if !*has_digits || matches!(part, SizePart::Bws) {
+                            return Err(invalid());
+                        }
+                        self.state = if *size == 0 {
+                            ChunkState::Trailer {
+                                line_len: 0,
+                                expect_lf: false,
+                            }
+                        } else {
+                            ChunkState::Data { remaining: *size }
+                        };
+                    } else {
+                        *line_len += 1;
+                        if *line_len > MAX_HEADERS {
+                            return Err(invalid());
+                        }
+                        match part {
+                            SizePart::Ext => {}
+                            SizePart::Bws => match byte {
+                                b' ' | b'\t' => {}
+                                b';' => *part = SizePart::Ext,
+                                _ => return Err(invalid()),
+                            },
+                            SizePart::Digits => match byte {
+                                b'0'..=b'9' => {
+                                    *size = size
+                                        .checked_mul(16)
+                                        .and_then(|n| n.checked_add(u64::from(byte - b'0')))
+                                        .ok_or_else(invalid)?;
+                                    *has_digits = true;
+                                }
+                                b'a'..=b'f' => {
+                                    *size = size
+                                        .checked_mul(16)
+                                        .and_then(|n| n.checked_add(u64::from(byte - b'a' + 10)))
+                                        .ok_or_else(invalid)?;
+                                    *has_digits = true;
+                                }
+                                b'A'..=b'F' => {
+                                    *size = size
+                                        .checked_mul(16)
+                                        .and_then(|n| n.checked_add(u64::from(byte - b'A' + 10)))
+                                        .ok_or_else(invalid)?;
+                                    *has_digits = true;
+                                }
+                                b';' if *has_digits => *part = SizePart::Ext,
+                                b' ' | b'\t' if *has_digits => *part = SizePart::Bws,
+                                _ => return Err(invalid()),
+                            },
+                        }
+                    }
+                }
+                ChunkState::Trailer {
+                    line_len,
+                    expect_lf,
+                } => {
+                    let byte = bytes[pos];
+                    pos += 1;
+                    if *expect_lf {
+                        if byte != b'\n' {
+                            return Err(invalid());
+                        }
+                        if *line_len == 0 {
+                            self.state = ChunkState::Done;
+                            return Ok(true);
+                        }
+                        *line_len = 0;
+                        *expect_lf = false;
+                        continue;
+                    }
+                    if byte == b'\r' {
+                        *expect_lf = true;
+                    } else if byte == b'\n' {
+                        if *line_len == 0 {
+                            self.state = ChunkState::Done;
+                            return Ok(true);
+                        }
+                        *line_len = 0;
+                    } else {
+                        *line_len += 1;
+                        if *line_len > MAX_HEADERS {
+                            return Err(invalid());
+                        }
+                    }
+                }
+            }
+        }
+        Ok(matches!(self.state, ChunkState::Done))
+    }
+}
+
+/// Relays the remaining HTTP request body from the client to the runtime while
+/// `begin` waits for the final response block after forwarding an interim `1xx`.
+fn relay_request_body(
+    client: &mut TcpStream,
+    upstream: &mut UnixStream,
+    body: &Body,
+    forwarded: &[u8],
+) -> io::Result<()> {
+    let mut scanner = match body {
+        Body::None | Body::Unknown | Body::Length(0) => return Ok(()),
+        Body::Length(_) => None,
+        Body::Chunked => {
+            let mut scanner = ChunkedScanner::new();
+            if scanner.feed(forwarded)? {
+                return Ok(());
+            }
+            Some(scanner)
+        }
+    };
+    client.set_read_timeout(Some(crate::proxy::IDLE_TIMEOUT))?;
+    let result = (|| -> io::Result<()> {
+        upstream.set_write_timeout(Some(crate::proxy::IDLE_TIMEOUT))?;
+        let mut buf = [0u8; 8192];
+        match body {
+            Body::Length(left) => {
+                let mut remaining = *left;
+                while remaining > 0 {
+                    let limit = remaining.min(buf.len() as u64) as usize;
+                    let n = match client.read(&mut buf[..limit]) {
+                        Ok(n) => n,
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(err) => return Err(err),
+                    };
+                    if n == 0 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "client closed before completing request body",
+                        ));
+                    }
+                    upstream.write_all(&buf[..n])?;
+                    remaining -= n as u64;
+                }
+                Ok(())
+            }
+            Body::Chunked => {
+                let scanner = scanner.as_mut().expect("chunked scanner initialized");
+                loop {
+                    let n = match client.read(&mut buf) {
+                        Ok(n) => n,
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(err) => return Err(err),
+                    };
+                    if n == 0 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "client closed before completing chunked request body",
+                        ));
+                    }
+                    let done = scanner.feed(&buf[..n])?;
+                    upstream.write_all(&buf[..n])?;
+                    if done {
+                        return Ok(());
+                    }
+                }
+            }
+            Body::None | Body::Unknown => unreachable!(),
+        }
+    })();
+    let _ = client.set_read_timeout(None);
+    result
+}
+
 /// Do not tunnel an Upgrade attempt until the runtime actually switches.
 /// A rejected handshake gets a complete error response and closes, even if
 /// the runtime tries to keep that connection alive. Ordinary HTTP responses
@@ -415,14 +756,20 @@ pub(super) fn begin(
         let _ = upstream.set_read_timeout(None);
         let _ = client.set_write_timeout(None);
     } else {
+        let forwarded_start =
+            header_end(&request.bytes).expect("rewrite wrote the header terminator");
+        let forwarded = &request.bytes[forwarded_start..];
         upstream.set_read_timeout(Some(crate::proxy::IDLE_TIMEOUT))?;
         client.set_write_timeout(Some(HEADER_WAIT))?;
         let mut pending = Vec::new();
         let mut interim_count = 0usize;
+        let mut relayed = false;
         loop {
             let answer = read_headers_after(upstream, pending)?;
             let end = header_end(&answer).expect("read_headers_after found the terminator");
-            if response_status_code(&answer).is_some_and(is_interim_status) {
+            if let Some(status) =
+                response_status_code(&answer).filter(|&code| is_interim_status(code))
+            {
                 interim_count += 1;
                 if interim_count > MAX_INTERIM_RESPONSES {
                     respond(client, "502 Bad Gateway");
@@ -431,6 +778,10 @@ pub(super) fn begin(
                     ));
                 }
                 client.write_all(&answer[..end])?;
+                if !relayed && (!request.expect_continue || status == 100) {
+                    relayed = true;
+                    relay_request_body(client, upstream, &request.body, forwarded)?;
+                }
                 pending = answer[end..].to_vec();
                 continue;
             }
@@ -841,5 +1192,162 @@ mod tests {
         let _ = browser.read_to_string(&mut answer);
         assert!(answer.contains("HTTP/1.1 502 Bad Gateway\r\n"));
         server.join().unwrap();
+    }
+
+    #[test]
+    fn a_client_that_waits_for_the_interim_100_gets_its_body_relayed() {
+        let listener = crate::test_ports::tcp_listener(std::net::Ipv4Addr::LOCALHOST);
+        let mut browser = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        browser.set_read_timeout(Some(HEADER_WAIT)).unwrap();
+        browser.set_write_timeout(Some(HEADER_WAIT)).unwrap();
+        let (mut client, _) = listener.accept().unwrap();
+        let (mut upstream, mut runtime) = UnixStream::pair().unwrap();
+        let proxy = std::thread::spawn(move || {
+            let request = authorize(&mut client, "/capability/").unwrap();
+            begin(&mut client, &mut upstream, request).unwrap();
+            drop(upstream);
+            let _ = client.shutdown(std::net::Shutdown::Both);
+            drop(client);
+        });
+        let server = std::thread::spawn(move || {
+            runtime.set_read_timeout(Some(HEADER_WAIT)).unwrap();
+            runtime.set_write_timeout(Some(HEADER_WAIT)).unwrap();
+            let request = read_headers(&mut runtime).unwrap();
+            let end = header_end(&request).unwrap();
+            let mut body = request[end..].to_vec();
+            runtime.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").unwrap();
+            while body.len() < 5 {
+                let mut part = [0u8; 5];
+                let need = 5 - body.len();
+                let n = runtime.read(&mut part[..need]).unwrap();
+                assert!(n > 0, "runtime saw EOF before 5 body bytes");
+                body.extend_from_slice(&part[..n]);
+            }
+            runtime
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nReferrer-Policy: unsafe-url\r\nContent-Length: 2\r\n\r\nok",
+                )
+                .unwrap();
+            body
+        });
+        browser
+            .write_all(
+                b"POST /capability/upload HTTP/1.1\r\nHost: 127.0.0.1:41003\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\n",
+            )
+            .unwrap();
+        let interim = read_headers(&mut browser).unwrap();
+        let interim_end = header_end(&interim).unwrap();
+        assert_eq!(&interim[..interim_end], b"HTTP/1.1 100 Continue\r\n\r\n");
+        browser.write_all(b"abcde").unwrap();
+        let mut tail = interim[interim_end..].to_vec();
+        browser.read_to_end(&mut tail).unwrap();
+        let final_response = String::from_utf8(tail).unwrap();
+        assert!(final_response.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(!final_response.contains("unsafe-url"));
+        assert_eq!(
+            final_response
+                .matches("Referrer-Policy: no-referrer\r\n")
+                .count(),
+            1,
+            "final response must contain exactly one Referrer-Policy: no-referrer"
+        );
+        assert!(final_response.ends_with("\r\n\r\nok"));
+        proxy.join().unwrap();
+        assert_eq!(server.join().unwrap(), b"abcde");
+    }
+
+    #[test]
+    fn chunked_scanner_handles_arbitrary_splits_trailers_and_rejects_malformed_input() {
+        let payload = b"5;ext=1\r\nhello\r\na ;foo=bar\r\n0123456789\r\n00;done\r\nX-Trailer: yes\r\nX-More: ok\r\n\r\n";
+        for step in [1usize, 2, 3, 7, payload.len()] {
+            let mut scanner = ChunkedScanner::new();
+            let mut offset = 0;
+            while offset < payload.len() {
+                let end = (offset + step).min(payload.len());
+                let done = scanner.feed(&payload[offset..end]).unwrap();
+                if end < payload.len() {
+                    assert!(!done, "finished early at offset {end} (step {step})");
+                } else {
+                    assert!(done, "did not finish at terminator (step {step})");
+                }
+                offset = end;
+            }
+        }
+        // Bare LF line endings and pipelined bytes after terminator.
+        let mut scanner = ChunkedScanner::new();
+        assert!(scanner.feed(b"1\na\n0\nX-End: 1\n\nGET /next").unwrap());
+
+        for bad in [
+            b"\r\n".as_slice(),
+            b"zz\r\n",
+            b"5 \r\nhello\r\n0\r\n\r\n",
+            b"10000000000000000\r\n",
+            b"2\r\nabXX",
+            b"1\ra\r\n0\r\n\r\n",
+            b"1\r\na\r0\r\n\r\n",
+            b"0\r\nX-Trailer: a\rb\r\n\r\n",
+        ] {
+            let mut scanner = ChunkedScanner::new();
+            assert_eq!(
+                scanner.feed(bad).unwrap_err().kind(),
+                io::ErrorKind::InvalidData,
+                "expected malformed chunked input {bad:?} to fail"
+            );
+        }
+        let mut oversized_size = vec![b'0'; 1];
+        oversized_size.push(b';');
+        oversized_size.resize(MAX_HEADERS + 2, b'a');
+        assert_eq!(
+            ChunkedScanner::new()
+                .feed(&oversized_size)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        let mut oversized_trailer = b"0\r\n".to_vec();
+        oversized_trailer.resize(oversized_trailer.len() + MAX_HEADERS + 1, b'x');
+        assert_eq!(
+            ChunkedScanner::new()
+                .feed(&oversized_trailer)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn request_framing_records_body_and_expect_continue() {
+        let parsed = |raw: &[u8]| {
+            let end = header_end(raw).unwrap();
+            rewrite(raw, end, "/capability/").unwrap()
+        };
+        let r = parsed(b"GET /capability/ HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert_eq!(r.body, Body::None);
+        assert!(!r.expect_continue);
+
+        let r = parsed(
+            b"POST /capability/ HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nExpect: 100-Continue\r\n\r\nab",
+        );
+        assert_eq!(r.body, Body::Length(3));
+        assert!(r.expect_continue);
+
+        let r = parsed(
+            b"POST /capability/ HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\n",
+        );
+        assert_eq!(r.body, Body::Unknown);
+
+        let r =
+            parsed(b"POST /capability/ HTTP/1.1\r\nHost: localhost\r\nContent-Length: abc\r\n\r\n");
+        assert_eq!(r.body, Body::Unknown);
+
+        let r = parsed(
+            b"POST /capability/ HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: gzip, CHUNKED\r\n\r\n",
+        );
+        assert_eq!(r.body, Body::Chunked);
+
+        let r = parsed(
+            b"POST /capability/ HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked, gzip\r\n\r\n",
+        );
+        assert_eq!(r.body, Body::Unknown);
     }
 }
