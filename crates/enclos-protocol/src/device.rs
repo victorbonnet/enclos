@@ -598,6 +598,13 @@ pub enum ToDevice {
         sandbox: String,
         runtime: String,
         login: String,
+        /// What the host adds to a successful install beyond the result
+        /// itself: fixed text, naming no setting value and carrying nothing
+        /// the installer printed. Present only when the settings a first
+        /// install created no longer hold what enclos set, or could not be
+        /// read; older devices ignore it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
     },
     /// Canonical host pause state, sent to devices that declared `pause` at
     /// `sync` and after a pause/resume the bridge ran. Carries no `of`.
@@ -1693,6 +1700,10 @@ mod tests {
                 sandbox: "lab".into(),
                 runtime: "hermes".into(),
                 login: "enclos connect lab -- hermes setup".into(),
+                note: Some(
+                    "Installed, but the settings this first install created no longer hold what enclos set: check `enclos audit` on the host."
+                        .into(),
+                ),
             },
         ] {
             let line = encode_line(&Envelope::new(id.clone(), body.clone()));
@@ -1728,6 +1739,24 @@ mod tests {
             sent,
             serde_json::json!({"sandbox": "lab", "runtime": "hermes", "state": "running"})
         );
+    }
+
+    #[test]
+    fn runtime_installed_without_note_decodes_with_none_and_omits_it() {
+        let older = br#"{"v":1,"id":"m","type":"runtime.installed","of":"req-1","sandbox":"lab","runtime":"hermes","login":"enclos connect lab -- hermes setup"}"#;
+        let decoded = decode_to_device(older).unwrap().body;
+        assert_eq!(
+            decoded,
+            ToDevice::RuntimeInstalled {
+                of: MessageId::new("req-1").unwrap(),
+                sandbox: "lab".into(),
+                runtime: "hermes".into(),
+                login: "enclos connect lab -- hermes setup".into(),
+                note: None,
+            }
+        );
+        let sent = serde_json::to_value(&decoded).unwrap();
+        assert!(sent.get("note").is_none());
     }
 
     #[test]

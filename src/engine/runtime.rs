@@ -435,6 +435,22 @@ impl FreshPlan {
             FreshPlan::Create(s) | FreshPlan::Created(s, _) => Some(*s),
         }
     }
+
+    /// Whether this plan, made before the install took its locks, still
+    /// holds at `now`, re-read under the state lock. What this attempt just
+    /// created is the `created` record carrying its `attempt_id`; anything
+    /// else must be exactly what was planned, or the install may run
+    /// without the default it was to set, and say nothing about it.
+    fn still_holds(&self, now: &FreshPlan, attempt_id: &str) -> bool {
+        match (self, now) {
+            (FreshPlan::None, FreshPlan::None) => true,
+            (FreshPlan::Create(_), FreshPlan::Created(_, record)) => {
+                record.attempt_id == attempt_id
+            }
+            (FreshPlan::Created(_, before), FreshPlan::Created(_, now)) => before == now,
+            _ => false,
+        }
+    }
 }
 
 /// Phase of the fresh-install record.
@@ -748,6 +764,9 @@ impl Engine {
         // Whether this first phase's policy save committed, which an error
         // closing its audit entry afterwards does not undo.
         let mut committed = false;
+        // Whether the fresh decision no longer held under the lock: what it
+        // says of the record relies on the plan, which is what changed.
+        let mut stale_home = false;
         let phase_one = self.write(
             by,
             "runtime install",
@@ -759,6 +778,18 @@ impl Engine {
                 let plan = self.plan_install(name, runtime)?;
                 if confirm == Confirm::Ask && !plan.also.is_empty() {
                     return Err(needs_confirmation(kind, name, &plan.also));
+                }
+                // The fresh decision was frozen outside this lock: if the
+                // home changed since, recording the runtime as installed
+                // would say nothing of the default this install was to set,
+                // or set none at all.
+                if !fresh.still_holds(&plan.fresh, &attempt_id) {
+                    stale_home = true;
+                    return Err(Error::Session {
+                        what: format!(
+                            "the home of sandbox {name} is not what this install planned around {kind}'s settings, so enclos cannot say whether that first install's default is in force, and does not set it now; nothing was recorded as installed. Run `enclos runtime install {kind} --sandbox {name}` again, which plans again from what is there now"
+                        ),
+                    });
                 }
                 // With no runtime recorded, nothing is allowed for the
                 // installer: the sandbox's one proxy cannot hold a
@@ -780,6 +811,9 @@ impl Engine {
         );
         match phase_one {
             Ok(_) => {}
+            // The fresh decision no longer held: the error already says what
+            // is at the home, which the plan it would name no longer does.
+            Err(e) if stale_home => return Err(e),
             // A reinstall's policy was committed, then the audit entry could
             // not be closed: nothing ran in the home, so the policy is
             // resolved again with the runtime recorded, and the end said.
@@ -5511,5 +5545,37 @@ fn needs_confirmation(kind: RuntimeKind, name: &SandboxName, also: &[String]) ->
             also.len(),
             also.join("; ")
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fresh_plan_still_holds_only_when_replan_matches_frozen_decision() {
+        let settings = FreshSettings {
+            folder: ".openclaw",
+            file: "openclaw.json",
+            contents: "{}",
+            setting: "browser.extensionRelay.allowLegacyAuth",
+            value: "false",
+        };
+        let record = |attempt: &str| FreshInstallRecord {
+            runtime: RuntimeKind::OpenClaw,
+            instance_id: "inst-1".into(),
+            attempt_id: attempt.into(),
+            phase: FreshInstallPhase::Created,
+        };
+        let create = FreshPlan::Create(settings);
+        let created_same = FreshPlan::Created(settings, record("attempt-1"));
+        let created_other = FreshPlan::Created(settings, record("attempt-2"));
+
+        assert!(FreshPlan::None.still_holds(&FreshPlan::None, "attempt-1"));
+        assert!(!FreshPlan::None.still_holds(&create, "attempt-1"));
+        assert!(create.still_holds(&created_same, "attempt-1"));
+        assert!(!create.still_holds(&created_other, "attempt-1"));
+        assert!(created_same.still_holds(&created_same, "attempt-2"));
+        assert!(!created_same.still_holds(&created_other, "attempt-2"));
     }
 }
