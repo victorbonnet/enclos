@@ -1,8 +1,10 @@
-//! The dashboard's URL capability and HTTP gate, held only by the host
-//! process and the URL it prints. Each HTTP connection checks its URL
-//! capability, loopback `Host`, and loopback `Origin`, rewrites its first
-//! request, and asks the runtime to close. Only a confirmed WebSocket 101
-//! response turns the connection into a byte relay.
+//! The dashboard's URL capability and HTTP gate, held by the host process,
+//! the URL it prints, and the proxied runtime's `X-Forwarded-Prefix`. Each
+//! HTTP connection checks its URL capability, loopback `Host`, and loopback
+//! `Origin`, rewrites its first request, and asks the runtime to close. Only
+//! a confirmed WebSocket 101 response turns the connection into a byte relay.
+//! Interim `1xx` responses are forwarded and the final response still gets
+//! `Referrer-Policy: no-referrer`.
 
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
@@ -10,6 +12,7 @@ use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
 const MAX_HEADERS: usize = 64 * 1024;
+const MAX_INTERIM_RESPONSES: usize = 8;
 const HEADER_WAIT: Duration = Duration::from_secs(5);
 
 pub(super) struct Request {
@@ -42,12 +45,15 @@ fn header_end(bytes: &[u8]) -> Option<usize> {
 }
 
 fn read_headers(stream: &mut impl Read) -> io::Result<Vec<u8>> {
-    let mut bytes = Vec::new();
+    read_headers_after(stream, Vec::new())
+}
+
+fn read_headers_after(stream: &mut impl Read, mut bytes: Vec<u8>) -> io::Result<Vec<u8>> {
     loop {
         if header_end(&bytes).is_some() {
             return Ok(bytes);
         }
-        if bytes.len() == MAX_HEADERS {
+        if bytes.len() >= MAX_HEADERS {
             return Err(io::Error::new(
                 io::ErrorKind::FileTooLarge,
                 "dashboard headers exceed 64 KiB",
@@ -246,7 +252,7 @@ fn rewrite(bytes: &[u8], headers_end: usize, prefix: &str) -> io::Result<Request
             result.extend_from_slice(b"\r\n");
         }
     }
-    if words[2] == b"HTTP/1.1" && host.is_none() {
+    if host.is_none() {
         return Err(invalid());
     }
     if let Some(origin) = origin
@@ -312,9 +318,34 @@ fn respond(client: &mut TcpStream, status: &str) {
     }
 }
 
+fn response_status_code(block: &[u8]) -> Option<u16> {
+    let end = header_end(block)?;
+    let line = block[..end - 2]
+        .split(|byte| *byte == b'\n')
+        .next()?
+        .strip_suffix(b"\r")?;
+    let rest = line
+        .strip_prefix(b"HTTP/1.1 ")
+        .or_else(|| line.strip_prefix(b"HTTP/1.0 "))?;
+    let code = rest.get(..3)?;
+    if rest.get(3).is_some_and(|byte| *byte != b' ') {
+        return None;
+    }
+    if !code.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    std::str::from_utf8(code).ok()?.parse().ok()
+}
+
+fn is_interim_status(code: u16) -> bool {
+    (100..=199).contains(&code) && code != 101
+}
+
 /// Strips any upstream `Referrer-Policy` header and appends
-/// `Referrer-Policy: no-referrer` so the URL capability path is never sent
-/// in outgoing `Referer` headers. Leaves `1xx` interim responses untouched.
+/// `Referrer-Policy: no-referrer` to a final response so the URL capability
+/// path is never sent in outgoing `Referer` headers. `begin` forwards `1xx`
+/// interim blocks before calling this; any `1xx` block passed directly is
+/// still left untouched.
 fn with_no_referrer(answer: &[u8]) -> Vec<u8> {
     let Some(end) = header_end(answer) else {
         return answer.to_vec();
@@ -382,10 +413,28 @@ pub(super) fn begin(
         client.set_write_timeout(None)?;
     } else {
         upstream.set_read_timeout(Some(crate::proxy::IDLE_TIMEOUT))?;
-        let answer = read_headers(upstream)?;
-        let rewritten = with_no_referrer(&answer);
         client.set_write_timeout(Some(HEADER_WAIT))?;
-        client.write_all(&rewritten)?;
+        let mut pending = Vec::new();
+        let mut interim_count = 0usize;
+        loop {
+            let answer = read_headers_after(upstream, pending)?;
+            let end = header_end(&answer).expect("read_headers_after found the terminator");
+            if response_status_code(&answer).is_some_and(is_interim_status) {
+                interim_count += 1;
+                if interim_count > MAX_INTERIM_RESPONSES {
+                    respond(client, "502 Bad Gateway");
+                    return Err(io::Error::other(
+                        "dashboard received too many interim responses",
+                    ));
+                }
+                client.write_all(&answer[..end])?;
+                pending = answer[end..].to_vec();
+                continue;
+            }
+            let rewritten = with_no_referrer(&answer);
+            client.write_all(&rewritten)?;
+            break;
+        }
         upstream.set_read_timeout(None)?;
         client.set_write_timeout(None)?;
     }
@@ -614,6 +663,17 @@ mod tests {
             "HTTP/1.1 without Host must be rejected"
         );
         assert_eq!(
+            request(b"GET /capability/ HTTP/1.0\r\n\r\n")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData,
+            "HTTP/1.0 without Host must be rejected"
+        );
+        assert!(
+            request(b"GET /capability/ HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n").is_ok(),
+            "HTTP/1.0 with loopback Host must be accepted"
+        );
+        assert_eq!(
             request(b"GET /capability/ HTTP/1.1\r\nHost: 127.0.0.1\r\nHost: localhost\r\n\r\n")
                 .unwrap_err()
                 .kind(),
@@ -713,5 +773,68 @@ mod tests {
             1,
             "must replace existing Referrer-Policy"
         );
+    }
+
+    #[test]
+    fn interim_responses_are_forwarded_and_final_response_gets_no_referrer() {
+        let listener = crate::test_ports::tcp_listener(std::net::Ipv4Addr::LOCALHOST);
+        let mut browser = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        browser.set_read_timeout(Some(HEADER_WAIT)).unwrap();
+        let (mut client, _) = listener.accept().unwrap();
+        let (mut upstream, mut runtime) = UnixStream::pair().unwrap();
+        let server = std::thread::spawn(move || {
+            runtime.set_read_timeout(Some(HEADER_WAIT)).unwrap();
+            let _request = read_headers(&mut runtime).unwrap();
+            runtime
+                .write_all(
+                    b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nReferrer-Policy: unsafe-url\r\nContent-Length: 2\r\n\r\nok",
+                )
+                .unwrap();
+        });
+        let bytes = b"POST /capability/upload HTTP/1.1\r\nHost: 127.0.0.1:41003\r\nExpect: 100-continue\r\n\r\n";
+        let request = rewrite(bytes, bytes.len(), "/capability/").unwrap();
+        begin(&mut client, &mut upstream, request).unwrap();
+        drop(upstream);
+        let _ = client.shutdown(std::net::Shutdown::Both);
+        drop(client);
+        let mut answer = String::new();
+        browser.read_to_string(&mut answer).unwrap();
+        let rest = answer
+            .strip_prefix("HTTP/1.1 100 Continue\r\n\r\n")
+            .expect("client must receive 100 Continue block first");
+        assert!(rest.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(!rest.contains("unsafe-url"));
+        assert_eq!(
+            rest.matches("Referrer-Policy: no-referrer\r\n").count(),
+            1,
+            "final response must contain exactly one Referrer-Policy: no-referrer"
+        );
+        assert!(rest.ends_with("\r\n\r\nok"));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn excessive_interim_responses_are_rejected_with_502() {
+        let listener = crate::test_ports::tcp_listener(std::net::Ipv4Addr::LOCALHOST);
+        let mut browser = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        browser.set_read_timeout(Some(HEADER_WAIT)).unwrap();
+        let (mut client, _) = listener.accept().unwrap();
+        let (mut upstream, mut runtime) = UnixStream::pair().unwrap();
+        let server = std::thread::spawn(move || {
+            runtime.set_read_timeout(Some(HEADER_WAIT)).unwrap();
+            let _request = read_headers(&mut runtime).unwrap();
+            let interim = "HTTP/1.1 100 Continue\r\n\r\n".repeat(MAX_INTERIM_RESPONSES + 1);
+            let _ = runtime.write_all(interim.as_bytes());
+        });
+        let bytes = b"GET /capability/ HTTP/1.1\r\nHost: 127.0.0.1:41003\r\n\r\n";
+        let request = rewrite(bytes, bytes.len(), "/capability/").unwrap();
+        assert!(begin(&mut client, &mut upstream, request).is_err());
+        drop(upstream);
+        let _ = client.shutdown(std::net::Shutdown::Both);
+        drop(client);
+        let mut answer = String::new();
+        let _ = browser.read_to_string(&mut answer);
+        assert!(answer.contains("HTTP/1.1 502 Bad Gateway\r\n"));
+        server.join().unwrap();
     }
 }
