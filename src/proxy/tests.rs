@@ -14,6 +14,8 @@ use super::stream::Stream;
 use super::*;
 use crate::model::Timestamp;
 use crate::model::net::{DeniedDestination, NameSeen, NetEvent, Reason, Verdict};
+use crate::net::addr::classify;
+use crate::net::local::{Attached, classify_on_host};
 use crate::state::Result as StateResult;
 use crate::test_ports::{tcp_listener, tcp_listener_free_at};
 
@@ -454,6 +456,40 @@ fn an_allowed_name_resolving_to_a_blocked_address_is_refused_before_connecting()
     let events = proxy.log.wait_for(1);
     assert_eq!(events[0].reason, Some(Reason::BlockedAddress));
     assert_eq!(events[0].address, None);
+}
+
+fn a_name_resolving_to_one_of_the_hosts_own_addresses_is_refused_even_with_the_opt_in() {
+    // The address check `proxy run` uses, against a server on an address
+    // of this host that its range alone would let through, at least with
+    // the `private` opt-in (ADR 0082).
+    let Some(own) = Attached::read()
+        .unwrap()
+        .addresses()
+        .into_iter()
+        .find(|ip| !matches!(classify(*ip), AddrClass::Blocked(_)))
+    else {
+        eprintln!("skipped: this host has no address outside the blocked ranges");
+        return;
+    };
+    let listener = tcp_listener(own);
+    let port = listener.local_addr().unwrap().port();
+    let name = "rebind.example.com".to_owned();
+    let proxy = start(&[format!("{name}:{port}")], own, classify_on_host);
+    proxy.policy.lock().unwrap().net.private = vec![name.clone()];
+    let (_conn, reply) = send(
+        proxy.addr.clone(),
+        &format!("CONNECT {name}:{port} HTTP/1.1\r\n\r\n"),
+    );
+    assert!(reply.starts_with("HTTP/1.1 403"), "{reply}");
+    let events = proxy.log.wait_for(1);
+    assert_eq!(
+        (events[0].verdict, events[0].reason),
+        (Verdict::Denied, Some(Reason::BlockedAddress))
+    );
+    assert_eq!(events[0].address, None);
+    // Nothing reached the server.
+    listener.set_nonblocking(true).unwrap();
+    assert!(listener.accept().is_err());
 }
 
 fn a_client_gone_after_sending_is_still_refused_and_recorded() {
@@ -1646,6 +1682,7 @@ on_both_listeners!(
     an_unreadable_policy_denies_with_its_own_reason_and_nothing_to_allow,
     an_allowed_tunnel_is_served_even_when_its_record_cannot_be_written,
     an_allowed_name_resolving_to_a_blocked_address_is_refused_before_connecting,
+    a_name_resolving_to_one_of_the_hosts_own_addresses_is_refused_even_with_the_opt_in,
     plain_http_is_forwarded_in_origin_form,
     a_plain_http_connection_carries_one_request_and_its_body,
     a_second_request_sent_with_the_head_is_dropped,
