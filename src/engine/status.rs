@@ -18,23 +18,21 @@ mod printable;
 mod suggestion;
 mod view;
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use super::Engine;
+use super::listening::network_holders;
 use super::releases::Releases;
 use super::sandbox::{compile_refused, needs_restart};
 use crate::error::{Error, Result};
-use crate::lifecycle::listeners::tcp_listeners_of;
 use crate::lifecycle::look::Look;
-use crate::lifecycle::process::is_same;
 use crate::model::Timestamp;
 use crate::model::agent::AgentName;
 use crate::model::net::Reason;
 use crate::model::now;
 use crate::model::runtime::{RuntimeKind, RuntimeVersion};
 use crate::model::sandbox::{SandboxName, SandboxRecord};
-use crate::model::session::{ProcessRef, SessionKind, SessionRecord};
+use crate::model::session::{SessionKind, SessionRecord};
 use crate::runtime::{RuntimeAdapter, RuntimeAgentName, adapter};
 use disk::disk_usage;
 pub use disk::{Disk, human_bytes};
@@ -174,10 +172,9 @@ impl Engine {
             .transpose()?;
         // The host does not reach a listener in the sandbox's own network
         // namespace (ADR 0039, ADR 0040), so there is none to look for.
-        let own_network = self.holder_of(record.backend).is_some();
-        let network_listeners = match own_network {
-            true => Fact::NotProvided,
-            false => network_listeners(&look, &running),
+        let network_listeners = match self.shares_the_hosts_network(record.backend) {
+            false => Fact::NotProvided,
+            true => network_listeners(&look, &running),
         };
         let dashboard_command = runtime.and_then(|rt| {
             self.dashboard_of(&record, rt, dashboard_services)
@@ -449,59 +446,22 @@ pub(super) fn last_used(
         .fold(created, Timestamp::max)
 }
 
-/// Members of the `running` sessions that run in the sandbox (the proxy runs
-/// outside it) listening beyond loopback, which the host's network can
-/// reach: nothing narrows a sandbox's listener to loopback (ADR 0028). Each
-/// pid and address once, a listener on every address (`0.0.0.0` or `[::]`)
-/// shown as `*:<port>`. A pid is named only while it is still the member
-/// `look` listed, checked after the look at its sockets, so a pid reused
-/// meanwhile is not.
+/// Members of the `running` sessions listening beyond loopback, which the
+/// host's network can reach (`listening::network_holders`): each pid and
+/// address once.
 fn network_listeners(look: &Look, running: &[SessionRecord]) -> Fact<Vec<NetworkListener>> {
-    let mut members: BTreeMap<u32, (ProcessRef, String)> = BTreeMap::new();
-    for session in running.iter().filter(|s| s.kind != SessionKind::Proxy) {
-        for found in look.members(session) {
-            let member = found.member;
-            let at = ProcessRef {
-                pid: member.pid,
-                started: member.started,
-            };
-            members.insert(member.pid, (at, member.command));
-        }
-    }
-    let pids: Vec<u32> = members.keys().copied().collect();
-    let held = match tcp_listeners_of(&pids) {
-        Ok(held) => held,
-        Err(e) => return Fact::CannotTell(e.to_string()),
+    let holders = match network_holders(look, running) {
+        Ok(holders) => holders,
+        Err(e) => return Fact::CannotTell(e),
     };
-    let mut shown: BTreeSet<(u32, String)> = BTreeSet::new();
-    for (pid, addr) in held {
-        // A v4-mapped address is the IPv4 one (`::ffff:127.0.0.1`).
-        let ip = addr.ip().to_canonical();
-        if ip.is_loopback() {
-            continue;
-        }
-        let address = match ip.is_unspecified() {
-            true => format!("*:{}", addr.port()),
-            false => addr.to_string(),
-        };
-        shown.insert((pid, address));
-    }
     let mut found = Vec::new();
-    for (pid, address) in shown {
-        let Some((at, command)) = members.get(&pid) else {
-            return Fact::CannotTell(format!(
-                "a look answered for pid {pid}, which was not asked"
-            ));
-        };
-        match is_same(at) {
-            Ok(true) => found.push(NetworkListener {
-                pid,
-                command: printable(command),
+    for holder in holders {
+        for address in holder.addresses {
+            found.push(NetworkListener {
+                pid: holder.at.pid,
+                command: printable(&holder.command),
                 address,
-            }),
-            // Gone, or another process now: not the member's listener.
-            Ok(false) => {}
-            Err(e) => return Fact::CannotTell(e.to_string()),
+            });
         }
     }
     Fact::Known(found)

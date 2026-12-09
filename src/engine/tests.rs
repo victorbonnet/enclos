@@ -385,6 +385,9 @@ mod history;
 /// The runtime's own service, whose port the sandbox's sessions reach (ADR
 /// 0028). The stand-in gateways are `perl`.
 mod listener;
+/// Ending what listens beyond loopback (ADR 0084). The stand-in members are
+/// `perl`.
+mod listening;
 mod mobile_policy;
 mod pause;
 mod pending;

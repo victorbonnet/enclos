@@ -37,7 +37,7 @@ pub fn run(engine: &Engine, by: &Actor, args: ProxyArgs) -> Result<u8> {
             port,
             record,
         } => {
-            engine.run_proxy(&sandbox, port, record.then_some(by))?;
+            engine.run_proxy(&sandbox, port, by, record)?;
         }
     }
     Ok(exit::OK)
