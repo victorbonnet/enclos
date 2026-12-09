@@ -1644,12 +1644,18 @@ fn diagnostic_provenance_preserves_explicit_agent_identity_and_later_real_reques
         "lab/coder",
         Some("c1"),
         a.clone(),
-        "explicit request",
+        "explicit\u{202e} request\u{200b}",
     )
     .unwrap();
     assert_eq!(
         store.approval(&old.request).unwrap().unwrap().agent,
         "lab/coder"
+    );
+    // The adopted request's text is cleaned as a new one's is: nothing
+    // hidden reorders or pads what the person reads before deciding.
+    assert_eq!(
+        store.approval(&old.request).unwrap().unwrap().action,
+        "explicit request"
     );
     assert!(
         store.dismiss_probe(&old).unwrap().is_none(),

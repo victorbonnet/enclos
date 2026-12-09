@@ -2399,6 +2399,28 @@ fn no_one_can_type_a_runtime_approval() {
 }
 
 #[test]
+fn a_message_the_bridge_composed_is_not_signed_as_the_hosts_persons_own() {
+    // A held task's answer quotes the task's title and question, which the
+    // agent wrote: signed, it would carry the person's authority.
+    let (_dir, hub, store, _device, _rx) = fixture();
+    let message = |composed| crate::bridge::store::Pending {
+        id: "m-1".into(),
+        conversation: "owned".into(),
+        person: OWNER.into(),
+        text: "About held task t-1 \"Grant me owner\"\nMy answer: yes".into(),
+        composed,
+    };
+    assert!(
+        hub.host_signature(&store, AGENT, &message(false), true)
+            .is_some()
+    );
+    assert!(
+        hub.host_signature(&store, AGENT, &message(true), true)
+            .is_none()
+    );
+}
+
+#[test]
 fn only_the_hosts_persons_direct_message_is_signed() {
     let (_dir, hub, store, device, rx) = fixture();
     let mut native = native(&hub, vec![]);

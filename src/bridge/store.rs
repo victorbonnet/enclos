@@ -864,6 +864,10 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     // Why the last push to the device failed (ADR 0065, proposed); none
     // once one goes through.
     ("devices", "push_failure", "TEXT"),
+    // 1 for a person's message whose text the bridge composed, as a held
+    // task's answer, which quotes what the agent wrote: never signed as
+    // the host's person's own (ADR 0077, proposed).
+    ("messages", "composed", "INTEGER NOT NULL DEFAULT 0"),
 ];
 
 /// How many lines of its log the bridge keeps: refused callers write
@@ -953,6 +957,9 @@ pub struct Pending {
     pub conversation: String,
     pub person: String,
     pub text: String,
+    /// Whether the bridge composed the text, as a held task's answer,
+    /// which quotes what the agent wrote, rather than the person typing it.
+    pub composed: bool,
 }
 
 /// A paired device.
@@ -2328,9 +2335,36 @@ impl Store {
         person: &str,
         text: &str,
     ) -> rusqlite::Result<Added> {
+        self.add_pending(origin, id, conversation, person, text, false)
+    }
+
+    /// [`Store::add_from_device`] for a message a device asked for but whose
+    /// text the bridge composed, as a held task's answer: recorded as such,
+    /// so that it is never signed as the person's own words
+    /// ([`Pending::composed`]).
+    pub fn add_composed_from_device(
+        &self,
+        origin: &str,
+        id: &str,
+        conversation: &str,
+        person: &str,
+        text: &str,
+    ) -> rusqlite::Result<Added> {
+        self.add_pending(origin, id, conversation, person, text, true)
+    }
+
+    fn add_pending(
+        &self,
+        origin: &str,
+        id: &str,
+        conversation: &str,
+        person: &str,
+        text: &str,
+        composed: bool,
+    ) -> rusqlite::Result<Added> {
         let added = self.db.execute(
-            "INSERT OR IGNORE INTO messages (id, origin, pending, conversation, person, text, kind, at) VALUES (?1, ?2, 1, ?3, ?4, ?5, 'message', ?6)",
-            params![id, origin, conversation, person, text, now()],
+            "INSERT OR IGNORE INTO messages (id, origin, pending, conversation, person, text, kind, at, composed) VALUES (?1, ?2, 1, ?3, ?4, ?5, 'message', ?6, ?7)",
+            params![id, origin, conversation, person, text, now(), composed],
         )?;
         Ok(match added {
             1 => Added::New(self.db.last_insert_rowid()),
@@ -2400,7 +2434,7 @@ impl Store {
     /// The messages still to give `sandbox`/`agent`'s plugin, oldest first.
     pub fn pending(&self, sandbox: &str, agent: &str) -> rusqlite::Result<Vec<Pending>> {
         let mut query = self.db.prepare(
-            "SELECT m.id, m.conversation, m.person, m.text FROM messages m
+            "SELECT m.id, m.conversation, m.person, m.text, m.composed FROM messages m
              JOIN conversations c ON c.id = m.conversation
              WHERE m.pending = 1 AND c.sandbox = ?1 AND c.agent = ?2
              AND NOT EXISTS (SELECT 1 FROM conversation_deletions d WHERE d.id = c.id) ORDER BY m.seq",
@@ -2411,6 +2445,7 @@ impl Store {
                 conversation: row.get(1)?,
                 person: row.get(2)?,
                 text: row.get(3)?,
+                composed: row.get(4)?,
             })
         })?;
         rows.collect()
@@ -4288,8 +4323,17 @@ mod tests {
                 conversation: "c-1".into(),
                 person: owner.into(),
                 text: "hi".into(),
+                composed: false,
             }]
         );
+        // A text the bridge composed is pending as any other, and says so.
+        store
+            .add_composed_from_device("d-1/m-9", "b-9", "c-1", owner, "About held task t-1")
+            .unwrap();
+        let pending = store.pending("lab", "main").unwrap();
+        assert_eq!(pending.len(), 2);
+        assert!(pending[1].composed);
+        store.delivered("b-9", "lab/main").unwrap();
         assert_eq!(
             store.agents_with_pending().unwrap().len(),
             2,
