@@ -7242,9 +7242,11 @@ printf '%s\n' '{"sandbox":"lab","runtime":"hermes","installed":true,"login":"enc
         let bridge = bridge(folder.path());
         let store = Store::open(&bridge.store).unwrap();
         store.add_pairing(b"open", now() + 300).unwrap();
+        // A code the bridge never gave out
+        let wrong = crate::bridge::ids::random_bytes(16).unwrap();
         let mut answered = 0;
         for _ in 0..REFUSALS_PER_MINUTE + 5 {
-            if ask_to_pair(&bridge, b"wrong", "Pixel").1.is_some() {
+            if ask_to_pair(&bridge, &wrong, "Pixel").1.is_some() {
                 answered += 1;
             }
         }
