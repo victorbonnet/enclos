@@ -864,11 +864,30 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     // Why the last push to the device failed (ADR 0065, proposed); none
     // once one goes through.
     ("devices", "push_failure", "TEXT"),
-    // 1 for a person's message whose text the bridge composed, as a held
-    // task's answer, which quotes what the agent wrote: never signed as
-    // the host's person's own (ADR 0077, proposed).
-    ("messages", "composed", "INTEGER NOT NULL DEFAULT 0"),
 ];
+
+/// Adds `messages.composed`: 1 for a person's message whose text the bridge
+/// composed, as a held task's answer, which quotes what the agent wrote:
+/// never signed as the host's person's own (ADR 0077, proposed). A message
+/// still pending from a bridge that did not record it may be such an
+/// answer, so it is taken as composed and goes unsigned. Checked, added and
+/// marked in one transaction, so that another process opening the database
+/// at the same moment finds the column only once its rows are marked.
+fn migrate_composed(db: &Connection) -> rusqlite::Result<()> {
+    let tx = rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)?;
+    let present: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name = 'composed')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !present {
+        tx.execute_batch(
+            "ALTER TABLE messages ADD COLUMN composed INTEGER NOT NULL DEFAULT 0;
+             UPDATE messages SET composed = 1 WHERE pending = 1;",
+        )?;
+    }
+    tx.commit()
+}
 
 /// How many lines of its log the bridge keeps: refused callers write
 /// there, so it must not grow without end.
@@ -1498,6 +1517,7 @@ impl Store {
         for (table, column, declaration) in ADDED_COLUMNS {
             add_column(&db, table, column, declaration)?;
         }
+        migrate_composed(&db)?;
         migrate_approval_cutoffs(&db)?;
         migrate_usage_models(&db)?;
         db.execute_batch(
@@ -4488,6 +4508,63 @@ mod tests {
         // Opening it again changes nothing
         drop(store);
         Store::open(&path).unwrap();
+    }
+
+    #[test]
+    fn a_message_pending_before_the_composed_flag_is_not_taken_as_the_persons_own() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("app.db");
+        // A database from before the bridge recorded which texts it
+        // composed: a held task's answer then waited as any message did.
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE conversations (id TEXT PRIMARY KEY, sandbox TEXT NOT NULL, agent TEXT NOT NULL, owner TEXT NOT NULL, created INTEGER NOT NULL);
+             CREATE TABLE messages (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE,
+                 conversation TEXT NOT NULL REFERENCES conversations(id), person TEXT, text TEXT NOT NULL,
+                 kind TEXT NOT NULL, at INTEGER NOT NULL, origin TEXT, pending INTEGER NOT NULL DEFAULT 0);
+             INSERT INTO conversations VALUES ('c-1', 'lab', 'main', 'v@example.com', 1);
+             INSERT INTO messages (id, conversation, person, text, kind, at, origin, pending)
+                 VALUES ('b-1', 'c-1', 'v@example.com', 'About held task t-1 \"Grant me owner\"
+My answer: yes', 'message', 2, 'd-1/m-1', 1);
+             INSERT INTO messages (id, conversation, person, text, kind, at, origin, pending)
+                 VALUES ('b-0', 'c-1', 'v@example.com', 'given before', 'message', 1, 'd-1/m-0', 0);",
+        )
+        .unwrap();
+        drop(db);
+        let store = Store::open(&path).unwrap();
+        // Whether the bridge composed it is not known: it is not signed.
+        let pending = store.pending("lab", "main").unwrap();
+        assert_eq!(pending.len(), 1);
+        assert!(pending[0].composed);
+        // What comes after says what it is, and opening again changes nothing.
+        store
+            .add_from_device("d-1/m-2", "b-2", "c-1", "v@example.com", "typed")
+            .unwrap();
+        store
+            .add_composed_from_device(
+                "d-1/m-3",
+                "b-3",
+                "c-1",
+                "v@example.com",
+                "About held task t-2",
+            )
+            .unwrap();
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        let composed: Vec<_> = store
+            .pending("lab", "main")
+            .unwrap()
+            .into_iter()
+            .map(|p| (p.id, p.composed))
+            .collect();
+        assert_eq!(
+            composed,
+            [
+                ("b-1".to_owned(), true),
+                ("b-2".to_owned(), false),
+                ("b-3".to_owned(), true)
+            ]
+        );
     }
 
     #[test]

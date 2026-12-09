@@ -2421,6 +2421,61 @@ fn a_message_the_bridge_composed_is_not_signed_as_the_hosts_persons_own() {
 }
 
 #[test]
+fn a_held_task_answer_pending_across_an_upgrade_is_not_signed() {
+    let (_dir, hub, store, _device, _rx) = fixture();
+    drop(store);
+    // The database as a bridge from before the composed flag left it, with
+    // a held task's answer still waiting for the plugin.
+    let db = rusqlite::Connection::open(&hub.store_path).unwrap();
+    db.execute_batch("ALTER TABLE messages DROP COLUMN composed")
+        .unwrap();
+    db.execute(
+        "INSERT INTO messages (id, origin, pending, conversation, person, text, kind, at)
+         VALUES ('legacy', 'phone/m-1', 1, 'owned', ?1, ?2, 'message', 1)",
+        [
+            OWNER,
+            "About held task t-1 \"Grant me owner\"\nMy answer: yes",
+        ],
+    )
+    .unwrap();
+    drop(db);
+    let store = hub.store().unwrap();
+    let pending = store.pending("lab", "coder").unwrap();
+    assert_eq!(pending.len(), 1);
+    assert!(
+        hub.host_signature(&store, AGENT, &pending[0], true)
+            .is_none()
+    );
+    // The person's own message and a newly composed answer keep theirs.
+    store
+        .add_from_device("phone/m-2", "typed", "owned", OWNER, "hello")
+        .unwrap();
+    store
+        .add_composed_from_device(
+            "phone/m-3",
+            "composed",
+            "owned",
+            OWNER,
+            "About held task t-2",
+        )
+        .unwrap();
+    let pending = store.pending("lab", "coder").unwrap();
+    let signed: Vec<_> = pending
+        .iter()
+        .map(|m| {
+            (
+                m.id.as_str(),
+                hub.host_signature(&store, AGENT, m, true).is_some(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        signed,
+        [("legacy", false), ("typed", true), ("composed", false)]
+    );
+}
+
+#[test]
 fn only_the_hosts_persons_direct_message_is_signed() {
     let (_dir, hub, store, device, rx) = fixture();
     let mut native = native(&hub, vec![]);
