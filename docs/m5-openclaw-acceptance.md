@@ -105,27 +105,45 @@ ENCLOS_OPENCLAW_PACKAGE=/path/to/openclaw \
 
 Without this variable, native-package tests explicitly skip. Standard transport,
 protocol, routing, files and authority tests still run. CI installs only the
-SDK test target, 2026.12.3, in a disposable prefix. The retained minimum
+SDK test target, 2026.12.6, in a disposable prefix. The retained minimum
 requires a separate run. SDK tests exercise selected interfaces. Source
 contracts cited for 2026.11.5 remain unverified for later releases. See the
 loader fixture results below. Live Gateway loading requires separate evidence.
 
-To check OpenClaw 2026.12.3 with an explicit exact-version expectation:
+To check OpenClaw 2026.12.6 with an explicit exact-version expectation:
 
 ```sh
 ENCLOS_OPENCLAW_PACKAGE=/path/to/openclaw \
-ENCLOS_OPENCLAW_EXPECTED_VERSION=2026.12.3 \
+ENCLOS_OPENCLAW_EXPECTED_VERSION=2026.12.6 \
   node --test channels/openclaw/tests/*.test.js
 ```
 
 The override must be a nonempty release version and must exactly match the
-installed package. Without it, the expectation is `TESTED_OPENCLAW` (2026.12.3).
+installed package. Without it, the expectation is `TESTED_OPENCLAW` (2026.12.6).
 The exact match catches cases where the package under test differs from the
 requested release. For a manual SDK run against the retained minimum, set
 `ENCLOS_OPENCLAW_EXPECTED_VERSION=2026.11.5` and point
 `ENCLOS_OPENCLAW_PACKAGE` at that release. The override applies only to tests.
 
-### OpenClaw 2026.12.3 compatibility check
+### OpenClaw 2026.12.6 compatibility check
+
+On 2026-12-09, npm's `latest` tag resolved to OpenClaw 2026.12.6. The test target
+was updated from 2026.12.3 after the native SDK and approval test files aborted
+at their exact-version guard before their assertions. The [release notes](https://docs.openclaw.ai/releases/2026.12.6)
+and [upstream tag comparison](https://github.com/openclaw/openclaw/compare/v2026.12.3...v2026.12.6)
+were checked; the comparison is broad, so this task addresses the guard mismatch
+and does not claim a complete source audit or live Gateway compatibility.
+
+`org-runtime-check openclaw latest --enclos <worktree>` passed against OpenClaw
+2026.12.6 on a candidate based on enclos `0fba9f545462`: 199 tests, 198 passed
+and 1 Darwin-only launcher test skipped.
+The runtime runner included the channel SDK tests, launcher tests and transfer
+tests. Separately, the required SDK runner passed 150/150 tests with the
+2026.12.6 package and exact expectation; the native approval/SDK test files
+passed 32/32 with no skips. Linux only; macOS/hosted CI and live Gateway loading
+remain separate verification.
+
+### Historical OpenClaw 2026.12.3 compatibility check
 
 The focused source review covered selected changes between upstream tags
 `v2026.12.2` and `v2026.12.3`.

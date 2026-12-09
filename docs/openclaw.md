@@ -1,6 +1,6 @@
 # OpenClaw on a Mac
 
-This guide uses the M5 OpenClaw CLI adapter. CI targets OpenClaw 2026.12.3
+This guide uses the M5 OpenClaw CLI adapter. CI targets OpenClaw 2026.12.6
 for channel SDK tests. Source observations cited for 2026.11.5 remain
 unverified for later releases.
 The steps below create sandbox `claw` with agents `main` and `scout`. Use the Mac
