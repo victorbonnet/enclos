@@ -38,7 +38,7 @@ Every id and name a message carries (`id`, `of`, `conversation`, `person`, and a
 
 - **An agent** is `<sandbox>/<agent>` on one host, as enclos names it. The app adds the host it reached.
 - **A conversation** is a UUID the app makes. The plugin gives it to the runtime as the chat's id, so a new conversation is a new chat for the runtime, and a cron job created in it remembers it as its origin.
-- **A person** is a tailnet login, as Tailscale's WhoIs gives it (`alice@example.com`). In version 1 the only person is the host's user; the field is there from the start so sharing (ADR 0043) changes no stored history.
+- **A person** is a tailnet login, as Tailscale's WhoIs gives it (`alice@example.com`). The host's person is the one the first pairing names (or `enclos app host`). The bridge pairs a device for another login when the terminal accepts it, and until sharing (ADR 0043, proposed) is built it shows that person every agent of every sandbox: they can talk to each, send files into each sandbox and list its artefacts, in conversations of their own. Approvals, policy, the audit log and the host's person's conversations stay with the host's person. The terminal says so before it asks. The field is there from the start so sharing changes no stored history.
 
 ## The plugin leg
 

@@ -382,6 +382,9 @@ fn pair(engine: &Engine, by: &Actor, url: Option<String>, transport: Transport) 
             shown(&request.person)
         );
     }
+    if let Some(notice) = another_persons_notice(host_before.as_deref(), &request.person) {
+        println!("{notice}");
+    }
     print!(
         "{} ({transport} login: {}, node: {}) wants to pair. Accept? [y/N] ",
         shown(&request.name),
@@ -985,9 +988,39 @@ fn writer_ack(
     })
 }
 
+/// What the terminal says before the question when the login asking to
+/// pair is not the host's person: the bridge shows every paired person
+/// every agent until sharing (ADR 0043, proposed) narrows it, so accepting
+/// grants more than the device's name suggests. `None` for the host's
+/// person's own device, and for the first device, which names that person.
+fn another_persons_notice(host: Option<&str>, person: &str) -> Option<String> {
+    let host = host.filter(|host| *host != person)?;
+    Some(format!(
+        "This login is not the host's person ({}). enclos does not yet share agents one by one: \
+         once paired, this device can talk to every agent of every sandbox, send files into \
+         each sandbox and list each sandbox's artefacts. Approvals and policy stay with \
+         the host's person, and so do that person's conversations.",
+        shown(host)
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The terminal says what accepting grants only when the login asking
+    /// is not the host's person, and names that person.
+    #[test]
+    fn pairing_another_persons_device_says_what_it_grants() {
+        assert_eq!(another_persons_notice(None, "a@example.com"), None);
+        assert_eq!(
+            another_persons_notice(Some("a@example.com"), "a@example.com"),
+            None
+        );
+        let notice = another_persons_notice(Some("a@example.com"), "b@example.com").unwrap();
+        assert!(notice.contains("a@example.com"), "{notice}");
+        assert!(notice.contains("every agent of every sandbox"), "{notice}");
+    }
 
     /// A link's host name is the address's first label, never its port or
     /// path, and one a link can carry, else the fallback.
