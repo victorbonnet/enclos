@@ -247,35 +247,87 @@ pub fn caller_address(header: &str) -> Option<String> {
     Some(ip.to_string())
 }
 
-/// The `tailscale` commands on this host, from [`TAILSCALE_PLACES`]: those
-/// only root can change first, since a sandbox that writes where the user
-/// does (the `autonomous` template) could replace the others.
+/// The `tailscale` commands this host may run, from [`TAILSCALE_PLACES`].
+/// A sandbox that writes where the user does (the `autonomous` template)
+/// could replace a copy the user can change, so where a copy only root can
+/// change exists, no other is ever run: not first, and not when that one
+/// fails.
 fn tailscale_commands() -> Vec<&'static Path> {
-    ordered(TAILSCALE_PLACES.iter().map(Path::new).collect())
+    chosen(
+        TAILSCALE_PLACES.iter().map(Path::new).collect(),
+        only_root_changes,
+    )
 }
 
-fn ordered(places: Vec<&Path>) -> Vec<&Path> {
-    let mut found: Vec<&Path> = places.into_iter().filter(|p| p.is_file()).collect();
-    // Stable: among equals, the order of the list.
-    found.sort_by_key(|p| !only_root_changes(p));
-    found
+/// Of `places`, in their order: those that exist and `trusted` holds for,
+/// or, where it holds for none, those that exist.
+fn chosen(places: Vec<&Path>, trusted: impl Fn(&Path) -> bool) -> Vec<&Path> {
+    let found: Vec<&Path> = places.into_iter().filter(|p| p.is_file()).collect();
+    let kept: Vec<&Path> = found.iter().copied().filter(|p| trusted(p)).collect();
+    if kept.is_empty() { found } else { kept }
 }
 
-/// Whether only root can change what runs at `path`: the file it leads to
-/// and every folder on the way are root's, and no group or other user
-/// writes them.
+/// How many links one path may lead through, as the system itself allows.
+const LINKS: usize = 40;
+
+/// Whether only root can change what runs at `path`: every folder, every
+/// link and the file met on the way from the root are root's, and no group
+/// or other user writes the folders or the file. A link is followed one
+/// step at a time, so a link in a folder someone else writes is seen, which
+/// resolving the whole path first would hide.
 fn only_root_changes(path: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
-    let Ok(real) = path.canonicalize() else {
+    use std::path::{Component, PathBuf};
+    if !path.is_absolute() {
         return false;
+    }
+    let roots = |at: &Path| {
+        std::fs::symlink_metadata(at).ok().filter(|meta| {
+            meta.uid() == 0 && (meta.file_type().is_symlink() || meta.mode() & 0o022 == 0)
+        })
     };
-    real.ancestors().all(|part| {
-        std::fs::metadata(part).is_ok_and(|meta| meta.uid() == 0 && meta.mode() & 0o022 == 0)
-    })
+    let mut left: Vec<std::ffi::OsString> = path
+        .components()
+        .rev()
+        .map(|part| part.as_os_str().to_owned())
+        .collect();
+    let mut at = PathBuf::new();
+    let mut links = 0;
+    while let Some(part) = left.pop() {
+        match Path::new(&part).components().next() {
+            Some(Component::RootDir) => at = PathBuf::from("/"),
+            Some(Component::CurDir) | None => continue,
+            Some(Component::ParentDir) => {
+                at.pop();
+                continue;
+            }
+            Some(_) => at.push(&part),
+        }
+        let Some(meta) = roots(&at) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() {
+            links += 1;
+            let Ok(target) = std::fs::read_link(&at) else {
+                return false;
+            };
+            if links > LINKS {
+                return false;
+            }
+            at.pop();
+            left.extend(
+                target
+                    .components()
+                    .rev()
+                    .map(|part| part.as_os_str().to_owned()),
+            );
+        }
+    }
+    at.is_file()
 }
 
-/// `tailscale <args>`, from the first command that answers with success;
-/// else why none did.
+/// `tailscale <args>`, from the first of [`tailscale_commands`] that
+/// answers with success; else why none did.
 fn tailscale(args: &[&str]) -> Result<Vec<u8>, String> {
     let mut why = format!("no `tailscale` command at {}", TAILSCALE_PLACES.join(", "));
     for command in tailscale_commands() {
@@ -512,23 +564,69 @@ mod tests {
     }
 
     #[test]
-    fn a_command_only_root_can_change_comes_first() {
+    fn a_command_someone_else_can_change_is_never_run_beside_one_only_root_can() {
+        // Which copy root alone can change is given here, since a sandbox
+        // may show this test a `/` that is not root's.
+        let folder = tempfile::tempdir().unwrap();
+        let [system, second, planted, missing] =
+            ["system", "second", "planted", "none"].map(|name| folder.path().join(name));
+        for copy in [&system, &second, &planted] {
+            std::fs::write(copy, "").unwrap();
+        }
+        let roots = |path: &Path| path == system || path == second;
+        // Not after it either: were the trusted copy to fail, the planted
+        // one would be the next to run.
+        assert_eq!(
+            chosen(vec![&planted, &missing, &system, &second], roots),
+            vec![system.as_path(), second.as_path()]
+        );
+        // With no copy only root can change, those there are, in order.
+        assert_eq!(
+            chosen(vec![&planted, &missing, &system], |_| false),
+            vec![planted.as_path(), system.as_path()]
+        );
+        assert!(chosen(vec![&missing], |_| true).is_empty());
+        // Never the PATH: every place is absolute.
+        assert!(TAILSCALE_PLACES.iter().all(|p| Path::new(p).is_absolute()));
+    }
+
+    #[test]
+    fn a_command_or_a_link_to_one_in_a_folder_this_user_writes_is_not_roots_alone() {
         use std::os::unix::fs::PermissionsExt;
-        // A system program, and one in a folder this user writes.
-        let system = Path::new("/bin/sh");
-        assert!(only_root_changes(system));
         let folder = tempfile::tempdir().unwrap();
         let planted = folder.path().join("tailscale");
         std::fs::write(&planted, "#!/bin/sh\n").unwrap();
         std::fs::set_permissions(&planted, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(!only_root_changes(&planted));
-        let missing = folder.path().join("none");
-        assert_eq!(
-            ordered(vec![&planted, &missing, system]),
-            vec![system, planted.as_path()]
-        );
-        // Never the PATH: every place is absolute.
-        assert!(TAILSCALE_PLACES.iter().all(|p| Path::new(p).is_absolute()));
+        // A link this user can point elsewhere, though what it leads to
+        // today may be root's.
+        let link = folder.path().join("link");
+        std::os::unix::fs::symlink("/bin/sh", &link).unwrap();
+        assert!(!only_root_changes(&link));
+        // A link that leads to itself ends, and is not root's.
+        let around = folder.path().join("around");
+        std::os::unix::fs::symlink(&around, &around).unwrap();
+        assert!(!only_root_changes(&around));
+        assert!(!only_root_changes(Path::new("bin/sh")));
+        assert!(!only_root_changes(&folder.path().join("none")));
+    }
+
+    #[test]
+    fn a_system_program_is_roots_alone_where_the_system_folders_are_roots() {
+        use std::os::unix::fs::MetadataExt;
+        // In a user namespace `/` can belong to someone else; nothing is
+        // root's alone there, and the rule cannot be shown.
+        let roots = |path: &str| {
+            std::fs::metadata(path).is_ok_and(|m| m.uid() == 0 && m.mode() & 0o022 == 0)
+        };
+        if !["/", "/usr", "/usr/bin", "/bin", "/bin/sh"]
+            .into_iter()
+            .all(roots)
+        {
+            assert!(!only_root_changes(Path::new("/bin/sh")));
+            return;
+        }
+        assert!(only_root_changes(Path::new("/bin/sh")));
     }
 
     #[test]
