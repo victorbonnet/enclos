@@ -143,6 +143,27 @@ impl Started {
         }
         named
     }
+
+    /// [`Started::name`], but on failure the marker stays where it is,
+    /// never named, rather than removed: for a program whose holders are
+    /// still to be found after a failure, as an updater's are by the `sandbox
+    /// stop` that clears the fence its update keeps ([`every_holder`]). Once
+    /// removed, a process that holds it and closed its output could not be
+    /// told from none.
+    pub fn name_or_keep(mut self, root: &ProcessRef) -> io::Result<()> {
+        let Some(path) = self.path.take() else {
+            return Ok(());
+        };
+        let dir = path.parent().unwrap_or(Path::new("."));
+        std::fs::rename(&path, dir.join(name_of(root)))
+    }
+
+    /// Leaves the marker where it is, never named: for a program whose
+    /// session could not be recorded, so that what it started before it was
+    /// ended is still found holding a marker of its sandbox ([`every_holder`]).
+    pub fn keep(mut self) {
+        self.path = None;
+    }
 }
 
 impl Drop for Started {
@@ -181,9 +202,34 @@ pub fn is_held(held: &Held, root: &ProcessRef) -> bool {
     held.get(&name_of(root)).is_some_and(|p| !p.is_empty())
 }
 
+/// Whether `file` is the name of a marker named after its session's root
+/// ([`name_of`]).
+pub fn is_named(file: &str) -> bool {
+    file.starts_with("root-")
+}
+
+/// Whether `file` is the name of any marker: one named after its session's
+/// root, or one made for a program about to start ([`Marker::new`]) that
+/// was never named, as when the command that started it ended before it
+/// recorded the session.
+pub fn is_any(file: &str) -> bool {
+    is_named(file) || file.starts_with("starting-")
+}
+
 /// The processes holding each named marker in `dir`, by file name, of those
 /// `lsof` or `/proc` can show (the user's; root's are not listed).
 pub fn holders(dir: &Path) -> Result<Held, MarkerError> {
+    holders_where(dir, is_named)
+}
+
+/// The processes holding each marker in `dir`, named or not, by file name:
+/// [`holders`], with the programs whose starter ended before it named their
+/// marker, which no recorded session names.
+pub fn every_holder(dir: &Path) -> Result<Held, MarkerError> {
+    holders_where(dir, is_any)
+}
+
+fn holders_where(dir: &Path, keep: fn(&str) -> bool) -> Result<Held, MarkerError> {
     // No folder yet is no marker; a folder that cannot be read is not: read
     // here, since `lsof -w` hides its own failure to open the folder and
     // answers as for one with nothing held.
@@ -192,7 +238,7 @@ pub fn holders(dir: &Path) -> Result<Held, MarkerError> {
         Err(e) => return Err(MarkerError::Folder(format!("{}: {e}", dir.display()))),
         Ok(entries) => entries,
     };
-    super::host::marker_holders(dir, entries)
+    super::host::marker_holders(dir, entries, keep)
 }
 
 #[cfg(test)]
@@ -250,6 +296,63 @@ mod tests {
         let _ = child.wait();
         let held = held.unwrap();
         assert!(held[&name_of(&root)].contains(&child.id()), "{held:?}");
+    }
+
+    /// Naming fails (stood in: a folder, not empty, already has the name):
+    /// an updater's marker named with `name_or_keep` stays where it was,
+    /// never named, and the program still holds it, found by
+    /// `every_holder`; one named with `name` is removed, as before.
+    #[test]
+    fn a_marker_that_cannot_be_named_is_kept_by_name_or_keep_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let members = dir.path().canonicalize().unwrap().join("members");
+        let start = |members: &Path| {
+            let marker = Marker::new(members).unwrap();
+            let mut command = Command::new("/bin/sleep");
+            command
+                .arg("30")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            let (child, started) = marker.spawn(&mut command).unwrap();
+            let root = ProcessRef {
+                pid: child.id(),
+                started: "Wed Oct 22 12:00:00 2026".to_owned(),
+            };
+            let taken = members.join(name_of(&root));
+            std::fs::create_dir_all(taken.join("in-the-way")).unwrap();
+            (child, started, root)
+        };
+        let starting = |members: &Path| -> Vec<String> {
+            std::fs::read_dir(members)
+                .unwrap()
+                .filter_map(|e| e.unwrap().file_name().into_string().ok())
+                .filter(|n| n.starts_with("starting-"))
+                .collect()
+        };
+
+        let (mut kept, started, root) = start(&members);
+        let named = started.name_or_keep(&root);
+        let left = starting(&members);
+        let held = every_holder(&members);
+        let _ = kept.kill();
+        let _ = kept.wait();
+        assert!(named.is_err(), "the name was free");
+        assert_eq!(left.len(), 1, "{left:?}");
+        let held = held.unwrap();
+        assert!(
+            held.get(&left[0])
+                .is_some_and(|pids| pids.contains(&kept.id())),
+            "{held:?}"
+        );
+
+        let other = dir.path().canonicalize().unwrap().join("others");
+        let (mut removed, started, root) = start(&other);
+        let named = started.name(&root);
+        let _ = removed.kill();
+        let _ = removed.wait();
+        assert!(named.is_err(), "the name was free");
+        assert!(starting(&other).is_empty(), "{:?}", starting(&other));
     }
 
     #[test]

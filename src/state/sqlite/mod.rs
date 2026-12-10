@@ -201,8 +201,15 @@ impl SqliteStateStore {
         let reason: Option<String> = row.get(3).map_err(self.sqlite_err())?;
         let proxy_port: i64 = row.get(6).map_err(self.sqlite_err())?;
         let runtime: Option<String> = row.get(7).map_err(self.sqlite_err())?;
+        let instance_id = text(8)?;
+        if instance_id.is_empty() {
+            return Err(corrupt(format!(
+                "sandbox `{name}` has an empty instance_id"
+            )));
+        }
         Ok(SandboxRecord {
             name: name.parse().map_err(|e| corrupt(format!("{e}")))?,
+            instance_id,
             backend: backend.parse().map_err(|e| corrupt(format!("{e}")))?,
             created_from: template.parse().map_err(|e| corrupt(format!("{e}")))?,
             proxy_port: u16::try_from(proxy_port)
@@ -259,8 +266,8 @@ fn insert_sandbox(
     let (state, reason) = state_columns(&rec.state);
     conn.execute(
         &format!(
-            "INSERT INTO sandboxes (name, backend, state, failed_reason, created_at, template, proxy_port, runtime)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) {on_conflict}"
+            "INSERT INTO sandboxes (name, backend, state, failed_reason, created_at, template, proxy_port, runtime, instance_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) {on_conflict}"
         ),
         params![
             rec.name.as_str(),
@@ -270,7 +277,8 @@ fn insert_sandbox(
             rec.created_at.to_string(),
             rec.created_from.as_str(),
             rec.proxy_port,
-            rec.runtime.map(|a| a.as_str())
+            rec.runtime.map(|a| a.as_str()),
+            rec.instance_id.as_str(),
         ],
     )?;
     Ok(())
@@ -284,7 +292,8 @@ fn put_record(conn: &Connection, rec: &SandboxRecord) -> rusqlite::Result<()> {
         "ON CONFLICT (name) DO UPDATE SET backend = excluded.backend,
              state = excluded.state, failed_reason = excluded.failed_reason,
              created_at = excluded.created_at, template = excluded.template,
-             proxy_port = excluded.proxy_port, runtime = excluded.runtime",
+             proxy_port = excluded.proxy_port, runtime = excluded.runtime,
+             instance_id = excluded.instance_id",
     )
 }
 
@@ -373,7 +382,7 @@ impl StateStore for SqliteStateStore {
         let conn = self.open()?;
         let mut stmt = conn
             .prepare(
-                "SELECT name, backend, state, failed_reason, created_at, template, proxy_port, runtime
+                "SELECT name, backend, state, failed_reason, created_at, template, proxy_port, runtime, instance_id
                  FROM sandboxes WHERE name = ?1",
             )
             .map_err(self.sqlite_err())?;
@@ -388,7 +397,7 @@ impl StateStore for SqliteStateStore {
         let conn = self.open()?;
         let mut stmt = conn
             .prepare(
-                "SELECT name, backend, state, failed_reason, created_at, template, proxy_port, runtime
+                "SELECT name, backend, state, failed_reason, created_at, template, proxy_port, runtime, instance_id
                  FROM sandboxes ORDER BY name",
             )
             .map_err(self.sqlite_err())?;
@@ -404,7 +413,7 @@ impl StateStore for SqliteStateStore {
         let conn = self.open()?;
         let mut stmt = conn
             .prepare(
-                "SELECT name, backend, state, failed_reason, created_at, template, proxy_port, runtime
+                "SELECT name, backend, state, failed_reason, created_at, template, proxy_port, runtime, instance_id
                  FROM sandboxes ORDER BY name",
             )
             .map_err(self.sqlite_err())?;

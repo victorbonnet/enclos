@@ -428,4 +428,120 @@ fn on_a_runner_every_scan_leaves_out_what_hidepid_refuses() {
     assert!(program_under(proc, 1).is_err());
     assert!(processes().unwrap().iter().any(|p| p.pid == me));
     assert!(program_files().unwrap().contains_key(&me));
+    // Taken for another user's: whether it holds a pipe cannot be told.
+    assert!(!pipe_holders(1, None).unwrap().unseen.contains(&1));
+}
+
+/// The kernel's own `/proc`: a process of this user that made itself not
+/// dumpable (`python3`, through `prctl`) cannot be read, and holding a pipe
+/// made before it started, it is not seen holding it but counted among those
+/// that may, started after this process; its `stat` and `status` read.
+/// Ignored in the usual runs: while it lives, every scan of this test binary
+/// counts it, as one started since the binary did, so a test of another
+/// update's mark running meanwhile would keep that mark. Run it alone.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "a process that is not dumpable is counted by every scan of this binary meanwhile: run alone"]
+fn a_process_that_is_not_dumpable_is_counted_as_one_that_may_hold_a_pipe() {
+    use std::io::BufRead;
+    let (reader, writer) = std::io::pipe().unwrap();
+    let inode = rustix::fs::fstat(&reader).unwrap().st_ino;
+    let mut hidden = std::process::Command::new("/usr/bin/python3")
+        .args([
+            "-c",
+            "import ctypes, sys\nctypes.CDLL(None).prctl(4, 0, 0, 0, 0)\nprint('ready', flush=True)\nsys.stdin.read()",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::from(std::os::fd::OwnedFd::from(writer)))
+        .spawn()
+        .unwrap();
+    let mut ready = String::new();
+    std::io::BufReader::new(hidden.stdout.take().unwrap())
+        .read_line(&mut ready)
+        .unwrap();
+    let pid = hidden.id();
+    let read = descriptors::of(Path::new(PROC), pid);
+    let after = started_ticks();
+    let held = after
+        .clone()
+        .and_then(|after| pipe_holders(inode, Some(after)));
+    drop(hidden.stdin.take());
+    let _ = hidden.kill();
+    let _ = hidden.wait();
+    drop(reader);
+    assert_eq!(ready, "ready\n");
+    assert_eq!(read.unwrap(), Descriptors::Unreadable);
+    let held = held.unwrap();
+    assert!(held.seen.is_empty(), "{held:?}");
+    assert!(held.unseen.contains(&pid), "{held:?}");
+}
+
+/// A `stat` line of a test's own `/proc`, with what [`begun`] reads.
+fn fake_stat(proc: &Path, pid: u32, state: char, threads: u32, ticks: u64) {
+    let line = format!(
+        "{pid} (x) {state} 1 {pid} {pid} 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 {threads} 0 {ticks} 1234 56\n"
+    );
+    std::fs::write(proc.join(pid.to_string()).join("stat"), line).unwrap();
+}
+
+/// A `status` of a test's own `/proc`, its `Uid:` line `uids`.
+fn fake_uids(proc: &Path, pid: u32, uids: &str) {
+    let text = format!("Name:\tx\nState:\tS (sleeping)\nUid:\t{uids}\nGid:\t1 1 1 1\n");
+    std::fs::write(proc.join(pid.to_string()).join("status"), text).unwrap();
+}
+
+/// Who may hold a pipe: a process seen holding it, this one never; and,
+/// unseen, a process of this user (any of its uids) whose descriptors
+/// cannot be read, as one that is not dumpable, that started at or after
+/// the pipe's maker. Not one that started before, a zombie (one whose main
+/// thread alone exited is not), another user's, or one whose `stat` is
+/// refused, as another user's under `hidepid`. Every one when the maker's
+/// start is not known; a `status` with no uid is an error.
+#[test]
+fn a_pipe_may_be_held_unseen_by_a_process_of_this_user_that_cannot_be_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let proc = dir.path();
+    let me = std::process::id();
+    let (uid, after) = (1000, 500);
+    descriptors::fake_process(proc, me, &["pipe:[42]"]);
+    descriptors::fake_process(proc, 7, &["pipe:[42]", "/a"]);
+    descriptors::fake_process(proc, 8, &["pipe:[43]"]);
+    let mut refused = Vec::new();
+    let mut unread = |pid: u32, state: char, threads: u32, ticks: u64, uids: &str| {
+        descriptors::fake_process(proc, pid, &["pipe:[42]"]);
+        fake_stat(proc, pid, state, threads, ticks);
+        fake_uids(proc, pid, uids);
+        refused.push(descriptors::refuse(&proc.join(pid.to_string()).join("fd")));
+    };
+    unread(20, 'S', 1, 600, "1000 1000 1000 1000");
+    unread(21, 'S', 1, 400, "1000 1000 1000 1000");
+    unread(22, 'Z', 1, 600, "1000 1000 1000 1000");
+    unread(23, 'S', 1, 600, "0 0 0 0");
+    unread(24, 'S', 1, 600, "1000 0 0 0");
+    unread(25, 'S', 1, 500, "1000 1000 1000 1000");
+    unread(26, 'Z', 3, 600, "1000 1000 1000 1000");
+    descriptors::fake_process(proc, 27, &["pipe:[42]"]);
+    fake_stat(proc, 27, 'S', 1, 600);
+    fake_uids(proc, 27, "1000 1000 1000 1000");
+    refused.push(descriptors::refuse(&proc.join("27")));
+
+    let known = pipe_holders_under(proc, 42, Some(after), uid);
+    let any = pipe_holders_under(proc, 42, None, uid);
+    let other_user = pipe_holders_under(proc, 42, Some(after), 1001);
+    std::fs::write(proc.join("20/status"), "Name:\tx\n").unwrap();
+    let no_uid = pipe_holders_under(proc, 42, Some(after), uid);
+    for folder in refused {
+        folder.restore();
+    }
+
+    let known = known.unwrap();
+    assert_eq!(known.seen, BTreeSet::from([7]));
+    assert_eq!(known.unseen, BTreeSet::from([20, 24, 25, 26]));
+    assert_eq!(any.unwrap().unseen, BTreeSet::from([20, 21, 24, 25, 26]));
+    let other_user = other_user.unwrap();
+    assert_eq!(other_user.seen, BTreeSet::from([7]));
+    assert!(other_user.unseen.is_empty(), "{other_user:?}");
+    let err = no_uid.unwrap_err();
+    assert!(err.contains("shows no uid"), "{err}");
 }

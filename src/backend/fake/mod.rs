@@ -62,9 +62,50 @@ pub struct FakeBackend {
     memory_not_held: Option<String>,
     /// The places it says each session has its own of.
     own_places: OwnPlaces,
+    /// The namespace holder its sessions join, if it stands in for a
+    /// backend with one (ADR 0039).
+    holder: Option<FakeHolder>,
+}
+
+/// A namespace holder for tests: it runs nothing, and answers while
+/// `answers` says so, as one the service manager runs would once its unit
+/// is started.
+#[derive(Clone, Default)]
+pub struct FakeHolder {
+    pub answers: std::rc::Rc<std::cell::Cell<bool>>,
+}
+
+impl super::NamespaceHolder for FakeHolder {
+    fn run(
+        &self,
+        _ctx: &SandboxContext,
+        _stderr: &std::fs::File,
+    ) -> Result<std::process::ExitStatus, WrapError> {
+        Err(WrapError("the fake runs no namespace holder".to_owned()))
+    }
+
+    fn ask(&self, _ctx: &SandboxContext) -> Result<super::HeldNamespace, String> {
+        match self.answers.get() {
+            true => Ok(super::HeldNamespace {
+                pid: std::process::id(),
+                ephemeral: 32768..=60999,
+            }),
+            false => Err("no namespace holder answers".to_owned()),
+        }
+    }
+
+    fn way_in(&self, ctx: &SandboxContext) -> crate::relay::inward::WayIn {
+        crate::relay::inward::WayIn::new(&ctx.inward_socket)
+    }
 }
 
 impl FakeBackend {
+    /// The same fake, its sessions joining `holder` (ADR 0039).
+    pub fn with_namespace_holder(mut self, holder: FakeHolder) -> Self {
+        self.holder = Some(holder);
+        self
+    }
+
     /// A fake that stands in for `kind` and is available.
     pub fn available(kind: BackendKind) -> Self {
         FakeBackend {
@@ -73,6 +114,7 @@ impl FakeBackend {
             runs: Probe::Available,
             memory_not_held: None,
             own_places: OwnPlaces::NONE,
+            holder: None,
         }
     }
 
@@ -101,6 +143,7 @@ impl FakeBackend {
             },
             memory_not_held: None,
             own_places: OwnPlaces::NONE,
+            holder: None,
         }
     }
 
@@ -116,6 +159,7 @@ impl FakeBackend {
             },
             memory_not_held: None,
             own_places: OwnPlaces::NONE,
+            holder: None,
         }
     }
 }
@@ -214,6 +258,12 @@ impl Backend for FakeBackend {
 
     fn own_probes(&self, _compiled: Option<&str>) -> Result<Box<dyn OwnProbes>, String> {
         Ok(Box::new(FakeProbes))
+    }
+
+    fn namespace_holder(&self) -> Option<&dyn super::NamespaceHolder> {
+        self.holder
+            .as_ref()
+            .map(|h| h as &dyn super::NamespaceHolder)
     }
 }
 

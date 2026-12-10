@@ -2102,7 +2102,7 @@ class StoppingAdapterFixture(AuthorityFixture):
         adapter._interrupts = Mock()
         adapter._answers = {}
         adapter._reporter = types.SimpleNamespace(stop=AsyncMock(), start=Mock(), acknowledged=Mock(), refused=Mock())
-        adapter._held = types.SimpleNamespace(close=AsyncMock(), refused=Mock())
+        adapter._held = types.SimpleNamespace(close=AsyncMock(), refused=Mock(), acknowledged=Mock())
         adapter._mark_disconnected = Mock()
         adapter._server, adapter._path = None, None
         adapter._questions = self.manager = questions.Manager(
@@ -3152,8 +3152,8 @@ class AdapterStopsPastAStalledBridge(StoppingAdapterFixture):
         adapter._routines = adapter._model = types.SimpleNamespace(available=False)
         adapter._interrupts.available = False
         adapter._files_available = lambda: False
-        adapter._held = types.SimpleNamespace(close=AsyncMock(), refused=Mock(), start=Mock(), stop=Mock(),
-                                              native=False, bridge_supports=False)
+        adapter._held = types.SimpleNamespace(close=AsyncMock(), refused=Mock(), acknowledged=Mock(), start=Mock(),
+                                              stop=Mock(), native=False, bridge_supports=False)
         adapter._reporter = types.SimpleNamespace(stop=AsyncMock(), start=Mock(), acknowledged=Mock(), refused=Mock(),
                                                   connected=AsyncMock(), capabilities=(), bridge=frozenset())
         for stand_in in (patch.object(self.adapter_module, "_hermes_commands", return_value=[]),

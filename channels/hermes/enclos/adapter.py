@@ -676,6 +676,8 @@ class EnclosAdapter(BasePlatformAdapter):
             self._questions.acknowledge(message["of"])
             approvals.answered(self._answers, message)
             self._reporter.acknowledged(message["of"])
+            # A held tasks' list the bridge stored: its holds are shown.
+            self._held.acknowledged(message["of"])
             if freed:
                 # Room in the outbox: what it could not take goes now, on this connection,
                 # not at the next one.

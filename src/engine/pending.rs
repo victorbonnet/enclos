@@ -169,6 +169,15 @@ impl Engine {
             replaces,
         } = change;
         let (active_version, active) = self.active_policy(name)?;
+        // Whatever command proposes it, to be active or pending; the policy
+        // in force, proposed again, puts nothing new in force.
+        if snapshot.id != active.id {
+            let what = match restores {
+                Some(to) => format!("v{to}"),
+                None => "the policy proposed".to_owned(),
+            };
+            self.refuse_layer_without_its_runtime(name, snapshot, &what)?;
+        }
         let before = self.state.pending_policy(name)?;
         // A pending rollback stays one when only network rules join it: the
         // change is re-resolved with them (design §7), and the version that
@@ -636,6 +645,8 @@ impl Engine {
                 sandbox: name.to_string(),
             });
         };
+        // Kept pending as it is, never applied.
+        self.refuse_layer_without_its_runtime(name, &snapshot, "the pending policy")?;
         let file = self.layout.policy_file(name.as_str());
         let holds = match std::fs::read(&file) {
             Ok(text) => crate::policy::sha256_hex(&text) == snapshot.inputs.overrides,
