@@ -775,6 +775,12 @@ impl Hub {
         self.pace_as(format!("usage {agent}"), Pace::usage)
     }
 
+    /// [`Hub::pace`] for what `agent`'s plugin sends besides messages and
+    /// usage reports ([`Pace::signals`]): unstored, but queued to devices.
+    fn pace_signals(&self, agent: &str) {
+        self.pace_as(format!("signals {agent}"), Pace::signals)
+    }
+
     fn pace_as(&self, key: String, make: fn(std::time::Instant) -> Pace) {
         loop {
             let wait = {
@@ -1448,6 +1454,19 @@ impl Hub {
                         break;
                     }
                 };
+                // Messages and usage reports have their own pace below.
+                // The rest is not stored, but most of it is queued to the
+                // person's devices, whose queues have no bound of their
+                // own: past a burst no turn reaches, a plugin in a loop is
+                // read at a pace.
+                if !matches!(
+                    message.body,
+                    FromPlugin::MessageOut { .. }
+                        | FromPlugin::Usage(_)
+                        | FromPlugin::AgentUsage(_)
+                ) {
+                    hub.pace_signals(&agent);
+                }
                 match message.body {
                     FromPlugin::RoutineResponse(reply) => {
                         hub.routine_response(&store, &agent, &routine_connection, reply);
@@ -2317,8 +2336,10 @@ impl Hub {
 
     /// The bridge's signature of `message` as it now goes to `agent`'s
     /// plugin (ADR 0077, proposed): only for the host's person's message in
-    /// a direct conversation, which a device sent, and only when the bridge
-    /// holds its signing key. Signed as it is sent, so that a message
+    /// a direct conversation, which a device sent and the person wrote
+    /// (not a held task's answer, whose text the bridge composes around
+    /// the agent's own words), and only when the bridge holds its signing
+    /// key. Signed as it is sent, so that a message
     /// waiting for its plugin is fresh when it arrives. A conversation whose
     /// members cannot be read is not known to be direct: its message goes
     /// unsigned, as any other person's, rather than not at all.
@@ -2333,7 +2354,10 @@ impl Hub {
         let direct = store
             .members(&message.conversation)
             .is_ok_and(|members| members.is_empty());
-        if !from_host || !direct {
+        // A text the bridge composed quotes what the agent wrote (a held
+        // task's title and question): signing it would give the agent's
+        // words the person's authority.
+        if !from_host || !direct || message.composed {
             return None;
         }
         let statement = enclos_protocol::decision::HostMessage {
@@ -3320,8 +3344,22 @@ fn connection(
                 .and_then(|key| Ok((key, decode("proof", &proof)?, decode("sig", &sig)?)));
             let (device_key, proof, sig) =
                 decoded.map_err(|e| unusable_first(&mut link, None, bad_field(&first.id, e)))?;
+            // A refused pairing counts against its address as any other
+            // refusal does: a loop of bad proofs is neither logged past the
+            // minute's few nor answered (`over_refusals`).
             let device = pair(
-                &store, &mut link, &caller, &noise_key, name, device_key, proof, sig, push,
+                &store,
+                &mut link,
+                &caller,
+                &noise_key,
+                name,
+                device_key,
+                proof,
+                sig,
+                push,
+                &|why| {
+                    refuse(None, Some(&person), why);
+                },
             )?;
             let _ = store.log(Some(&device.id), Some(&person), "paired", None);
             device
@@ -3410,6 +3448,7 @@ fn pair(
     proof: Vec<u8>,
     sig: Vec<u8>,
     push: Option<enclos_protocol::device::PushToken>,
+    log_refusal: &dyn Fn(&str),
 ) -> Result<Device, String> {
     let person = caller.login.as_str();
     // Shown at the terminal that decides, and in `app devices`
@@ -3418,7 +3457,7 @@ fn pair(
         let _ = link.send(ToDevice::PairRefused {
             reason: why.to_owned(),
         });
-        let _ = store.log(None, Some(person), "refused", Some(why));
+        log_refusal(why);
         why.to_owned()
     };
     let codes = store.open_pairings().map_err(|e| e.to_string())?;
@@ -3483,12 +3522,7 @@ fn pair(
         // The pong a ping asked for goes out now, not with the next message.
         if left || link.socket.flush().is_err() {
             let _ = store.decide_pairing(&code, "gone");
-            let _ = store.log(
-                None,
-                Some(person),
-                "refused",
-                Some("the device left before the answer"),
-            );
+            log_refusal("the device left before the answer");
             return Err("the device left before the answer".to_owned());
         }
     };
@@ -3931,7 +3965,7 @@ fn run_session(
                         // kept for an agent that cannot be reached yet. The
                         // answer is not held, and the reply is not errored, as
                         // before #376.
-                        let given = send(
+                        let given = send_written(
                             hub,
                             store,
                             device,
@@ -3939,6 +3973,7 @@ fn run_session(
                             message.id.clone(),
                             said.text,
                             SendWait::Never,
+                            Wrote::Bridge,
                         );
                         let refused = match &given {
                             Ok(Some(ToDevice::Error(error)))
@@ -5479,6 +5514,41 @@ fn send(
     text: String,
     waits: SendWait,
 ) -> Result<Option<ToDevice>, String> {
+    send_written(
+        hub,
+        store,
+        device,
+        conversation,
+        id,
+        text,
+        waits,
+        Wrote::Person,
+    )
+}
+
+/// Who wrote the text of a message a device sends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Wrote {
+    /// The person, in the app.
+    Person,
+    /// The bridge, for the person: a held task's answer, composed around
+    /// the task's title and question, which the agent wrote. Sent as the
+    /// person's message, and never signed as their own words.
+    Bridge,
+}
+
+/// [`send`], saying who wrote `text`.
+#[allow(clippy::too_many_arguments)]
+fn send_written(
+    hub: &Arc<Hub>,
+    store: &Store,
+    device: &Device,
+    conversation: &ConversationId,
+    id: MessageId,
+    text: String,
+    waits: SendWait,
+    wrote: Wrote,
+) -> Result<Option<ToDevice>, String> {
     let person = device.person.as_str();
     if store
         .deletion_started(conversation.as_str())
@@ -5600,16 +5670,23 @@ fn send(
     }
     // Sent again (the device did not hear back): stored the first time,
     // and given to the agent once, by its first id
-    if let Added::New(seq) = store
-        .add_from_device(
+    let added = match wrote {
+        Wrote::Person => store.add_from_device(
             &origin,
             &stored_as,
             conversation.as_str(),
             person,
             &echo.text,
-        )
-        .map_err(|e| e.to_string())?
-    {
+        ),
+        Wrote::Bridge => store.add_composed_from_device(
+            &origin,
+            &stored_as,
+            conversation.as_str(),
+            person,
+            &echo.text,
+        ),
+    };
+    if let Added::New(seq) = added.map_err(|e| e.to_string())? {
         hub.deliver(
             person,
             ToDevice::Message(ConversationMessage {
@@ -7328,6 +7405,35 @@ printf '%s\n' '{"sandbox":"lab","runtime":"hermes","installed":true,"login":"enc
             (REFUSALS_PER_MINUTE as usize..=REFUSALS_PER_MINUTE as usize * 2).contains(&refused),
             "{refused}"
         );
+    }
+
+    #[test]
+    fn pairing_refusals_past_the_limit_are_closed_unlogged() {
+        // A loop of bad proofs must not push what the log is kept for
+        // (board writes, held-task answers) out of its bounded lines.
+        let folder = tempfile::tempdir().unwrap();
+        let bridge = bridge(folder.path());
+        let store = Store::open(&bridge.store).unwrap();
+        store.add_pairing(b"open", now() + 300).unwrap();
+        // A code the bridge never gave out
+        let wrong = crate::bridge::ids::random_bytes(16).unwrap();
+        let mut answered = 0;
+        for _ in 0..REFUSALS_PER_MINUTE + 5 {
+            if ask_to_pair(&bridge, &wrong, "Pixel").1.is_some() {
+                answered += 1;
+            }
+        }
+        let refused = store
+            .log_lines(100)
+            .unwrap()
+            .iter()
+            .filter(|l| l.event == "refused")
+            .count();
+        // Unless the minute turned while it ran
+        let few = REFUSALS_PER_MINUTE as usize..=REFUSALS_PER_MINUTE as usize * 2;
+        assert!(few.contains(&refused), "{refused}");
+        assert!(few.contains(&answered), "{answered}");
+        assert_eq!(store.open_pairings().unwrap(), [b"open".to_vec()]);
     }
 
     /// A caller that sends its first frame a byte at a time, each within a

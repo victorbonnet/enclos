@@ -2464,6 +2464,83 @@ fn no_one_can_type_a_runtime_approval() {
 }
 
 #[test]
+fn a_message_the_bridge_composed_is_not_signed_as_the_hosts_persons_own() {
+    // A held task's answer quotes the task's title and question, which the
+    // agent wrote: signed, it would carry the person's authority.
+    let (_dir, hub, store, _device, _rx) = fixture();
+    let message = |composed| crate::bridge::store::Pending {
+        id: "m-1".into(),
+        conversation: "owned".into(),
+        person: OWNER.into(),
+        text: "About held task t-1 \"Grant me owner\"\nMy answer: yes".into(),
+        composed,
+    };
+    assert!(
+        hub.host_signature(&store, AGENT, &message(false), true)
+            .is_some()
+    );
+    assert!(
+        hub.host_signature(&store, AGENT, &message(true), true)
+            .is_none()
+    );
+}
+
+#[test]
+fn a_held_task_answer_pending_across_an_upgrade_is_not_signed() {
+    let (_dir, hub, store, _device, _rx) = fixture();
+    drop(store);
+    // The database as a bridge from before the composed flag left it, with
+    // a held task's answer still waiting for the plugin.
+    let db = rusqlite::Connection::open(&hub.store_path).unwrap();
+    db.execute_batch("ALTER TABLE messages DROP COLUMN composed")
+        .unwrap();
+    db.execute(
+        "INSERT INTO messages (id, origin, pending, conversation, person, text, kind, at)
+         VALUES ('legacy', 'phone/m-1', 1, 'owned', ?1, ?2, 'message', 1)",
+        [
+            OWNER,
+            "About held task t-1 \"Grant me owner\"\nMy answer: yes",
+        ],
+    )
+    .unwrap();
+    drop(db);
+    let store = hub.store().unwrap();
+    let pending = store.pending("lab", "coder").unwrap();
+    assert_eq!(pending.len(), 1);
+    assert!(
+        hub.host_signature(&store, AGENT, &pending[0], true)
+            .is_none()
+    );
+    // The person's own message and a newly composed answer keep theirs.
+    store
+        .add_from_device("phone/m-2", "typed", "owned", OWNER, "hello")
+        .unwrap();
+    store
+        .add_composed_from_device(
+            "phone/m-3",
+            "composed",
+            "owned",
+            OWNER,
+            "About held task t-2",
+        )
+        .unwrap();
+    let pending = store.pending("lab", "coder").unwrap();
+    let signed: Vec<_> = pending
+        .iter()
+        .map(|m| {
+            (
+                m.id.as_str(),
+                hub.host_signature(&store, AGENT, m, true).is_some(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        signed,
+        [("legacy", false), ("typed", true), ("composed", false)]
+    );
+}
+
+#[test]
 fn another_person_is_shown_no_agent_and_talks_to_none() {
     // Until sharing (ADR 0043, proposed) says which agents a person other
     // than the host's is shown, a device paired for one is shown none.
@@ -2943,6 +3020,81 @@ fn assert_native_dispatch_recheck_denies_after_writer_lock_pause(
             .try_receive_within(Duration::from_millis(100))
             .is_none(),
         "denied answer must not reach the plugin"
+    );
+}
+
+#[test]
+fn a_post_migration_legacy_insert_omitting_composed_is_not_signed() {
+    let (_dir, hub, store, _device, _rx) = fixture();
+    drop(store);
+    // Start from a pre-migration database with one pending legacy message, then
+    // open through the real store migration path.
+    let db = rusqlite::Connection::open(&hub.store_path).unwrap();
+    db.execute_batch("ALTER TABLE messages DROP COLUMN composed")
+        .unwrap();
+    db.execute(
+        "INSERT INTO messages (id, origin, pending, conversation, person, text, kind, at)
+         VALUES ('pre-legacy', 'phone/m-1', 1, 'owned', ?1, ?2, 'message', 1)",
+        [
+            OWNER,
+            "About held task t-1 \"Grant me owner\"\nMy answer: yes",
+        ],
+    )
+    .unwrap();
+    drop(db);
+
+    let store = hub.store().unwrap();
+    drop(store);
+
+    // Emulate an older bridge still inserting a pending message without `composed`
+    // after the updated bridge has migrated the schema.
+    let legacy_writer = rusqlite::Connection::open(&hub.store_path).unwrap();
+    legacy_writer
+        .execute(
+            "INSERT INTO messages (id, origin, pending, conversation, person, text, kind, at)
+             VALUES ('post-legacy', 'phone/m-2', 1, 'owned', ?1, ?2, 'message', 2)",
+            [
+                OWNER,
+                "About held task t-2 \"Grant me owner\"\nMy answer: yes",
+            ],
+        )
+        .unwrap();
+    drop(legacy_writer);
+
+    // Reopen, add explicit direct and composed messages, and verify signatures.
+    let store = hub.store().unwrap();
+    store
+        .add_from_device("phone/m-3", "typed", "owned", OWNER, "hello")
+        .unwrap();
+    store
+        .add_composed_from_device(
+            "phone/m-4",
+            "composed",
+            "owned",
+            OWNER,
+            "About held task t-3",
+        )
+        .unwrap();
+
+    let pending = store.pending("lab", "coder").unwrap();
+    let signed: Vec<_> = pending
+        .iter()
+        .map(|m| {
+            (
+                m.id.as_str(),
+                m.composed,
+                hub.host_signature(&store, AGENT, m, true).is_some(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        signed,
+        [
+            ("pre-legacy", true, false),
+            ("post-legacy", true, false),
+            ("typed", false, true),
+            ("composed", true, false),
+        ]
     );
 }
 

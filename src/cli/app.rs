@@ -60,7 +60,7 @@ enum AppVerb {
     /// host's loopback, for its transport to put on your network.
     Serve {
         /// The loopback port to listen on.
-        #[arg(long, default_value_t = 47100)]
+        #[arg(long, default_value_t = enclos::model::sandbox::BRIDGE_PORT)]
         port: u16,
         /// How devices reach the bridge, and who it says each caller is;
         /// `tailscale`, through `tailscale serve`, is the only one for now.

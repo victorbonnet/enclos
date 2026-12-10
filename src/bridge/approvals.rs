@@ -326,9 +326,8 @@ impl Hub {
             if existing.state == "pending" && existing.agent.is_empty() && agent.contains('/') {
                 existing.agent = agent.into();
                 existing.conversation = conversation.map(str::to_owned);
-                existing.action = action
+                existing.action = enclos_protocol::visible::stripped(action, false)
                     .chars()
-                    .filter(|c| !c.is_control())
                     .take(240)
                     .collect();
                 if !store
