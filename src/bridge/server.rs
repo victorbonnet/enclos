@@ -916,8 +916,9 @@ impl Hub {
     }
 
     /// Shows `person` exactly `agents` and nothing else: a test's stand-in
-    /// for a narrowed sharing rule (ADR 0043, proposed). A person with no
-    /// entry keeps today's audience, every served agent.
+    /// for a sharing rule (ADR 0043, proposed). A person with no entry
+    /// keeps today's audience: every served agent for the host's person,
+    /// none for anyone else.
     #[cfg(test)]
     fn show_to(&self, person: &str, agents: impl IntoIterator<Item = &'static str>) {
         let mut audience = self.audience.lock().expect("not poisoned");
@@ -1014,12 +1015,19 @@ impl Hub {
         Store::open(&self.store_path).map_err(|e| format!("cannot open the bridge's database: {e}"))
     }
 
+    /// Bounded busy timeout for read-only host-identity checks, so an
+    /// authorization check never waits for `Store::open`'s 5-second DDL/write
+    /// timeout. Callers that rely on `known_host()` (such as broadcasts and
+    /// group updates) fail closed rather than retrying if write contention
+    /// lasts longer than this bound.
+    const HOST_READ_BUSY_TIMEOUT: Duration = Duration::from_millis(200);
+
     /// The host's person (ADR 0044): named by the first device paired at
     /// the host's terminal, or by `enclos app host` since, and kept in the
-    /// bridge's database, never taken from the transport. `None` until a
-    /// device is paired.
-    fn known_host(&self) -> Option<String> {
-        self.store().ok()?.host_person().ok().flatten()
+    /// bridge's database, never taken from the transport. `Ok(None)` until a
+    /// device is paired; `Err` when the database cannot be read.
+    pub(super) fn known_host(&self) -> rusqlite::Result<Option<String>> {
+        Store::read_host_person_timeout(&self.store_path, Self::HOST_READ_BUSY_TIMEOUT)
     }
 
     /// Gives each agent's Home to the host's person, made if need be and
@@ -1071,7 +1079,15 @@ impl Hub {
                 return;
             }
         };
-        let host_person = self.known_host();
+        let host_person = match self.known_host() {
+            Ok(host) => host,
+            Err(err) => {
+                eprintln!(
+                    "enclos app: pause state broadcast skipped: cannot read host person: {err}"
+                );
+                return;
+            }
+        };
         let host_msg = view.to_device_message(true);
         let other_msg = view.to_device_message(false);
         let host_fits = fits_device(&host_msg);
@@ -1113,17 +1129,36 @@ impl Hub {
         }
     }
 
-    /// Sends `message` to every connected device: what any person who may
-    /// reach every agent needs, such as an agent's commands.
-    ///
-    /// Every paired person may reach every agent today. Once who sees
-    /// which agent is limited (ADR 0043), this needs the same filter as
-    /// `agents.list`, or an agent's commands reach people it is not shared
-    /// with.
-    fn deliver_all(&self, message: ToDevice) {
-        let devices = self.devices.lock().expect("not poisoned");
-        for (_, sender, _) in devices.values() {
-            let _ = sender.send(message.clone());
+    /// Sends `message`, which is about `agent`, to the connected devices of
+    /// each person who may talk to it (`Hub::may_talk_to`, the rule of
+    /// `agents.list` whether the agent is served now or not): an agent's
+    /// commands, and their end when it is gone.
+    fn deliver_about(&self, agent: &str, message: ToDevice) {
+        let devices: Vec<(String, Sender<ToDevice>)> = self
+            .devices
+            .lock()
+            .expect("not poisoned")
+            .values()
+            .map(|(person, sender, _)| (person.clone(), sender.clone()))
+            .collect();
+        if devices.is_empty() {
+            return;
+        }
+        let host = match self.known_host() {
+            Ok(host) => Some(host),
+            Err(err) => {
+                eprintln!("enclos app: cannot read host person for {agent} broadcast: {err}");
+                None
+            }
+        };
+        for (person, sender) in devices {
+            let allowed = match &host {
+                Some(host) => self.may_talk_to_with_host(host.as_deref(), &person, agent),
+                None => self.audience_allows(&person, agent),
+            };
+            if allowed {
+                let _ = sender.send(message.clone());
+            }
         }
     }
 
@@ -1144,10 +1179,11 @@ impl Hub {
             Ok(answer) => answer,
             Err(why) => return Ok(Err(why)),
         };
+        let host = store.host_person().map_err(|e| e.to_string())?;
         let commands = self.commands.lock().expect("not poisoned");
         for (agent, commands) in commands.iter() {
             // Only for agents this person is shown
-            if self.sees_agent(person, agent) {
+            if self.sees_agent_with_host(host.as_deref(), person, agent) {
                 answer.push(ToDevice::Commands {
                     agent: agent.clone(),
                     commands: commands.clone(),
@@ -1155,7 +1191,7 @@ impl Hub {
             }
         }
         drop(commands);
-        answer.extend(self.activities_for(store, person));
+        answer.extend(self.activities_for(store, person)?);
         Ok(Ok(answer))
     }
 
@@ -1367,10 +1403,13 @@ impl Hub {
                 .remove(agent)
                 .is_some();
         if dropped {
-            self.deliver_all(ToDevice::Commands {
-                agent: agent.to_owned(),
-                commands: Vec::new(),
-            });
+            self.deliver_about(
+                agent,
+                ToDevice::Commands {
+                    agent: agent.to_owned(),
+                    commands: Vec::new(),
+                },
+            );
         }
         // A plugin that no longer reports activity: idle, as far as the
         // bridge can tell.
@@ -1630,7 +1669,13 @@ impl Hub {
                         let conversation = if group.is_some() {
                             Some(conversation)
                         } else {
-                            let host = hub.known_host();
+                            let host = match store.host_person() {
+                                Ok(host) => host,
+                                Err(e) => {
+                                    hub.kept_by_plugin(&agent, &acks, &e.to_string());
+                                    break;
+                                }
+                            };
                             match destination(&store, host.as_deref(), &agent, conversation) {
                                 Ok(conversation) => conversation,
                                 Err(e) => {
@@ -1789,10 +1834,13 @@ impl Hub {
                             .lock()
                             .expect("not poisoned")
                             .insert(agent.clone(), commands.clone());
-                        hub.deliver_all(ToDevice::Commands {
-                            agent: agent.clone(),
-                            commands,
-                        });
+                        hub.deliver_about(
+                            &agent,
+                            ToDevice::Commands {
+                                agent: agent.clone(),
+                                commands,
+                            },
+                        );
                     }
                     // A tool the agent runs, for one of its own agent's
                     // conversations: passed on live, not kept.
@@ -2095,7 +2143,7 @@ impl Hub {
                 plugin.capabilities.contains(&Capability::IncomingImages),
             )
         };
-        let host = self.known_host();
+        let host = store.host_person().map_err(|e| e.to_string())?;
         let mut plugin = out.lock().expect("not poisoned");
         let mut blocked = HashSet::new();
         for message in pending {
@@ -3298,7 +3346,9 @@ fn connection(
         .map_err(|error| error.to_string())?;
     link.send(ToDevice::Authenticated {
         person: person.clone(),
-        capabilities: hub.capabilities(&person),
+        capabilities: hub
+            .capabilities_in(&store, &person)
+            .map_err(|e| e.to_string())?,
     })?;
     // Authenticated: no longer among the callers that are few at once
     drop(waiting);
@@ -3620,7 +3670,8 @@ fn run_session(
                 };
                 // The agents' calls outside app conversations are the
                 // host's person's to see, as the host is.
-                let outside = hub.known_host().as_deref() == Some(person);
+                let outside =
+                    store.host_person().map_err(|e| e.to_string())?.as_deref() == Some(person);
                 let read = match refused {
                     Some(_) => Ok((Default::default(), Vec::new())),
                     None => {
@@ -3822,6 +3873,9 @@ fn run_session(
                 revision,
                 answer,
             } => {
+                if !still_paired(store, device)? {
+                    return Err(cut_off(link));
+                }
                 let request = questions::AnswerRequest {
                     question,
                     revision,
@@ -4195,7 +4249,11 @@ fn run_session(
                     continue;
                 };
                 // A Home is the bridge's to make, for the host's person.
-                if !hub.serves(&agent) || is_home(conversation.as_str()) {
+                if is_home(conversation.as_str())
+                    || !hub
+                        .sees_agent_in(store, person, &agent)
+                        .map_err(|e| e.to_string())?
+                {
                     continue;
                 }
                 let (_, _, owner) = store
@@ -4318,7 +4376,7 @@ fn run_session(
                         link.send(ToDevice::ConversationDeleted { conversation })?;
                     }
                 }
-                if hub.known_host().as_deref() == Some(person) {
+                if store.host_person().map_err(|e| e.to_string())?.as_deref() == Some(person) {
                     // A log that cannot be read must not end the device's session.
                     if let Err(e) = hub.dismiss_probe_requests(store) {
                         eprintln!("enclos app approvals: {e}");
@@ -4363,9 +4421,10 @@ fn run_session(
                     store.pending_questions_for(person)
                 }
                 .map_err(|e| e.to_string())?;
+                let host = store.host_person().map_err(|e| e.to_string())?;
                 for question in questions {
                     if link.supports_question(&question.info.definition)
-                        && hub.shows_question(person, &question.info.definition)
+                        && hub.shows_question_with_host(host.as_deref(), person, &question.info)
                     {
                         link.send(ToDevice::Question {
                             question: question.info,
@@ -4395,7 +4454,7 @@ fn run_session(
                 // Read before the history: a message stored after it has a
                 // higher `seq`
                 let newest = store.newest_seq().map_err(|e| e.to_string())?;
-                let last = send_history(hub, store, link, &device.id, person, since)?;
+                let cursor = send_history(hub, store, link, &device.id, person, since)?;
                 if open_items {
                     for frame in hub.open_item_frames(store, person)? {
                         link.send(frame)?;
@@ -4406,7 +4465,9 @@ fn run_session(
                 {
                     match pausing.state() {
                         Ok(view) => {
-                            let is_host = hub.known_host().as_deref() == Some(person);
+                            let is_host =
+                                store.host_person().map_err(|e| e.to_string())?.as_deref()
+                                    == Some(person);
                             let body = view.to_device_message(is_host);
                             if fits_device(&body) {
                                 link.send(body)?;
@@ -4422,13 +4483,13 @@ fn run_session(
                         }
                     }
                 }
-                link.send(ToDevice::Synced { seq: last })?;
+                link.send(ToDevice::Synced { seq: cursor.synced })?;
                 // What was stored meanwhile is in the history above, or
                 // comes after it. A `since` past every stored message (an
                 // `app.db` restored from an older copy) is not taken as sent,
                 // or the messages up to it would never reach the device.
-                let shown = if last > since {
-                    last
+                let shown = if cursor.sent > since {
+                    cursor.sent
                 } else {
                     since.min(newest)
                 };
@@ -4444,7 +4505,7 @@ fn run_session(
                 if !still_paired(store, device)? {
                     return Err(cut_off(link));
                 }
-                artefacts::list(hub, link, person, &sandbox, message.id)?;
+                artefacts::list(hub, store, link, person, &sandbox, message.id)?;
             }
             // No bridge fetches artefacts yet: the offset is never read.
             FromDevice::ArtefactGet {
@@ -4459,7 +4520,7 @@ fn run_session(
                 if !still_paired(store, device)? {
                     return Err(cut_off(link));
                 }
-                artefacts::get(hub, link, person, &sandbox, &artefact, message.id)?;
+                artefacts::get(hub, store, link, person, &sandbox, &artefact, message.id)?;
             }
             FromDevice::PushTokenUpdate(push) => {
                 if let Some(token) = kept_token(store, &device.id, person, push) {
@@ -4518,7 +4579,7 @@ fn drain(
                 if let Some(after) = *sent
                     && m.seq > after
                 {
-                    *sent = Some(send_history(hub, store, link, device, person, after)?);
+                    *sent = Some(send_history(hub, store, link, device, person, after)?.sent);
                 }
             }
             other => link.send(other)?,
@@ -4527,12 +4588,29 @@ fn drain(
     Ok(())
 }
 
+/// Cursors produced by `send_history`.
+///
+/// `synced` is the held contiguous watermark reported in `ToDevice::Synced`
+/// (never advancing past a withheld pending ordinary question), while `sent`
+/// tracks the newest `seq` already examined/delivered on this connection so
+/// subsequent live outbox events do not replay already-sent later messages.
+struct HistoryCursor {
+    synced: i64,
+    sent: i64,
+}
+
 /// Sends the messages of `person`'s conversations after `since`, in `seq`
-/// order, each after its question's current metadata; the newest `seq`
-/// passed, or `since` when none. A message whose frame is too large for a
-/// device is passed over, said on stderr and in `enclos app log`, and
-/// counted as passed, so neither this connection nor the device's next
-/// sync stops at it.
+/// order, each after its question's current metadata, plus any previously
+/// withheld question ask messages for `device` whose `seq <= since` once they
+/// are no longer withheld (permission returned while pending, or settled).
+/// Active pending ordinary questions for agents `person` may not currently
+/// talk to are withheld completely (card and message text, without a
+/// placeholder) and recorded per device without advancing `synced`, so normal
+/// delivery resumes if permission returns while pending or after settlement
+/// even if the client reconnects with a `since` past the withheld question. A
+/// message whose frame is too large for a device is passed over, said on
+/// stderr and in `enclos app log`, and counted as passed, so neither this
+/// connection nor the device's next sync stops at it.
 fn send_history(
     hub: &Hub,
     store: &Store,
@@ -4540,19 +4618,86 @@ fn send_history(
     device: &str,
     person: &str,
     since: i64,
-) -> Result<i64, String> {
-    let mut last = since;
-    for m in store.since(person, since).map_err(|e| e.to_string())? {
-        last = m.seq;
-        if let Some(question) = &m.question
-            && let Some(current) = store.question(question).map_err(|e| e.to_string())?
-            && current.owner == person
-            && link.supports_question(&current.info.definition)
-            && hub.shows_question(person, &current.info.definition)
+) -> Result<HistoryCursor, String> {
+    let host = store.host_person().map_err(|e| e.to_string())?;
+    let mut synced = since;
+    let mut sent = since;
+    let mut withheld = false;
+
+    for m in store
+        .withheld_question_messages(device, person)
+        .map_err(|e| e.to_string())?
+    {
+        if m.seq > since {
+            // Covered in `seq` order by `store.since(person, since)` below.
+            continue;
+        }
+        let Some(question) = m.question.clone() else {
+            continue;
+        };
+        let Some(current) = store.question(&question).map_err(|e| e.to_string())? else {
+            store
+                .clear_withheld_question(device, &question)
+                .map_err(|e| e.to_string())?;
+            continue;
+        };
+        if current.owner != person {
+            store
+                .clear_withheld_question(device, &question)
+                .map_err(|e| e.to_string())?;
+            continue;
+        }
+        if hub.withholds_question_event_with_host(host.as_deref(), person, &current.info) {
+            withheld = true;
+            continue;
+        }
+        if link.supports_question(&current.info.definition)
+            && hub.shows_question_with_host(host.as_deref(), person, &current.info)
         {
             link.send(ToDevice::Question {
                 question: current.info,
             })?;
+        }
+        let what = format!("message {} of conversation {}", m.id, m.conversation);
+        let body = message_frame(store, m)?;
+        if !fits_device(&body) {
+            log_too_large(store, device, person, &what, &body);
+        } else {
+            link.send(body)?;
+        }
+        store
+            .clear_withheld_question(device, &question)
+            .map_err(|e| e.to_string())?;
+    }
+
+    for m in store.since(person, since).map_err(|e| e.to_string())? {
+        sent = m.seq;
+        let clear_question = if m.kind == "question" {
+            m.question.clone()
+        } else {
+            None
+        };
+        if let Some(question) = &m.question
+            && let Some(current) = store.question(question).map_err(|e| e.to_string())?
+            && current.owner == person
+        {
+            if hub.withholds_question_event_with_host(host.as_deref(), person, &current.info) {
+                store
+                    .record_withheld_question(device, question)
+                    .map_err(|e| e.to_string())?;
+                withheld = true;
+                continue;
+            }
+            if link.supports_question(&current.info.definition)
+                && hub.shows_question_with_host(host.as_deref(), person, &current.info)
+            {
+                link.send(ToDevice::Question {
+                    question: current.info,
+                })?;
+            }
+        }
+        if !withheld {
+            synced = m.seq;
         }
         if let Some(task) = &m.held_task
             && let Some(card) = store
@@ -4571,11 +4716,16 @@ fn send_history(
         let body = message_frame(store, m)?;
         if !fits_device(&body) {
             log_too_large(store, device, person, &what, &body);
-            continue;
+        } else {
+            link.send(body)?;
         }
-        link.send(body)?;
+        if let Some(question) = &clear_question {
+            store
+                .clear_withheld_question(device, question)
+                .map_err(|e| e.to_string())?;
+        }
     }
-    Ok(last)
+    Ok(HistoryCursor { synced, sent })
 }
 
 /// The person forgot this host on `device`: its row goes, so its keys
@@ -5356,6 +5506,29 @@ fn send(
     };
     if owner != person {
         return Ok(None);
+    }
+    // Only a person shown the agent talks to it (`Hub::sees_agent`); in a
+    // group, each of its members. A conversation started before the rule
+    // stays its owner's to read, and takes no more messages.
+    let mut to: Vec<String> = store
+        .members(conversation.as_str())
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|(member, _)| format!("{sandbox}/{member}"))
+        .collect();
+    if to.is_empty() {
+        to.push(format!("{sandbox}/{agent}"));
+    }
+    let host = store.host_person().map_err(|e| e.to_string())?;
+    if !to
+        .iter()
+        .all(|agent| hub.may_talk_to_with_host(host.as_deref(), person, agent))
+    {
+        return Ok(Some(ToDevice::Error(ErrorBody {
+            of: Some(id),
+            code: ErrorCode::NotAllowed,
+            message: "This agent is not shared with you.".into(),
+        })));
     }
     // A runtime reads `/approve`, `/deny`, `/yolo` and `/approvals` as its
     // own approval commands, from whoever it is told speaks; and a message

@@ -273,6 +273,20 @@ impl Store {
         Self { db }.host_person()
     }
 
+    /// Reads the persisted host person over a read-only connection with a
+    /// bounded busy timeout, without running `Store::open`'s schema/write setup.
+    pub(crate) fn read_host_person_timeout(
+        path: &Path,
+        timeout: std::time::Duration,
+    ) -> rusqlite::Result<Option<String>> {
+        let db = rusqlite::Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        db.busy_timeout(timeout)?;
+        Self { db }.host_person()
+    }
+
     pub fn export_history(&self, sandbox: &str, agent: &str, media: &Path) -> io::Result<History> {
         let work = || -> Result<History, Box<dyn std::error::Error>> {
             let tx = rusqlite::Transaction::new_unchecked(

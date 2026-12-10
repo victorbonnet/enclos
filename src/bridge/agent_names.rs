@@ -137,7 +137,13 @@ impl Hub {
                 ),
                 e => (ErrorCode::NotAllowed, e.message().to_owned()),
             })?;
-        if !self.sees_agent(person, agent) {
+        if !self.sees_agent_in(store, person, agent).map_err(|e| {
+            eprintln!("enclos app: an agent name request failed: {e}");
+            (
+                ErrorCode::Internal,
+                "The agent name could not be read or saved. Try again later.".to_owned(),
+            )
+        })? {
             return Err((
                 ErrorCode::NotAllowed,
                 "This agent is not shared with you.".into(),
@@ -205,9 +211,10 @@ impl Hub {
         if saved.revision != edit.revision {
             // Never send shared metadata to a device that was unpaired while connected.
             let paired = store.devices().map_err(|e| storage_error(&of, e))?;
+            let host = store.host_person().map_err(|e| storage_error(&of, e))?;
             let broadcast = name_message(&edit.agent, saved.clone(), String::new());
             for (id, (person, sender, _)) in self.devices.lock().expect("not poisoned").iter() {
-                if self.sees_agent(person, &edit.agent)
+                if self.sees_agent_with_host(host.as_deref(), person, &edit.agent)
                     && paired
                         .iter()
                         .any(|device| &device.id == id && &device.person == person)
@@ -247,8 +254,9 @@ impl Hub {
                     String::new(),
                 ));
             }
+            let host = store.host_person().map_err(|e| e.to_string())?;
             for (id, (person, sender, _)) in self.devices.lock().expect("not poisoned").iter() {
-                if self.sees_agent(person, &agent.name)
+                if self.sees_agent_with_host(host.as_deref(), person, &agent.name)
                     && paired.iter().any(|d| &d.id == id && &d.person == person)
                 {
                     for update in &updates {

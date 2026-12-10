@@ -732,6 +732,14 @@ CREATE TRIGGER IF NOT EXISTS delete_policy_reminders AFTER DELETE ON approvals B
  DELETE FROM open_item_dismissals WHERE kind='policy_request' AND item=OLD.id;
 END;
 CREATE TABLE IF NOT EXISTS question_closures (question TEXT NOT NULL REFERENCES questions(id) ON DELETE CASCADE, person TEXT NOT NULL, request TEXT NOT NULL, PRIMARY KEY(question,person), UNIQUE(person,request));
+CREATE TABLE IF NOT EXISTS withheld_questions (
+    device TEXT NOT NULL,
+    question TEXT NOT NULL,
+    PRIMARY KEY (device, question)
+);
+CREATE TRIGGER IF NOT EXISTS delete_withheld_questions AFTER DELETE ON questions BEGIN
+ DELETE FROM withheld_questions WHERE question=OLD.id;
+END;
 CREATE TABLE IF NOT EXISTS attachments (
     id TEXT PRIMARY KEY,
     message TEXT NOT NULL,
@@ -751,6 +759,9 @@ CREATE TABLE IF NOT EXISTS devices (
     paired INTEGER NOT NULL,
     seen INTEGER
 );
+CREATE TRIGGER IF NOT EXISTS delete_device_withheld_questions AFTER DELETE ON devices BEGIN
+ DELETE FROM withheld_questions WHERE device=OLD.id;
+END;
 CREATE TABLE IF NOT EXISTS pairings (
     code BLOB PRIMARY KEY,
     expires INTEGER NOT NULL,
@@ -2522,6 +2533,56 @@ impl Store {
              WHERE c.owner = ?1 AND m.seq > ?2 ORDER BY m.seq",
         )?;
         let rows = query.query_map(params![owner, since], message_row)?;
+        rows.collect()
+    }
+
+    /// Records that a pending question's original message was withheld from
+    /// `device`, so a later sync or live drain recovers it once permission
+    /// returns or the question settles, even when the device's `since` is
+    /// later than the original ask message.
+    pub fn record_withheld_question(
+        &self,
+        device: &str,
+        question: &enclos_protocol::QuestionId,
+    ) -> rusqlite::Result<()> {
+        self.db.execute(
+            "INSERT OR IGNORE INTO withheld_questions (device, question) VALUES (?1, ?2)",
+            params![device, question.as_str()],
+        )?;
+        Ok(())
+    }
+
+    /// Clears a previously withheld question for `device` once delivered or
+    /// no longer applicable.
+    pub fn clear_withheld_question(
+        &self,
+        device: &str,
+        question: &enclos_protocol::QuestionId,
+    ) -> rusqlite::Result<()> {
+        self.db.execute(
+            "DELETE FROM withheld_questions WHERE device = ?1 AND question = ?2",
+            params![device, question.as_str()],
+        )?;
+        Ok(())
+    }
+
+    /// Original ask messages previously withheld from `device` in `owner`'s
+    /// conversations, in `seq` order.
+    pub fn withheld_question_messages(
+        &self,
+        device: &str,
+        owner: &str,
+    ) -> rusqlite::Result<Vec<Message>> {
+        let mut query = self.db.prepare(
+            "SELECT m.seq, m.id, m.conversation, m.person, m.text, m.kind, m.at, m.speaker, m.question, m.held_task, m.suggested_replies, m.task_event
+             FROM withheld_questions w
+             JOIN questions q ON q.id = w.question
+             JOIN conversations c ON c.id = q.conversation
+             JOIN messages m ON m.id = q.ask_message
+             WHERE w.device = ?1 AND c.owner = ?2
+             ORDER BY m.seq",
+        )?;
+        let rows = query.query_map(params![device, owner], message_row)?;
         rows.collect()
     }
 

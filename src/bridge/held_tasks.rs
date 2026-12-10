@@ -2349,7 +2349,7 @@ mod tests {
             let _ = present.recv_timeout(bound);
             let sees: Vec<bool> = devices
                 .values()
-                .map(|(person, _, _)| presenting.sees_agent(person, AGENT))
+                .map(|(person, _, _)| presenting.sees_agent(person, AGENT).unwrap())
                 .collect();
             drop(devices);
             let _ = shown.send(sees);
@@ -2391,7 +2391,9 @@ mod tests {
             current,
             "the person is not connected and the hold is current"
         );
-        assert_eq!(sees, vec![true]);
+        // The one connected device is another person's, who is shown no
+        // agent; the question still took the agents and devices guards.
+        assert_eq!(sees, vec![false]);
     }
 
     #[test]
