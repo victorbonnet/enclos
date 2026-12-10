@@ -868,11 +868,12 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
 
 /// Adds `messages.composed`: 1 for a person's message whose text the bridge
 /// composed, as a held task's answer, which quotes what the agent wrote:
-/// never signed as the host's person's own (ADR 0077, proposed). A message
-/// still pending from a bridge that did not record it may be such an
-/// answer, so it is taken as composed and goes unsigned. Checked, added and
-/// marked in one transaction, so that another process opening the database
-/// at the same moment finds the column only once its rows are marked.
+/// never signed as the host's person's own (ADR 0077, proposed). Defaults
+/// to 1 so a message already pending from an older bridge, or inserted
+/// without the column by an older bridge running against the migrated
+/// database, is taken as composed and goes unsigned; current writes set
+/// the column explicitly. Checked and added in one immediate transaction
+/// so concurrent openers serialize safely.
 fn migrate_composed(db: &Connection) -> rusqlite::Result<()> {
     let tx = rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)?;
     let present: bool = tx.query_row(
@@ -881,10 +882,7 @@ fn migrate_composed(db: &Connection) -> rusqlite::Result<()> {
         |r| r.get(0),
     )?;
     if !present {
-        tx.execute_batch(
-            "ALTER TABLE messages ADD COLUMN composed INTEGER NOT NULL DEFAULT 0;
-             UPDATE messages SET composed = 1 WHERE pending = 1;",
-        )?;
+        tx.execute_batch("ALTER TABLE messages ADD COLUMN composed INTEGER NOT NULL DEFAULT 1;")?;
     }
     tx.commit()
 }
@@ -4563,6 +4561,86 @@ My answer: yes', 'message', 2, 'd-1/m-1', 1);
                 ("b-1".to_owned(), true),
                 ("b-2".to_owned(), false),
                 ("b-3".to_owned(), true)
+            ]
+        );
+    }
+
+    #[test]
+    fn post_migration_legacy_insert_fails_closed_and_concurrent_open_is_safe() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("app.db");
+        // Pre-migration database with a pending message already waiting.
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE conversations (id TEXT PRIMARY KEY, sandbox TEXT NOT NULL, agent TEXT NOT NULL, owner TEXT NOT NULL, created INTEGER NOT NULL);
+             CREATE TABLE messages (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE,
+                 conversation TEXT NOT NULL REFERENCES conversations(id), person TEXT, text TEXT NOT NULL,
+                 kind TEXT NOT NULL, at INTEGER NOT NULL, origin TEXT, pending INTEGER NOT NULL DEFAULT 0);
+             INSERT INTO conversations VALUES ('c-1', 'lab', 'main', 'v@example.com', 1);
+             INSERT INTO messages (id, conversation, person, text, kind, at, origin, pending)
+                 VALUES ('pre-legacy', 'c-1', 'v@example.com', 'About held task t-1', 'message', 1, 'd-1/m-1', 1);",
+        )
+        .unwrap();
+        drop(db);
+
+        // Concurrent opens migrating the same database all succeed.
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let path = path.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let store = Store::open(&path).unwrap();
+                    let pending = store.pending("lab", "main").unwrap();
+                    assert_eq!(pending.len(), 1);
+                    assert_eq!(pending[0].id, "pre-legacy");
+                    assert!(pending[0].composed);
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        // An older bridge still writing to the migrated database omits `composed`.
+        let legacy_writer = Connection::open(&path).unwrap();
+        legacy_writer
+            .execute(
+                "INSERT INTO messages (id, conversation, person, text, kind, at, origin, pending)
+                 VALUES ('post-legacy', 'c-1', 'v@example.com', 'About held task t-2', 'message', 2, 'd-1/m-2', 1)",
+                [],
+            )
+            .unwrap();
+        drop(legacy_writer);
+
+        // Reopen with the updated bridge: legacy rows fail closed, new writes are explicit.
+        let store = Store::open(&path).unwrap();
+        store
+            .add_from_device("d-1/m-3", "typed", "c-1", "v@example.com", "direct")
+            .unwrap();
+        store
+            .add_composed_from_device(
+                "d-1/m-4",
+                "composed",
+                "c-1",
+                "v@example.com",
+                "About held task t-3",
+            )
+            .unwrap();
+        let composed: Vec<_> = store
+            .pending("lab", "main")
+            .unwrap()
+            .into_iter()
+            .map(|p| (p.id, p.composed))
+            .collect();
+        assert_eq!(
+            composed,
+            [
+                ("pre-legacy".to_owned(), true),
+                ("post-legacy".to_owned(), true),
+                ("typed".to_owned(), false),
+                ("composed".to_owned(), true),
             ]
         );
     }
