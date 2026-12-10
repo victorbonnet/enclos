@@ -8,8 +8,8 @@
 //!
 //! Audience rule: list goes to any person the bridge shows at least one
 //! agent of that sandbox to (`Hub::sees_agent`, the one rule `agents.list`
-//! uses; every paired person sees every served agent until sharing, ADR 0043
-//! proposed, narrows it), and a fetch is checked against the same rule
+//! uses; the host's person sees every served agent and anyone else none,
+//! until sharing, ADR 0043 proposed, says which), and a fetch is checked against the same rule
 //! before it is refused. The `artefacts` capability is advertised to every
 //! person and names the list alone; a request is refused `not_allowed` when
 //! the bridge shows no agent of that sandbox to the person asking.

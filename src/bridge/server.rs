@@ -916,8 +916,9 @@ impl Hub {
     }
 
     /// Shows `person` exactly `agents` and nothing else: a test's stand-in
-    /// for a narrowed sharing rule (ADR 0043, proposed). A person with no
-    /// entry keeps today's audience, every served agent.
+    /// for a sharing rule (ADR 0043, proposed). A person with no entry
+    /// keeps today's audience: every served agent for the host's person,
+    /// none for anyone else.
     #[cfg(test)]
     fn show_to(&self, person: &str, agents: impl IntoIterator<Item = &'static str>) {
         let mut audience = self.audience.lock().expect("not poisoned");
@@ -1113,17 +1114,22 @@ impl Hub {
         }
     }
 
-    /// Sends `message` to every connected device: what any person who may
-    /// reach every agent needs, such as an agent's commands.
-    ///
-    /// Every paired person may reach every agent today. Once who sees
-    /// which agent is limited (ADR 0043), this needs the same filter as
-    /// `agents.list`, or an agent's commands reach people it is not shared
-    /// with.
-    fn deliver_all(&self, message: ToDevice) {
-        let devices = self.devices.lock().expect("not poisoned");
-        for (_, sender, _) in devices.values() {
-            let _ = sender.send(message.clone());
+    /// Sends `message`, which is about `agent`, to the connected devices of
+    /// each person who may talk to it (`Hub::may_talk_to`, the rule of
+    /// `agents.list` whether the agent is served now or not): an agent's
+    /// commands, and their end when it is gone.
+    fn deliver_about(&self, agent: &str, message: ToDevice) {
+        let devices: Vec<(String, Sender<ToDevice>)> = self
+            .devices
+            .lock()
+            .expect("not poisoned")
+            .values()
+            .map(|(person, sender, _)| (person.clone(), sender.clone()))
+            .collect();
+        for (person, sender) in devices {
+            if self.may_talk_to(&person, agent) {
+                let _ = sender.send(message.clone());
+            }
         }
     }
 
@@ -1367,10 +1373,13 @@ impl Hub {
                 .remove(agent)
                 .is_some();
         if dropped {
-            self.deliver_all(ToDevice::Commands {
-                agent: agent.to_owned(),
-                commands: Vec::new(),
-            });
+            self.deliver_about(
+                agent,
+                ToDevice::Commands {
+                    agent: agent.to_owned(),
+                    commands: Vec::new(),
+                },
+            );
         }
         // A plugin that no longer reports activity: idle, as far as the
         // bridge can tell.
@@ -1789,10 +1798,13 @@ impl Hub {
                             .lock()
                             .expect("not poisoned")
                             .insert(agent.clone(), commands.clone());
-                        hub.deliver_all(ToDevice::Commands {
-                            agent: agent.clone(),
-                            commands,
-                        });
+                        hub.deliver_about(
+                            &agent,
+                            ToDevice::Commands {
+                                agent: agent.clone(),
+                                commands,
+                            },
+                        );
                     }
                     // A tool the agent runs, for one of its own agent's
                     // conversations: passed on live, not kept.
@@ -4195,7 +4207,7 @@ fn run_session(
                     continue;
                 };
                 // A Home is the bridge's to make, for the host's person.
-                if !hub.serves(&agent) || is_home(conversation.as_str()) {
+                if !hub.sees_agent(person, &agent) || is_home(conversation.as_str()) {
                     continue;
                 }
                 let (_, _, owner) = store
@@ -5356,6 +5368,25 @@ fn send(
     };
     if owner != person {
         return Ok(None);
+    }
+    // Only a person shown the agent talks to it (`Hub::sees_agent`); in a
+    // group, each of its members. A conversation started before the rule
+    // stays its owner's to read, and takes no more messages.
+    let mut to: Vec<String> = store
+        .members(conversation.as_str())
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|(member, _)| format!("{sandbox}/{member}"))
+        .collect();
+    if to.is_empty() {
+        to.push(format!("{sandbox}/{agent}"));
+    }
+    if !to.iter().all(|agent| hub.may_talk_to(person, agent)) {
+        return Ok(Some(ToDevice::Error(ErrorBody {
+            of: Some(id),
+            code: ErrorCode::NotAllowed,
+            message: "This agent is not shared with you.".into(),
+        })));
     }
     // A runtime reads `/approve`, `/deny`, `/yolo` and `/approvals` as its
     // own approval commands, from whoever it is told speaks; and a message

@@ -110,24 +110,43 @@ pub(super) fn photo_message(agent: &str, photo: StoredAvatar, of: String) -> ToD
 
 impl Hub {
     /// Whether `person` is shown `agent`: the one rule `agents.list`, a
-    /// photo's or a name's reading, and their broadcasts share. Every paired person sees
-    /// every listed agent until sharing (ADR 0043, proposed) narrows it. A test may
-    /// narrow it for one person through the test-only `audience` stand-in, which
+    /// photo's or a name's reading, their broadcasts, and opening or using a
+    /// conversation share. Only the host's person is shown the served
+    /// agents: a device paired for another login is shown none until
+    /// sharing (ADR 0043, proposed) says which. A test may set what one
+    /// person is shown through the test-only `audience` stand-in, which
     /// changes nothing in a run.
-    pub(super) fn sees_agent(&self, _person: &str, agent: &str) -> bool {
+    pub(super) fn sees_agent(&self, person: &str, agent: &str) -> bool {
+        match self.audience_of(person) {
+            Some(shown) => shown.contains(agent),
+            None => self.serves(agent) && self.known_host().as_deref() == Some(person),
+        }
+    }
+
+    /// Whether `person` may talk to `agent`, served now or not: the rule of
+    /// [`Hub::sees_agent`] for a conversation that exists already, whose
+    /// agent may be away (its message is kept, and answered as such).
+    pub(super) fn may_talk_to(&self, person: &str, agent: &str) -> bool {
+        match self.audience_of(person) {
+            Some(shown) => shown.contains(agent),
+            None => self.known_host().as_deref() == Some(person),
+        }
+    }
+
+    /// What a test showed `person` (`Hub::show_to`); `None` in a run.
+    fn audience_of(&self, _person: &str) -> Option<std::collections::HashSet<String>> {
         #[cfg(test)]
         {
-            if let Some(shown) = self
+            return self
                 .audience
                 .lock()
                 .expect("not poisoned")
                 .as_ref()
                 .and_then(|by_person| by_person.get(_person))
-            {
-                return shown.contains(agent);
-            }
+                .cloned();
         }
-        self.serves(agent)
+        #[cfg(not(test))]
+        None
     }
 
     /// The agents `person` is shown, as `agents.list` sends them.

@@ -989,17 +989,16 @@ fn writer_ack(
 }
 
 /// What the terminal says before the question when the login asking to
-/// pair is not the host's person: the bridge shows every paired person
-/// every agent until sharing (ADR 0043, proposed) narrows it, so accepting
-/// grants more than the device's name suggests. `None` for the host's
-/// person's own device, and for the first device, which names that person.
+/// pair is not the host's person: the bridge shows such a person no agent
+/// until sharing (ADR 0043, proposed) is built, so the device would pair
+/// and then show nothing. `None` for the host's person's own device, and
+/// for the first device, which names that person.
 fn another_persons_notice(host: Option<&str>, person: &str) -> Option<String> {
     let host = host.filter(|host| *host != person)?;
     Some(format!(
-        "This login is not the host's person ({}). enclos does not yet share agents one by one: \
-         once paired, this device can talk to every agent of every sandbox, send files into \
-         each sandbox and list each sandbox's artefacts. Approvals and policy stay with \
-         the host's person, and so do that person's conversations.",
+        "This login is not the host's person ({}). enclos does not yet share agents with \
+         other people: once paired, this device is shown no agent and can talk to none. \
+         To use the app as this login, make it the host's person with `enclos app host <login>`.",
         shown(host)
     ))
 }
@@ -1019,7 +1018,7 @@ mod tests {
         );
         let notice = another_persons_notice(Some("a@example.com"), "b@example.com").unwrap();
         assert!(notice.contains("a@example.com"), "{notice}");
-        assert!(notice.contains("every agent of every sandbox"), "{notice}");
+        assert!(notice.contains("shown no agent"), "{notice}");
     }
 
     /// A link's host name is the address's first label, never its port or

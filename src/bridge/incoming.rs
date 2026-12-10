@@ -83,6 +83,11 @@ pub(super) fn begin(
     let Some((sandbox, agent, _)) = owned else {
         return refuse(&id, NotAllowed, "No such conversation.");
     };
+    // Files go into the agent's sandbox: only from a person shown the
+    // agent (`Hub::sees_agent`).
+    if !hub.may_talk_to(person, &format!("{sandbox}/{agent}")) {
+        return refuse(&id, NotAllowed, "This agent is not shared with you.");
+    }
     if store
         .deletion_started(conversation.as_str())
         .map_err(|e| e.to_string())?

@@ -703,6 +703,8 @@ fn every_connected_person_is_sent_the_list_as_they_are_shown_it() {
         .lock()
         .unwrap()
         .insert("d-2".to_owned(), ("bob@example.com".to_owned(), sender, 2));
+    // As sharing would show them (ADR 0043, proposed)
+    hub.show_to("bob@example.com", ["lab/helper", "lab/main"]);
     state.set(vec![main, endpoint(dir.path(), "helper", "t0ken")]);
     hub.refresh_agents();
     for (device, host_person) in [(&host, true), (&guest, false)] {

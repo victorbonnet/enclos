@@ -2050,6 +2050,19 @@ fn who_sees_an_agent_is_one_rule_for_its_list_its_name_and_its_name_changes() {
         socket: dir.path().join("not-connected.sock"),
         token: "fixture".into(),
     }]);
+    // The host's person is shown each listed agent; anyone else none,
+    // until sharing says which (the stand-in below).
+    assert!(hub.sees_agent("owner@example.com", "lab/main"));
+    assert!(!hub.sees_agent("owner@example.com", "lab/unlisted"));
+    assert!(!hub.sees_agent("guest@example.com", "lab/main"));
+    assert!(!hub.may_talk_to("guest@example.com", "lab/main"));
+    assert!(hub.may_talk_to("owner@example.com", "lab/unlisted"));
+    assert!(
+        hub.agent_infos(&_store, "guest@example.com")
+            .unwrap()
+            .is_empty()
+    );
+    hub.show_to("guest@example.com", ["lab/main"]);
     for person in ["owner@example.com", "guest@example.com"] {
         assert!(hub.sees_agent(person, "lab/main"), "{person}");
         assert!(!hub.sees_agent(person, "lab/unlisted"), "{person}");
@@ -2111,6 +2124,11 @@ fn name_changes_are_owner_only_validated_and_published_to_still_paired_devices()
             socket: dir.path().join("not-connected.sock"),
             token: "fixture".into(),
         }),
+    );
+    // As sharing would show them (ADR 0043, proposed)
+    hub.show_to(
+        "guest@example.com",
+        ["lab/comptoir-dev", "other/comptoir-dev", "lab/Geg"],
     );
     let owner = avatar_device("phone", "owner@example.com");
     let guest = avatar_device("tablet", "guest@example.com");
@@ -2391,6 +2409,7 @@ fn avatar_storage_failure_keeps_the_databases_words_from_the_device() {
         socket: dir.path().join("unused.sock"),
         token: "fixture".into(),
     }]);
+    hub.show_to("guest@example.com", ["lab/coder"]);
     let guest = avatar_device("tablet", "guest@example.com");
     store.add_device(&guest).unwrap();
     rusqlite::Connection::open(dir.path().join("app.db"))
@@ -2418,6 +2437,7 @@ fn avatar_owner_changes_broadcast_to_paired_devices_but_guests_and_revoked_devic
         socket: dir.path().join("unused.sock"),
         token: "fixture".into(),
     }]);
+    hub.show_to("guest@example.com", ["lab/coder"]);
     let owner = avatar_device("phone", "owner@example.com");
     let other = avatar_device("laptop", "owner@example.com");
     let guest = avatar_device("tablet", "guest@example.com");
@@ -2539,6 +2559,7 @@ fn agents_list_says_who_may_change_a_photo_and_which_photo_is_current() {
         .set_avatar("lab/coder", 0, Some(b"image"), ("d1", "owner@example.com"))
         .unwrap()
         .unwrap();
+    hub.show_to("guest@example.com", ["lab/coder"]);
     let owner = hub.agent_infos(&store, "owner@example.com").unwrap();
     let guest = hub.agent_infos(&store, "guest@example.com").unwrap();
     assert_eq!((owner.len(), guest.len()), (1, 1));
@@ -3613,11 +3634,16 @@ fn an_agents_commands_are_cleaned_kept_and_sent_to_every_device() {
     );
     let (alice, from_alice) = channel();
     let (bob, from_bob) = channel();
+    let (carol, from_carol) = channel();
     {
         let mut devices = hub.devices.lock().unwrap();
         devices.insert("d-1".to_owned(), ("alice@example.com".to_owned(), alice, 1));
         devices.insert("d-2".to_owned(), ("bob@example.com".to_owned(), bob, 2));
+        devices.insert("d-3".to_owned(), ("carol@example.com".to_owned(), carol, 3));
     }
+    // Bob as sharing would show him the agent (ADR 0043, proposed); Carol
+    // is shown none, and is sent nothing of it.
+    hub.show_to("bob@example.com", ["lab/main"]);
     let listed = |commands: Vec<Command>| ToDevice::Commands {
         agent: "lab/main".to_owned(),
         commands,
@@ -3629,6 +3655,7 @@ fn an_agents_commands_are_cleaned_kept_and_sent_to_every_device() {
         let got = device.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(got, listed(cleaned.clone()));
     }
+    assert!(from_carol.try_recv().is_err());
     // Kept once the plugin is gone, and sent after the agents' list.
     until(|| !hub.plugins.lock().unwrap().contains_key("lab/main"));
     let answer = hub

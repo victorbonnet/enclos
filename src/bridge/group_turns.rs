@@ -557,7 +557,7 @@ pub(super) fn new_group(
         let Some((s, n)) = m.split_once('/') else {
             continue;
         };
-        if hub.serves(m)
+        if hub.sees_agent(person, m)
             && sandbox.get_or_insert(s.to_owned()) == s
             && !names.iter().any(|x| x == n)
         {

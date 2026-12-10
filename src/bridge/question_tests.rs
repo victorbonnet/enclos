@@ -2326,6 +2326,8 @@ fn device_session(
 fn no_one_can_type_a_runtime_approval() {
     let (_dir, hub, store, device, rx) = fixture();
     let mut native = native(&hub, vec![Capability::RuntimeApprovals]);
+    // As sharing would show it (ADR 0043, proposed)
+    hub.show_to("guest@example.com", [AGENT]);
     let (guest, guest_rx) = phone(&hub, &store, "guest-phone", "guest@example.com");
     let (mut guest_send, _guest) = device_session(&hub, guest, "guest@example.com", guest_rx);
     for (index, text) in [
@@ -2399,9 +2401,47 @@ fn no_one_can_type_a_runtime_approval() {
 }
 
 #[test]
+fn another_person_is_shown_no_agent_and_talks_to_none() {
+    // Until sharing (ADR 0043, proposed) says which agents a person other
+    // than the host's is shown, a device paired for one is shown none.
+    let (_dir, hub, store, _device, _rx) = fixture();
+    let (guest, guest_rx) = phone(&hub, &store, "guest-phone", "guest@example.com");
+    assert!(
+        hub.agent_infos(&store, "guest@example.com")
+            .unwrap()
+            .is_empty()
+    );
+    let (mut guest_send, _guest) = device_session(&hub, guest, "guest@example.com", guest_rx);
+    // A conversation of theirs from before the rule takes no more messages.
+    let refused = guest_send(
+        "guest-hello",
+        FromDevice::MessageSend {
+            conversation: ConversationId::new("foreign").unwrap(),
+            text: "hello".into(),
+        },
+    );
+    assert!(
+        matches!(refused, Some(ToDevice::Error(ref e)) if e.code == ErrorCode::NotAllowed),
+        "{refused:?}"
+    );
+    // And a new one is not made.
+    guest_send(
+        "guest-new",
+        FromDevice::ConversationNew {
+            conversation: ConversationId::new("guest-new-one").unwrap(),
+            agent: AGENT.into(),
+        },
+    );
+    assert_eq!(store.conversation_of("guest-new-one").unwrap(), None);
+    assert!(store.pending("lab", "coder").unwrap().is_empty());
+}
+
+#[test]
 fn only_the_hosts_persons_direct_message_is_signed() {
     let (_dir, hub, store, device, rx) = fixture();
     let mut native = native(&hub, vec![]);
+    // As sharing would show it (ADR 0043, proposed)
+    hub.show_to("guest@example.com", [AGENT]);
     let (guest, guest_rx) = phone(&hub, &store, "guest-phone", "guest@example.com");
     let (mut guest_send, _guest) = device_session(&hub, guest, "guest@example.com", guest_rx);
     guest_send(
