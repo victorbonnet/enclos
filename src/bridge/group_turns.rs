@@ -138,7 +138,14 @@ impl Hub {
             if !self.runs(id, &turn) {
                 return; // stopped meanwhile
             }
-            match self.send_to(&format!("{sandbox}/{member}"), id, &owner, &sent, &text) {
+            match self.send_to(
+                store,
+                &format!("{sandbox}/{member}"),
+                id,
+                &owner,
+                &sent,
+                &text,
+            ) {
                 Ok(()) => {
                     let _ = store.saw(id, &member, given);
                     return;
@@ -475,6 +482,7 @@ impl Hub {
     /// connection if it is not.
     fn send_to(
         self: &Arc<Hub>,
+        store: &Store,
         agent: &str,
         conversation: &str,
         person: &str,
@@ -492,11 +500,11 @@ impl Hub {
                 .ok_or_else(|| format!("{agent}'s app channel closed"))?;
             Arc::clone(&plugin.out)
         };
-        let host = self.known_host().as_deref() == Some(person.as_str());
+        let host =
+            store.host_person().map_err(|e| e.to_string())?.as_deref() == Some(person.as_str());
         let mut out = out.lock().expect("not poisoned");
         if text != "/stop"
-            && self
-                .store()?
+            && store
                 .deletion_started(conversation.as_str())
                 .map_err(|e| e.to_string())?
         {
@@ -551,13 +559,14 @@ pub(super) fn new_group(
     members: &[String],
     title: Option<String>,
 ) -> Result<Result<(), String>, String> {
+    let host = store.host_person().map_err(|e| e.to_string())?;
     let mut sandbox = None;
     let mut names: Vec<String> = Vec::new();
     for m in members {
         let Some((s, n)) = m.split_once('/') else {
             continue;
         };
-        if hub.sees_agent(person, m)
+        if hub.sees_agent_with_host(host.as_deref(), person, m)
             && sandbox.get_or_insert(s.to_owned()) == s
             && !names.iter().any(|x| x == n)
         {

@@ -76,7 +76,18 @@ impl Hub {
         {
             eprintln!("enclos app: {agent}: cannot record its activity: {e}");
         }
-        let host = self.known_host();
+        let host = match store
+            .map(Store::host_person)
+            .unwrap_or_else(|| self.known_host())
+        {
+            Ok(host) => host,
+            Err(e) => {
+                eprintln!(
+                    "enclos app: {agent}: activity broadcast skipped: cannot read host person: {e}"
+                );
+                return;
+            }
+        };
         let people: HashSet<String> = self
             .devices
             .lock()
@@ -85,7 +96,7 @@ impl Hub {
             .map(|(person, _, _)| person.clone())
             .collect();
         for person in people {
-            if !self.sees_agent(&person, agent) {
+            if !self.sees_agent_with_host(host.as_deref(), &person, agent) {
                 continue;
             }
             let seen = seen_by(store, after, host.as_deref(), &person);
@@ -128,8 +139,12 @@ impl Hub {
 
     /// What `person` is sent after `agents.list`: the activity of each
     /// agent they are shown that is not idle, as they may see it.
-    pub(super) fn activities_for(&self, store: &Store, person: &str) -> Vec<ToDevice> {
-        let host = self.known_host();
+    pub(super) fn activities_for(
+        &self,
+        store: &Store,
+        person: &str,
+    ) -> Result<Vec<ToDevice>, String> {
+        let host = store.host_person().map_err(|e| e.to_string())?;
         let current: Vec<(String, Activity)> = self
             .activity
             .lock()
@@ -139,7 +154,7 @@ impl Hub {
             .collect();
         let mut out: Vec<ToDevice> = current
             .into_iter()
-            .filter(|(agent, _)| self.sees_agent(person, agent))
+            .filter(|(agent, _)| self.sees_agent_with_host(host.as_deref(), person, agent))
             .map(|(agent, activity)| {
                 (
                     agent,
@@ -150,7 +165,7 @@ impl Hub {
             .map(|(agent, activity)| ToDevice::AgentActivity { agent, activity })
             .collect();
         out.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
-        out
+        Ok(out)
     }
 
     /// Keeps a task `agent`'s plugin reported, and passes on what changed.

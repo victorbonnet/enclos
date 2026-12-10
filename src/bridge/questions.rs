@@ -294,11 +294,47 @@ impl Hub {
                 .contains(device)
     }
 
-    /// Whether `person`'s devices get `definition`'s structured metadata. A
-    /// runtime approval's controls are the host's person's alone; anyone else
-    /// reads its history text, which says who can answer it.
-    pub(super) fn shows_question(&self, person: &str, definition: &QuestionDefinition) -> bool {
-        definition.approval.is_none() || self.known_host().as_deref() == Some(person)
+    /// Whether `person`'s devices get `question`'s structured card and active
+    /// prompt surfaces. A runtime approval's controls are the host's person's
+    /// alone; a pending ordinary question is shown only while `person` may
+    /// currently talk to its agent (`may_talk_to_with_host`), so an
+    /// unauthorized person is not offered answer controls they cannot use.
+    /// Settled ordinary questions remain visible as historical records.
+    pub(super) fn shows_question_with_host(
+        &self,
+        host: Option<&str>,
+        person: &str,
+        question: &QuestionInfo,
+    ) -> bool {
+        if question.definition.approval.is_some() {
+            return host == Some(person);
+        }
+        question.state != QuestionState::Pending
+            || self.may_talk_to_with_host(host, person, &question.agent)
+    }
+
+    /// Whether `person`'s devices must withhold the complete active pending
+    /// question event (card, message text, push, open item, and unarchive),
+    /// without a placeholder. Settled ordinary questions remain readable as
+    /// history, and runtime approvals keep their history text for non-host
+    /// readers.
+    pub(super) fn withholds_question_event_with_host(
+        &self,
+        host: Option<&str>,
+        person: &str,
+        question: &QuestionInfo,
+    ) -> bool {
+        question.definition.approval.is_none()
+            && question.state == QuestionState::Pending
+            && !self.shows_question_with_host(host, person, question)
+    }
+
+    #[cfg(test)]
+    pub(super) fn shows_question(&self, person: &str, question: &QuestionInfo) -> bool {
+        let Ok(host) = self.known_host() else {
+            return false;
+        };
+        self.shows_question_with_host(host.as_deref(), person, question)
     }
 
     /// A channel connected. One without the `questions` capability cannot
@@ -428,17 +464,25 @@ impl Hub {
         }
         let requests = self.questions.lock().expect("not poisoned");
         Self::current_connection(&requests, origin)?;
+        let host = store.host_person()?;
         let change = store.ask_question(
             origin.agent,
             conversation,
             question,
             id.as_str(),
-            self.known_host().as_deref(),
+            host.as_deref(),
         )?;
         drop(requests);
         // A question waits for the person: an archived conversation comes
         // back to the active Inbox first (ADR 0049), or nobody would see it.
-        if let Err(e) = self.unarchive_for_request(store, conversation.as_str()) {
+        // Do not unarchive when the complete pending event is withheld from
+        // an unauthorized person.
+        if !self.withholds_question_event_with_host(
+            host.as_deref(),
+            &change.question.owner,
+            &change.question.info,
+        ) && let Err(e) = self.unarchive_for_request(store, conversation.as_str())
+        {
             eprintln!("enclos app: a question's conversation could not be unarchived: {e}");
         }
         self.publish_question(store, change);
@@ -552,9 +596,12 @@ impl Hub {
         device: &Device,
         person: &str,
         id: &QuestionId,
+        enforce_audience: bool,
     ) -> Result<StoredQuestion, ErrorCode> {
         // Foreign and unknown questions read the same, `not_found`; a
-        // database the bridge cannot read is its fault, `internal`
+        // database the bridge cannot read is its fault, `internal`. Active
+        // answers to an ordinary question also enforce the current audience
+        // rule (`may_talk_to_with_host`), distinct from history reading.
         let storage = |e: rusqlite::Error| {
             eprintln!("enclos app: a question could not be checked: {e}");
             ErrorCode::Internal
@@ -564,19 +611,27 @@ impl Hub {
                 .devices()
                 .map_err(storage)?
                 .iter()
-                .any(|d| d.id == device.id && d.person == person)
+                .any(|d| d.id == device.id && d.person == person && d.noise_key == device.noise_key)
         {
             return Err(ErrorCode::NotFound);
         }
-        store
-            .question(id)
-            .map_err(storage)?
-            .filter(|question| {
-                question.owner == person
-                    && (question.info.definition.approval.is_none()
-                        || self.known_host().as_deref() == Some(person))
-            })
-            .ok_or(ErrorCode::NotFound)
+        let host = store.host_person().map_err(storage)?;
+        let Some(question) = store.question(id).map_err(storage)? else {
+            return Err(ErrorCode::NotFound);
+        };
+        if question.owner != person {
+            return Err(ErrorCode::NotFound);
+        }
+        if question.info.definition.approval.is_some() {
+            if host.as_deref() != Some(person) {
+                return Err(ErrorCode::NotFound);
+            }
+        } else if enforce_audience
+            && !self.may_talk_to_with_host(host.as_deref(), person, &question.info.agent)
+        {
+            return Err(ErrorCode::NotAllowed);
+        }
+        Ok(question)
     }
 
     pub(super) fn question_close(
@@ -588,7 +643,7 @@ impl Hub {
         question: QuestionId,
         revision: u64,
     ) -> Result<ToDevice, ErrorBody> {
-        self.question_authority(store, device, person, &question)
+        self.question_authority(store, device, person, &question, false)
             .map_err(|code| failure(original.clone(), code, "No such question."))?;
         store
             .close_expired_question(&question, revision, person, original.as_str())
@@ -649,16 +704,20 @@ impl Hub {
         // the agent's current connection and written through its plugin's own
         // lock, never with the plugins lock held: a plugin slow to read holds
         // up only those writing to it.
+        let map_authority_error = |code: ErrorCode| match code {
+            ErrorCode::Internal => failure(
+                original.clone(),
+                code,
+                "The question could not be checked. Try again later.",
+            ),
+            ErrorCode::NotAllowed => {
+                failure(original.clone(), code, "This agent is not shared with you.")
+            }
+            code => failure(original.clone(), code, "No such question."),
+        };
         let current = self
-            .question_authority(store, device, person, &request.question)
-            .map_err(|code| match code {
-                ErrorCode::Internal => failure(
-                    original.clone(),
-                    code,
-                    "The question could not be checked. Try again later.",
-                ),
-                code => failure(original.clone(), code, "No such question."),
-            })?;
+            .question_authority(store, device, person, &request.question, true)
+            .map_err(&map_authority_error)?;
         if !scoped_approvals
             && current
                 .info
@@ -825,7 +884,23 @@ impl Hub {
             }
             _ => None,
         };
-        let sent = out.lock().expect("not poisoned").writer.send_with_id(
+        let mut out = out.lock().expect("not poisoned");
+        // Pre-dispatch recheck of still-paired status, ownership, host
+        // identity, and current audience rule immediately before writing to
+        // the plugin socket.
+        if let Err(error) = self
+            .question_authority(store, device, person, &request.question, true)
+            .map_err(&map_authority_error)
+        {
+            drop(out);
+            self.questions
+                .lock()
+                .expect("not poisoned")
+                .pending
+                .remove(rpc.as_str());
+            return Err(error);
+        }
+        let sent = out.writer.send_with_id(
             rpc.clone(),
             FromBridge::QuestionAnswer {
                 conversation: current.info.conversation,
@@ -834,6 +909,7 @@ impl Hub {
                 signed,
             },
         );
+        drop(out);
         if let Err(error) = sent {
             let mut requests = self.questions.lock().expect("not poisoned");
             let pending = requests.pending.remove(rpc.as_str());
@@ -916,11 +992,36 @@ impl Hub {
                 attachments: vec![],
             })
         });
+        let shown = if current.info.definition.approval.is_none()
+            && current.info.state != QuestionState::Pending
+        {
+            true
+        } else {
+            match store.host_person() {
+                Ok(host) => {
+                    self.shows_question_with_host(host.as_deref(), &current.owner, &current.info)
+                }
+                Err(e) => {
+                    eprintln!(
+                        "enclos app: question broadcast skipped: cannot read host person: {e}"
+                    );
+                    false
+                }
+            }
+        };
+        if !shown
+            && current.info.definition.approval.is_none()
+            && current.info.state == QuestionState::Pending
+        {
+            return;
+        }
         // A question or a runtime approval waits for the person: one asked
-        // while they are away reaches them as a push. Its later states do not,
+        // while they are away reaches them as a push only when they are
+        // currently authorized to see and answer it. Its later states do not,
         // nor does an ask the channel sends again once it is closed; one sent
         // again while it waits has the same `seq`, which the app shows once.
-        if let Some(ToDevice::Message(m)) = &message
+        if shown
+            && let Some(ToDevice::Message(m)) = &message
             && matches!(m.kind.as_str(), "question" | "runtime_approval")
             && current.info.state == QuestionState::Pending
         {
@@ -948,7 +1049,6 @@ impl Hub {
             .expect("not poisoned")
             .scope_devices
             .clone();
-        let shown = self.shows_question(&current.owner, &current.info.definition);
         for (device, (person, sender, _)) in devices.iter() {
             if person == &current.owner
                 && paired

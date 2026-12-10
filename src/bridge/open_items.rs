@@ -117,7 +117,7 @@ impl Hub {
             .map_err(|e| e.to_string())?
         {
             let q = question.info;
-            if q.definition.approval.is_some() && host.as_deref() != Some(person) {
+            if !self.shows_question_with_host(host.as_deref(), person, &q) {
                 continue;
             }
             let since = store

@@ -85,7 +85,10 @@ pub(super) fn begin(
     };
     // Files go into the agent's sandbox: only from a person shown the
     // agent (`Hub::sees_agent`).
-    if !hub.may_talk_to(person, &format!("{sandbox}/{agent}")) {
+    if !hub
+        .may_talk_to_in(store, person, &format!("{sandbox}/{agent}"))
+        .map_err(|e| e.to_string())?
+    {
         return refuse(&id, NotAllowed, "This agent is not shared with you.");
     }
     if store

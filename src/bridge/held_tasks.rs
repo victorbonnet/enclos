@@ -2349,7 +2349,7 @@ mod tests {
             let _ = present.recv_timeout(bound);
             let sees: Vec<bool> = devices
                 .values()
-                .map(|(person, _, _)| presenting.sees_agent(person, AGENT))
+                .map(|(person, _, _)| presenting.sees_agent(person, AGENT).unwrap())
                 .collect();
             drop(devices);
             let _ = shown.send(sees);

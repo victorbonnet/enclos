@@ -2052,11 +2052,14 @@ fn who_sees_an_agent_is_one_rule_for_its_list_its_name_and_its_name_changes() {
     }]);
     // The host's person is shown each listed agent; anyone else none,
     // until sharing says which (the stand-in below).
-    assert!(hub.sees_agent("owner@example.com", "lab/main"));
-    assert!(!hub.sees_agent("owner@example.com", "lab/unlisted"));
-    assert!(!hub.sees_agent("guest@example.com", "lab/main"));
-    assert!(!hub.may_talk_to("guest@example.com", "lab/main"));
-    assert!(hub.may_talk_to("owner@example.com", "lab/unlisted"));
+    assert!(hub.sees_agent("owner@example.com", "lab/main").unwrap());
+    assert!(!hub.sees_agent("owner@example.com", "lab/unlisted").unwrap());
+    assert!(!hub.sees_agent("guest@example.com", "lab/main").unwrap());
+    assert!(!hub.may_talk_to("guest@example.com", "lab/main").unwrap());
+    assert!(
+        hub.may_talk_to("owner@example.com", "lab/unlisted")
+            .unwrap()
+    );
     assert!(
         hub.agent_infos(&_store, "guest@example.com")
             .unwrap()
@@ -2064,9 +2067,181 @@ fn who_sees_an_agent_is_one_rule_for_its_list_its_name_and_its_name_changes() {
     );
     hub.show_to("guest@example.com", ["lab/main"]);
     for person in ["owner@example.com", "guest@example.com"] {
-        assert!(hub.sees_agent(person, "lab/main"), "{person}");
-        assert!(!hub.sees_agent(person, "lab/unlisted"), "{person}");
+        assert!(hub.sees_agent(person, "lab/main").unwrap(), "{person}");
+        assert!(!hub.sees_agent(person, "lab/unlisted").unwrap(), "{person}");
     }
+}
+
+#[test]
+fn access_checks_succeed_during_writer_contention_without_store_open_timeout() {
+    let (dir, hub, _store) = diagnostic_approval_hub();
+    hub.add_served([AgentEndpoint {
+        name: "lab/main".into(),
+        runtime: "hermes".into(),
+        socket: dir.path().join("not-connected.sock"),
+        token: "fixture".into(),
+    }]);
+
+    // Hold a RESERVED write lock on a separate connection. Ordinary SELECTs
+    // over a read-only connection succeed immediately without blocking on
+    // `Store::open`'s DDL/write setup or 5-second busy timeout.
+    let writer = rusqlite::Connection::open(&hub.store_path).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE;").unwrap();
+    writer
+        .execute(
+            "INSERT OR REPLACE INTO settings (name, value) VALUES ('contention_probe', '1')",
+            [],
+        )
+        .unwrap();
+
+    let started = std::time::Instant::now();
+    assert!(hub.sees_agent("owner@example.com", "lab/main").unwrap());
+    assert!(!hub.sees_agent("guest@example.com", "lab/main").unwrap());
+    assert!(hub.may_talk_to("owner@example.com", "lab/main").unwrap());
+    assert!(!hub.may_talk_to("guest@example.com", "lab/main").unwrap());
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "read-only access checks must succeed during writer contention without waiting for Store::open's 5s timeout"
+    );
+    writer.execute_batch("ROLLBACK;").unwrap();
+
+    // Under an EXCLUSIVE lock, reads cannot proceed; the check must return a
+    // database error (distinct from Ok(false)) within the bounded timeout
+    // rather than waiting 5 seconds.
+    writer.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+    let started = std::time::Instant::now();
+    assert!(hub.sees_agent("owner@example.com", "lab/main").is_err());
+    assert!(hub.may_talk_to("owner@example.com", "lab/main").is_err());
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "exclusive-lock failure must stay bounded well under Store::open's 5s timeout"
+    );
+    writer.execute_batch("ROLLBACK;").unwrap();
+
+    // Once the exclusive lock clears, checks succeed again.
+    assert!(hub.sees_agent("owner@example.com", "lab/main").unwrap());
+    assert!(!hub.sees_agent("guest@example.com", "lab/main").unwrap());
+}
+
+#[test]
+fn access_checks_reflect_persisted_host_identity_changes_without_stale_cache() {
+    let (dir, hub, store) = diagnostic_approval_hub();
+    hub.add_served([AgentEndpoint {
+        name: "lab/main".into(),
+        runtime: "hermes".into(),
+        socket: dir.path().join("not-connected.sock"),
+        token: "fixture".into(),
+    }]);
+
+    assert!(hub.sees_agent("owner@example.com", "lab/main").unwrap());
+    assert!(hub.may_talk_to("owner@example.com", "lab/main").unwrap());
+    assert!(!hub.sees_agent("new-host@example.com", "lab/main").unwrap());
+    assert!(!hub.may_talk_to("new-host@example.com", "lab/main").unwrap());
+    assert_eq!(
+        hub.agent_infos(&store, "owner@example.com").unwrap().len(),
+        1
+    );
+    assert!(
+        hub.agent_infos(&store, "new-host@example.com")
+            .unwrap()
+            .is_empty()
+    );
+
+    // Persisted host transfer takes effect immediately with no stale cache.
+    store.set_host("new-host@example.com").unwrap();
+    assert!(!hub.sees_agent("owner@example.com", "lab/main").unwrap());
+    assert!(!hub.may_talk_to("owner@example.com", "lab/main").unwrap());
+    assert!(hub.sees_agent("new-host@example.com", "lab/main").unwrap());
+    assert!(hub.may_talk_to("new-host@example.com", "lab/main").unwrap());
+    assert!(
+        hub.agent_infos(&store, "owner@example.com")
+            .unwrap()
+            .is_empty()
+    );
+    let new_host_agents = hub.agent_infos(&store, "new-host@example.com").unwrap();
+    assert_eq!(new_host_agents.len(), 1);
+    assert!(new_host_agents[0].can_edit_avatar);
+    assert!(new_host_agents[0].can_edit_name);
+
+    // Clearing host_person returns Ok(None) / Ok(false), distinct from Err.
+    rusqlite::Connection::open(&hub.store_path)
+        .unwrap()
+        .execute("DELETE FROM settings WHERE name = 'host_person'", [])
+        .unwrap();
+    assert_eq!(hub.known_host().unwrap(), None);
+    assert!(!hub.sees_agent("new-host@example.com", "lab/main").unwrap());
+    assert!(!hub.may_talk_to("new-host@example.com", "lab/main").unwrap());
+}
+
+#[test]
+fn access_checks_distinguish_database_errors_from_not_host_and_surface_failures() {
+    use enclos_protocol::plugin::ErrorCode;
+
+    let (dir, hub, store) = diagnostic_approval_hub();
+    hub.add_served([AgentEndpoint {
+        name: "lab/main".into(),
+        runtime: "hermes".into(),
+        socket: dir.path().join("not-connected.sock"),
+        token: "fixture".into(),
+    }]);
+    let owner = avatar_device("phone", "owner@example.com");
+    store.add_device(&owner).unwrap();
+
+    // Baseline succeeds for host and refuses non-host cleanly.
+    assert_eq!(
+        hub.known_host().unwrap().as_deref(),
+        Some("owner@example.com")
+    );
+    assert_eq!(
+        hub.agent_infos(&store, "owner@example.com").unwrap().len(),
+        1
+    );
+    assert!(
+        hub.avatar_authority(&store, &owner, "owner@example.com", "lab/main", false)
+            .is_ok()
+    );
+
+    // Drop `settings` while keeping `devices` intact so host_person lookups
+    // fail with a database error rather than "no host".
+    rusqlite::Connection::open(&hub.store_path)
+        .unwrap()
+        .execute("DROP TABLE settings", [])
+        .unwrap();
+
+    assert!(hub.known_host().is_err());
+    assert!(hub.sees_agent("owner@example.com", "lab/main").is_err());
+    assert!(hub.may_talk_to("owner@example.com", "lab/main").is_err());
+    assert!(hub.agent_infos(&store, "owner@example.com").is_err());
+    assert!(hub.agents_answer(&store, "owner@example.com").is_err());
+
+    let avatar_err = hub
+        .avatar_authority(&store, &owner, "owner@example.com", "lab/main", false)
+        .unwrap_err();
+    assert_eq!(avatar_err.code(), ErrorCode::Internal);
+
+    let reply = hub.avatar_get_reply(
+        &store,
+        &owner,
+        "owner@example.com",
+        "lab/main",
+        MessageId::new("get-1").unwrap(),
+    );
+    assert!(matches!(
+        reply,
+        ToDevice::Error(ref e) if e.code == ErrorCode::Internal
+    ));
+
+    let (artefact_code, _) = artefacts::fetch_refusal(
+        &hub,
+        &store,
+        "owner@example.com",
+        "lab",
+        "aaaaaaaaaaaaaaaaaaaaaa",
+    );
+    assert_eq!(artefact_code, ErrorCode::Internal);
+
+    let removed_err = hub.removed_agents(&store, "owner@example.com").unwrap_err();
+    assert_eq!(removed_err.code, ErrorCode::Internal);
 }
 
 #[test]

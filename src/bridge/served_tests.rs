@@ -238,7 +238,7 @@ fn an_agent_whose_grant_is_dropped_is_no_longer_served_and_its_connection_ends()
     until(|| !hub.plugins.lock().unwrap().contains_key("lab/helper"));
     // Not opened again, by a message or the background pass.
     assert!(hub.plugin("lab/helper").is_err());
-    assert!(!hub.sees_agent(HOST, "lab/helper"));
+    assert!(!hub.sees_agent(HOST, "lab/helper").unwrap());
     assert!(
         hub.store()
             .unwrap()
