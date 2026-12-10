@@ -8,30 +8,30 @@ import { expectedOpenClawVersion, assertOpenClawVersion, openClawTestPackage } f
 
 test('shipped build metadata names the tested release', () => {
   const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-  assert.equal(TESTED_OPENCLAW, '2026.12.6');
+  assert.equal(TESTED_OPENCLAW, '2026.12.7');
   assert.equal(manifest.openclaw.build.openclawVersion, TESTED_OPENCLAW);
   assert.equal(manifest.openclaw.build.pluginSdkVersion, TESTED_OPENCLAW);
 });
 
 test('default target accepts the exact tested release', () => {
-  assert.equal(TESTED_OPENCLAW, '2026.12.6');
-  assert.equal(expectedOpenClawVersion({}), '2026.12.6');
-  assertOpenClawVersion('2026.12.6', expectedOpenClawVersion({}));
+  assert.equal(TESTED_OPENCLAW, '2026.12.7');
+  assert.equal(expectedOpenClawVersion({}), '2026.12.7');
+  assertOpenClawVersion('2026.12.7', expectedOpenClawVersion({}));
 });
 test('default target rejects a different installed release', () => {
-  assert.throws(() => assertOpenClawVersion('2026.12.3', expectedOpenClawVersion({})), assert.AssertionError);
+  assert.throws(() => assertOpenClawVersion('2026.12.6', expectedOpenClawVersion({})), assert.AssertionError);
   assert.throws(() => assertOpenClawVersion('2026.11.5', expectedOpenClawVersion({})), assert.AssertionError);
 });
 test('openClawTestPackage accepts matching default tested package and rejects mismatches', t => {
   const dir = mkdtempSync(path.join(tmpdir(), 'enclos-openclaw-version-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const manifest = path.join(dir, 'package.json');
-  writeFileSync(manifest, JSON.stringify({ name: 'openclaw', version: '2026.12.6' }));
+  writeFileSync(manifest, JSON.stringify({ name: 'openclaw', version: '2026.12.7' }));
   assert.deepEqual(openClawTestPackage({ ENCLOS_OPENCLAW_PACKAGE: dir }), {
     installed: dir,
-    installedVersion: '2026.12.6',
+    installedVersion: '2026.12.7',
   });
-  writeFileSync(manifest, JSON.stringify({ name: 'openclaw', version: '2026.12.3' }));
+  writeFileSync(manifest, JSON.stringify({ name: 'openclaw', version: '2026.12.6' }));
   assert.throws(() => openClawTestPackage({ ENCLOS_OPENCLAW_PACKAGE: dir }), assert.AssertionError);
 });
 test('explicit stable target accepts its exact installed release', () => {
