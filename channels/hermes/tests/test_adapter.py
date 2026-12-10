@@ -1275,6 +1275,47 @@ class AdapterTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await next_usage(reader))["conversation"], "c-2")
             writer.close()
 
+    async def test_an_app_call_goes_to_the_connection_of_the_agent_that_made_it(self):
+        # In a group of several Hermes agents the bridge counts a report
+        # from each member's connection as that member's, so a call is
+        # written to its own agent's connection alone.
+        module = sys.modules[type(self.adapter).__module__]
+        env = {"HERMES_SESSION_PLATFORM": "enclos", "HERMES_SESSION_CHAT_ID": "g-1"}
+        session = types.ModuleType("gateway.session_context")
+        session.get_session_env = lambda name: env.get(name)
+        display = types.ModuleType("agent.display")
+        display.build_tool_preview = lambda name, args, max_len=0: name
+        call = {"input_tokens": 7}
+
+        async def next_of(reader, kinds):
+            while True:
+                message = json.loads(await asyncio.wait_for(reader.readline(), 5))
+                if message["type"] in kinds:
+                    return message
+
+        with patch.dict(sys.modules, {"gateway.session_context": session, "agent.display": display}), \
+                patch.object(module, "_USAGE_HOOKS", True), patch.object(module, "_AGENT_USAGE", True):
+            reader, writer = await self.bridge()
+            writer.write(line("hello", token=TOKEN, capabilities=["usage"]))
+            await writer.drain()
+            await asyncio.wait_for(reader.readline(), 5)
+            # Another member's call and tool step: not on this connection.
+            with patch.object(module, "_current_agent", lambda: "scout"):
+                module._usage(False, usage=call, model="theirs")
+                module._tool_step("start", "terminal", {}, tool_call_id="t-theirs")
+            with patch.object(module, "_current_agent", lambda: self.adapter._agent):
+                module._usage(False, usage=call, model="ours")
+                module._tool_step("start", "terminal", {}, tool_call_id="t-ours")
+            first = await next_of(reader, ("usage", "tool"))
+            second = await next_of(reader, ("usage", "tool"))
+            self.assertEqual({first["type"], second["type"]}, {"usage", "tool"})
+            for message in (first, second):
+                if message["type"] == "usage":
+                    self.assertEqual(message["model"], "ours")
+                else:
+                    self.assertEqual(message["call"], "t-ours")
+            writer.close()
+
     async def test_the_hooks_platform_names_a_call_whose_session_does_not(self):
         module = sys.modules[type(self.adapter).__module__]
         session = types.ModuleType("gateway.session_context")

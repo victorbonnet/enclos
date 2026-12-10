@@ -82,10 +82,19 @@ impl Hub {
                 "Feature observation time is invalid.".into(),
             ));
         }
-        let person = self.known_host().ok_or((
-            ErrorCode::NotAllowed,
-            "Feature progress requires a host's person.".into(),
-        ))?;
+        let person = self
+            .known_host()
+            .map_err(|e| {
+                eprintln!("enclos app: cannot read host person for feature progress: {e}");
+                (
+                    ErrorCode::Internal,
+                    "Feature progress could not verify host identity. Try again later.".into(),
+                )
+            })?
+            .ok_or((
+                ErrorCode::NotAllowed,
+                "Feature progress requires a host's person.".into(),
+            ))?;
         // Hold the connection registry through insertion so an old reader
         // cannot replace a report after its successor has connected.
         let plugins = self.plugins.lock().expect("not poisoned");

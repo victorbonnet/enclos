@@ -326,9 +326,8 @@ impl Hub {
             if existing.state == "pending" && existing.agent.is_empty() && agent.contains('/') {
                 existing.agent = agent.into();
                 existing.conversation = conversation.map(str::to_owned);
-                existing.action = action
+                existing.action = enclos_protocol::visible::stripped(action, false)
                     .chars()
-                    .filter(|c| !c.is_control())
                     .take(240)
                     .collect();
                 if !store
@@ -343,10 +342,7 @@ impl Hub {
                         action,
                     );
                 }
-                if let Some(person) = self.known_host() {
-                    self.deliver(&person, ToDevice::Approval(existing));
-                    self.publish_open_items(store, &person);
-                }
+                self.notify_approval(store, existing);
             }
             return Ok(());
         }
@@ -449,11 +445,23 @@ impl Hub {
         if !stored.map_err(|e| e.to_string())? {
             return Ok(());
         }
-        if let Some(person) = self.known_host() {
-            self.deliver(&person, ToDevice::Approval(a));
-            self.publish_open_items(store, &person);
-        }
+        self.notify_approval(store, a);
         Ok(())
+    }
+
+    fn notify_approval(&self, store: &Store, approval: Approval) {
+        match store.host_person() {
+            Ok(Some(person)) => {
+                self.deliver(&person, ToDevice::Approval(approval));
+                self.publish_open_items(store, &person);
+            }
+            Ok(None) => {}
+            Err(err) => {
+                eprintln!(
+                    "enclos app approvals: broadcast skipped: cannot read host person: {err}"
+                );
+            }
+        }
     }
 
     /// Whether `a` is a pending request for a diagnostic probe's refusal.
@@ -480,10 +488,8 @@ impl Hub {
         for a in store.approvals().map_err(|e| e.to_string())? {
             if self.is_probe(&a, &mut read)
                 && let Some(closed) = store.dismiss_probe(&a).map_err(|e| e.to_string())?
-                && let Some(person) = self.known_host()
             {
-                self.deliver(&person, ToDevice::Approval(closed));
-                self.publish_open_items(store, &person);
+                self.notify_approval(store, closed);
             }
         }
         Ok(())

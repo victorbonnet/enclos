@@ -87,7 +87,7 @@ fn in_v6(ip: Ipv6Addr, net: [u16; 8], bits: u32) -> bool {
 
 /// The IPv4 address an IPv6 address carries, if it is one of the forms that
 /// tunnel or translate to IPv4. Teredo carries two: server and client.
-fn embedded_v4(ip: Ipv6Addr) -> Vec<Ipv4Addr> {
+pub(crate) fn carried_v4(ip: Ipv6Addr) -> Vec<Ipv4Addr> {
     let o = ip.octets();
     let v4 = |a: u8, b: u8, c: u8, d: u8| Ipv4Addr::new(a, b, c, d);
     if let Some(mapped) = ip.to_ipv4_mapped() {
@@ -109,7 +109,7 @@ fn embedded_v4(ip: Ipv6Addr) -> Vec<Ipv4Addr> {
 }
 
 pub fn classify_v6(ip: Ipv6Addr) -> AddrClass {
-    let carried = embedded_v4(ip);
+    let carried = carried_v4(ip);
     if !carried.is_empty() {
         // The strictest of what it carries decides.
         let classes: Vec<_> = carried.into_iter().map(classify_v4).collect();

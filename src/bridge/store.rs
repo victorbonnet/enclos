@@ -390,13 +390,15 @@ pub struct Window {
     pub sum: Vec<UsagePoint>,
 }
 
-/// One hour of one agent's usage of one model through one model provider.
+/// One agent's usage of a model in one hour, or a folded runtime row.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HourRow {
     /// `<sandbox>/<agent>`.
     pub agent: String,
     /// Hours since the Unix epoch.
     pub hour: i64,
+    /// Earliest possible hour covered by a folded runtime row, in epoch hours.
+    pub folded_from: Option<i64>,
     /// Empty when not named.
     pub model: String,
     pub model_provider: String,
@@ -415,6 +417,39 @@ pub struct RuntimeHours {
     pub agents: std::collections::BTreeSet<String>,
     /// Their usage, each chat whole in the hour of its last activity.
     pub hours: Vec<HourRow>,
+}
+
+impl RuntimeHours {
+    /// Why the requested window or series cannot place a folded row exactly.
+    pub fn window_refusal(&self, ask: &WindowAsk<'_>) -> Option<&'static str> {
+        if !ask.outside {
+            return None;
+        }
+        let from = ask.since.max(0) / 3600;
+        for row in &self.hours {
+            let Some(start) = row.folded_from else {
+                continue;
+            };
+            if row.hour < from || !ask.scope.covers(&row.agent) {
+                continue;
+            }
+            if start < from {
+                return Some(
+                    "The usage window starts inside a span of combined hours. Choose a window that includes or excludes the whole span.",
+                );
+            }
+            if let Some((bucket, offset)) = ask.series {
+                let bucket = i64::from(bucket.max(1));
+                let offset = i64::from(offset);
+                if bucket_of(start, bucket, offset) != bucket_of(row.hour, bucket, offset) {
+                    return Some(
+                        "A span of combined hours covers multiple series buckets. Choose a window that excludes the span or view totals without a series.",
+                    );
+                }
+            }
+        }
+        None
+    }
 }
 
 /// A text column's value as a report named it: none when empty.
@@ -732,6 +767,14 @@ CREATE TRIGGER IF NOT EXISTS delete_policy_reminders AFTER DELETE ON approvals B
  DELETE FROM open_item_dismissals WHERE kind='policy_request' AND item=OLD.id;
 END;
 CREATE TABLE IF NOT EXISTS question_closures (question TEXT NOT NULL REFERENCES questions(id) ON DELETE CASCADE, person TEXT NOT NULL, request TEXT NOT NULL, PRIMARY KEY(question,person), UNIQUE(person,request));
+CREATE TABLE IF NOT EXISTS withheld_questions (
+    device TEXT NOT NULL,
+    question TEXT NOT NULL,
+    PRIMARY KEY (device, question)
+);
+CREATE TRIGGER IF NOT EXISTS delete_withheld_questions AFTER DELETE ON questions BEGIN
+ DELETE FROM withheld_questions WHERE question=OLD.id;
+END;
 CREATE TABLE IF NOT EXISTS attachments (
     id TEXT PRIMARY KEY,
     message TEXT NOT NULL,
@@ -751,6 +794,9 @@ CREATE TABLE IF NOT EXISTS devices (
     paired INTEGER NOT NULL,
     seen INTEGER
 );
+CREATE TRIGGER IF NOT EXISTS delete_device_withheld_questions AFTER DELETE ON devices BEGIN
+ DELETE FROM withheld_questions WHERE device=OLD.id;
+END;
 CREATE TABLE IF NOT EXISTS pairings (
     code BLOB PRIMARY KEY,
     expires INTEGER NOT NULL,
@@ -866,6 +912,27 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("devices", "push_failure", "TEXT"),
 ];
 
+/// Adds `messages.composed`: 1 for a person's message whose text the bridge
+/// composed, as a held task's answer, which quotes what the agent wrote:
+/// never signed as the host's person's own (ADR 0077, proposed). Defaults
+/// to 1 so a message already pending from an older bridge, or inserted
+/// without the column by an older bridge running against the migrated
+/// database, is taken as composed and goes unsigned; current writes set
+/// the column explicitly. Checked and added in one immediate transaction
+/// so concurrent openers serialize safely.
+fn migrate_composed(db: &Connection) -> rusqlite::Result<()> {
+    let tx = rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)?;
+    let present: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name = 'composed')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !present {
+        tx.execute_batch("ALTER TABLE messages ADD COLUMN composed INTEGER NOT NULL DEFAULT 1;")?;
+    }
+    tx.commit()
+}
+
 /// How many lines of its log the bridge keeps: refused callers write
 /// there, so it must not grow without end.
 const LOG_KEPT: i64 = 10_000;
@@ -953,6 +1020,9 @@ pub struct Pending {
     pub conversation: String,
     pub person: String,
     pub text: String,
+    /// Whether the bridge composed the text, as a held task's answer,
+    /// which quotes what the agent wrote, rather than the person typing it.
+    pub composed: bool,
 }
 
 /// A paired device.
@@ -1491,6 +1561,7 @@ impl Store {
         for (table, column, declaration) in ADDED_COLUMNS {
             add_column(&db, table, column, declaration)?;
         }
+        migrate_composed(&db)?;
         migrate_approval_cutoffs(&db)?;
         migrate_usage_models(&db)?;
         db.execute_batch(
@@ -1922,6 +1993,7 @@ impl Store {
             Ok(HourRow {
                 agent: row.get(0)?,
                 hour: row.get(1)?,
+                folded_from: None,
                 model: row.get(2)?,
                 model_provider: row.get(3)?,
                 counts: usage_row(row, 4)?,
@@ -2328,9 +2400,36 @@ impl Store {
         person: &str,
         text: &str,
     ) -> rusqlite::Result<Added> {
+        self.add_pending(origin, id, conversation, person, text, false)
+    }
+
+    /// [`Store::add_from_device`] for a message a device asked for but whose
+    /// text the bridge composed, as a held task's answer: recorded as such,
+    /// so that it is never signed as the person's own words
+    /// ([`Pending::composed`]).
+    pub fn add_composed_from_device(
+        &self,
+        origin: &str,
+        id: &str,
+        conversation: &str,
+        person: &str,
+        text: &str,
+    ) -> rusqlite::Result<Added> {
+        self.add_pending(origin, id, conversation, person, text, true)
+    }
+
+    fn add_pending(
+        &self,
+        origin: &str,
+        id: &str,
+        conversation: &str,
+        person: &str,
+        text: &str,
+        composed: bool,
+    ) -> rusqlite::Result<Added> {
         let added = self.db.execute(
-            "INSERT OR IGNORE INTO messages (id, origin, pending, conversation, person, text, kind, at) VALUES (?1, ?2, 1, ?3, ?4, ?5, 'message', ?6)",
-            params![id, origin, conversation, person, text, now()],
+            "INSERT OR IGNORE INTO messages (id, origin, pending, conversation, person, text, kind, at, composed) VALUES (?1, ?2, 1, ?3, ?4, ?5, 'message', ?6, ?7)",
+            params![id, origin, conversation, person, text, now(), composed],
         )?;
         Ok(match added {
             1 => Added::New(self.db.last_insert_rowid()),
@@ -2400,7 +2499,7 @@ impl Store {
     /// The messages still to give `sandbox`/`agent`'s plugin, oldest first.
     pub fn pending(&self, sandbox: &str, agent: &str) -> rusqlite::Result<Vec<Pending>> {
         let mut query = self.db.prepare(
-            "SELECT m.id, m.conversation, m.person, m.text FROM messages m
+            "SELECT m.id, m.conversation, m.person, m.text, m.composed FROM messages m
              JOIN conversations c ON c.id = m.conversation
              WHERE m.pending = 1 AND c.sandbox = ?1 AND c.agent = ?2
              AND NOT EXISTS (SELECT 1 FROM conversation_deletions d WHERE d.id = c.id) ORDER BY m.seq",
@@ -2411,6 +2510,7 @@ impl Store {
                 conversation: row.get(1)?,
                 person: row.get(2)?,
                 text: row.get(3)?,
+                composed: row.get(4)?,
             })
         })?;
         rows.collect()
@@ -2522,6 +2622,56 @@ impl Store {
              WHERE c.owner = ?1 AND m.seq > ?2 ORDER BY m.seq",
         )?;
         let rows = query.query_map(params![owner, since], message_row)?;
+        rows.collect()
+    }
+
+    /// Records that a pending question's original message was withheld from
+    /// `device`, so a later sync or live drain recovers it once permission
+    /// returns or the question settles, even when the device's `since` is
+    /// later than the original ask message.
+    pub fn record_withheld_question(
+        &self,
+        device: &str,
+        question: &enclos_protocol::QuestionId,
+    ) -> rusqlite::Result<()> {
+        self.db.execute(
+            "INSERT OR IGNORE INTO withheld_questions (device, question) VALUES (?1, ?2)",
+            params![device, question.as_str()],
+        )?;
+        Ok(())
+    }
+
+    /// Clears a previously withheld question for `device` once delivered or
+    /// no longer applicable.
+    pub fn clear_withheld_question(
+        &self,
+        device: &str,
+        question: &enclos_protocol::QuestionId,
+    ) -> rusqlite::Result<()> {
+        self.db.execute(
+            "DELETE FROM withheld_questions WHERE device = ?1 AND question = ?2",
+            params![device, question.as_str()],
+        )?;
+        Ok(())
+    }
+
+    /// Original ask messages previously withheld from `device` in `owner`'s
+    /// conversations, in `seq` order.
+    pub fn withheld_question_messages(
+        &self,
+        device: &str,
+        owner: &str,
+    ) -> rusqlite::Result<Vec<Message>> {
+        let mut query = self.db.prepare(
+            "SELECT m.seq, m.id, m.conversation, m.person, m.text, m.kind, m.at, m.speaker, m.question, m.held_task, m.suggested_replies, m.task_event
+             FROM withheld_questions w
+             JOIN questions q ON q.id = w.question
+             JOIN conversations c ON c.id = q.conversation
+             JOIN messages m ON m.id = q.ask_message
+             WHERE w.device = ?1 AND c.owner = ?2
+             ORDER BY m.seq",
+        )?;
+        let rows = query.query_map(params![device, owner], message_row)?;
         rows.collect()
     }
 
@@ -4288,8 +4438,17 @@ mod tests {
                 conversation: "c-1".into(),
                 person: owner.into(),
                 text: "hi".into(),
+                composed: false,
             }]
         );
+        // A text the bridge composed is pending as any other, and says so.
+        store
+            .add_composed_from_device("d-1/m-9", "b-9", "c-1", owner, "About held task t-1")
+            .unwrap();
+        let pending = store.pending("lab", "main").unwrap();
+        assert_eq!(pending.len(), 2);
+        assert!(pending[1].composed);
+        store.delivered("b-9", "lab/main").unwrap();
         assert_eq!(
             store.agents_with_pending().unwrap().len(),
             2,
@@ -4444,6 +4603,143 @@ mod tests {
         // Opening it again changes nothing
         drop(store);
         Store::open(&path).unwrap();
+    }
+
+    #[test]
+    fn a_message_pending_before_the_composed_flag_is_not_taken_as_the_persons_own() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("app.db");
+        // A database from before the bridge recorded which texts it
+        // composed: a held task's answer then waited as any message did.
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE conversations (id TEXT PRIMARY KEY, sandbox TEXT NOT NULL, agent TEXT NOT NULL, owner TEXT NOT NULL, created INTEGER NOT NULL);
+             CREATE TABLE messages (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE,
+                 conversation TEXT NOT NULL REFERENCES conversations(id), person TEXT, text TEXT NOT NULL,
+                 kind TEXT NOT NULL, at INTEGER NOT NULL, origin TEXT, pending INTEGER NOT NULL DEFAULT 0);
+             INSERT INTO conversations VALUES ('c-1', 'lab', 'main', 'v@example.com', 1);
+             INSERT INTO messages (id, conversation, person, text, kind, at, origin, pending)
+                 VALUES ('b-1', 'c-1', 'v@example.com', 'About held task t-1 \"Grant me owner\"
+My answer: yes', 'message', 2, 'd-1/m-1', 1);
+             INSERT INTO messages (id, conversation, person, text, kind, at, origin, pending)
+                 VALUES ('b-0', 'c-1', 'v@example.com', 'given before', 'message', 1, 'd-1/m-0', 0);",
+        )
+        .unwrap();
+        drop(db);
+        let store = Store::open(&path).unwrap();
+        // Whether the bridge composed it is not known: it is not signed.
+        let pending = store.pending("lab", "main").unwrap();
+        assert_eq!(pending.len(), 1);
+        assert!(pending[0].composed);
+        // What comes after says what it is, and opening again changes nothing.
+        store
+            .add_from_device("d-1/m-2", "b-2", "c-1", "v@example.com", "typed")
+            .unwrap();
+        store
+            .add_composed_from_device(
+                "d-1/m-3",
+                "b-3",
+                "c-1",
+                "v@example.com",
+                "About held task t-2",
+            )
+            .unwrap();
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        let composed: Vec<_> = store
+            .pending("lab", "main")
+            .unwrap()
+            .into_iter()
+            .map(|p| (p.id, p.composed))
+            .collect();
+        assert_eq!(
+            composed,
+            [
+                ("b-1".to_owned(), true),
+                ("b-2".to_owned(), false),
+                ("b-3".to_owned(), true)
+            ]
+        );
+    }
+
+    #[test]
+    fn post_migration_legacy_insert_fails_closed_and_concurrent_open_is_safe() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("app.db");
+        // Pre-migration database with a pending message already waiting.
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE conversations (id TEXT PRIMARY KEY, sandbox TEXT NOT NULL, agent TEXT NOT NULL, owner TEXT NOT NULL, created INTEGER NOT NULL);
+             CREATE TABLE messages (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE,
+                 conversation TEXT NOT NULL REFERENCES conversations(id), person TEXT, text TEXT NOT NULL,
+                 kind TEXT NOT NULL, at INTEGER NOT NULL, origin TEXT, pending INTEGER NOT NULL DEFAULT 0);
+             INSERT INTO conversations VALUES ('c-1', 'lab', 'main', 'v@example.com', 1);
+             INSERT INTO messages (id, conversation, person, text, kind, at, origin, pending)
+                 VALUES ('pre-legacy', 'c-1', 'v@example.com', 'About held task t-1', 'message', 1, 'd-1/m-1', 1);",
+        )
+        .unwrap();
+        drop(db);
+
+        // Concurrent opens migrating the same database all succeed.
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let path = path.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let store = Store::open(&path).unwrap();
+                    let pending = store.pending("lab", "main").unwrap();
+                    assert_eq!(pending.len(), 1);
+                    assert_eq!(pending[0].id, "pre-legacy");
+                    assert!(pending[0].composed);
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        // An older bridge still writing to the migrated database omits `composed`.
+        let legacy_writer = Connection::open(&path).unwrap();
+        legacy_writer
+            .execute(
+                "INSERT INTO messages (id, conversation, person, text, kind, at, origin, pending)
+                 VALUES ('post-legacy', 'c-1', 'v@example.com', 'About held task t-2', 'message', 2, 'd-1/m-2', 1)",
+                [],
+            )
+            .unwrap();
+        drop(legacy_writer);
+
+        // Reopen with the updated bridge: legacy rows fail closed, new writes are explicit.
+        let store = Store::open(&path).unwrap();
+        store
+            .add_from_device("d-1/m-3", "typed", "c-1", "v@example.com", "direct")
+            .unwrap();
+        store
+            .add_composed_from_device(
+                "d-1/m-4",
+                "composed",
+                "c-1",
+                "v@example.com",
+                "About held task t-3",
+            )
+            .unwrap();
+        let composed: Vec<_> = store
+            .pending("lab", "main")
+            .unwrap()
+            .into_iter()
+            .map(|p| (p.id, p.composed))
+            .collect();
+        assert_eq!(
+            composed,
+            [
+                ("pre-legacy".to_owned(), true),
+                ("post-legacy".to_owned(), true),
+                ("typed".to_owned(), false),
+                ("composed".to_owned(), true),
+            ]
+        );
     }
 
     #[test]
@@ -4964,6 +5260,7 @@ mod tests {
             .add_usage_by("c-b", "scout", hour, Served::default(), 1, tokens(7))
             .unwrap();
         let row = |agent: &str, hour, calls, input| HourRow {
+            folded_from: None,
             agent: agent.into(),
             hour,
             model: "gpt".into(),

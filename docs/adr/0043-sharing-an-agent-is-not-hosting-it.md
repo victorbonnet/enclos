@@ -15,4 +15,5 @@ Reason: the household case needs no tenancy, only a list of who may talk to what
 ## Consequences
 
 - The data model holds a person on every message and an owner on every conversation from the first version, with only the host's user as a person, so sharing later changes no stored history.
+- Until sharing is built, the bridge shows a person other than the host's no agent: a device paired for one lists none, starts no conversation, and sends nothing into a conversation it started earlier (decided 2026-12-10; before that the bridge showed every paired person every agent). Sharing, when built, says which agents such a person is shown.
 - §2's non-goal stays for everything else: no tenants, no isolation between people, no agents run on behalf of someone who is not the host's user.
