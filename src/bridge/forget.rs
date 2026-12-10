@@ -34,7 +34,14 @@ impl Hub {
         store: &Store,
         person: &str,
     ) -> Result<Vec<String>, ErrorBody> {
-        if self.known_host().as_deref() != Some(person) {
+        let host = store.host_person().map_err(|e| {
+            eprintln!("enclos app: cannot read host person for removed agents: {e}");
+            refused(
+                ErrorCode::Internal,
+                "The removed agents could not be listed. Try again later.",
+            )
+        })?;
+        if host.as_deref() != Some(person) {
             return Ok(Vec::new());
         }
         let candidates = store.forget_candidates(person).map_err(|e| {

@@ -33,6 +33,28 @@ impl Native {
         self.input.read_until(b'\n', &mut line).unwrap();
         decode_from_bridge(&line).unwrap()
     }
+    fn try_receive_within(&mut self, timeout: Duration) -> Option<Envelope<FromBridge>> {
+        self.input
+            .get_ref()
+            .set_read_timeout(Some(timeout))
+            .unwrap();
+        let mut line = vec![];
+        let result = self.input.read_until(b'\n', &mut line);
+        self.input.get_ref().set_read_timeout(None).unwrap();
+        match result {
+            Ok(0) => None,
+            Ok(_) => Some(decode_from_bridge(&line).unwrap()),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                None
+            }
+            Err(e) => panic!("unexpected plugin read error: {e}"),
+        }
+    }
     fn ack(&mut self, of: &str) {
         assert_eq!(
             self.receive().body,
@@ -1196,7 +1218,8 @@ fn not_sent_and_unconfirmed_answers_have_distinct_codes_and_one_person_cannot_st
     let busy = request("busy").unwrap_err();
     assert_eq!(busy.code, ErrorCode::AgentUnavailable);
     assert!(busy.message.contains("Nothing was sent"));
-    // Another person's answer still goes through.
+    // Another person's answer still goes through when the agent is shared with them.
+    hub.show_to("guest@example.com", [AGENT]);
     store
         .conversation("guest-c", "lab", "coder", "guest@example.com")
         .unwrap();
@@ -1836,6 +1859,46 @@ fn runtime_approval_decisions_require_known_host_person_and_current_conversation
             Some(OWNER),
         )
         .unwrap();
+    // Without sharing, a non-host cannot answer even their own preexisting
+    // ordinary question, and nothing is delivered to the plugin.
+    let ordinary_err = hub
+        .question_answer(
+            &store,
+            &guest,
+            "guest@example.com",
+            MessageId::new("guest-answer-unshared").unwrap(),
+            AnswerRequest {
+                question: ordinary.id.clone(),
+                revision: 0,
+                answer: QuestionAnswer::Skip,
+            },
+        )
+        .unwrap_err();
+    assert_eq!(ordinary_err.code, ErrorCode::NotAllowed);
+    assert_eq!(ordinary_err.message, "This agent is not shared with you.");
+    assert!(
+        native
+            .try_receive_within(Duration::from_millis(100))
+            .is_none(),
+        "refused guest ordinary question answer must not reach the plugin"
+    );
+    // With explicit sharing stand-in, ordinary question answers are allowed
+    // while runtime approvals still remain host-only.
+    hub.show_to("guest@example.com", [AGENT]);
+    let approval_err = hub
+        .question_answer(
+            &store,
+            &guest,
+            "guest@example.com",
+            MessageId::new("guest-approval-shared").unwrap(),
+            AnswerRequest {
+                question: foreign.id.clone(),
+                revision: 0,
+                answer: approval(Action::Deny),
+            },
+        )
+        .unwrap_err();
+    assert_eq!(approval_err.code, ErrorCode::NotFound);
     hub.question_answer(
         &store,
         &guest,
@@ -2326,6 +2389,8 @@ fn device_session(
 fn no_one_can_type_a_runtime_approval() {
     let (_dir, hub, store, device, rx) = fixture();
     let mut native = native(&hub, vec![Capability::RuntimeApprovals]);
+    // As sharing would show it (ADR 0043, proposed)
+    hub.show_to("guest@example.com", [AGENT]);
     let (guest, guest_rx) = phone(&hub, &store, "guest-phone", "guest@example.com");
     let (mut guest_send, _guest) = device_session(&hub, guest, "guest@example.com", guest_rx);
     for (index, text) in [
@@ -2476,6 +2541,489 @@ fn a_held_task_answer_pending_across_an_upgrade_is_not_signed() {
 }
 
 #[test]
+fn another_person_is_shown_no_agent_and_talks_to_none() {
+    // Until sharing (ADR 0043, proposed) says which agents a person other
+    // than the host's is shown, a device paired for one is shown none.
+    let (_dir, hub, store, _device, _rx) = fixture();
+    let (guest, guest_rx) = phone(&hub, &store, "guest-phone", "guest@example.com");
+    assert!(
+        hub.agent_infos(&store, "guest@example.com")
+            .unwrap()
+            .is_empty()
+    );
+    let (mut guest_send, _guest) = device_session(&hub, guest, "guest@example.com", guest_rx);
+    // A conversation of theirs from before the rule takes no more messages.
+    let refused = guest_send(
+        "guest-hello",
+        FromDevice::MessageSend {
+            conversation: ConversationId::new("foreign").unwrap(),
+            text: "hello".into(),
+        },
+    );
+    assert!(
+        matches!(refused, Some(ToDevice::Error(ref e)) if e.code == ErrorCode::NotAllowed),
+        "{refused:?}"
+    );
+    // And a new one is not made.
+    guest_send(
+        "guest-new",
+        FromDevice::ConversationNew {
+            conversation: ConversationId::new("guest-new-one").unwrap(),
+            agent: AGENT.into(),
+        },
+    );
+    assert_eq!(store.conversation_of("guest-new-one").unwrap(), None);
+    assert!(store.pending("lab", "coder").unwrap().is_empty());
+}
+
+#[test]
+fn ordinary_question_answers_enforce_audience_rule_host_transfer_and_pairing_at_native_dispatch() {
+    use enclos_protocol::device::decode_to_device;
+    use enclos_protocol::noise::{Initiator, Responder, generate_keypair};
+    use enclos_protocol::question::RuntimeApprovalAction as Action;
+
+    let (_dir, hub, store, device, rx) = fixture();
+    let mut native = native(
+        &hub,
+        vec![Capability::Questions, Capability::RuntimeApprovals],
+    );
+    let (guest, guest_rx) = phone(&hub, &store, "guest-phone", "guest@example.com");
+
+    // Preexisting pending ordinary + runtime-approval questions and one settled
+    // ordinary question in guest's conversation, and two pending ordinary
+    // questions in host's conversation.
+    let guest_ordinary = definition("guest-preexisting-ordinary");
+    let guest_settled = definition("guest-preexisting-settled");
+    let guest_approval = approval_definition("guest-preexisting-approval", false);
+    let guest_after_unpair = definition("guest-after-unpair");
+    let host_ordinary_1 = definition("host-ordinary-1");
+    let host_ordinary_2 = definition("host-ordinary-2");
+    store
+        .ask_question(
+            AGENT,
+            &ConversationId::new("foreign").unwrap(),
+            &guest_ordinary,
+            "guest-ordinary-intro",
+            Some(OWNER),
+        )
+        .unwrap();
+    store
+        .ask_question(
+            AGENT,
+            &ConversationId::new("foreign").unwrap(),
+            &guest_settled,
+            "guest-settled-intro",
+            Some(OWNER),
+        )
+        .unwrap();
+    store
+        .settle_question(
+            AGENT,
+            &guest_settled.id,
+            Settlement::reported(
+                QuestionState::Answered,
+                Some(QuestionAnswer::Choices { indices: vec![0] }),
+            ),
+            "guest-settled-update",
+        )
+        .unwrap();
+    store
+        .ask_question(
+            AGENT,
+            &ConversationId::new("foreign").unwrap(),
+            &guest_approval,
+            "guest-approval-intro",
+            // As if guest were host when asked; bridge still refuses now that OWNER is host.
+            Some("guest@example.com"),
+        )
+        .unwrap();
+    store
+        .ask_question(
+            AGENT,
+            &ConversationId::new("foreign").unwrap(),
+            &guest_after_unpair,
+            "guest-after-unpair-intro",
+            Some(OWNER),
+        )
+        .unwrap();
+    store
+        .ask_question(
+            AGENT,
+            &ConversationId::new("owned").unwrap(),
+            &host_ordinary_1,
+            "host-ordinary-1-intro",
+            Some(OWNER),
+        )
+        .unwrap();
+    store
+        .ask_question(
+            AGENT,
+            &ConversationId::new("owned").unwrap(),
+            &host_ordinary_2,
+            "host-ordinary-2-intro",
+            Some(OWNER),
+        )
+        .unwrap();
+
+    // 1. Guest history-reading allowance is preserved: sync over a real session
+    // still returns the guest's historical messages and settled ordinary
+    // question metadata, while omitting pending ordinary question cards/open
+    // items and runtime approval controls.
+    {
+        let (guest_sync_device, guest_sync_rx) =
+            phone(&hub, &store, "guest-sync-phone", "guest@example.com");
+        let bridge_key = generate_keypair().unwrap();
+        let device_key = generate_keypair().unwrap();
+        let mut initiator = Initiator::new(&device_key.private, &bridge_key.public).unwrap();
+        let mut responder = Responder::new(&bridge_key.private).unwrap();
+        responder.read_hello(&initiator.hello().unwrap()).unwrap();
+        let (answer, bridge_session) = responder.answer().unwrap();
+        let mut device_noise = initiator.finish(&answer).unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_hub = Arc::clone(&hub);
+        let sync_thread = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_millis(100)))
+                .unwrap();
+            let socket = tungstenite::accept(stream).unwrap();
+            let mut link = Link {
+                socket,
+                session: bridge_session,
+                heard: std::time::Instant::now(),
+                scoped_approvals: false,
+                task_events: false,
+                pause_state: false,
+                pause_subset: false,
+            };
+            let store = server_hub.store().unwrap();
+            run_session(
+                &server_hub,
+                &store,
+                &mut link,
+                &guest_sync_device,
+                "guest@example.com",
+                &guest_sync_rx,
+            )
+        });
+        let stream = TcpStream::connect(address).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let (mut socket, _) = tungstenite::client(format!("ws://{address}"), stream).unwrap();
+        let msg = encode_line(&Envelope::new(
+            MessageId::new("guest-sync-1").unwrap(),
+            FromDevice::Sync {
+                since: 0,
+                open_items: true,
+            },
+        ));
+        socket
+            .send(Message::Binary(device_noise.encrypt(&msg).unwrap().into()))
+            .unwrap();
+        let mut saw_pending_ordinary_question = false;
+        let mut saw_settled_ordinary_question = false;
+        let mut saw_approval_question = false;
+        let mut open_item_ids = Vec::new();
+        let mut synced_messages = Vec::new();
+        loop {
+            let Message::Binary(encoded) = socket.read().unwrap() else {
+                panic!("expected encrypted frame");
+            };
+            let frame = decode_to_device(&device_noise.decrypt(&encoded).unwrap()).unwrap();
+            match frame.body {
+                ToDevice::Question { question } if question.definition.id == guest_ordinary.id => {
+                    saw_pending_ordinary_question = true;
+                }
+                ToDevice::Question { question } if question.definition.id == guest_settled.id => {
+                    saw_settled_ordinary_question = true;
+                }
+                ToDevice::Question { question } if question.definition.id == guest_approval.id => {
+                    saw_approval_question = true;
+                }
+                ToDevice::OpenItems { items, .. } => {
+                    open_item_ids.extend(items.into_iter().map(|item| item.id));
+                }
+                ToDevice::Message(m) => synced_messages.push(m),
+                ToDevice::Synced { .. } => break,
+                _ => {}
+            }
+        }
+        drop(socket);
+        let _ = sync_thread.join();
+        assert!(
+            saw_settled_ordinary_question
+                && synced_messages
+                    .iter()
+                    .filter(|m| m.question.as_ref() == Some(&guest_settled.id))
+                    .count()
+                    == 2,
+            "guest settled question and historical messages must remain intact: {synced_messages:?}"
+        );
+        assert!(
+            synced_messages
+                .iter()
+                .any(|m| m.question.as_ref() == Some(&guest_approval.id)),
+            "runtime approval history text must remain readable"
+        );
+        assert!(
+            !saw_pending_ordinary_question
+                && !synced_messages
+                    .iter()
+                    .any(|m| m.question.as_ref() == Some(&guest_ordinary.id)
+                        || m.question.as_ref() == Some(&guest_after_unpair.id)),
+            "pending ordinary question event (card and text) must stay completely withheld from unauthorized non-host: {synced_messages:?}"
+        );
+        assert!(
+            !open_item_ids
+                .iter()
+                .any(|id| id == guest_ordinary.id.as_str()),
+            "pending ordinary question open item must stay hidden from unauthorized non-host: {open_item_ids:?}"
+        );
+        assert!(
+            !saw_approval_question
+                && !open_item_ids
+                    .iter()
+                    .any(|id| id == guest_approval.id.as_str()),
+            "runtime approval controls must stay hidden from non-host"
+        );
+    }
+
+    let (mut guest_send, _guest_thread) =
+        device_session(&hub, guest.clone(), "guest@example.com", guest_rx);
+    let (mut host_send, _host_thread) = device_session(&hub, device, OWNER, rx);
+
+    // 2. Paired guest answering their own preexisting pending ordinary question
+    // through actual session routing is refused with zero plugin delivery.
+    let refused_ordinary = guest_send(
+        "guest-ordinary-ans",
+        FromDevice::QuestionAnswer {
+            question: guest_ordinary.id.clone(),
+            revision: 0,
+            answer: QuestionAnswer::Skip,
+        },
+    );
+    assert!(
+        matches!(
+            refused_ordinary,
+            Some(ToDevice::Error(ref e))
+                if e.code == ErrorCode::NotAllowed
+                    && e.message == "This agent is not shared with you."
+        ),
+        "{refused_ordinary:?}"
+    );
+    assert!(hub.questions.lock().unwrap().pending.is_empty());
+    assert!(
+        native
+            .try_receive_within(Duration::from_millis(100))
+            .is_none(),
+        "refused guest ordinary answer must not reach the plugin"
+    );
+
+    // 3. Approval refusal control: paired guest answering their own pending
+    // runtime approval is refused with NotFound and zero plugin delivery.
+    let refused_approval = guest_send(
+        "guest-approval-ans",
+        FromDevice::QuestionAnswer {
+            question: guest_approval.id.clone(),
+            revision: 0,
+            answer: approval(Action::Deny),
+        },
+    );
+    assert!(
+        matches!(
+            refused_approval,
+            Some(ToDevice::Error(ref e))
+                if e.code == ErrorCode::NotFound && e.message == "No such question."
+        ),
+        "{refused_approval:?}"
+    );
+    assert!(
+        native
+            .try_receive_within(Duration::from_millis(100))
+            .is_none(),
+        "refused guest approval must not reach the plugin"
+    );
+
+    // 4. Host success control: current host answering their own pending
+    // ordinary question succeeds and is the very first frame on the plugin
+    // socket (also proving nothing from the guest was queued).
+    let _ = host_send(
+        "host-ordinary-ans-1",
+        FromDevice::QuestionAnswer {
+            question: host_ordinary_1.id.clone(),
+            revision: 0,
+            answer: QuestionAnswer::Skip,
+        },
+    );
+    let delivered = native.receive();
+    assert!(
+        matches!(
+            delivered.body,
+            FromBridge::QuestionAnswer {
+                ref question,
+                answer: QuestionAnswer::Skip,
+                ..
+            } if *question == host_ordinary_1.id
+        ),
+        "expected host's ordinary answer first on plugin socket, got {delivered:?}"
+    );
+
+    // 5. Host transfer control: transferring host to guest immediately revokes
+    // the former host's ability to answer their own pending ordinary question
+    // and allows the new host to answer theirs.
+    store.set_host("guest@example.com").unwrap();
+    let former_host_refused = host_send(
+        "former-host-ordinary-ans-2",
+        FromDevice::QuestionAnswer {
+            question: host_ordinary_2.id.clone(),
+            revision: 0,
+            answer: QuestionAnswer::Skip,
+        },
+    );
+    assert!(
+        matches!(
+            former_host_refused,
+            Some(ToDevice::Error(ref e)) if e.code == ErrorCode::NotAllowed
+        ),
+        "{former_host_refused:?}"
+    );
+    assert!(
+        native
+            .try_receive_within(Duration::from_millis(100))
+            .is_none(),
+        "former host answer after host transfer must not reach the plugin"
+    );
+
+    let _ = guest_send(
+        "new-host-ordinary-ans",
+        FromDevice::QuestionAnswer {
+            question: guest_ordinary.id.clone(),
+            revision: 0,
+            answer: QuestionAnswer::Skip,
+        },
+    );
+    let delivered = native.receive();
+    assert!(
+        matches!(
+            delivered.body,
+            FromBridge::QuestionAnswer {
+                ref question,
+                answer: QuestionAnswer::Skip,
+                ..
+            } if *question == guest_ordinary.id
+        ),
+        "new host's ordinary answer should reach the plugin, got {delivered:?}"
+    );
+
+    // 6. Still-paired enforcement: unpairing the new host's device immediately
+    // stops subsequent QuestionAnswer dispatch with zero plugin delivery.
+    store.remove_device(&guest.id).unwrap();
+    let unpaired_reply = guest_send(
+        "unpaired-ordinary-ans",
+        FromDevice::QuestionAnswer {
+            question: guest_after_unpair.id.clone(),
+            revision: 0,
+            answer: QuestionAnswer::Skip,
+        },
+    );
+    assert_eq!(unpaired_reply, None);
+    assert!(
+        native
+            .try_receive_within(Duration::from_millis(100))
+            .is_none(),
+        "unpaired device answer must not reach the plugin"
+    );
+}
+
+fn assert_native_dispatch_recheck_denies_after_writer_lock_pause(
+    question_id: &str,
+    answer_id: &str,
+    mutate: impl FnOnce(&Store, &Device),
+    expected_code: ErrorCode,
+    expected_message: &str,
+) {
+    let (_dir, hub, store, device, rx) = fixture();
+    let mut native = native(&hub, vec![Capability::Questions]);
+    let question = definition(question_id);
+    ask(&mut native, &rx, &question);
+
+    let original = MessageId::new(answer_id).unwrap();
+    let expected_rpc = rpc_id(&device.id, OWNER, &original);
+    let plugin_out = Arc::clone(&hub.plugins.lock().unwrap().get(AGENT).unwrap().out);
+
+    // Hold the plugin writer lock before dispatching the answer so the worker
+    // passes the initial authorization check, records its pending entry, and
+    // blocks right before the native-dispatch recheck and write.
+    let writer_guard = plugin_out.lock().unwrap();
+    let worker_hub = Arc::clone(&hub);
+    let worker_device = device.clone();
+    let worker_original = original.clone();
+    let worker_question = question.id.clone();
+    let worker = std::thread::spawn(move || {
+        let worker_store = worker_hub.store().unwrap();
+        worker_hub.question_answer(
+            &worker_store,
+            &worker_device,
+            OWNER,
+            worker_original,
+            AnswerRequest {
+                question: worker_question,
+                revision: 0,
+                answer: QuestionAnswer::Skip,
+            },
+        )
+    });
+
+    // Wait deterministically until the worker has passed the initial
+    // authorization check and registered the pending entry; because we still
+    // hold `writer_guard`, it cannot reach the native-dispatch recheck or write.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !hub
+        .questions
+        .lock()
+        .unwrap()
+        .pending
+        .contains_key(expected_rpc.as_str())
+    {
+        assert!(
+            Instant::now() < deadline,
+            "worker did not reach pending state before plugin writer lock"
+        );
+        std::thread::yield_now();
+    }
+
+    // Mutate persisted authority state while the worker is paused at the
+    // plugin writer lock, then release the lock so the recheck executes.
+    mutate(&store, &device);
+    drop(writer_guard);
+
+    let error = worker.join().unwrap().unwrap_err();
+    assert_eq!(error.of, Some(original));
+    assert_eq!(error.code, expected_code);
+    assert_eq!(error.message, expected_message);
+    assert!(
+        hub.questions.lock().unwrap().pending.is_empty(),
+        "denied native-dispatch recheck must clear pending entry"
+    );
+    assert!(
+        hub.questions.lock().unwrap().completed.is_empty(),
+        "denied native-dispatch recheck must not record a completed entry"
+    );
+    assert_eq!(
+        store.question(&question.id).unwrap().unwrap().info.state,
+        QuestionState::Pending
+    );
+    assert!(
+        native
+            .try_receive_within(Duration::from_millis(100))
+            .is_none(),
+        "denied answer must not reach the plugin"
+    );
+}
+
+#[test]
 fn a_post_migration_legacy_insert_omitting_composed_is_not_signed() {
     let (_dir, hub, store, _device, _rx) = fixture();
     drop(store);
@@ -2551,9 +3099,37 @@ fn a_post_migration_legacy_insert_omitting_composed_is_not_signed() {
 }
 
 #[test]
+fn native_dispatch_recheck_denies_answer_after_host_transfer() {
+    assert_native_dispatch_recheck_denies_after_writer_lock_pause(
+        "recheck-host-transfer",
+        "ans-host-transfer",
+        |store, _| {
+            store.set_host("guest@example.com").unwrap();
+        },
+        ErrorCode::NotAllowed,
+        "This agent is not shared with you.",
+    );
+}
+
+#[test]
+fn native_dispatch_recheck_denies_answer_after_device_unpair() {
+    assert_native_dispatch_recheck_denies_after_writer_lock_pause(
+        "recheck-unpair",
+        "ans-unpair",
+        |store, device| {
+            store.remove_device(&device.id).unwrap();
+        },
+        ErrorCode::NotFound,
+        "No such question.",
+    );
+}
+
+#[test]
 fn only_the_hosts_persons_direct_message_is_signed() {
     let (_dir, hub, store, device, rx) = fixture();
     let mut native = native(&hub, vec![]);
+    // As sharing would show it (ADR 0043, proposed)
+    hub.show_to("guest@example.com", [AGENT]);
     let (guest, guest_rx) = phone(&hub, &store, "guest-phone", "guest@example.com");
     let (mut guest_send, _guest) = device_session(&hub, guest, "guest@example.com", guest_rx);
     guest_send(
@@ -2659,9 +3235,26 @@ fn an_approval_nobody_may_answer_is_refused_so_the_runtime_denies_it() {
         "{text}"
     );
     assert!(text.contains("every command matching: package install scripts"));
-    assert!(!hub.shows_question("guest@example.com", &definition));
-    assert!(hub.shows_question(OWNER, &definition));
-    assert!(hub.shows_question("guest@example.com", &super::tests::definition("ordinary")));
+    let approval_info = store.question(&definition.id).unwrap().unwrap().info;
+    assert!(!hub.shows_question("guest@example.com", &approval_info));
+    assert!(hub.shows_question(OWNER, &approval_info));
+    let pending_ordinary = QuestionInfo {
+        agent: AGENT.into(),
+        conversation: ConversationId::new("foreign").unwrap(),
+        definition: super::tests::definition("ordinary"),
+        state: QuestionState::Pending,
+        revision: 0,
+        answer: None,
+        confirmed: false,
+    };
+    assert!(!hub.shows_question("guest@example.com", &pending_ordinary));
+    assert!(hub.shows_question(OWNER, &pending_ordinary));
+    let settled_ordinary = QuestionInfo {
+        state: QuestionState::Answered,
+        answer: Some(QuestionAnswer::Choices { indices: vec![0] }),
+        ..pending_ordinary
+    };
+    assert!(hub.shows_question("guest@example.com", &settled_ordinary));
 }
 
 #[test]
@@ -3021,8 +3614,12 @@ fn the_index_combines_canonical_requests_without_sharing_host_person_authority()
         assert!(all.contains(&kind));
     }
     assert!(kinds("guest@example.com").is_empty());
-    // Changing the host's person removes host-wide controls, while owned ordinary questions remain.
+    // Changing the host's person removes host-wide controls and pending
+    // ordinary questions until the agent is explicitly shared; even when
+    // shared, host-person controls stay hidden.
     set_host(&hub, Some("guest@example.com"));
+    assert!(kinds(OWNER).is_empty());
+    hub.show_to(OWNER, [AGENT]);
     assert_eq!(kinds(OWNER), [OpenItemKind::Question]);
 }
 
@@ -4040,4 +4637,971 @@ fn unnegotiated_scope_checks_do_not_reveal_another_persons_question() {
         assert_eq!(error.code, ErrorCode::NotFound);
         assert_eq!(error.message, "No such question.");
     }
+}
+
+#[test]
+fn pending_ordinary_question_visibility_enforces_audience_across_live_publish_push_sync_and_open_items()
+ {
+    use enclos_protocol::device::decode_to_device;
+    use enclos_protocol::noise::{Initiator, Responder, generate_keypair};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (sent, pushed) = channel();
+    let pusher = super::super::super::push::Pusher::start(
+        Box::new(Recorder(sent)),
+        "mac".into(),
+        dir.path().join("app.db"),
+    );
+    let hub = Arc::new(
+        Hub::new(
+            Transport::Tailscale,
+            Arc::new(|_: &str| Err("no transport in this test".to_owned())),
+            dir.path().join("app.db"),
+            crate::layout::Layout::at(dir.path().join("enclos")),
+            vec![],
+            vec![AgentEndpoint {
+                name: AGENT.into(),
+                runtime: "hermes".into(),
+                socket: dir.path().join("plugin.sock"),
+                token: "secret".into(),
+            }],
+            Some(OWNER.into()),
+            SILENCE,
+        )
+        .with_approval_key(approval_key())
+        .with_push(pusher, "mac".into()),
+    );
+    let store = hub.store().unwrap();
+    store.conversation("owned", "lab", "coder", OWNER).unwrap();
+    store
+        .conversation("foreign", "lab", "coder", "guest@example.com")
+        .unwrap();
+    store
+        .conversation("shared-conv", "lab", "coder", "shared@example.com")
+        .unwrap();
+    hub.show_to("shared@example.com", [AGENT]);
+
+    let add_push_device = |id: &str, person: &str, token: &str, key_byte: u8| {
+        let device = Device {
+            id: id.into(),
+            name: id.into(),
+            person: person.into(),
+            noise_key: vec![key_byte; 32],
+            device_key: vec![],
+            push_key: super::super::super::push::test_push_key(),
+            push_token: Some(token.into()),
+            paired: now(),
+            seen: None,
+            node: None,
+        };
+        store.add_device(&device).unwrap();
+        device
+    };
+    let host_device = add_push_device("host-phone", OWNER, "token-host", 1);
+    let guest_device = add_push_device("guest-phone", "guest@example.com", "token-guest", 2);
+    let shared_device = add_push_device("shared-phone", "shared@example.com", "token-shared", 3);
+
+    let sync_snapshot_since = |device: &Device, person: &str, since: i64| {
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let bridge_key = generate_keypair().unwrap();
+        let device_key = generate_keypair().unwrap();
+        let mut initiator = Initiator::new(&device_key.private, &bridge_key.public).unwrap();
+        let mut responder = Responder::new(&bridge_key.private).unwrap();
+        responder.read_hello(&initiator.hello().unwrap()).unwrap();
+        let (answer, bridge_session) = responder.answer().unwrap();
+        let mut device_noise = initiator.finish(&answer).unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_hub = Arc::clone(&hub);
+        let device_copy = device.clone();
+        let person_copy = person.to_owned();
+        let sync_thread = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_millis(100)))
+                .unwrap();
+            let socket = tungstenite::accept(stream).unwrap();
+            let mut link = Link {
+                socket,
+                session: bridge_session,
+                heard: std::time::Instant::now(),
+                scoped_approvals: false,
+                task_events: false,
+                pause_state: false,
+                pause_subset: false,
+            };
+            let store = server_hub.store().unwrap();
+            run_session(
+                &server_hub,
+                &store,
+                &mut link,
+                &device_copy,
+                &person_copy,
+                &rx,
+            )
+        });
+        let stream = TcpStream::connect(address).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let (mut socket, _) = tungstenite::client(format!("ws://{address}"), stream).unwrap();
+        let msg = encode_line(&Envelope::new(
+            MessageId::new("sync-open").unwrap(),
+            FromDevice::Sync {
+                since,
+                open_items: true,
+            },
+        ));
+        socket
+            .send(Message::Binary(device_noise.encrypt(&msg).unwrap().into()))
+            .unwrap();
+        let mut questions = Vec::new();
+        let mut open_items = Vec::new();
+        let mut messages = Vec::new();
+        let synced_seq;
+        loop {
+            let Message::Binary(encoded) = socket.read().unwrap() else {
+                panic!("expected encrypted frame");
+            };
+            let frame = decode_to_device(&device_noise.decrypt(&encoded).unwrap()).unwrap();
+            match frame.body {
+                ToDevice::Question { question } => questions.push(question),
+                ToDevice::OpenItems { items, .. } => open_items.extend(items),
+                ToDevice::Message(m) => messages.push(m),
+                ToDevice::Synced { seq } => {
+                    synced_seq = seq;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        drop(socket);
+        let _ = sync_thread.join();
+        hub.open_item_devices.lock().unwrap().remove(&device.id);
+        (questions, open_items, messages, synced_seq)
+    };
+    let sync_snapshot = |device: &Device, person: &str| {
+        let (questions, open_items, messages, _) = sync_snapshot_since(device, person, 0);
+        (questions, open_items, messages)
+    };
+
+    let mut native = native(
+        &hub,
+        vec![Capability::Questions, Capability::RuntimeApprovals],
+    );
+
+    // 1. Unauthorized guest (away): live QuestionAsk suppresses "Needs you" push
+    // and does not unarchive their archived conversation.
+    store
+        .set_archived("foreign", "guest@example.com", true)
+        .unwrap();
+    let guest_q1 = definition("guest-vis-1");
+    native.send(
+        "ask-guest-1",
+        FromPlugin::QuestionAsk {
+            conversation: ConversationId::new("foreign").unwrap(),
+            question: guest_q1.clone(),
+        },
+    );
+    native.ack("ask-guest-1");
+    assert!(
+        pushed.recv_timeout(Duration::from_millis(300)).is_err(),
+        "unauthorized guest must not receive a Needs you push"
+    );
+    assert!(
+        store
+            .conversation_info("foreign")
+            .unwrap()
+            .unwrap()
+            .archived,
+        "withheld pending question must not unarchive unauthorized person's conversation"
+    );
+    store
+        .set_archived("foreign", "guest@example.com", false)
+        .unwrap();
+
+    // Device sync + open items for unauthorized guest withhold the complete
+    // active pending question event (card, message text, open item) without
+    // placeholder and without advancing the sync cursor past it.
+    let (guest_questions, guest_open, guest_messages, guest_synced_seq) =
+        sync_snapshot_since(&guest_device, "guest@example.com", 0);
+    assert!(
+        guest_questions.is_empty(),
+        "unauthorized guest must not sync pending question cards: {guest_questions:?}"
+    );
+    assert!(
+        guest_open.is_empty(),
+        "unauthorized guest must not receive pending question open items: {guest_open:?}"
+    );
+    assert!(
+        guest_messages.is_empty(),
+        "unauthorized guest must not receive pending question message text or placeholder: {guest_messages:?}"
+    );
+    assert_eq!(
+        guest_synced_seq, 0,
+        "withheld pending question must not advance Synced seq cursor"
+    );
+
+    // 2. Unauthorized guest (connected + subscribed to open_items): live publish
+    // withholds the complete pending event (card, text, open item), while
+    // settlement makes both the historical Question card and ask/status text readable.
+    let (guest_tx, guest_rx) = std::sync::mpsc::channel();
+    hub.devices.lock().unwrap().insert(
+        guest_device.id.clone(),
+        ("guest@example.com".into(), guest_tx, 1),
+    );
+    hub.open_item_devices
+        .lock()
+        .unwrap()
+        .insert(guest_device.id.clone());
+    let guest_q2 = definition("guest-vis-2");
+    native.send(
+        "ask-guest-2",
+        FromPlugin::QuestionAsk {
+            conversation: ConversationId::new("foreign").unwrap(),
+            question: guest_q2.clone(),
+        },
+    );
+    native.ack("ask-guest-2");
+    let mut live_guest_frames = Vec::new();
+    while let Ok(frame) = guest_rx.recv_timeout(Duration::from_millis(100)) {
+        live_guest_frames.push(frame);
+    }
+    assert!(
+        live_guest_frames.is_empty(),
+        "unauthorized guest must receive zero live frames for a withheld pending ordinary question: {live_guest_frames:?}"
+    );
+
+    // Settle guest_q1: historical Question card and messages now publish and sync as Answered.
+    native.send(
+        "settle-guest-1",
+        FromPlugin::QuestionUpdate {
+            question: guest_q1.id.clone(),
+            state: QuestionState::Answered,
+            answer: Some(QuestionAnswer::Choices { indices: vec![0] }),
+            of: None,
+        },
+    );
+    native.ack("settle-guest-1");
+    let mut settled_frames = Vec::new();
+    while let Ok(frame) = guest_rx.recv_timeout(Duration::from_millis(100)) {
+        settled_frames.push(frame);
+    }
+    assert!(
+        settled_frames.iter().any(|f| matches!(
+            f,
+            ToDevice::Question { question }
+                if question.definition.id == guest_q1.id
+                    && question.state == QuestionState::Answered
+        )),
+        "settled historical question must publish to owner: {settled_frames:?}"
+    );
+    hub.devices.lock().unwrap().remove(&guest_device.id);
+    hub.open_item_devices
+        .lock()
+        .unwrap()
+        .remove(&guest_device.id);
+
+    let (guest_questions_after, guest_open_after, guest_messages_after, guest_seq_after_settle) =
+        sync_snapshot_since(&guest_device, "guest@example.com", guest_synced_seq);
+    assert!(
+        guest_questions_after
+            .iter()
+            .any(|q| q.definition.id == guest_q1.id && q.state == QuestionState::Answered),
+        "settled question must remain readable on sync"
+    );
+    assert!(
+        guest_messages_after
+            .iter()
+            .any(|m| m.question.as_ref() == Some(&guest_q1.id) && m.kind == "question")
+            && guest_messages_after
+                .iter()
+                .any(|m| m.question.as_ref() == Some(&guest_q1.id) && m.kind == "status"),
+        "settled question original text and status messages must both be readable after settlement: {guest_messages_after:?}"
+    );
+    assert!(
+        !guest_questions_after
+            .iter()
+            .any(|q| q.definition.id == guest_q2.id),
+        "still-pending ordinary question must remain hidden on sync"
+    );
+    assert!(
+        !guest_messages_after
+            .iter()
+            .any(|m| m.question.as_ref() == Some(&guest_q2.id)),
+        "still-pending ordinary question text must remain withheld on sync: {guest_messages_after:?}"
+    );
+    assert!(
+        !guest_open_after
+            .iter()
+            .any(|i| i.id == guest_q2.id.as_str()),
+        "still-pending ordinary question must remain omitted from open items"
+    );
+
+    // 2b. If permission returns while guest_q2 is still pending, normal delivery
+    // resumes from the previous Synced cursor (card, original ask message text,
+    // open item, and advancing cursor).
+    store.set_host("guest@example.com").unwrap();
+    let (resumed_questions, resumed_open, resumed_messages, resumed_seq) =
+        sync_snapshot_since(&guest_device, "guest@example.com", guest_seq_after_settle);
+    assert!(
+        resumed_questions
+            .iter()
+            .any(|q| q.definition.id == guest_q2.id && q.state == QuestionState::Pending),
+        "pending question card must resume delivery once permission returns: {resumed_questions:?}"
+    );
+    assert!(
+        resumed_messages
+            .iter()
+            .any(|m| m.question.as_ref() == Some(&guest_q2.id)
+                && m.kind == "question"
+                && m.text.contains(&guest_q2.text)),
+        "pending question message text must resume delivery once permission returns: {resumed_messages:?}"
+    );
+    assert!(
+        resumed_open.iter().any(|i| i.id == guest_q2.id.as_str()),
+        "pending question open item must resume delivery once permission returns: {resumed_open:?}"
+    );
+    assert!(
+        resumed_seq > guest_seq_after_settle,
+        "Synced seq must advance once the previously withheld question is delivered"
+    );
+    store.set_host(OWNER).unwrap();
+
+    // 3. Host retains push + sync card + open item; host transfer revokes them for prior host.
+    let host_q1 = definition("host-vis-1");
+    native.send(
+        "ask-host-1",
+        FromPlugin::QuestionAsk {
+            conversation: ConversationId::new("owned").unwrap(),
+            question: host_q1.clone(),
+        },
+    );
+    native.ack("ask-host-1");
+    let (token, _, preview) = pushed.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(token, "token-host");
+    assert!(preview.contains("Needs you:"));
+
+    let (host_questions, host_open, _) = sync_snapshot(&host_device, OWNER);
+    assert!(
+        host_questions
+            .iter()
+            .any(|q| q.definition.id == host_q1.id && q.state == QuestionState::Pending)
+    );
+    assert!(host_open.iter().any(|i| i.id == host_q1.id.as_str()));
+
+    // Transfer host to guest: prior host (OWNER) loses pending card, message text, open item, and push.
+    store.set_host("guest@example.com").unwrap();
+    let (prior_host_questions, prior_host_open, prior_host_messages, prior_host_seq) =
+        sync_snapshot_since(&host_device, OWNER, 0);
+    assert!(
+        !prior_host_questions
+            .iter()
+            .any(|q| q.definition.id == host_q1.id),
+        "prior host must not receive pending card after host transfer"
+    );
+    assert!(
+        !prior_host_messages
+            .iter()
+            .any(|m| m.question.as_ref() == Some(&host_q1.id)),
+        "prior host must not receive pending question text after host transfer"
+    );
+    assert!(
+        !prior_host_open.iter().any(|i| i.id == host_q1.id.as_str()),
+        "prior host must not receive pending open item after host transfer"
+    );
+    let host_q2 = definition("host-vis-2");
+    native.send(
+        "ask-host-2",
+        FromPlugin::QuestionAsk {
+            conversation: ConversationId::new("owned").unwrap(),
+            question: host_q2.clone(),
+        },
+    );
+    native.ack("ask-host-2");
+    assert!(
+        pushed.recv_timeout(Duration::from_millis(300)).is_err(),
+        "prior host must not receive Needs you push after host transfer"
+    );
+    store.set_host(OWNER).unwrap();
+    let (restored_questions, restored_open, restored_messages, _) =
+        sync_snapshot_since(&host_device, OWNER, prior_host_seq);
+    assert!(
+        restored_questions
+            .iter()
+            .any(|q| q.definition.id == host_q2.id && q.state == QuestionState::Pending)
+            && restored_messages
+                .iter()
+                .any(|m| m.question.as_ref() == Some(&host_q2.id) && m.kind == "question")
+            && restored_open.iter().any(|i| i.id == host_q2.id.as_str()),
+        "restored host must resume normal delivery for still-pending question"
+    );
+
+    // 4. Explicitly shared person (sharing stand-in) retains push, sync card, open item,
+    // and answer ability, while runtime approvals remain host-only.
+    let shared_q = definition("shared-vis-1");
+    native.send(
+        "ask-shared-1",
+        FromPlugin::QuestionAsk {
+            conversation: ConversationId::new("shared-conv").unwrap(),
+            question: shared_q.clone(),
+        },
+    );
+    native.ack("ask-shared-1");
+    let (token, _, preview) = pushed.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(token, "token-shared");
+    assert!(preview.contains("Needs you:"));
+
+    let (shared_questions, shared_open, _) = sync_snapshot(&shared_device, "shared@example.com");
+    assert!(
+        shared_questions
+            .iter()
+            .any(|q| q.definition.id == shared_q.id && q.state == QuestionState::Pending)
+    );
+    assert!(shared_open.iter().any(|i| i.id == shared_q.id.as_str()));
+
+    hub.question_answer(
+        &store,
+        &shared_device,
+        "shared@example.com",
+        MessageId::new("shared-ans-1").unwrap(),
+        AnswerRequest {
+            question: shared_q.id.clone(),
+            revision: 0,
+            answer: QuestionAnswer::Skip,
+        },
+    )
+    .unwrap();
+    let delivered = native.receive();
+    assert!(matches!(
+        delivered.body,
+        FromBridge::QuestionAnswer { ref question, .. } if *question == shared_q.id
+    ));
+
+    let shared_approval = approval_definition("shared-approval-1", false);
+    store
+        .ask_question(
+            AGENT,
+            &ConversationId::new("shared-conv").unwrap(),
+            &shared_approval,
+            "shared-approval-intro",
+            Some("shared@example.com"),
+        )
+        .unwrap();
+    let (shared_questions_2, shared_open_2, _) =
+        sync_snapshot(&shared_device, "shared@example.com");
+    assert!(
+        !shared_questions_2
+            .iter()
+            .any(|q| q.definition.id == shared_approval.id),
+        "runtime approvals must remain host-only even for shared persons"
+    );
+    assert!(
+        !shared_open_2
+            .iter()
+            .any(|i| i.id == shared_approval.id.as_str()),
+        "runtime approval open items must remain host-only even for shared persons"
+    );
+
+    // 5. Fail-closed on missing host identity or database error.
+    let broken_dir = tempfile::tempdir().unwrap();
+    let broken_store = Store::open(&broken_dir.path().join("broken.db")).unwrap();
+    broken_store
+        .conversation("owned", "lab", "coder", OWNER)
+        .unwrap();
+    let broken_q = definition("broken-q");
+    broken_store
+        .ask_question(
+            AGENT,
+            &ConversationId::new("owned").unwrap(),
+            &broken_q,
+            "broken-intro",
+            Some(OWNER),
+        )
+        .unwrap();
+    let broken_info = broken_store.question(&broken_q.id).unwrap().unwrap().info;
+    assert!(
+        !hub.shows_question_with_host(None, OWNER, &broken_info),
+        "unknown host must fail closed for pending ordinary question"
+    );
+    broken_store.db.execute("DROP TABLE settings", []).unwrap();
+    let frames = hub.open_item_frames(&broken_store, OWNER).unwrap();
+    assert!(
+        matches!(
+            frames.as_slice(),
+            [ToDevice::OpenItems { unavailable: true, items, .. }] if items.is_empty()
+        ),
+        "host lookup database error must fail closed in open items: {frames:?}"
+    );
+    let (broken_tx, broken_rx) = std::sync::mpsc::channel();
+    hub.devices
+        .lock()
+        .unwrap()
+        .insert(host_device.id.clone(), (OWNER.into(), broken_tx, 99));
+    let stored_broken = broken_store.question(&broken_q.id).unwrap().unwrap();
+    let broken_msg = broken_store.since(OWNER, 0).unwrap().pop();
+    assert!(broken_msg.is_some());
+    hub.publish_question(
+        &broken_store,
+        QuestionChange {
+            question: stored_broken,
+            message: broken_msg,
+        },
+    );
+    assert!(
+        broken_rx.try_recv().is_err(),
+        "host lookup database error must withhold complete pending Question broadcast (card and text)"
+    );
+    hub.devices.lock().unwrap().remove(&host_device.id);
+}
+
+#[test]
+fn withheld_pending_question_recovers_original_text_across_reconnect_when_client_syncs_from_newest_message()
+ {
+    use enclos_protocol::device::decode_to_device;
+    use enclos_protocol::noise::{Initiator, Responder, generate_keypair};
+    use enclos_protocol::plugin::OutKind;
+
+    let (_dir, hub, store, _owner_device, _owner_rx) = fixture();
+    let guest = "guest@example.com";
+    let guest_device = Device {
+        id: "guest-phone-recover".into(),
+        name: "Guest Phone".into(),
+        person: guest.into(),
+        noise_key: vec![7; 32],
+        device_key: vec![],
+        push_key: vec![],
+        push_token: None,
+        paired: now(),
+        seen: None,
+        node: None,
+    };
+    store.add_device(&guest_device).unwrap();
+
+    let sync_snapshot_since = |since: i64| {
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let bridge_key = generate_keypair().unwrap();
+        let device_key = generate_keypair().unwrap();
+        let mut initiator = Initiator::new(&device_key.private, &bridge_key.public).unwrap();
+        let mut responder = Responder::new(&bridge_key.private).unwrap();
+        responder.read_hello(&initiator.hello().unwrap()).unwrap();
+        let (answer, bridge_session) = responder.answer().unwrap();
+        let mut device_noise = initiator.finish(&answer).unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_hub = Arc::clone(&hub);
+        let device_copy = guest_device.clone();
+        let sync_thread = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_millis(100)))
+                .unwrap();
+            let socket = tungstenite::accept(stream).unwrap();
+            let mut link = Link {
+                socket,
+                session: bridge_session,
+                heard: std::time::Instant::now(),
+                scoped_approvals: false,
+                task_events: false,
+                pause_state: false,
+                pause_subset: false,
+            };
+            let store = server_hub.store().unwrap();
+            run_session(&server_hub, &store, &mut link, &device_copy, guest, &rx)
+        });
+        let stream = TcpStream::connect(address).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let (mut socket, _) = tungstenite::client(format!("ws://{address}"), stream).unwrap();
+        let msg = encode_line(&Envelope::new(
+            MessageId::new("sync-recover").unwrap(),
+            FromDevice::Sync {
+                since,
+                open_items: true,
+            },
+        ));
+        socket
+            .send(Message::Binary(device_noise.encrypt(&msg).unwrap().into()))
+            .unwrap();
+        let mut questions = Vec::new();
+        let mut open_items = Vec::new();
+        let mut messages = Vec::new();
+        let synced_seq;
+        loop {
+            let Message::Binary(encoded) = socket.read().unwrap() else {
+                panic!("expected encrypted frame");
+            };
+            let frame = decode_to_device(&device_noise.decrypt(&encoded).unwrap()).unwrap();
+            match frame.body {
+                ToDevice::Question { question } => questions.push(question),
+                ToDevice::OpenItems { items, .. } => open_items.extend(items),
+                ToDevice::Message(m) => messages.push(m),
+                ToDevice::Synced { seq } => {
+                    synced_seq = seq;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        drop(socket);
+        let _ = sync_thread.join();
+        hub.open_item_devices
+            .lock()
+            .unwrap()
+            .remove(&guest_device.id);
+        (questions, open_items, messages, synced_seq)
+    };
+
+    let mut native = native(&hub, vec![Capability::Questions]);
+    let mut q_settle = definition("recover-settle");
+    q_settle.text = "Deploy the hotfix now?".into();
+    let mut q_resume = definition("recover-resume");
+    q_resume.text = "Keep the staging cluster running?".into();
+
+    native.send(
+        "ask-recover-settle",
+        FromPlugin::QuestionAsk {
+            conversation: ConversationId::new("foreign").unwrap(),
+            question: q_settle.clone(),
+        },
+    );
+    native.ack("ask-recover-settle");
+    native.send(
+        "ask-recover-resume",
+        FromPlugin::QuestionAsk {
+            conversation: ConversationId::new("foreign").unwrap(),
+            question: q_resume.clone(),
+        },
+    );
+    native.ack("ask-recover-resume");
+
+    // An intervening later message reaches the guest while both questions are withheld.
+    native.send(
+        "later-msg-1",
+        FromPlugin::MessageOut {
+            suggested_replies: Vec::new(),
+            conversation: ConversationId::new("foreign").unwrap(),
+            text: "intervening update".into(),
+            kind: OutKind::Reply,
+            reply_to: None,
+            attachments: Vec::new(),
+            task_event: None,
+        },
+    );
+    native.ack("later-msg-1");
+
+    // Initial sync withholds both pending questions but delivers the later message.
+    let (qs0, open0, msgs0, synced0) = sync_snapshot_since(0);
+    assert!(
+        qs0.is_empty(),
+        "pending questions must be withheld: {qs0:?}"
+    );
+    assert!(open0.is_empty(), "open items must be withheld: {open0:?}");
+    assert_eq!(
+        msgs0.len(),
+        1,
+        "only the later message should arrive: {msgs0:?}"
+    );
+    assert_eq!(msgs0[0].text, "intervening update");
+    assert_eq!(
+        synced0, 0,
+        "synced.seq stays pinned below withheld questions"
+    );
+
+    // Simulate Android client reconnect using newest message seq (ignoring synced.seq).
+    let client_cursor = msgs0[0].seq;
+    assert!(client_cursor > 2);
+
+    // Reconnect while still unauthorized and pending: must still deliver nothing.
+    let (qs1, open1, msgs1, _) = sync_snapshot_since(client_cursor);
+    assert!(
+        qs1.is_empty(),
+        "unauthorized pending cards must stay withheld"
+    );
+    assert!(
+        open1.is_empty(),
+        "unauthorized open items must stay withheld"
+    );
+    assert!(
+        msgs1.is_empty(),
+        "unauthorized pending ask text must stay withheld: {msgs1:?}"
+    );
+
+    // Settle q_settle while q_resume stays pending and unauthorized.
+    native.send(
+        "settle-recover-1",
+        FromPlugin::QuestionUpdate {
+            question: q_settle.id.clone(),
+            state: QuestionState::Answered,
+            answer: Some(QuestionAnswer::Choices { indices: vec![0] }),
+            of: None,
+        },
+    );
+    native.ack("settle-recover-1");
+
+    let (qs2, open2, msgs2, _) = sync_snapshot_since(client_cursor);
+    assert!(
+        qs2.iter()
+            .any(|q| q.definition.id == q_settle.id && q.state == QuestionState::Answered),
+        "settled question card must arrive on reconnect: {qs2:?}"
+    );
+    let ask_pos = msgs2
+        .iter()
+        .position(|m| {
+            m.question.as_ref() == Some(&q_settle.id)
+                && m.kind == "question"
+                && m.text.contains(&q_settle.text)
+        })
+        .expect("settled question original ask text must be recovered despite later client since");
+    let status_pos = msgs2
+        .iter()
+        .position(|m| m.question.as_ref() == Some(&q_settle.id) && m.kind == "status")
+        .expect("settled question status message must arrive");
+    assert!(
+        ask_pos < status_pos,
+        "recovered ask message must precede settlement status: {msgs2:?}"
+    );
+    assert!(
+        !qs2.iter().any(|q| q.definition.id == q_resume.id)
+            && !open2.iter().any(|i| i.id == q_resume.id.as_str())
+            && !msgs2
+                .iter()
+                .any(|m| m.question.as_ref() == Some(&q_resume.id)),
+        "still-pending unauthorized question must remain completely withheld"
+    );
+
+    let client_cursor_after_settle = msgs2.iter().map(|m| m.seq).max().unwrap();
+    // Subsequent reconnect does not duplicate the already-recovered settled ask text.
+    let (_, _, msgs2_repeat, _) = sync_snapshot_since(client_cursor_after_settle);
+    assert!(
+        msgs2_repeat.is_empty(),
+        "recovered ask text must not repeat after delivery: {msgs2_repeat:?}"
+    );
+
+    // Permission returns while q_resume is still pending, and client reconnects with later since.
+    store.set_host(guest).unwrap();
+    let (qs3, open3, msgs3, _) = sync_snapshot_since(client_cursor_after_settle);
+    assert!(
+        qs3.iter()
+            .any(|q| q.definition.id == q_resume.id && q.state == QuestionState::Pending),
+        "re-permitted pending card must arrive: {qs3:?}"
+    );
+    assert!(
+        open3.iter().any(|i| i.id == q_resume.id.as_str()),
+        "re-permitted pending open item must arrive: {open3:?}"
+    );
+    assert!(
+        msgs3.iter().any(|m| {
+            m.question.as_ref() == Some(&q_resume.id)
+                && m.kind == "question"
+                && m.text.contains(&q_resume.text)
+        }),
+        "re-permitted pending question original ask text must be recovered despite later client since: {msgs3:?}"
+    );
+
+    // Subsequent reconnect does not duplicate the recovered pending ask text.
+    let (_, _, msgs3_repeat, _) = sync_snapshot_since(client_cursor_after_settle);
+    assert!(
+        msgs3_repeat.is_empty(),
+        "recovered pending ask text must not repeat after delivery: {msgs3_repeat:?}"
+    );
+}
+
+#[test]
+fn withheld_pending_question_does_not_replay_later_history_on_each_live_message() {
+    use enclos_protocol::device::decode_to_device;
+    use enclos_protocol::noise::{Initiator, Responder, generate_keypair};
+    use enclos_protocol::plugin::OutKind;
+
+    let (_dir, hub, store, _owner_device, _owner_rx) = fixture();
+    let guest = "guest@example.com";
+    let guest_device = Device {
+        id: "guest-phone-live".into(),
+        name: "Guest Live".into(),
+        person: guest.into(),
+        noise_key: vec![9; 32],
+        device_key: vec![],
+        push_key: vec![],
+        push_token: None,
+        paired: now(),
+        seen: None,
+        node: None,
+    };
+    store.add_device(&guest_device).unwrap();
+
+    let mut native = native(&hub, vec![Capability::Questions]);
+    let mut q_held = definition("live-withheld-q");
+    q_held.text = "Approve live withheld question?".into();
+    native.send(
+        "ask-live-withheld",
+        FromPlugin::QuestionAsk {
+            conversation: ConversationId::new("foreign").unwrap(),
+            question: q_held.clone(),
+        },
+    );
+    native.ack("ask-live-withheld");
+
+    // Start a live encrypted session for guest_device registered in hub.devices.
+    let (outbox_tx, outbox_rx) = std::sync::mpsc::channel();
+    hub.devices
+        .lock()
+        .unwrap()
+        .insert(guest_device.id.clone(), (guest.into(), outbox_tx, 1));
+    let bridge_key = generate_keypair().unwrap();
+    let device_key = generate_keypair().unwrap();
+    let mut initiator = Initiator::new(&device_key.private, &bridge_key.public).unwrap();
+    let mut responder = Responder::new(&bridge_key.private).unwrap();
+    responder.read_hello(&initiator.hello().unwrap()).unwrap();
+    let (answer, bridge_session) = responder.answer().unwrap();
+    let mut device_noise = initiator.finish(&answer).unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    let server_hub = Arc::clone(&hub);
+    let device_copy = guest_device.clone();
+    let session_thread = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let socket = tungstenite::accept(stream).unwrap();
+        let mut link = Link {
+            socket,
+            session: bridge_session,
+            heard: std::time::Instant::now(),
+            scoped_approvals: false,
+            task_events: false,
+            pause_state: false,
+            pause_subset: false,
+        };
+        let store = server_hub.store().unwrap();
+        run_session(
+            &server_hub,
+            &store,
+            &mut link,
+            &device_copy,
+            guest,
+            &outbox_rx,
+        )
+    });
+    let stream = TcpStream::connect(address).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let (mut socket, _) = tungstenite::client(format!("ws://{address}"), stream).unwrap();
+
+    // Sync from 0: q_held is withheld, synced.seq stays 0.
+    let sync_msg = encode_line(&Envelope::new(
+        MessageId::new("live-sync-0").unwrap(),
+        FromDevice::Sync {
+            since: 0,
+            open_items: false,
+        },
+    ));
+    socket
+        .send(Message::Binary(
+            device_noise.encrypt(&sync_msg).unwrap().into(),
+        ))
+        .unwrap();
+    loop {
+        let Message::Binary(encoded) = socket.read().unwrap() else {
+            panic!("expected encrypted frame");
+        };
+        let frame = decode_to_device(&device_noise.decrypt(&encoded).unwrap()).unwrap();
+        match frame.body {
+            ToDevice::Synced { seq } => {
+                assert_eq!(seq, 0);
+                break;
+            }
+            ToDevice::Question { .. } | ToDevice::Message(_) => {
+                panic!(
+                    "withheld pending question must not be sent at sync: {:?}",
+                    frame.body
+                );
+            }
+            _ => {}
+        }
+    }
+
+    let read_messages_until_quiet =
+        |socket: &mut tungstenite::WebSocket<TcpStream>,
+         noise: &mut enclos_protocol::noise::Session| {
+            let mut got = Vec::new();
+            socket
+                .get_ref()
+                .set_read_timeout(Some(Duration::from_millis(250)))
+                .unwrap();
+            loop {
+                match socket.read() {
+                    Ok(Message::Binary(encoded)) => {
+                        let frame = decode_to_device(&noise.decrypt(&encoded).unwrap()).unwrap();
+                        if let ToDevice::Message(m) = frame.body {
+                            got.push(m);
+                        }
+                    }
+                    Err(tungstenite::Error::Io(e))
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        break;
+                    }
+                    other => panic!("unexpected live read: {other:?}"),
+                }
+            }
+            got
+        };
+
+    // Each new live message must be sent once, without replaying earlier messages.
+    for (i, label) in ["live-1", "live-2", "live-3"].into_iter().enumerate() {
+        native.send(
+            &format!("msg-{i}"),
+            FromPlugin::MessageOut {
+                suggested_replies: Vec::new(),
+                conversation: ConversationId::new("foreign").unwrap(),
+                text: label.into(),
+                kind: OutKind::Reply,
+                reply_to: None,
+                attachments: Vec::new(),
+                task_event: None,
+            },
+        );
+        native.ack(&format!("msg-{i}"));
+        let received = read_messages_until_quiet(&mut socket, &mut device_noise);
+        let texts: Vec<&str> = received.iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec![label],
+            "each live message must be delivered once without replaying later history"
+        );
+    }
+
+    // Once q_held settles on the same live connection, both its original ask text
+    // and settlement status arrive without replaying live-1..live-3.
+    native.send(
+        "settle-live-withheld",
+        FromPlugin::QuestionUpdate {
+            question: q_held.id.clone(),
+            state: QuestionState::Answered,
+            answer: Some(QuestionAnswer::Choices { indices: vec![0] }),
+            of: None,
+        },
+    );
+    native.ack("settle-live-withheld");
+    let settled = read_messages_until_quiet(&mut socket, &mut device_noise);
+    assert_eq!(
+        settled.len(),
+        2,
+        "settlement must deliver original ask text and status without replaying live-1..live-3: {settled:?}"
+    );
+    assert_eq!(settled[0].question.as_ref(), Some(&q_held.id));
+    assert_eq!(settled[0].kind, "question");
+    assert!(settled[0].text.contains(&q_held.text));
+    assert_eq!(settled[1].question.as_ref(), Some(&q_held.id));
+    assert_eq!(settled[1].kind, "status");
+
+    drop(socket);
+    hub.devices.lock().unwrap().remove(&guest_device.id);
+    let _ = session_thread.join();
 }
