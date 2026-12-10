@@ -2391,7 +2391,9 @@ mod tests {
             current,
             "the person is not connected and the hold is current"
         );
-        assert_eq!(sees, vec![true]);
+        // The one connected device is another person's, who is shown no
+        // agent; the question still took the agents and devices guards.
+        assert_eq!(sees, vec![false]);
     }
 
     #[test]
