@@ -115,7 +115,7 @@ use super::store::{
     is_home, now,
 };
 use super::text::plain;
-use super::transport::{Caller, Transport, caller_address};
+use super::transport::{Caller, Exposure, Transport, caller_address};
 use crate::runtime::home::{open_folder, open_home};
 
 /// How long a pairing waits for the terminal's answer.
@@ -137,7 +137,17 @@ const WRITE_WAIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 30 }
 
 /// Connections not yet authenticated at once: any login of the tailnet
 /// gets that far, so they are few, and a caller past them is closed.
-const MAX_WAITING: usize = 16;
+const MAX_WAITING: usize = 64;
+
+/// How many of them one caller's address may hold, so that one node of the
+/// tailnet cannot take every place and keep the person's devices out. A
+/// device holds one while it authenticates, and two when it reconnects
+/// before its last connection ended.
+const MAX_WAITING_PER_CALLER: usize = 4;
+
+/// How often the bridge reads again who its transport lets reach its port
+/// ([`Exposure`]): a funnel turned on while it runs closes it within this.
+const EXPOSURE_EVERY: Duration = Duration::from_secs(30);
 
 /// How long a device's session goes on with nothing from it, not even a
 /// ping (the enclos app pings every 30 s): a phone that changed network
@@ -358,6 +368,14 @@ struct Hub {
     presentation_revisions: Mutex<HashMap<String, (u64, i64)>>,
     /// Connections not yet authenticated.
     waiting: AtomicUsize,
+    /// Those of them whose caller's address is known, by address.
+    waiting_callers: Mutex<HashMap<String, usize>>,
+    /// Why the bridge takes no caller now, when its transport opens its
+    /// port to more than the network's named nodes (ADR 0083).
+    closed: Mutex<Option<String>>,
+    /// Whether the bridge said that the transport's settings cannot be
+    /// read, since they last could.
+    exposure_unread: AtomicBool,
     /// Refusals logged per caller address in the current minute.
     refusals: Mutex<HashMap<String, (i64, u32)>>,
     /// Artefact walk refusals already written to stderr during this bridge
@@ -387,6 +405,22 @@ struct Hub {
 /// Where a connected device's messages go: the person it speaks for, its
 /// session's outbox, and that connection's number.
 type Route = (String, Sender<ToDevice>, u64);
+
+/// One caller's place among its own waiting connections
+/// ([`MAX_WAITING_PER_CALLER`]), given back when dropped.
+struct CallerPlace(Arc<Hub>, String);
+
+impl Drop for CallerPlace {
+    fn drop(&mut self) {
+        let mut callers = self.0.waiting_callers.lock().expect("not poisoned");
+        if let Some(held) = callers.get_mut(&self.1) {
+            *held = held.saturating_sub(1);
+            if *held == 0 {
+                callers.remove(&self.1);
+            }
+        }
+    }
+}
 
 /// A place among the connections not yet authenticated, given back when
 /// dropped.
@@ -872,6 +906,9 @@ impl Hub {
             devices: Mutex::new(HashMap::new()),
             presentation_revisions: Mutex::new(HashMap::new()),
             waiting: AtomicUsize::new(0),
+            waiting_callers: Mutex::new(HashMap::new()),
+            closed: Mutex::new(None),
+            exposure_unread: AtomicBool::new(false),
             refusals: Mutex::new(HashMap::new()),
             artefact_refusals: Mutex::new(HashSet::new()),
             #[cfg(test)]
@@ -2702,6 +2739,18 @@ pub fn serve(
         .with_pausing(pausing)
         .with_push(pusher, push.host),
     );
+    // Before the first caller, then while the bridge runs: the transport's
+    // settings change without the bridge being told.
+    hub.note_exposure(transport.exposure(port));
+    {
+        let hub = Arc::clone(&hub);
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(EXPOSURE_EVERY);
+                hub.note_exposure(transport.exposure(port));
+            }
+        });
+    }
     serve_on(listener, hub, RETRY);
     Ok(())
 }
@@ -2811,6 +2860,11 @@ fn serve_on(listener: TcpListener, hub: Arc<Hub>, retry: Duration) {
     }
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
+        if hub.closed.lock().expect("not poisoned").is_some() {
+            // Open to callers the transport does not name: closed, as the
+            // stream drops, the pairing page and the boards included
+            continue;
+        }
         if hub.waiting.fetch_add(1, Ordering::Relaxed) >= MAX_WAITING {
             // Too many callers mid-handshake: closed, as the stream drops
             hub.waiting.fetch_sub(1, Ordering::Relaxed);
@@ -3145,6 +3199,48 @@ impl Hub {
         *count <= REFUSALS_PER_MINUTE
     }
 
+    /// Takes in what the transport's settings say of the bridge's port, and
+    /// says so when it changes what the bridge does. Settings that cannot
+    /// be read change nothing: a bridge closed stays closed, and one open
+    /// stays behind the transport's own answer about each caller.
+    fn note_exposure(&self, exposure: Exposure) {
+        if let Exposure::Unknown(why) = &exposure {
+            if !self.exposure_unread.swap(true, Ordering::Relaxed) {
+                eprintln!(
+                    "enclos app: cannot check how {} serves the bridge's port: {why}",
+                    self.transport
+                );
+            }
+            return;
+        }
+        self.exposure_unread.store(false, Ordering::Relaxed);
+        let why = exposure.closes();
+        let mut closed = self.closed.lock().expect("not poisoned");
+        if *closed == why {
+            return;
+        }
+        match &why {
+            Some(why) => eprintln!(
+                "enclos app: closed to every caller until this changes: {why}. The bridge looks again every {} s.",
+                EXPOSURE_EVERY.as_secs()
+            ),
+            None => eprintln!("enclos app: open to devices again"),
+        }
+        *closed = why;
+    }
+
+    /// A place among the waiting callers at `address`, unless it holds
+    /// [`MAX_WAITING_PER_CALLER`] already.
+    fn caller_place(self: &Arc<Hub>, address: &str) -> Option<CallerPlace> {
+        let mut callers = self.waiting_callers.lock().expect("not poisoned");
+        let held = callers.entry(address.to_owned()).or_insert(0);
+        if *held >= MAX_WAITING_PER_CALLER {
+            return None;
+        }
+        *held += 1;
+        Some(CallerPlace(Arc::clone(self), address.to_owned()))
+    }
+
     fn over_refusals(&self, address: &str) -> bool {
         let minute = now() / 60;
         self.refusals
@@ -3211,6 +3307,14 @@ fn connection(
     };
     let (Some(person), Some(address)) = (login, address) else {
         return Err(refuse(None, None, hub.transport.no_login()));
+    };
+    // Before the transport is asked who calls, which costs a command
+    let Some(caller_place) = hub.caller_place(&address) else {
+        return Err(refuse(
+            None,
+            Some(&person),
+            "too many of its connections are waiting to authenticate",
+        ));
     };
     let caller = (hub.whois)(&address)
         .map_err(|e| refuse(None, Some(&person), &format!("cannot tell who calls: {e}")))?;
@@ -3390,6 +3494,7 @@ fn connection(
     })?;
     // Authenticated: no longer among the callers that are few at once
     drop(waiting);
+    drop(caller_place);
     let _ = store.device_seen(&device.id);
     let _ = store.log(Some(&device.id), Some(&person), "connected", None);
     hub.ensure_homes(&store);
@@ -7531,9 +7636,9 @@ printf '%s\n' '{"sandbox":"lab","runtime":"hermes","installed":true,"login":"enc
         let folder = tempfile::tempdir().unwrap();
         let bridge = bridge(folder.path());
         let phone = paired(&bridge, "n-pixel");
-        // Callers that connect and say nothing
+        // Callers that connect and say nothing, not even who they are
         let quiet: Vec<_> = (0..MAX_WAITING)
-            .map(|_| websocket(&bridge, PERSON))
+            .map(|_| TcpStream::connect(("127.0.0.1", bridge.port)).unwrap())
             .collect();
         std::thread::sleep(Duration::from_millis(200));
         // One more is closed at once
@@ -7558,6 +7663,81 @@ printf '%s\n' '{"sandbox":"lab","runtime":"hermes","installed":true,"login":"enc
             .socket
             .send(Message::Binary(vec![0; MAX_NOISE_MESSAGE + 1].into()));
         assert_eq!(device.receive(), None);
+    }
+
+    #[test]
+    fn one_callers_address_holds_few_of_the_waiting_places() {
+        let folder = tempfile::tempdir().unwrap();
+        let bridge = bridge(folder.path());
+        let phone = paired(&bridge, "n-pixel");
+        // One node's connections, upgraded and then silent
+        let quiet: Vec<_> = (0..MAX_WAITING_PER_CALLER)
+            .map(|_| websocket(&bridge, PERSON))
+            .collect();
+        std::thread::sleep(Duration::from_millis(200));
+        // Its next one is refused before the handshake, and the others'
+        // places are still free
+        assert!(handshake(&bridge, &phone.noise_private, PERSON).is_none());
+        assert!(bridge.hub.waiting.load(Ordering::Relaxed) < MAX_WAITING);
+        let store = Store::open(&bridge.store).unwrap();
+        assert!(eventually(|| store.log_lines(20).unwrap().iter().any(
+            |l| {
+                l.event == "refused"
+                    && l.reason
+                        .as_deref()
+                        .is_some_and(|why| why.contains("too many of its connections are waiting"))
+            }
+        )));
+        // Once they leave, the device gets in
+        drop(quiet);
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(matches!(
+            connect(&bridge, &phone).1,
+            Some(ToDevice::Authenticated { .. })
+        ));
+        assert!(bridge.hub.waiting_callers.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_bridge_whose_port_is_open_to_the_internet_takes_no_caller() {
+        let folder = tempfile::tempdir().unwrap();
+        let bridge = bridge(folder.path());
+        let phone = paired(&bridge, "n-pixel");
+        let refused = || {
+            let stream = TcpStream::connect(("127.0.0.1", bridge.port)).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let request = format!("ws://127.0.0.1:{}/", bridge.port)
+                .into_client_request()
+                .unwrap();
+            tungstenite::client(request, stream).is_err()
+        };
+        for exposure in [
+            Exposure::Internet("mac.tail1234.ts.net:443".into()),
+            Exposure::Unnamed("9000".into()),
+        ] {
+            bridge.hub.note_exposure(exposure);
+            assert!(refused());
+            // Settings that cannot be read leave it closed
+            bridge
+                .hub
+                .note_exposure(Exposure::Unknown("no daemon".into()));
+            assert!(refused());
+            bridge.hub.note_exposure(Exposure::Network);
+            assert!(matches!(
+                connect(&bridge, &phone).1,
+                Some(ToDevice::Authenticated { .. })
+            ));
+        }
+        // And settings that cannot be read leave an open bridge open
+        bridge
+            .hub
+            .note_exposure(Exposure::Unknown("no daemon".into()));
+        assert!(matches!(
+            connect(&bridge, &phone).1,
+            Some(ToDevice::Authenticated { .. })
+        ));
     }
 
     /// An agent given an app channel, or losing it, while the bridge runs
