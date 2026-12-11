@@ -18,7 +18,7 @@ use enclos::bridge::provisioning::Host;
 use enclos::bridge::server::{self, AgentSource, AgentWatch};
 use enclos::bridge::store::now;
 use enclos::bridge::store::{From, LogLine, Store};
-use enclos::bridge::transport::Transport;
+use enclos::bridge::transport::{Exposure, Transport};
 use enclos::engine::{Engine, printable_line};
 use enclos::error::{Error, Result, exit};
 use enclos::model::audit::Actor;
@@ -60,7 +60,7 @@ enum AppVerb {
     /// host's loopback, for its transport to put on your network.
     Serve {
         /// The loopback port to listen on.
-        #[arg(long, default_value_t = 47100)]
+        #[arg(long, default_value_t = enclos::model::sandbox::BRIDGE_PORT)]
         port: u16,
         /// How devices reach the bridge, and who it says each caller is;
         /// `tailscale`, through `tailscale serve`, is the only one for now.
@@ -236,10 +236,21 @@ fn serve(engine: &Engine, port: u16, transport: Transport) -> Result<u8> {
     })?;
     // Read again while the bridge runs, as enclos's state changes.
     let watch = AgentWatch::start(AgentSource::of_state(engine.app_layout())).map_err(failed)?;
+    // What the transport's own settings say of the port, not what enclos
+    // hopes: a port open to the internet is said by the bridge as it closes.
+    let reach = match transport.exposure(port) {
+        Exposure::Network => format!("{transport} serves it to your network."),
+        Exposure::NotServed | Exposure::Unknown(_) => format!(
+            "Put it on your network with:\n  {}",
+            transport.expose_hint(port)
+        ),
+        Exposure::Internet(_) | Exposure::Unnamed(_) => {
+            format!("{transport} opens it to callers the bridge refuses, as it says below.")
+        }
+    };
     eprintln!(
-        "The bridge serves {} agent(s) on 127.0.0.1:{port}, through {transport}, and follows the agents given or losing an app channel while it runs. Put it on your network with:\n  {}\nthen pair a device with `enclos app pair`. Ctrl-C to stop.",
+        "The bridge serves {} agent(s) on 127.0.0.1:{port}, through {transport}, and follows the agents given or losing an app channel while it runs. {reach}\nPair a device with `enclos app pair`. Ctrl-C to stop.",
         watch.agents().len(),
-        transport.expose_hint(port)
     );
     for agent in watch.agents() {
         eprintln!("  {}", agent.name);
@@ -381,6 +392,9 @@ fn pair(engine: &Engine, by: &Actor, url: Option<String>, transport: Transport) 
             "It is the first device: {} becomes the host's person, whose each agent's Home is.",
             shown(&request.person)
         );
+    }
+    if let Some(notice) = another_persons_notice(host_before.as_deref(), &request.person) {
+        println!("{notice}");
     }
     print!(
         "{} ({transport} login: {}, node: {}) wants to pair. Accept? [y/N] ",
@@ -985,9 +999,38 @@ fn writer_ack(
     })
 }
 
+/// What the terminal says before the question when the login asking to
+/// pair is not the host's person: the bridge shows such a person no agent
+/// until sharing (ADR 0043, proposed) is built, so the device would pair
+/// and then show nothing. `None` for the host's person's own device, and
+/// for the first device, which names that person.
+fn another_persons_notice(host: Option<&str>, person: &str) -> Option<String> {
+    let host = host.filter(|host| *host != person)?;
+    Some(format!(
+        "This login is not the host's person ({}). enclos does not yet share agents with \
+         other people: once paired, this device is shown no agent and can talk to none. \
+         To use the app as this login, make it the host's person with `enclos app host <login>`.",
+        shown(host)
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The terminal says what accepting grants only when the login asking
+    /// is not the host's person, and names that person.
+    #[test]
+    fn pairing_another_persons_device_says_what_it_grants() {
+        assert_eq!(another_persons_notice(None, "a@example.com"), None);
+        assert_eq!(
+            another_persons_notice(Some("a@example.com"), "a@example.com"),
+            None
+        );
+        let notice = another_persons_notice(Some("a@example.com"), "b@example.com").unwrap();
+        assert!(notice.contains("a@example.com"), "{notice}");
+        assert!(notice.contains("shown no agent"), "{notice}");
+    }
 
     /// A link's host name is the address's first label, never its port or
     /// path, and one a link can carry, else the fallback.

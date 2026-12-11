@@ -16,7 +16,22 @@ pub(super) fn device_actor(person: &str, device: &str, request: Option<&str>) ->
 
 impl Hub {
     /// Append each supported feature here so authentication has one capability list.
+    pub(super) fn capabilities_in(
+        &self,
+        store: &Store,
+        person: &str,
+    ) -> rusqlite::Result<Vec<String>> {
+        let host = store.host_person()?;
+        Ok(self.capabilities_for_host(host.as_deref(), person))
+    }
+
+    #[cfg(test)]
     pub(super) fn capabilities(&self, person: &str) -> Vec<String> {
+        let host = self.known_host().ok().flatten();
+        self.capabilities_for_host(host.as_deref(), person)
+    }
+
+    fn capabilities_for_host(&self, host: Option<&str>, person: &str) -> Vec<String> {
         let mut capabilities = vec![
             "open_items".to_owned(),
             "held_task.get".to_owned(),
@@ -29,7 +44,7 @@ impl Hub {
             enclos_protocol::device::MESSAGE_BEGIN.to_owned(),
             enclos_protocol::device::ARTEFACTS.to_owned(),
         ];
-        if self.known_host().as_deref() == Some(person) {
+        if host == Some(person) {
             capabilities.push("audit".to_owned());
             capabilities.push("held_task_decisions".to_owned());
             capabilities.push("feature_progress.get".to_owned());

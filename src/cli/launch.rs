@@ -89,7 +89,9 @@ pub fn logs(engine: &Engine, args: LogsArgs) -> Result<u8> {
         }
         return Ok(0);
     }
-    let mut tail = Command::new("tail");
+    // By its path, as every program enclos runs on the host: never one a
+    // sandbox could have put first on the PATH.
+    let mut tail = Command::new("/usr/bin/tail");
     tail.args(["-n", "40"]);
     if json {
         tail.arg("-q");

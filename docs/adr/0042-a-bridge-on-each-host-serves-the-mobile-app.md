@@ -4,6 +4,8 @@ status: proposed
 
 # A bridge on each host serves the mobile app
 
+Proposed amendment: [0083](0083-the-bridge-closes-while-its-port-is-open-beyond-the-tailnet.md) has the bridge check how the transport serves its port, and close while a funnel or a plain TCP forward leads to it.
+
 Amends [0002](0002-no-daemon.md): one service belongs to the install, not to a sandbox.
 
 People want to talk to their agents from a phone, on every host, whatever the runtime, and to get a runtime's cron output in the conversation that asked for it, as a Telegram bot gives it today. The app is a **channel** like Telegram ([ADR 0036](0036-an-agent-has-its-own-bot.md)), reached over the user's own VPN (Tailscale). Something on the host has to listen for the phone; nothing in enclos does today, and no sandbox can reach the host ([0017](0017-proxy-connects-only-to-validated-addresses.md)).

@@ -223,6 +223,13 @@ pub struct SandboxRecord {
 pub const PORT_FIRST: u16 = 41000;
 pub const PORT_LAST: u16 = 41999;
 
+/// The loopback port the bridge listens on unless told another
+/// (`enclos app serve --port`). A sandbox that may listen does not bind it
+/// either: one that shares the host's network could otherwise take it while
+/// the bridge is down, and answer what the transport passes on from
+/// devices. A bridge started on another port has no such rule.
+pub const BRIDGE_PORT: u16 = 47100;
+
 #[cfg(test)]
 mod tests {
     use super::*;

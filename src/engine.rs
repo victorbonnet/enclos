@@ -92,10 +92,21 @@ pub use status::{
     Presence, RuntimeStatus, RuntimeVersions, SandboxStatus, ServiceLine, ServiceState, StatusView,
     Suggestion, Unlisted, human_bytes, printable_line,
 };
+#[cfg(test)]
+pub(crate) use usage::parse_usage_fixture;
 pub use usage::{
     AgentRecords, AgentUsage, ChatUsage, Cost, CostKind, HourUsage, ModelUsage, PricesRead,
     REPORT_FORMAT, SandboxUsage, Tokens, Total, UsageView,
 };
+
+#[cfg(test)]
+pub(crate) fn read_usage_fixture(
+    path: &std::path::Path,
+    home: &std::path::Path,
+    names: &[&str],
+) -> std::result::Result<Vec<AgentUsage>, String> {
+    usage::read_report(path, home).map(|text| parse_usage_fixture(&text, names))
+}
 
 use std::path::PathBuf;
 use std::time::Duration;
