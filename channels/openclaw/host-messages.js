@@ -31,6 +31,7 @@ function signatureFailure(bridgeKey, agent, incoming, now) {
   const key = decisionKey(bridgeKey);
   if (!key || !agent) return 'the channel has no bridge key or sandbox name: run enclos runtime configure --channel app again';
   if (incoming.host !== true) return 'a signed message from someone other than the host\'s person';
-  if (incoming.attachments?.length) return 'a message with files is not signed';
+  // `files` is the protocol's name for a person's files; `attachments` is an agent's, never a person's.
+  if (incoming.files?.length || incoming.attachments?.length) return 'a message with files is not signed';
   return checkSigned(key, [LABEL, agent, incoming.conversation, incoming.id, incoming.person, incoming.text], incoming.signed, now);
 }
