@@ -104,28 +104,84 @@ ENCLOS_OPENCLAW_PACKAGE=/path/to/openclaw \
 ```
 
 Without this variable, native-package tests explicitly skip. Standard transport,
-protocol, routing, files and authority tests still run. CI installs only the
-SDK test target, 2026.12.3, in a disposable prefix. The retained minimum
-requires a separate run. SDK tests exercise selected interfaces. Source
-contracts cited for 2026.11.5 remain unverified for later releases. See the
-loader fixture results below. Live Gateway loading requires separate evidence.
+protocol, routing, files and authority tests still run. CI runs the native SDK
+suite against both the tested release (2026.12.8) and retained minimum
+(2026.11.5) in separate matrix legs on Linux and macOS. SDK tests exercise
+selected interfaces. Source contracts cited for 2026.11.5 remain unverified for
+later releases. See the loader fixture results below. Live Gateway loading
+requires separate evidence.
 
-To check OpenClaw 2026.12.3 with an explicit exact-version expectation:
+To check OpenClaw 2026.12.8 with an explicit exact-version expectation:
 
 ```sh
 ENCLOS_OPENCLAW_PACKAGE=/path/to/openclaw \
-ENCLOS_OPENCLAW_EXPECTED_VERSION=2026.12.3 \
+ENCLOS_OPENCLAW_EXPECTED_VERSION=2026.12.8 \
   node --test channels/openclaw/tests/*.test.js
 ```
 
 The override must be a nonempty release version and must exactly match the
-installed package. Without it, the expectation is `TESTED_OPENCLAW` (2026.12.3).
+installed package. Without it, the expectation is `TESTED_OPENCLAW` (2026.12.8).
 The exact match catches cases where the package under test differs from the
 requested release. For a manual SDK run against the retained minimum, set
 `ENCLOS_OPENCLAW_EXPECTED_VERSION=2026.11.5` and point
 `ENCLOS_OPENCLAW_PACKAGE` at that release. The override applies only to tests.
 
-### OpenClaw 2026.12.3 compatibility check
+### Historical OpenClaw 2026.12.7 compatibility check
+
+On 2026-12-10, npm's `latest` tag resolved to OpenClaw 2026.12.7. The test target
+was updated from 2026.12.6 to follow stable `latest` and resolve the exact-version
+test guard mismatch. The [release notes](https://docs.openclaw.ai/releases/2026.12.7)
+and [upstream tag comparison](https://github.com/openclaw/openclaw/compare/v2026.12.6...v2026.12.7)
+were checked: the patch fixes Linux systemd user-service installation path and
+symlink validation, shell installer upgrades with custom config paths in
+`~/.openclaw/.env`, root global package updates reporting success without
+confirmed Gateway startup (restore/restart attempted, migrations not rolled
+back), and plugin SDK/loading issues. The SDK-loading fix covers static SDK
+references in inventory chunks and staged desktop plugins; dynamic SDK imports
+remain outside it. The upstream comparison covers
+`docs/cli/gateway/service.md`, `docs/install/updating.md`, plugin approvals docs,
+and the plugin prerelease workflow. It documents uninstall resolving the
+manager-loaded systemd unit and package update waiting for `/startupz`, rolling
+back the package on a failed start without undoing state migrations; no evidence
+here shows an enclos-used SDK call contract changed. Minimum release, peer
+dependency, and gateway minimum requirements remain unchanged.
+
+`org-runtime-check openclaw latest --enclos <candidate>` passed against OpenClaw
+2026.12.7 on a candidate based on enclos `9941ca03c745`: 199 tests, 198 passed
+and 1 Darwin-only launcher test skipped. The channel suite passed 150/150 with
+no skips; the native approval/SDK test files passed 32/32 with no skips. Linux
+only; macOS/hosted CI and live Gateway loading remain separate verification.
+The live VM runtime install stopped before OpenClaw was installed because the
+Node 24.22.1 download returned HTTP 403, so Gateway/plugin loading and service
+behavior remain unverified.
+
+### Current OpenClaw 2026.12.8 checked-release record
+
+The checked-release invariant now includes 2026.12.8, matching
+`TESTED_OPENCLAW` and the CI SDK install. The existing source and SDK evidence
+for 2026.12.7 above remains historical evidence and is not represented as a
+2026.12.8 live-install result. Live VM installation remains unverified: the
+previous Node 24.22.1 download returned HTTP 403; it was not retried or bypassed.
+
+### Historical OpenClaw 2026.12.6 compatibility check
+
+On 2026-12-09, npm's `latest` tag resolved to OpenClaw 2026.12.6. The test target
+was updated from 2026.12.3 after the native SDK and approval test files aborted
+at their exact-version guard before their assertions. The [release notes](https://docs.openclaw.ai/releases/2026.12.6)
+and [upstream tag comparison](https://github.com/openclaw/openclaw/compare/v2026.12.3...v2026.12.6)
+were checked; the comparison is broad, so this task addresses the guard mismatch
+and does not claim a complete source audit or live Gateway compatibility.
+
+`org-runtime-check openclaw latest --enclos <worktree>` passed against OpenClaw
+2026.12.6 on a candidate based on enclos `0fba9f545462`: 199 tests, 198 passed
+and 1 Darwin-only launcher test skipped.
+The runtime runner included the channel SDK tests, launcher tests and transfer
+tests. Separately, the required SDK runner passed 150/150 tests with the
+2026.12.6 package and exact expectation; the native approval/SDK test files
+passed 32/32 with no skips. Linux only; macOS/hosted CI and live Gateway loading
+remain separate verification.
+
+### Historical OpenClaw 2026.12.3 compatibility check
 
 The focused source review covered selected changes between upstream tags
 `v2026.12.2` and `v2026.12.3`.
@@ -258,7 +314,8 @@ package and set `ENCLOS_OPENCLAW_EXPECTED_VERSION` to its exact release.
 The probes cover direct SDK registration, distinct session keys, approval
 context registration, media, presentation fallback, and native dispatch with
 fixture inputs. The suite also checks both shipped build metadata fields
-against the tested release. CI still installs only the tested release.
+against the tested release. At the time of this 2026.12.1 run, CI installed
+only the tested release.
 
 A separate earlier 2026.12.1 runtime check on `28fc0f5b20fa+changes`
 recorded 169 passed and one macOS-only skip across 170 tests. It ran the
