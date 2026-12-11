@@ -105,28 +105,28 @@ ENCLOS_OPENCLAW_PACKAGE=/path/to/openclaw \
 
 Without this variable, native-package tests explicitly skip. Standard transport,
 protocol, routing, files and authority tests still run. CI runs the native SDK
-suite against both the tested release (2026.12.7) and retained minimum
+suite against both the tested release (2026.12.8) and retained minimum
 (2026.11.5) in separate matrix legs on Linux and macOS. SDK tests exercise
 selected interfaces. Source contracts cited for 2026.11.5 remain unverified for
 later releases. See the loader fixture results below. Live Gateway loading
 requires separate evidence.
 
-To check OpenClaw 2026.12.7 with an explicit exact-version expectation:
+To check OpenClaw 2026.12.8 with an explicit exact-version expectation:
 
 ```sh
-ENCLOS_OPENCLAW_PACKAGE=/path/to/openclaw \
-ENCLOS_OPENCLAW_EXPECTED_VERSION=2026.12.7 \
+ENCLOS_OPENCLAW_PACKAGE=/path/to/openclaw \\
+ENCLOS_OPENCLAW_EXPECTED_VERSION=2026.12.8 \\
   node --test channels/openclaw/tests/*.test.js
 ```
 
 The override must be a nonempty release version and must exactly match the
-installed package. Without it, the expectation is `TESTED_OPENCLAW` (2026.12.7).
+installed package. Without it, the expectation is `TESTED_OPENCLAW` (2026.12.8).
 The exact match catches cases where the package under test differs from the
 requested release. For a manual SDK run against the retained minimum, set
 `ENCLOS_OPENCLAW_EXPECTED_VERSION=2026.11.5` and point
 `ENCLOS_OPENCLAW_PACKAGE` at that release. The override applies only to tests.
 
-### OpenClaw 2026.12.7 compatibility check
+### Historical OpenClaw 2026.12.7 compatibility check
 
 On 2026-12-10, npm's `latest` tag resolved to OpenClaw 2026.12.7. The test target
 was updated from 2026.12.6 to follow stable `latest` and resolve the exact-version
@@ -154,6 +154,14 @@ only; macOS/hosted CI and live Gateway loading remain separate verification.
 The live VM runtime install stopped before OpenClaw was installed because the
 Node 24.22.1 download returned HTTP 403, so Gateway/plugin loading and service
 behavior remain unverified.
+
+### Current OpenClaw 2026.12.8 checked-release record
+
+The checked-release invariant now includes 2026.12.8, matching
+`TESTED_OPENCLAW` and the CI SDK install. The existing source and SDK evidence
+for 2026.12.7 above remains historical evidence and is not represented as a
+2026.12.8 live-install result. Live VM installation remains unverified: the
+previous Node 24.22.1 download returned HTTP 403; it was not retried or bypassed.
 
 ### Historical OpenClaw 2026.12.6 compatibility check
 

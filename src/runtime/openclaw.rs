@@ -37,6 +37,7 @@ const CHECKED_RELEASES: &[&str] = &[
     "2026.12.3",
     "2026.12.6",
     "2026.12.7",
+    "2026.12.8",
 ];
 const CONFIG: &str = ".openclaw/openclaw.json";
 /// The sandbox-wide setting a fresh install turns off: OpenClaw's legacy
