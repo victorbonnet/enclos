@@ -22,6 +22,13 @@ Decision, on the bubblewrap backend:
 
 Reason: the network namespace that keeps the sandbox off the host's loopback and network (0004) also keeps the host off the sandbox's listeners, and on this path nothing else looks at who connects, so the check on the owner is what keeps the token from another local user. Milestone 5.1's host-service forward is a different thing, which gives a sandbox a port of the host. On GitHub's runners the path was measured with Hermes's real dashboard (`prototype/m3/README.md`): the page, its assets and WebSockets served to this user, also through `ssh -L`, and a second user refused with no byte and no token, itself and through its own tunnel.
 
+## Runtimes
+
+- **Generic:** a runtime's dashboard, a page for a browser on the host, opened with `enclos dashboard <sandbox>`.
+- **Hermes:** its adapter declares one, and enclos runs `hermes dashboard` as a recorded session.
+- **OpenClaw:** not supported, because its adapter declares no dashboard.
+- **Where it is missing:** `enclos dashboard` refuses and says the sandbox's runtime has no dashboard.
+
 ## Considered options
 
 - **The dashboard from inside the sandbox alone:** no path from the host to open, but no browser on the host, which is where the user has one.

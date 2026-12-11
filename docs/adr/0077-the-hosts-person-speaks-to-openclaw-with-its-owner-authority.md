@@ -22,6 +22,13 @@ Reason: OpenClaw's owner is the person a bot belongs to, writing on their own ch
 
 Considered options: writing the host's person into `commands.ownerAllowFrom` with no signature, which also makes `enclos app chat` and group turns the owner's and is what 0060 refused for typed approvals; and a key of its own, which needs a second public key in every channel's settings for no separation the label does not already give.
 
+## Runtimes
+
+- **Generic:** the bridge signs the direct messages of the host's person, so a runtime can tell them from any other sender's.
+- **OpenClaw:** the channel plugin checks the signature and gives OpenClaw the message as the sender `host`, which `runtime configure` names among OpenClaw's owners.
+- **Hermes:** not used. A Hermes agent already manages its routines from the app, and its plugin ignores the signature.
+- **Where it is missing:** a person sees no difference.
+
 ## Consequences
 
 - In those turns the agent can create, change and remove its runtime's scheduled jobs and change OpenClaw's settings, also when a page or file it reads that turn steers it there. The sandbox's policy still bounds what it reaches; its spending is bounded only by its model provider and accounts.

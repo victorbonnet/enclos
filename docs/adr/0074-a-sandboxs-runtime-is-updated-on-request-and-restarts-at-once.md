@@ -24,6 +24,13 @@ enclos installs a sandbox's runtime once, with the installer as served ([0029](0
 
 **From the phone.** The host's person can update a runtime from a paired device, as they provision ([0064](0064-the-hosts-person-can-provision-sandboxes-from-a-paired-phone.md)): the bridge runs `enclos runtime update` in a separate process with no terminal input, under a time limit, and states what it interrupts before the person confirms. The audit log records the sandbox, the versions before and after, and the person and device.
 
+## Runtimes
+
+- **Generic:** a sandbox's runtime shows its installed version, its latest release and whether this enclos was checked with it, and is updated on request with `enclos runtime update`.
+- **Hermes:** `hermes update`.
+- **OpenClaw:** its installer run again, then `openclaw doctor --fix --non-interactive`.
+- **Where it is missing:** what a person sees for a runtime whose adapter gives no way to update is to verify.
+
 ## Considered options
 
 - **A list of checked releases enclos publishes**, updated when a new runtime release passes its checks: it would mark more releases as checked between enclos releases, but it is a service to run and trust. A list built into the binary can be replaced by one later.

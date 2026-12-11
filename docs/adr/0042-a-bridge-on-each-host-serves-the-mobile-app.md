@@ -24,6 +24,13 @@ Proposed [0064](0064-the-hosts-person-can-provision-sandboxes-from-a-paired-phon
 
 Reason: one listener per host is the least that reaches the phone, and dialing in keeps the sandbox's routes as they are. Every runtime then needs only its own plugin, and the app works with every agent.
 
+## Runtimes
+
+- **Generic:** conversations between a person's paired device and an agent, carried by the bridge in enclos's protocol.
+- **Hermes:** a gateway platform plugin, `channels/hermes`.
+- **OpenClaw:** a channel plugin, `channels/openclaw`, on `main`.
+- **Where it is missing:** a runtime with no channel plugin (Claude Code, Codex) is reached through `enclos exec` only and does not appear in the app. What an agent's runtime can do in the app is what its plugin's `hello` announces.
+
 ## Considered options
 
 - **The runtime's own apps** (OpenClaw ships Android and iOS ones): no enclos code, but one app per runtime, the runtime's whole control plane on the tailnet, and the phone offered to the agent as a device (camera, location, SMS) outside the sandbox's policy.
