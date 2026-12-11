@@ -366,6 +366,63 @@ pub const PAUSE_SUBSET: &str = "pause.subset";
 /// `artefact.get`.
 pub const ARTEFACTS: &str = "artefacts";
 
+/// The bridge sends the person's open items (`sync`'s `open_items`).
+pub const OPEN_ITEMS: &str = "open_items";
+/// The bridge reads a held task's detail (`held_task.get`).
+pub const HELD_TASK_GET: &str = "held_task.get";
+/// The bridge takes the dismissal of an open item (`open_item.dismiss`).
+pub const OPEN_ITEM_DISMISS: &str = "open_item.dismiss";
+/// The bridge closes an ordinary question that needs no answer
+/// (`question.close`).
+pub const QUESTION_CLOSE: &str = "question.close";
+/// The bridge carries a message's `suggested_replies`.
+pub const SUGGESTED_REPLIES: &str = "suggested_replies";
+/// The bridge answers `audit` with the host's audit pages.
+pub const AUDIT: &str = "audit";
+/// The bridge keeps held decisions quiet for a device that names the same
+/// word in its `auth` (ADR 0080, proposed).
+pub const HELD_TASK_DECISIONS: &str = "held_task_decisions";
+/// The bridge answers `feature_progress.get`.
+pub const FEATURE_PROGRESS_GET: &str = "feature_progress.get";
+/// The bridge creates sandboxes and installs runtimes for the host's person.
+pub const SANDBOXES: &str = "sandboxes";
+
+/// Every word a bridge may put in `authenticated`'s `capabilities`: the
+/// host capabilities. docs/protocol.md's table of them is checked against
+/// this list, and the bridge builds its announcement from these constants.
+pub const HOST_CAPABILITIES: &[&str] = &[
+    OPEN_ITEMS,
+    HELD_TASK_GET,
+    OPEN_ITEM_DISMISS,
+    QUESTION_CLOSE,
+    SUGGESTED_REPLIES,
+    USAGE,
+    USAGE_SERIES,
+    USAGE_COST,
+    MESSAGE_BEGIN,
+    ARTEFACTS,
+    AUDIT,
+    HELD_TASK_DECISIONS,
+    FEATURE_PROGRESS_GET,
+    HELD_TASK_BOARD,
+    HELD_TASK_ANSWER,
+    APPROVAL_CLOSE,
+    AGENT_FORGET,
+    SANDBOXES,
+    PAUSE,
+    PAUSE_SUBSET,
+];
+
+/// Every capability a device's `auth` may name that a bridge acts on: the
+/// device capabilities. Any other name is ignored.
+pub const DEVICE_CAPABILITIES: &[Capability] = &[
+    Capability::RuntimeApprovalScopes,
+    Capability::TaskEvents,
+    Capability::HeldTaskDecisions,
+    Capability::Pause,
+    Capability::PauseSubset,
+];
+
 pub const FROM_DEVICE_TYPES: &[&str] = &[
     "held_tasks.status",
     "feature_progress.get",

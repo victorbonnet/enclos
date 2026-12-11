@@ -507,6 +507,47 @@ pub enum Capability {
     Unknown,
 }
 
+impl Capability {
+    /// Every capability with a name on the wire, in the enum's order:
+    /// docs/protocol.md's tables are checked against it.
+    pub const ALL: &[Capability] = &[
+        Capability::Typing,
+        Capability::Stream,
+        Capability::Attachments,
+        Capability::Approval,
+        Capability::Abort,
+        Capability::Titles,
+        Capability::Tools,
+        Capability::Commands,
+        Capability::Routines,
+        Capability::Questions,
+        Capability::RuntimeApprovals,
+        Capability::RuntimeApprovalScopes,
+        Capability::ConversationDelete,
+        Capability::HeldTasks,
+        Capability::HeldTaskDecisions,
+        Capability::HoldSnapshotLimits,
+        Capability::HoldEpisodes,
+        Capability::HoldReminders,
+        Capability::HoldAnswerChoice,
+        Capability::HoldAnswerText,
+        Capability::HoldAnswerAgent,
+        Capability::FeatureProgress,
+        Capability::Activity,
+        Capability::Tasks,
+        Capability::TaskDetails,
+        Capability::HeldTaskDetails,
+        Capability::Usage,
+        Capability::AgentUsage,
+        Capability::Model,
+        Capability::IncomingFiles,
+        Capability::IncomingImages,
+        Capability::TaskEvents,
+        Capability::Pause,
+        Capability::PauseSubset,
+    ];
+}
+
 /// The body of an `error`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ErrorBody {
@@ -563,5 +604,78 @@ mod incoming_image_capability_tests {
     fn incoming_images_is_known() {
         let cap: super::Capability = serde_json::from_str("\"incoming_images\"").unwrap();
         assert_ne!(cap, super::Capability::Unknown);
+    }
+}
+
+#[cfg(test)]
+mod capability_list_tests {
+    use super::Capability;
+
+    /// A capability added to the enum is added to `Capability::ALL`: the
+    /// list holds as many as the enum has variants in this file, less
+    /// `Unknown`, each once, and the match below names each.
+    #[test]
+    fn every_capability_is_listed_once_under_its_wire_name() {
+        fn named(capability: Capability) -> bool {
+            match capability {
+                Capability::Typing
+                | Capability::Stream
+                | Capability::Attachments
+                | Capability::Approval
+                | Capability::Abort
+                | Capability::Titles
+                | Capability::Tools
+                | Capability::Commands
+                | Capability::Routines
+                | Capability::Questions
+                | Capability::RuntimeApprovals
+                | Capability::RuntimeApprovalScopes
+                | Capability::ConversationDelete
+                | Capability::HeldTasks
+                | Capability::HeldTaskDecisions
+                | Capability::HoldSnapshotLimits
+                | Capability::HoldEpisodes
+                | Capability::HoldReminders
+                | Capability::HoldAnswerChoice
+                | Capability::HoldAnswerText
+                | Capability::HoldAnswerAgent
+                | Capability::FeatureProgress
+                | Capability::Activity
+                | Capability::Tasks
+                | Capability::TaskDetails
+                | Capability::HeldTaskDetails
+                | Capability::Usage
+                | Capability::AgentUsage
+                | Capability::Model
+                | Capability::IncomingFiles
+                | Capability::IncomingImages
+                | Capability::TaskEvents
+                | Capability::Pause
+                | Capability::PauseSubset => true,
+                Capability::Unknown => false,
+            }
+        }
+        let source = include_str!("plugin.rs");
+        let body = &source[source.find("pub enum Capability {").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        // A variant starts a line at the enum's indent with a capital.
+        let variants = body
+            .lines()
+            .filter(|line| {
+                line.strip_prefix("    ")
+                    .and_then(|rest| rest.chars().next())
+                    .is_some_and(|first| first.is_ascii_uppercase())
+            })
+            .count();
+        assert_eq!(Capability::ALL.len() + 1, variants);
+        let mut names = Vec::new();
+        for capability in Capability::ALL {
+            assert!(named(*capability));
+            let name = serde_json::to_string(capability).unwrap();
+            let read: Capability = serde_json::from_str(&name).unwrap();
+            assert_eq!(read, *capability, "{name} reads back as itself");
+            assert!(!names.contains(&name), "{name} is listed once");
+            names.push(name);
+        }
     }
 }

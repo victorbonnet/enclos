@@ -148,7 +148,7 @@ The app makes its **device key**, a P-256 key in the phone's hardware (Android K
 | `type` | From | Fields |
 | --- | --- | --- |
 | `auth` | device | `device`, `sig` (base64url DER signature of `enclos auth v1` ‖ the handshake hash) |
-| `authenticated` | bridge | `person`, optional `capabilities` (`usage` for usage windows, `usage.series` for their series over time and `usage.cost` for their costs and windows of one sandbox or agent, `message.begin` for [sending files](#sending-files), and `artefacts` for listing [artefacts](#artefacts), offered to every person; `sandboxes` for provisioning, `pause` for host pause/resume, `pause.subset` for pausing or resuming a named subset of sandboxes, `audit` for audit pages, `approval.close` for closing policy requests and `agent.forget` for forgetting removed agents, offered to the host's person) |
+| `authenticated` | bridge | `person`, optional `capabilities`: the [host capabilities](#host-capabilities) this bridge offers this person |
 | `pair.request` | device | `name` (the device's model), `device_key` (P-256 public key, SEC1, base64url), `proof` (HMAC-SHA256 of `enclos pair proof v1` ‖ the handshake hash, keyed with `code`), `sig` (base64url DER signature, by `device_key`, of `enclos pair v1` ‖ the handshake hash), `push` (`{"kind":"fcm","token":…}`)? |
 | `pair.accepted` | bridge | `device` (its id on this host), `push_key` (32 bytes, base64url) |
 | `pair.refused` | bridge | `reason`: `expired`, `used`, `bad_proof`, `bad_signature`, `declined` |
@@ -439,7 +439,7 @@ The bridge keeps what became of the last push to each device. When FCM no longer
 
 ## Capabilities
 
-A plugin's `hello` and each agent of `agents.list` name what the runtime does, and the app shows only that. Sending on its own (`kind: notify`) is not a capability: every runtime may, and a device shows such a message whichever runtime sent it. Version 1 first listed it as `notify`; a plugin that still announces it is read as announcing nothing more.
+Three sets of words are called capabilities, one per place they are announced: the plugin capabilities of this table, the [host capabilities](#host-capabilities) and the [device capabilities](#device-capabilities). A plugin's `hello` and each agent of `agents.list` name what the runtime does, and the app shows only that. A bridge's `hello` names, among the same words, those it takes from a plugin. Sending on its own (`kind: notify`) is not a capability: every runtime may, and a device shows such a message whichever runtime sent it. Version 1 first listed it as `notify`; a plugin that still announces it is read as announcing nothing more.
 
 | Capability | Meaning |
 | --- | --- |
@@ -464,9 +464,56 @@ A plugin's `hello` and each agent of `agents.list` name what the runtime does, a
 | `held_tasks` | It reports its runtime's held tasks (`held_tasks`) and resumes one (`held_task.resume`); requires the bridge's matching hello capability. See [Held tasks](#held-tasks) |
 | `agent_usage` | It reports the agent's model calls outside app conversations too (`usage.agent`); requires the bridge's matching hello capability. See [Usage](#usage) |
 | `task_events` | It sends its runtime's task events as `message.out` of `kind: task_event`, to a bridge whose hello names it, and as `notify` otherwise. See [Task events](#task-events) |
-| `artefacts` | Host-side capability in `authenticated`'s `capabilities`, offered to every person: the bridge lists a sandbox's artefacts folder (`artefacts`). It names the list alone: every bridge refuses `artefact.get`, and no capability names a fetch yet. See [Artefacts](#artefacts) |
+| `incoming_images` | It takes images as well as documents; requires `incoming_files`. See [Sending files](#sending-files) |
+| `held_task_decisions` | It sends full, current hold snapshots with each hold's owner (`held_tasks.snapshot`); requires the bridge's matching hello capability. A device names the same word in its `auth` ([Device capabilities](#device-capabilities)). See [Negotiated decision snapshots](#negotiated-decision-snapshots) |
+| `hold_snapshot_limits` | Its hold snapshots say when a complete source read reached a limit; requires `held_task_decisions`. See [Negotiated decision snapshots](#negotiated-decision-snapshots) |
+| `hold_episodes` | Its hold snapshots carry a stable `episode` with a trusted start time; no plugin in this repository announces it yet |
+| `hold_reminders` | Its hold snapshots mark the episodes eligible for a reminder; requires `hold_episodes`; no plugin in this repository announces it yet |
+| `hold_answer_choice`, `hold_answer_text`, `hold_answer_agent` | Reserved names from earlier development builds, with no meaning: nothing announces them and the bridge ignores them |
+| `feature_progress` | It reports feature associations and stage observations (`feature_progress`); requires the bridge's matching hello capability; no plugin in this repository announces it yet. See [Reported feature progress](#reported-feature-progress) |
+| `task_details` | It answers `task.get` with a task's detail (`task.detail`); a bridge that asks names it in its own hello. See [Task details](#task-details) |
+| `held_task_details` | It reads the detail of a held task this agent created, by its exact board reference (`task.get` with `held: true`). See [Open items](#open-items) |
 
 Hermes and OpenClaw are meant to have `typing`; the Hermes plugin also has `titles`, `tools`, `approval` and `incoming_files`; `activity`; `conversation_delete`, `routines`, `questions`, `runtime_approvals`, `tasks`, `held_tasks`, `usage` and `task_events` when the Hermes it runs in has what each needs; and `commands` when it can read the gateway's: Hermes's own that are not for its terminal only and those its plugins register, as its Telegram and Slack menus list them, without `/sethome` (which the plugin answers), `/start` and `/topic` (Telegram's). The OpenClaw plugin has `usage` and `agent_usage` when its OpenClaw takes plugin hooks and lets it see conversations (`allowConversationAccess`). A runtime reached through `enclos exec` (Claude Code, Codex) has none, and the bridge sends a `message` of `kind: notify` when its turn ends.
+
+### Host capabilities
+
+A bridge names what it offers a device in `authenticated`'s `capabilities`. Each word says the bridge has the control, not that the person may use it: the bridge checks the person and the device's pairing again on each use. A bridge that lacks a word omits it, so a device keeps that control hidden. The words are a separate set from the plugin capabilities above, even where one is spelled the same (`usage`, `held_task_decisions`). This table is the whole set (`enclos_protocol::device::HOST_CAPABILITIES`), and a test holds the two equal.
+
+| Host capability | Offered to | Meaning |
+| --- | --- | --- |
+| `open_items` | every person | It sends the person's open items to a device whose `sync` asks for them. See [Open items](#open-items) |
+| `held_task.get` | every person | It reads a held task's detail (`held_task.get`), for the host's person and an agent whose capabilities name `held_task_details` |
+| `open_item.dismiss` | every person | It takes the dismissal of an open item (`open_item.dismiss`) |
+| `question.close` | every person | It closes an ordinary question that needs no answer (`question.close`) |
+| `suggested_replies` | every person | It carries a message's [suggested replies](#suggested-replies) |
+| `usage` | every person | It answers `usage.get`. See [Usage](#usage) |
+| `usage.series` | every person | Its usage answers carry series over time (`usage.get`'s `bucket`) |
+| `usage.cost` | every person | It estimates what usage cost, and answers for one sandbox or agent |
+| `message.begin` | every person | It takes a message with files (`message.begin`), for an agent whose capabilities name `incoming_files`. See [Sending files](#sending-files) |
+| `artefacts` | every person | The bridge lists a sandbox's artefacts folder (`artefacts`). It names the list alone: every bridge refuses `artefact.get`, and no capability names a fetch yet. See [Artefacts](#artefacts) |
+| `audit` | the host's person | It answers `audit` with the host's audit pages. See [Host audit](#host-audit) |
+| `held_task_decisions` | the host's person | It keeps held decisions quiet for a device that names the same word in its `auth`. See [Negotiated decision snapshots](#negotiated-decision-snapshots) |
+| `feature_progress.get` | the host's person | It answers `feature_progress.get`. See [Reported feature progress](#reported-feature-progress) |
+| `held_task.board` | the host's person | It opens a held task's board through its HTTPS origin (`held_task.board`) |
+| `held_task.answer` | the host's person | It takes the person's answer to a held card (`held_task.answer`). See [Held tasks](#held-tasks) |
+| `approval.close` | the host's person | It closes a sandbox policy request (`approval.close`) |
+| `agent.forget` | the host's person | It forgets a removed agent (`agent.forget`). See [Forgetting a removed agent](#forgetting-a-removed-agent) |
+| `sandboxes` | the host's person, on a host that provisions | It creates sandboxes and installs runtimes. See [Sandbox creation and runtime installation](#sandbox-creation-and-runtime-installation) |
+| `pause` | the host's person, on a host that pauses | It takes `pause` and `resume` for the whole host, and sends `pause.state` to a device that names `pause` in its `auth` |
+| `pause.subset` | the host's person, on a host that pauses | It takes `pause` and `resume` with a `sandboxes` subset |
+
+### Device capabilities
+
+A device names what it draws or sends in `auth`'s `capabilities`, for that connection: the bridge acts on the names of the latest `auth`, and keeps `held_task_decisions` with the device until its next one. Missing means none, a name the bridge does not know is ignored, and none grants authority. This table is the whole set a bridge acts on (`enclos_protocol::device::DEVICE_CAPABILITIES`).
+
+| Device capability | Meaning |
+| --- | --- |
+| `runtime_approval_scopes` | It draws [runtime approvals](#runtime-approvals) with independent offered scopes |
+| `task_events` | It draws a runtime's [task events](#task-events) as task lines; without it, it gets each as a `notify` |
+| `held_task_decisions` | It takes quiet held decisions: the generic reminder in place of an immediate push. See [Negotiated decision snapshots](#negotiated-decision-snapshots) |
+| `pause` | It draws the host's paused state, and is sent `pause.state` |
+| `pause.subset` | It may send `pause` and `resume` with a `sandboxes` subset, to a bridge whose host capabilities name `pause.subset` |
 
 ## Usage
 
