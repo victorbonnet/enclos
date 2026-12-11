@@ -611,3 +611,38 @@ fn every_capability_of_the_crate_is_in_a_table_of_the_protocol() {
     let unknown: Vec<&String> = plugin.iter().filter(|name| !known.contains(name)).collect();
     assert!(unknown.is_empty(), "{unknown:#?}");
 }
+
+/// The types in backticks of the line of `protocol`'s "Message types"
+/// section that starts with `label`.
+fn listed_types(protocol: &str, label: &str) -> Vec<String> {
+    let line = section(protocol, "## Message types", "## Capabilities")
+        .into_iter()
+        .find(|line| line.starts_with(label))
+        .unwrap_or_else(|| panic!("no line {label:?}"));
+    sorted(
+        line[label.len()..]
+            .split('`')
+            .skip(1)
+            .step_by(2)
+            .map(str::to_owned)
+            .collect(),
+    )
+}
+
+/// docs/protocol.md's list of message types is the protocol crate's: a type
+/// added to the code and not the spec, or the other way, fails here.
+#[test]
+fn the_protocols_list_of_message_types_is_the_crates() {
+    use enclos_protocol::device::{FROM_DEVICE_TYPES, TO_DEVICE_TYPES};
+    use enclos_protocol::plugin::{FROM_BRIDGE_TYPES, FROM_PLUGIN_TYPES};
+    let protocol = protocol();
+    for (label, list) in [
+        ("**Plugin to bridge.**", FROM_PLUGIN_TYPES),
+        ("**Bridge to plugin.**", FROM_BRIDGE_TYPES),
+        ("**Device to bridge.**", FROM_DEVICE_TYPES),
+        ("**Bridge to device.**", TO_DEVICE_TYPES),
+    ] {
+        let code = sorted(list.iter().map(|kind| (*kind).to_owned()).collect());
+        assert_eq!(listed_types(&protocol, label), code, "{label}");
+    }
+}

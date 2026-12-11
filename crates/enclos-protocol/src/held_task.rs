@@ -319,10 +319,12 @@ pub struct HeldTask {
     /// as from an older plugin, it reads as true.
     #[serde(default = "resumable")]
     pub resumable: bool,
-    /// Who this hold waits for: the person, or the team's own schedule.
-    /// Absent or any value other than `"team"` reads as [`WaitsOn::Person`]
-    /// and never refuses the message (unlike `resumable`, which gates an
-    /// action and refuses a non-boolean).
+    /// Who this hold waits for. A plugin writes `person` or `team`; the
+    /// bridge writes `unknown` too, on the device leg, for a hold of a
+    /// decision-snapshot source whose owner is not established. Absent, or
+    /// any value other than `"team"` and `"unknown"`, reads as
+    /// [`WaitsOn::Person`] and never refuses the message (unlike
+    /// `resumable`, which gates an action and refuses a non-boolean).
     #[serde(default)]
     pub waits_on: WaitsOn,
     /// Explicit classification from a source that negotiated decision snapshots.
@@ -1305,6 +1307,31 @@ mod tests {
         ];
         for bad in bad {
             assert!(decode_from_device(bad).is_err());
+        }
+    }
+}
+
+#[cfg(test)]
+mod waits_on_values_tests {
+    use super::WaitsOn;
+
+    /// The three values read back as themselves; anything else, of any JSON
+    /// type, reads as the person rather than refusing the message.
+    #[test]
+    fn waits_on_has_three_values_and_reads_any_other_as_the_person() {
+        for (wire, value) in [
+            ("\"person\"", WaitsOn::Person),
+            ("\"team\"", WaitsOn::Team),
+            ("\"unknown\"", WaitsOn::Unknown),
+        ] {
+            assert_eq!(serde_json::from_str::<WaitsOn>(wire).unwrap(), value);
+            assert_eq!(serde_json::to_string(&value).unwrap(), wire);
+        }
+        for other in ["\"later\"", "\"Team\"", "7", "null", "[]"] {
+            assert_eq!(
+                serde_json::from_str::<WaitsOn>(other).unwrap(),
+                WaitsOn::Person
+            );
         }
     }
 }
