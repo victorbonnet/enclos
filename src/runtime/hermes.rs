@@ -5,6 +5,7 @@
 //! login (`~/.hermes/auth.json`) (design §14: to verify in this build).
 
 mod facts;
+mod task_board;
 
 use std::ffi::OsString;
 use std::path::Path;
@@ -753,6 +754,7 @@ impl RuntimeAdapter for Hermes {
                     "enclos-dashboard",
                 ]),
             }),
+            task_board: Some(&task_board::TASK_BOARD),
         })
     }
 

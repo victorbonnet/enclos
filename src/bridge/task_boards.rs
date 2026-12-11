@@ -53,6 +53,8 @@ struct Grant {
     endpoint: AgentEndpoint,
     sandbox: SandboxName,
     board: String,
+    /// The task board of the agent's runtime, as it declares it.
+    surface: &'static crate::runtime::task_board::RuntimeTaskBoard,
 }
 
 impl Grant {
@@ -328,9 +330,17 @@ impl Hub {
         self.held_task_authority(store, device, person, &request)
             .map_err(|(code, why)| error(code, &why))?;
         let agents = self.agents();
-        let endpoint = agents
+        // The runtime's name is the sandbox's recorded one (`served`), never
+        // what a plugin says of itself.
+        let (endpoint, surface) = agents
             .iter()
-            .find(|agent| agent.name == request.agent && agent.runtime == "hermes")
+            .find(|agent| agent.name == request.agent)
+            .and_then(|agent| {
+                Some((
+                    agent,
+                    crate::runtime::task_board::task_board(&agent.runtime)?,
+                ))
+            })
             .ok_or_else(|| {
                 error(
                     ErrorCode::Unsupported,
@@ -383,6 +393,7 @@ impl Hub {
                 endpoint: endpoint.clone(),
                 sandbox,
                 board,
+                surface,
             },
         ) {
             return Err(error(
@@ -525,7 +536,7 @@ impl Hub {
                 client,
                 "200 OK",
                 "text/plain",
-                &format!("{prefix}kanban"),
+                &format!("{prefix}{}", session.grant.surface.page),
                 &cookie,
             );
         }
@@ -576,6 +587,7 @@ impl Hub {
         let native_task = task.split_once('/').map_or(task, |(_, id)| id);
         task_board_proxy::forward(
             client,
+            session.grant.surface,
             &upstream,
             &request.method,
             &format!("/{path}"),
@@ -853,6 +865,7 @@ mod tests {
             },
             sandbox: "lab".parse().unwrap(),
             board: "review".into(),
+            surface: crate::runtime::task_board::task_board("hermes").unwrap(),
         }
     }
 
