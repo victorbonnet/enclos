@@ -15,8 +15,27 @@ pub enum Transport {
     Tailscale,
 }
 
-/// Where the Mac app keeps its command, which it puts on no PATH.
+/// Where the Mac app keeps its command.
 const TAILSCALE_MAC_APP: &str = "/Applications/Tailscale.app/Contents/MacOS/Tailscale";
+
+/// Where a `tailscale` command is looked for, and nowhere else: the bridge
+/// runs it outside every sandbox and believes what it says about a caller,
+/// so it is never taken from the PATH, where a folder a sandbox writes may
+/// come first.
+const TAILSCALE_PLACES: [&str; 6] = [
+    "/usr/bin/tailscale",
+    "/usr/sbin/tailscale",
+    "/usr/local/bin/tailscale",
+    "/snap/bin/tailscale",
+    "/opt/homebrew/bin/tailscale",
+    TAILSCALE_MAC_APP,
+];
+
+/// How long one `tailscale` command may take. `whois` and `serve status`
+/// ask the local daemon and answer in a fraction of a second, so this is
+/// reached only by one that hangs, which would otherwise hold a caller's
+/// place among those not yet authenticated.
+const TAILSCALE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 impl Transport {
     pub const ALL: [Transport; 1] = [Transport::Tailscale];
@@ -68,6 +87,17 @@ impl Transport {
         }
     }
 
+    /// Who the transport lets reach the bridge's loopback `port`, as its
+    /// own settings say now.
+    pub fn exposure(self, port: u16) -> Exposure {
+        match self {
+            Transport::Tailscale => match tailscale(&["serve", "status", "--json"]) {
+                Ok(settings) => serve_exposure(&settings, port),
+                Err(why) => Exposure::Unknown(why),
+            },
+        }
+    }
+
     /// The bridge's address on the network, for the pairing link; `None`
     /// when it cannot be read, so the user gives it.
     pub fn address(self) -> Option<String> {
@@ -82,6 +112,116 @@ impl Transport {
             Transport::Tailscale => "https://<host>.<tailnet>.ts.net",
         }
     }
+}
+
+/// Who the transport lets reach the bridge's port (ADR 0083).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Exposure {
+    /// The network's own nodes, through the transport's proxy, which says
+    /// who each caller is.
+    Network,
+    /// Nothing forwards to the port: no device reaches the bridge.
+    NotServed,
+    /// Anyone on the internet, at this address.
+    Internet(String),
+    /// The network's nodes, but as plain TCP at this port: nothing says who
+    /// a caller is, and the headers the bridge reads are the caller's own.
+    Unnamed(String),
+    /// The transport's settings could not be read, and why.
+    Unknown(String),
+}
+
+impl Exposure {
+    /// Why the bridge takes no caller under this exposure, if it does not.
+    pub fn closes(&self) -> Option<String> {
+        match self {
+            Exposure::Internet(at) => Some(format!(
+                "`tailscale funnel` opens the bridge's port to the internet at {at}. Turn that funnel off (`tailscale funnel status` shows it) and keep `tailscale serve`"
+            )),
+            Exposure::Unnamed(at) => Some(format!(
+                "`tailscale serve` forwards plain TCP on port {at} to the bridge's port, which names no caller. Remove that forward (`tailscale serve status` shows it) and serve the port over HTTPS"
+            )),
+            Exposure::Network | Exposure::NotServed | Exposure::Unknown(_) => None,
+        }
+    }
+}
+
+/// What `tailscale serve status --json` says of the loopback `port`. Its
+/// answer is the serve settings: `Web` holds the HTTPS handlers by
+/// `host:port`, `TCP` the plain forwards by port, `AllowFunnel` the
+/// `host:port`s open to the internet. Settings of a `serve` or `funnel`
+/// running in a terminal are under `Foreground`, and those of a service
+/// under `Services`, each of the same shape.
+fn serve_exposure(settings: &[u8], port: u16) -> Exposure {
+    let Ok(root) = serde_json::from_slice::<serde_json::Value>(settings) else {
+        return Exposure::Unknown("cannot read `tailscale serve status`'s answer".to_owned());
+    };
+    let nested = |key: &str| {
+        root.get(key)
+            .and_then(|v| v.as_object())
+            .into_iter()
+            .flat_map(|map| map.values())
+    };
+    let mut found = Exposure::NotServed;
+    for config in std::iter::once(&root)
+        .chain(nested("Foreground"))
+        .chain(nested("Services"))
+    {
+        let forwards = config.get("TCP").and_then(|v| v.as_object());
+        for (at, forward) in forwards.into_iter().flatten() {
+            let target = forward.get("TCPForward").and_then(|v| v.as_str());
+            if target.is_some_and(|target| points_at(target, port)) {
+                found = worse(found, Exposure::Unnamed(at.clone()));
+            }
+        }
+        let handlers = config.get("Web").and_then(|v| v.as_object());
+        for (at, web) in handlers.into_iter().flatten() {
+            let ours = web
+                .get("Handlers")
+                .and_then(|v| v.as_object())
+                .into_iter()
+                .flat_map(|handlers| handlers.values())
+                .filter_map(|handler| handler.get("Proxy")?.as_str())
+                .any(|target| points_at(target, port));
+            if !ours {
+                continue;
+            }
+            let funnelled = config
+                .get("AllowFunnel")
+                .and_then(|v| v.get(at))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            found = worse(
+                found,
+                match funnelled {
+                    true => Exposure::Internet(at.clone()),
+                    false => Exposure::Network,
+                },
+            );
+        }
+    }
+    found
+}
+
+/// The one of the two that lets more callers in.
+fn worse(a: Exposure, b: Exposure) -> Exposure {
+    let rank = |e: &Exposure| match e {
+        Exposure::Internet(_) => 3,
+        Exposure::Unnamed(_) => 2,
+        Exposure::Network => 1,
+        Exposure::NotServed | Exposure::Unknown(_) => 0,
+    };
+    if rank(&b) > rank(&a) { b } else { a }
+}
+
+/// Whether a serve target (`http://127.0.0.1:47100`, `127.0.0.1:47100`,
+/// `https+insecure://localhost:47100/path`) is the host's loopback `port`.
+fn points_at(target: &str, port: u16) -> bool {
+    let rest = target.split_once("://").map_or(target, |(_, rest)| rest);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    ["127.0.0.1", "localhost", "[::1]"]
+        .iter()
+        .any(|host| authority.eq_ignore_ascii_case(&format!("{host}:{port}")))
 }
 
 /// Who calls the bridge, as the transport knows them.
@@ -107,37 +247,112 @@ pub fn caller_address(header: &str) -> Option<String> {
     Some(ip.to_string())
 }
 
-/// The `tailscale` command: the one on the PATH, else the Mac app's own.
-fn tailscale_commands() -> Vec<&'static str> {
-    let mut commands = vec!["tailscale"];
-    if Path::new(TAILSCALE_MAC_APP).exists() {
-        commands.push(TAILSCALE_MAC_APP);
+/// The `tailscale` commands this host may run, from [`TAILSCALE_PLACES`].
+/// A sandbox that writes where the user does (the `autonomous` template)
+/// could replace a copy the user can change, so where a copy only root can
+/// change exists, no other is ever run: not first, and not when that one
+/// fails.
+fn tailscale_commands() -> Vec<&'static Path> {
+    chosen(
+        TAILSCALE_PLACES.iter().map(Path::new).collect(),
+        only_root_changes,
+    )
+}
+
+/// Of `places`, in their order: those that exist and `trusted` holds for,
+/// or, where it holds for none, those that exist.
+fn chosen(places: Vec<&Path>, trusted: impl Fn(&Path) -> bool) -> Vec<&Path> {
+    let found: Vec<&Path> = places.into_iter().filter(|p| p.is_file()).collect();
+    let kept: Vec<&Path> = found.iter().copied().filter(|p| trusted(p)).collect();
+    if kept.is_empty() { found } else { kept }
+}
+
+/// How many links one path may lead through, as the system itself allows.
+const LINKS: usize = 40;
+
+/// Whether only root can change what runs at `path`: every folder, every
+/// link and the file met on the way from the root are root's, and no group
+/// or other user writes the folders or the file. A link is followed one
+/// step at a time, so a link in a folder someone else writes is seen, which
+/// resolving the whole path first would hide.
+fn only_root_changes(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    use std::path::{Component, PathBuf};
+    if !path.is_absolute() {
+        return false;
     }
-    commands
+    let roots = |at: &Path| {
+        std::fs::symlink_metadata(at).ok().filter(|meta| {
+            meta.uid() == 0 && (meta.file_type().is_symlink() || meta.mode() & 0o022 == 0)
+        })
+    };
+    let mut left: Vec<std::ffi::OsString> = path
+        .components()
+        .rev()
+        .map(|part| part.as_os_str().to_owned())
+        .collect();
+    let mut at = PathBuf::new();
+    let mut links = 0;
+    while let Some(part) = left.pop() {
+        match Path::new(&part).components().next() {
+            Some(Component::RootDir) => at = PathBuf::from("/"),
+            Some(Component::CurDir) | None => continue,
+            Some(Component::ParentDir) => {
+                at.pop();
+                continue;
+            }
+            Some(_) => at.push(&part),
+        }
+        let Some(meta) = roots(&at) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() {
+            links += 1;
+            let Ok(target) = std::fs::read_link(&at) else {
+                return false;
+            };
+            if links > LINKS {
+                return false;
+            }
+            at.pop();
+            left.extend(
+                target
+                    .components()
+                    .rev()
+                    .map(|part| part.as_os_str().to_owned()),
+            );
+        }
+    }
+    at.is_file()
+}
+
+/// `tailscale <args>`, from the first of [`tailscale_commands`] that
+/// answers with success; else why none did.
+fn tailscale(args: &[&str]) -> Result<Vec<u8>, String> {
+    let mut why = format!("no `tailscale` command at {}", TAILSCALE_PLACES.join(", "));
+    for command in tailscale_commands() {
+        let asked = format!("`{} {}`", command.display(), args.join(" "));
+        match crate::lifecycle::bounded::output_within(
+            std::process::Command::new(command).args(args),
+            TAILSCALE_WAIT,
+        ) {
+            Ok(out) if out.status.success() => return Ok(out.stdout),
+            Ok(out) => {
+                why = format!(
+                    "{asked} failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+            }
+            Err(e) => why = format!("cannot run {asked}: {e}"),
+        }
+    }
+    Err(why)
 }
 
 /// `tailscale whois --json <address>`.
 fn tailscale_whois(address: &str) -> Result<Caller, String> {
-    let mut why = "no `tailscale` command".to_owned();
-    for command in tailscale_commands() {
-        match std::process::Command::new(command)
-            .args(["whois", "--json", address])
-            .output()
-        {
-            Ok(out) if out.status.success() => {
-                return whois_caller(&out.stdout)
-                    .ok_or_else(|| "cannot read `tailscale whois`'s answer".to_owned());
-            }
-            Ok(out) => {
-                why = format!(
-                    "`tailscale whois {address}` failed: {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
-                );
-            }
-            Err(e) => why = format!("cannot run `{command}`: {e}"),
-        }
-    }
-    Err(why)
+    let answer = tailscale(&["whois", "--json", address])?;
+    whois_caller(&answer).ok_or_else(|| "cannot read `tailscale whois`'s answer".to_owned())
 }
 
 /// The caller in `tailscale whois --json`'s output: `UserProfile.LoginName`,
@@ -168,16 +383,11 @@ fn tailscale_address() -> Option<String> {
     dns_name_url(&tailscale_status()?)
 }
 
-/// `tailscale status --json`, from the first `tailscale` command that
-/// answers.
+/// `tailscale status --json`.
 fn tailscale_status() -> Option<Vec<u8>> {
-    tailscale_commands().into_iter().find_map(|command| {
-        let out = std::process::Command::new(command)
-            .args(["status", "--json"])
-            .output()
-            .ok()?;
-        (out.status.success() && !out.stdout.is_empty()).then_some(out.stdout)
-    })
+    tailscale(&["status", "--json"])
+        .ok()
+        .filter(|out| !out.is_empty())
 }
 
 /// The address in `tailscale status --json`'s output, from `Self.DNSName`.
@@ -265,6 +475,158 @@ mod tests {
         let no_computed_name = br#"{"Node": {"StableID": "n1", "Name": "pixel.ts.net."}, "UserProfile": {"LoginName": "v@example.com"}}"#;
         assert_eq!(whois_caller(no_computed_name).unwrap().node, "pixel.ts.net");
         assert_eq!(whois_caller(br#"{"Node": {"StableID": "n1"}}"#), None);
+    }
+
+    #[test]
+    fn serve_settings_say_who_reaches_the_port() {
+        let exposure = |settings: &str| serve_exposure(settings.as_bytes(), 47100);
+        // What `tailscale serve --bg 47100` leaves (Tailscale 1.104.4),
+        // next to another program's port.
+        let served = r#"{
+            "TCP": {"443": {"HTTPS": true}, "8443": {"HTTPS": true}},
+            "Web": {
+                "mac.tail1234.ts.net:443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:47100"}}},
+                "mac.tail1234.ts.net:8443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:7878"}}}
+            }
+        }"#;
+        assert_eq!(exposure(served), Exposure::Network);
+        assert_eq!(exposure("{}"), Exposure::NotServed);
+        assert_eq!(
+            serve_exposure(served.as_bytes(), 47101),
+            Exposure::NotServed
+        );
+        // A funnel on another program's port is not the bridge's.
+        let other_funnelled = served.replacen(
+            r#""Web""#,
+            r#""AllowFunnel": {"mac.tail1234.ts.net:8443": true}, "Web""#,
+            1,
+        );
+        assert_eq!(exposure(&other_funnelled), Exposure::Network);
+        let funnelled = served.replacen(
+            r#""Web""#,
+            r#""AllowFunnel": {"mac.tail1234.ts.net:443": true}, "Web""#,
+            1,
+        );
+        assert_eq!(
+            exposure(&funnelled),
+            Exposure::Internet("mac.tail1234.ts.net:443".into())
+        );
+        // A funnel turned off stays in the settings as `false`.
+        let off = funnelled.replace("true}, \"Web\"", "false}, \"Web\"");
+        assert_eq!(exposure(&off), Exposure::Network);
+        // `tailscale funnel 47100` in a terminal: under `Foreground`.
+        let foreground = format!(r#"{{"Foreground": {{"session-1": {funnelled}}}}}"#);
+        assert!(matches!(exposure(&foreground), Exposure::Internet(_)));
+        // `tailscale serve --tcp 9000 47100`: no proxy names the caller.
+        let plain = r#"{"TCP": {"9000": {"TCPForward": "127.0.0.1:47100"}}}"#;
+        assert_eq!(exposure(plain), Exposure::Unnamed("9000".into()));
+        let both = served.replacen(
+            r#""443": {"HTTPS": true}"#,
+            r#""443": {"HTTPS": true}, "9000": {"TCPForward": "localhost:47100"}"#,
+            1,
+        );
+        assert_eq!(exposure(&both), Exposure::Unnamed("9000".into()));
+        assert!(matches!(exposure("not json"), Exposure::Unknown(_)));
+    }
+
+    #[test]
+    fn only_internet_and_unnamed_callers_close_the_bridge() {
+        assert!(Exposure::Internet("h:443".into()).closes().is_some());
+        assert!(Exposure::Unnamed("9000".into()).closes().is_some());
+        for open in [
+            Exposure::Network,
+            Exposure::NotServed,
+            Exposure::Unknown("no daemon".into()),
+        ] {
+            assert_eq!(open.closes(), None, "{open:?}");
+        }
+    }
+
+    #[test]
+    fn a_serve_target_is_matched_by_its_host_and_port() {
+        for target in [
+            "http://127.0.0.1:47100",
+            "127.0.0.1:47100",
+            "http://localhost:47100/",
+            "https+insecure://LOCALHOST:47100/path",
+            "http://[::1]:47100",
+        ] {
+            assert!(points_at(target, 47100), "{target}");
+        }
+        for target in [
+            "http://127.0.0.1:4710",
+            "http://127.0.0.1:471000",
+            "http://10.0.0.1:47100",
+            "/some/path:47100",
+        ] {
+            assert!(!points_at(target, 47100), "{target}");
+        }
+    }
+
+    #[test]
+    fn a_command_someone_else_can_change_is_never_run_beside_one_only_root_can() {
+        // Which copy root alone can change is given here, since a sandbox
+        // may show this test a `/` that is not root's.
+        let folder = tempfile::tempdir().unwrap();
+        let [system, second, planted, missing] =
+            ["system", "second", "planted", "none"].map(|name| folder.path().join(name));
+        for copy in [&system, &second, &planted] {
+            std::fs::write(copy, "").unwrap();
+        }
+        let roots = |path: &Path| path == system || path == second;
+        // Not after it either: were the trusted copy to fail, the planted
+        // one would be the next to run.
+        assert_eq!(
+            chosen(vec![&planted, &missing, &system, &second], roots),
+            vec![system.as_path(), second.as_path()]
+        );
+        // With no copy only root can change, those there are, in order.
+        assert_eq!(
+            chosen(vec![&planted, &missing, &system], |_| false),
+            vec![planted.as_path(), system.as_path()]
+        );
+        assert!(chosen(vec![&missing], |_| true).is_empty());
+        // Never the PATH: every place is absolute.
+        assert!(TAILSCALE_PLACES.iter().all(|p| Path::new(p).is_absolute()));
+    }
+
+    #[test]
+    fn a_command_or_a_link_to_one_in_a_folder_this_user_writes_is_not_roots_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = tempfile::tempdir().unwrap();
+        let planted = folder.path().join("tailscale");
+        std::fs::write(&planted, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&planted, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!only_root_changes(&planted));
+        // A link this user can point elsewhere, though what it leads to
+        // today may be root's.
+        let link = folder.path().join("link");
+        std::os::unix::fs::symlink("/bin/sh", &link).unwrap();
+        assert!(!only_root_changes(&link));
+        // A link that leads to itself ends, and is not root's.
+        let around = folder.path().join("around");
+        std::os::unix::fs::symlink(&around, &around).unwrap();
+        assert!(!only_root_changes(&around));
+        assert!(!only_root_changes(Path::new("bin/sh")));
+        assert!(!only_root_changes(&folder.path().join("none")));
+    }
+
+    #[test]
+    fn a_system_program_is_roots_alone_where_the_system_folders_are_roots() {
+        use std::os::unix::fs::MetadataExt;
+        // In a user namespace `/` can belong to someone else; nothing is
+        // root's alone there, and the rule cannot be shown.
+        let roots = |path: &str| {
+            std::fs::metadata(path).is_ok_and(|m| m.uid() == 0 && m.mode() & 0o022 == 0)
+        };
+        if !["/", "/usr", "/usr/bin", "/bin", "/bin/sh"]
+            .into_iter()
+            .all(roots)
+        {
+            assert!(!only_root_changes(Path::new("/bin/sh")));
+            return;
+        }
+        assert!(only_root_changes(Path::new("/bin/sh")));
     }
 
     #[test]

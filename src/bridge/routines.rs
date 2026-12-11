@@ -1333,6 +1333,7 @@ mod tests {
     #[test]
     fn only_the_hosts_person_is_told_they_may_manage_routines() {
         let (_dir, hub, store, _device, _rx) = fixture();
+        hub.show_to("guest@example.com", [AGENT]);
         let host = hub.agent_infos(&store, OWNER).unwrap();
         let guest = hub.agent_infos(&store, "guest@example.com").unwrap();
         assert!(host.iter().all(|a| a.can_manage_routines));

@@ -109,25 +109,115 @@ pub(super) fn photo_message(agent: &str, photo: StoredAvatar, of: String) -> ToD
 }
 
 impl Hub {
+    /// Whether `person` is shown `agent` given the persisted `host` identity:
+    /// the one rule `agents.list`, a photo's or a name's reading, their
+    /// broadcasts, and opening or using a conversation share. Only the host's
+    /// person is shown the served agents: a device paired for another login is
+    /// shown none until sharing (ADR 0043, proposed) says which. A test may set
+    /// what one person is shown through the test-only `audience` stand-in,
+    /// which changes nothing in a run.
+    pub(super) fn sees_agent_with_host(
+        &self,
+        host: Option<&str>,
+        person: &str,
+        agent: &str,
+    ) -> bool {
+        match self.audience_of(person) {
+            Some(shown) => shown.contains(agent),
+            None => self.serves(agent) && host == Some(person),
+        }
+    }
+
+    /// Whether `person` may talk to `agent` given the persisted `host` identity.
+    pub(super) fn may_talk_to_with_host(
+        &self,
+        host: Option<&str>,
+        person: &str,
+        agent: &str,
+    ) -> bool {
+        match self.audience_of(person) {
+            Some(shown) => shown.contains(agent),
+            None => host == Some(person),
+        }
+    }
+
+    /// Whether `person` is shown `agent`, using an already-open `Store`.
+    pub(super) fn sees_agent_in(
+        &self,
+        store: &Store,
+        person: &str,
+        agent: &str,
+    ) -> rusqlite::Result<bool> {
+        if let Some(shown) = self.audience_of(person) {
+            return Ok(shown.contains(agent));
+        }
+        if !self.serves(agent) {
+            return Ok(false);
+        }
+        Ok(store.host_person()?.as_deref() == Some(person))
+    }
+
+    /// Whether `person` may talk to `agent`, using an already-open `Store`.
+    pub(super) fn may_talk_to_in(
+        &self,
+        store: &Store,
+        person: &str,
+        agent: &str,
+    ) -> rusqlite::Result<bool> {
+        if let Some(shown) = self.audience_of(person) {
+            return Ok(shown.contains(agent));
+        }
+        Ok(store.host_person()?.as_deref() == Some(person))
+    }
+
     /// Whether `person` is shown `agent`: the one rule `agents.list`, a
-    /// photo's or a name's reading, and their broadcasts share. Every paired person sees
-    /// every listed agent until sharing (ADR 0043, proposed) narrows it. A test may
-    /// narrow it for one person through the test-only `audience` stand-in, which
-    /// changes nothing in a run.
-    pub(super) fn sees_agent(&self, _person: &str, agent: &str) -> bool {
+    /// photo's or a name's reading, their broadcasts, and opening or using a
+    /// conversation share. Only the host's person sees served agents until
+    /// sharing names who else does; a database error is returned rather than
+    /// treated as absence.
+    #[cfg(test)]
+    pub(super) fn sees_agent(&self, person: &str, agent: &str) -> rusqlite::Result<bool> {
+        if let Some(shown) = self.audience_of(person) {
+            return Ok(shown.contains(agent));
+        }
+        if !self.serves(agent) {
+            return Ok(false);
+        }
+        Ok(self.known_host()?.as_deref() == Some(person))
+    }
+
+    /// Whether `person` may talk to `agent`, served now or not: the rule of
+    /// [`Hub::sees_agent`] for a conversation that exists already, whose
+    /// agent may be away (its message is kept, and answered as such).
+    #[cfg(test)]
+    pub(super) fn may_talk_to(&self, person: &str, agent: &str) -> rusqlite::Result<bool> {
+        if let Some(shown) = self.audience_of(person) {
+            return Ok(shown.contains(agent));
+        }
+        Ok(self.known_host()?.as_deref() == Some(person))
+    }
+
+    /// Whether a test-configured audience override allows `person` to access
+    /// `agent` (`false` in production).
+    pub(super) fn audience_allows(&self, person: &str, agent: &str) -> bool {
+        self.audience_of(person)
+            .is_some_and(|shown| shown.contains(agent))
+    }
+
+    /// What a test showed `person` (`Hub::show_to`); `None` in a run.
+    fn audience_of(&self, _person: &str) -> Option<std::collections::HashSet<String>> {
         #[cfg(test)]
         {
-            if let Some(shown) = self
+            return self
                 .audience
                 .lock()
                 .expect("not poisoned")
                 .as_ref()
                 .and_then(|by_person| by_person.get(_person))
-            {
-                return shown.contains(agent);
-            }
+                .cloned();
         }
-        self.serves(agent)
+        #[cfg(not(test))]
+        None
     }
 
     /// The agents `person` is shown, as `agents.list` sends them.
@@ -140,12 +230,12 @@ impl Hub {
         // refusal that ends the device's session
         let photos = store.avatar_metadata().unwrap_or_default();
         let names = store.agent_name_metadata().unwrap_or_default();
-        let host = store.host_person().ok().flatten();
+        let host = store.host_person().map_err(|e| e.to_string())?;
         let plugins = self.plugins.lock().expect("not poisoned");
         Ok(self
             .agents()
             .iter()
-            .filter(|a| self.sees_agent(person, &a.name))
+            .filter(|a| self.sees_agent_with_host(host.as_deref(), person, &a.name))
             .map(|a| {
                 let name =
                     self.shown_name(&a.name, names.get(&a.name).cloned().unwrap_or_default());
@@ -188,7 +278,7 @@ impl Hub {
                 "This device is no longer paired.".into(),
             ));
         }
-        if !self.sees_agent(person, agent) {
+        if !self.sees_agent_in(store, person, agent).map_err(internal)? {
             return Err(PhotoError::UnknownAgent(
                 "This agent is no longer listed by its host.".into(),
             ));
@@ -261,14 +351,22 @@ impl Hub {
         // Saved already: a failure to read the devices only skips the
         // broadcast, and the device that asked still hears it was saved
         let paired = store.devices().unwrap_or_default();
+        let host = store.host_person();
         let message = photo_message(agent, saved.clone(), String::new());
-        let devices = self.devices.lock().expect("not poisoned");
-        for (id, (person, sender, _)) in devices.iter() {
-            if id != &device.id
-                && self.sees_agent(person, agent)
-                && paired.iter().any(|d| &d.id == id && &d.person == person)
-            {
-                let _ = sender.send(message.clone());
+        match host {
+            Ok(host) => {
+                let devices = self.devices.lock().expect("not poisoned");
+                for (id, (person, sender, _)) in devices.iter() {
+                    if id != &device.id
+                        && self.sees_agent_with_host(host.as_deref(), person, agent)
+                        && paired.iter().any(|d| &d.id == id && &d.person == person)
+                    {
+                        let _ = sender.send(message.clone());
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("enclos app: avatar broadcast skipped: cannot read host person: {e}");
             }
         }
         Ok(photo_message(agent, saved, of))

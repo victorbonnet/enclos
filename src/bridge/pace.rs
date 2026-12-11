@@ -21,6 +21,14 @@ pub const PER_MINUTE: f64 = 60.0;
 pub const USAGE_BURST: f64 = 1_000.0;
 pub const USAGE_PER_MINUTE: f64 = 600.0;
 
+/// Everything else a plugin sends (typing, tool steps, titles, activity,
+/// answers to the bridge's requests) at once, and each minute past that.
+/// None of it is stored, but each is queued to the person's devices, so a
+/// plugin in a loop would fill their queues: a turn sends a few a second
+/// at most, and a loop is held to this.
+pub const SIGNALS_BURST: f64 = 2_000.0;
+pub const SIGNALS_PER_MINUTE: f64 = 1_200.0;
+
 /// One agent's room for messages: a token bucket of [`BURST`], filled at
 /// [`PER_MINUTE`]; or another of its own size.
 #[derive(Debug, Clone)]
@@ -39,6 +47,12 @@ impl Pace {
     /// The bucket for an agent's usage reports.
     pub fn usage(now: Instant) -> Pace {
         Pace::of(now, USAGE_BURST, USAGE_PER_MINUTE)
+    }
+
+    /// The bucket for what an agent's plugin sends besides messages and
+    /// usage reports.
+    pub fn signals(now: Instant) -> Pace {
+        Pace::of(now, SIGNALS_BURST, SIGNALS_PER_MINUTE)
     }
 
     fn of(now: Instant, burst: f64, per_minute: f64) -> Pace {
@@ -69,6 +83,17 @@ impl Pace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signals_have_a_bucket_of_their_own_size() {
+        let start = Instant::now();
+        let mut pace = Pace::signals(start);
+        for _ in 0..2_000 {
+            assert_eq!(pace.take(start), Ok(()));
+        }
+        // then 1,200 a minute: one every 50 ms
+        assert_eq!(pace.take(start).unwrap_err(), Duration::from_millis(50));
+    }
 
     #[test]
     fn usage_reports_have_a_bucket_of_their_own_size() {

@@ -41,6 +41,11 @@ struct Reads {
 }
 
 impl RuntimeUsage {
+    #[cfg(test)]
+    pub(super) fn seed(&self, view: &UsageView) {
+        self.get(|| Some(runtime_hours(view)));
+    }
+
     /// The last read while it is fresh; otherwise a new one, made by
     /// `read` without the lock held. While another caller reads, the last
     /// read, if any, at once. A read that fails gives the last one too.
@@ -105,6 +110,7 @@ pub(super) fn runtime_hours(view: &UsageView) -> RuntimeHours {
                         hours.push(HourRow {
                             agent: name.clone(),
                             hour: h.at.div_euclid(3600).min(this_hour),
+                            folded_from: h.folded_from.map(|at| at.div_euclid(3600).min(this_hour)),
                             model: h.model.clone().unwrap_or_default(),
                             model_provider: h.model_provider.clone().unwrap_or_default(),
                             counts: UsageTotal {
@@ -198,6 +204,7 @@ mod tests {
     #[test]
     fn agents_whose_records_list_hours_or_that_have_none_are_read_and_the_others_left_to_plugins() {
         let hour = HourUsage {
+            folded_from: None,
             at: 7200,
             model: Some("gpt".into()),
             model_provider: None,

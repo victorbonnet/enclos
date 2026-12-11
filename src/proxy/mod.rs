@@ -25,8 +25,9 @@ use std::time::Duration;
 
 use crate::model::policy::Policy;
 use crate::model::sandbox::SandboxName;
-use crate::net::addr::{AddrClass, classify};
+use crate::net::addr::AddrClass;
 use crate::net::budget;
+use crate::net::local::classify_on_host;
 use crate::state::{NetLogStore, StateStore};
 
 pub use stream::Listener;
@@ -148,7 +149,7 @@ impl Proxy {
             policy,
             log,
             resolver: Arc::new(SystemResolver),
-            classify,
+            classify: classify_on_host,
             connect_timeout: CONNECT_TIMEOUT,
             idle_timeout: IDLE_TIMEOUT,
             max_connections,

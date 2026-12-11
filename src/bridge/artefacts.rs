@@ -8,8 +8,8 @@
 //!
 //! Audience rule: list goes to any person the bridge shows at least one
 //! agent of that sandbox to (`Hub::sees_agent`, the one rule `agents.list`
-//! uses; every paired person sees every served agent until sharing, ADR 0043
-//! proposed, narrows it), and a fetch is checked against the same rule
+//! uses; the host's person sees every served agent and anyone else none,
+//! until sharing, ADR 0043 proposed, says which), and a fetch is checked against the same rule
 //! before it is refused. The `artefacts` capability is advertised to every
 //! person and names the list alone; a request is refused `not_allowed` when
 //! the bridge shows no agent of that sandbox to the person asking.
@@ -340,14 +340,23 @@ pub(super) fn list_frames(of: &MessageId, sandbox: &str, files: Vec<Artefact>) -
 /// that sandbox shown to `person` (`Hub::sees_agent`), never by joining the
 /// device's text onto a path. Reads the bridge's agent list and computes a
 /// path; it makes no filesystem call.
-fn served_sandbox_home(hub: &Hub, person: &str, sandbox: &str) -> Option<PathBuf> {
+fn served_sandbox_home(
+    hub: &Hub,
+    store: &Store,
+    person: &str,
+    sandbox: &str,
+) -> rusqlite::Result<Option<PathBuf>> {
+    let host = store.host_person()?;
     let agents = hub.agents();
-    let endpoint = agents
+    let Some(endpoint) = agents
         .iter()
-        .filter(|a| hub.sees_agent(person, &a.name))
-        .find(|a| a.name.split_once('/').is_some_and(|(sb, _)| sb == sandbox))?;
+        .filter(|a| hub.sees_agent_with_host(host.as_deref(), person, &a.name))
+        .find(|a| a.name.split_once('/').is_some_and(|(sb, _)| sb == sandbox))
+    else {
+        return Ok(None);
+    };
     let home = sandbox_home(&endpoint.socket);
-    (!home.as_os_str().is_empty()).then_some(home)
+    Ok((!home.as_os_str().is_empty()).then_some(home))
 }
 
 /// Opens `<home>/.enclos-app/artefacts` one component at a time without
@@ -560,6 +569,7 @@ fn send_error(
 /// artefacts folder in one or more frames within the device byte budget.
 pub(super) fn list(
     hub: &Arc<Hub>,
+    store: &Store,
     link: &mut Link,
     person: &str,
     sandbox: &str,
@@ -573,8 +583,18 @@ pub(super) fn list(
             "A sandbox name is 1 to 128 characters.",
         );
     }
-    let Some(home) = served_sandbox_home(hub, person, sandbox) else {
-        return send_error(link, asked, ErrorCode::NotAllowed, NO_SUCH_ARTEFACT);
+    let home = match served_sandbox_home(hub, store, person, sandbox) {
+        Ok(Some(home)) => home,
+        Ok(None) => return send_error(link, asked, ErrorCode::NotAllowed, NO_SUCH_ARTEFACT),
+        Err(e) => {
+            eprintln!("enclos app: artefact list authorization failed: {e}");
+            return send_error(
+                link,
+                asked,
+                ErrorCode::Internal,
+                "Could not verify access right now. Try again later.",
+            );
+        }
     };
     let (files, _) = walk_sandbox(sandbox, &home, &hub.artefact_refusals);
     for frame in list_frames(&asked, sandbox, files) {
@@ -597,6 +617,7 @@ pub(super) fn list(
 /// Artefacts).
 pub(super) fn fetch_refusal(
     hub: &Hub,
+    store: &Store,
     person: &str,
     sandbox: &str,
     artefact: &str,
@@ -604,22 +625,30 @@ pub(super) fn fetch_refusal(
     if !valid_sandbox(sandbox) || !valid_artefact_id(artefact) {
         return (ErrorCode::BadMessage, "Invalid sandbox or artefact id.");
     }
-    if served_sandbox_home(hub, person, sandbox).is_none() {
-        return (ErrorCode::NotAllowed, NO_SUCH_ARTEFACT);
+    match served_sandbox_home(hub, store, person, sandbox) {
+        Ok(Some(_)) => (ErrorCode::Unsupported, FETCH_UNAVAILABLE),
+        Ok(None) => (ErrorCode::NotAllowed, NO_SUCH_ARTEFACT),
+        Err(e) => {
+            eprintln!("enclos app: artefact fetch authorization failed: {e}");
+            (
+                ErrorCode::Internal,
+                "Could not verify access right now. Try again later.",
+            )
+        }
     }
-    (ErrorCode::Unsupported, FETCH_UNAVAILABLE)
 }
 
 /// Handles `FromDevice::ArtefactGet`: answers the request's refusal
 /// ([`fetch_refusal`]). It never sends `artefact.data`.
 pub(super) fn get(
     hub: &Arc<Hub>,
+    store: &Store,
     link: &mut Link,
     person: &str,
     sandbox: &str,
     artefact: &str,
     asked: MessageId,
 ) -> Result<(), String> {
-    let (code, message) = fetch_refusal(hub, person, sandbox, artefact);
+    let (code, message) = fetch_refusal(hub, store, person, sandbox, artefact);
     send_error(link, asked, code, message)
 }
