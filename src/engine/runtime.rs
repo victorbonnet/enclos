@@ -608,7 +608,10 @@ impl Engine {
             name: name.to_string(),
         })?;
         record.runtime.ok_or_else(|| Error::Session {
-            what: format!("sandbox {name} has no runtime yet. Install one with `enclos runtime install hermes --sandbox {name}`"),
+            what: format!(
+                "sandbox {name} has no runtime yet. Install one with `enclos runtime install <runtime> --sandbox {name}`, where <runtime> is one of: {}",
+                RuntimeKind::ALL.map(RuntimeKind::as_str).join(", ")
+            ),
         })
     }
 

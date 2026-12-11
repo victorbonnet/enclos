@@ -91,11 +91,15 @@ fn agents_need_a_runtime_first() {
     let (_dir, engine, name) = with_sandbox_on(FakeBackend::available(BackendKind::Seatbelt));
     let err = engine.agents(&name).unwrap_err();
     assert!(err.to_string().contains("no runtime yet"), "{err}");
+    // The hint names the command and every runtime this enclos knows.
     assert!(
         err.to_string()
-            .contains("enclos runtime install hermes --sandbox home"),
+            .contains("enclos runtime install <runtime> --sandbox home"),
         "{err}"
     );
+    for kind in RuntimeKind::ALL {
+        assert!(err.to_string().contains(kind.as_str()), "{err}");
+    }
 }
 
 /// Hermes's adapter with an installer of the test's own: `url` is a
