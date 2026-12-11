@@ -937,8 +937,6 @@ impl Hub {
         self
     }
 
-    /// The agents served now: a snapshot, which a change of enclos's
-    /// state replaces rather than alters.
     /// The runtime of `agent` (`sandbox/agent`) as its sandbox records it;
     /// empty for an agent the bridge does not serve now.
     pub(super) fn runtime_of(&self, agent: &str) -> String {
@@ -949,6 +947,8 @@ impl Hub {
             .unwrap_or_default()
     }
 
+    /// The agents served now: a snapshot, which a change of enclos's
+    /// state replaces rather than alters.
     fn agents(&self) -> Arc<Vec<AgentEndpoint>> {
         Arc::clone(&self.agents.read().expect("not poisoned"))
     }

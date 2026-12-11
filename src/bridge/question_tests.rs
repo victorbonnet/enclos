@@ -2345,6 +2345,59 @@ fn device_session(
     (Box::new(send), thread)
 }
 
+/// The bridge asks the runtime the agent's sandbox records: OpenClaw's
+/// commands are refused for an OpenClaw agent, and Hermes's are not its.
+#[test]
+fn a_typed_approval_is_read_as_the_agents_runtime_reads_it() {
+    let (dir, hub, _store, device, rx) = fixture();
+    *hub.agents.write().unwrap() = Arc::new(vec![AgentEndpoint {
+        name: AGENT.into(),
+        runtime: "openclaw".into(),
+        socket: dir.path().join("plugin.sock"),
+        token: "secret".into(),
+    }]);
+    let mut native = native(&hub, vec![Capability::RuntimeApprovals]);
+    let (mut send, _session) = device_session(&hub, device, OWNER, rx);
+    for (index, text) in [
+        "/elevated full",
+        "\u{FEFF}/exec ask=off",
+        "/approve abc allow-always",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let reply = send(
+            &format!("typed-{index}"),
+            FromDevice::MessageSend {
+                conversation: ConversationId::new("owned").unwrap(),
+                text: text.into(),
+            },
+        );
+        assert!(
+            matches!(&reply, Some(ToDevice::Error(error)) if error.code == ErrorCode::NotAllowed
+                && error.message.contains("buttons")),
+            "{text:?}: {reply:?}"
+        );
+    }
+    // `/yolo` is Hermes's: OpenClaw has no such command, so it is a message.
+    send(
+        "not-openclaws",
+        FromDevice::MessageSend {
+            conversation: ConversationId::new("owned").unwrap(),
+            text: "/yolo".into(),
+        },
+    );
+    assert!(matches!(native.receive().body, FromBridge::MessageIn { text, .. } if text == "/yolo"));
+    // An agent whose runtime the bridge cannot name is refused what any
+    // runtime reads.
+    assert_eq!(hub.runtime_of("lab/gone"), "");
+    assert!(crate::runtime::commands::typed_approval("", "/yolo"));
+    assert!(crate::runtime::commands::typed_approval(
+        "",
+        "/elevated full"
+    ));
+}
+
 #[test]
 fn no_one_can_type_a_runtime_approval() {
     let (_dir, hub, store, device, rx) = fixture();
