@@ -214,7 +214,7 @@ enclos refuses a variable the policy does not grant the agent, and a value that 
 
 - **Browser tools:** Chromium does not start inside the sandbox yet, so Hermes's browser tools are unavailable.
 
-The [release notes](release-notes/0.5.0.md#known-gaps) list the known gaps, with those of earlier releases that still apply.
+The [release notes](release-notes/0.5.0.md#known-gaps) list the known gaps and link to those of earlier releases, which still apply.
 
 ## If you used an earlier build
 
