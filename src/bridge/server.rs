@@ -1561,7 +1561,21 @@ impl Hub {
                                         );
                                     }
                                 }
-                                _ => {}
+                                // A text message the plugin did not take
+                                // is settled too: left pending, it would go
+                                // again on every connection and the person
+                                // would never learn of it.
+                                Ok(_) => {
+                                    let (label, reason) = text_refusal(error.code);
+                                    if let Err(e) =
+                                        hub.refuse_text(&store, &agent, of.as_str(), label, reason)
+                                    {
+                                        eprintln!(
+                                            "enclos app: text refusal could not be stored: {e}"
+                                        );
+                                    }
+                                }
+                                Err(_) => {}
                             }
                         }
                         hub.question_error(&store, origin(), error.clone());
@@ -2170,6 +2184,40 @@ impl Hub {
                 let _ = sender.send(operation_failed(of, reason));
             }
         }
+        Ok(())
+    }
+
+    /// Settles a person's text message the agent's plugin answered with an
+    /// error, and tells the device that sent it if it is connected; the
+    /// notice reaches devices with the conversation's history. The reason is
+    /// the bridge's own words, as for files.
+    fn refuse_text(
+        self: &Arc<Hub>,
+        store: &Store,
+        agent: &str,
+        id: &str,
+        label: &str,
+        reason: &str,
+    ) -> Result<(), String> {
+        let Some((device, operation)) = store
+            .refuse_text(id, agent, label, reason)
+            .map_err(|e| e.to_string())?
+        else {
+            return Ok(());
+        };
+        {
+            let devices = self.devices.lock().expect("not poisoned");
+            if let Some((_, sender, _)) = devices.get(&device) {
+                let of = MessageId::new(operation).map_err(|e| e.to_string())?;
+                let _ = sender.send(operation_failed(of, &format!("{label}. {reason}")));
+            }
+        }
+        let _ = store.log(
+            None,
+            None,
+            "message refused by the agent's channel",
+            Some(agent),
+        );
         Ok(())
     }
 
@@ -2934,6 +2982,23 @@ const SILENT: &str = "silent for too long";
 const STALLED: &str = "took nothing the bridge sent for too long";
 /// The caller sent no first message within [`HANDSHAKE`].
 const TOO_SLOW: &str = "no first message in time";
+
+/// What a person reads when the agent's plugin answered their text message
+/// with an error: the notice's label and its reason. A refusal says the
+/// message was not delivered. Any other code says only that it was not
+/// confirmed, since the runtime may have it: OpenClaw's plugin answers so
+/// when a turn it started failed. Never the plugin's own text.
+fn text_refusal(code: ErrorCode) -> (&'static str, &'static str) {
+    match code {
+        ErrorCode::NotAllowed | ErrorCode::Unsupported | ErrorCode::Conflict => {
+            ("Not delivered", "The agent's runtime refused it.")
+        }
+        _ => (
+            "Not confirmed",
+            "The agent's runtime did not confirm it took this message. If no answer comes, send it again.",
+        ),
+    }
+}
 
 /// The answer to provisioning operation `of` that failed, in the engine's
 /// or the installer's words, cut so it fits one device-leg message: an
