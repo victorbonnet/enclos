@@ -471,7 +471,7 @@ Three sets of words are called capabilities, one per place they are announced: t
 | `hold_reminders` | Its hold snapshots mark the episodes eligible for a reminder; requires `hold_episodes`; no plugin in this repository announces it yet |
 | `hold_answer_choice`, `hold_answer_text`, `hold_answer_agent` | Reserved names from earlier development builds, with no meaning: nothing announces them and the bridge ignores them |
 | `feature_progress` | It reports feature associations and stage observations (`feature_progress`); requires the bridge's matching hello capability; no plugin in this repository announces it yet. See [Reported feature progress](#reported-feature-progress) |
-| `task_details` | It answers `task.get` with a task's detail (`task.detail`); requires the bridge's matching hello capability. See [Task details](#task-details) |
+| `task_details` | It answers `task.get` with a task's detail (`task.detail`); a bridge that asks names it in its own hello. See [Task details](#task-details) |
 | `held_task_details` | It reads the detail of a held task this agent created, by its exact board reference (`task.get` with `held: true`). See [Open items](#open-items) |
 
 Hermes and OpenClaw are meant to have `typing`; the Hermes plugin also has `titles`, `tools`, `approval` and `incoming_files`; `activity`; `conversation_delete`, `routines`, `questions`, `runtime_approvals`, `tasks`, `held_tasks`, `usage` and `task_events` when the Hermes it runs in has what each needs; and `commands` when it can read the gateway's: Hermes's own that are not for its terminal only and those its plugins register, as its Telegram and Slack menus list them, without `/sethome` (which the plugin answers), `/start` and `/topic` (Telegram's). The OpenClaw plugin has `usage` and `agent_usage` when its OpenClaw takes plugin hooks and lets it see conversations (`allowConversationAccess`). A runtime reached through `enclos exec` (Claude Code, Codex) has none, and the bridge sends a `message` of `kind: notify` when its turn ends.
@@ -505,13 +505,13 @@ A bridge names what it offers a device in `authenticated`'s `capabilities`. Each
 
 ### Device capabilities
 
-A device names what it draws or sends in `auth`'s `capabilities`, for that connection only. Missing means none, a name the bridge does not know is ignored, and none grants authority. This table is the whole set a bridge acts on (`enclos_protocol::device::DEVICE_CAPABILITIES`).
+A device names what it draws or sends in `auth`'s `capabilities`, for that connection: the bridge acts on the names of the latest `auth`, and keeps `held_task_decisions` with the device until its next one. Missing means none, a name the bridge does not know is ignored, and none grants authority. This table is the whole set a bridge acts on (`enclos_protocol::device::DEVICE_CAPABILITIES`).
 
 | Device capability | Meaning |
 | --- | --- |
 | `runtime_approval_scopes` | It draws [runtime approvals](#runtime-approvals) with independent offered scopes |
 | `task_events` | It draws a runtime's [task events](#task-events) as task lines; without it, it gets each as a `notify` |
-| `held_task_decisions` | It takes quiet held decisions: the generic reminder in place of an immediate alert. See [Negotiated decision snapshots](#negotiated-decision-snapshots) |
+| `held_task_decisions` | It takes quiet held decisions: the generic reminder in place of an immediate push. See [Negotiated decision snapshots](#negotiated-decision-snapshots) |
 | `pause` | It draws the host's paused state, and is sent `pause.state` |
 | `pause.subset` | It may send `pause` and `resume` with a `sandboxes` subset, to a bridge whose host capabilities name `pause.subset` |
 
