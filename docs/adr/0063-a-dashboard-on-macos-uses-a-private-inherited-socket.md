@@ -19,6 +19,6 @@ Kernel tests on the development Mac show inherited-socket acceptance, Unix IPC b
 ## Runtimes
 
 - **Generic:** a runtime's dashboard, a page for a browser on the host, opened with `enclos dashboard <sandbox>`.
-- **Hermes:** its adapter declares one, and enclos runs `hermes dashboard` as a recorded session.
+- **Hermes:** its adapter declares one with a socket launcher, and enclos runs Hermes's dashboard module on the inherited socket, as a recorded session.
 - **OpenClaw:** not supported, because its adapter declares no dashboard.
-- **Where it is missing:** `enclos dashboard` refuses and says the sandbox's runtime has no dashboard.
+- **Where it is missing:** `enclos dashboard` refuses and says the sandbox's runtime has no dashboard. For OpenClaw, `enclos connect <sandbox> -- openclaw dashboard --json` is the way ([OpenClaw on a Mac](../openclaw.md)).

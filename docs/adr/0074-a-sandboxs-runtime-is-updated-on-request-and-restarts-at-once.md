@@ -29,7 +29,7 @@ enclos installs a sandbox's runtime once, with the installer as served ([0029](0
 - **Generic:** a sandbox's runtime shows its installed version, its latest release and whether this enclos was checked with it, and is updated on request with `enclos runtime update`.
 - **Hermes:** `hermes update`.
 - **OpenClaw:** its installer run again, then `openclaw doctor --fix --non-interactive`.
-- **Where it is missing:** what a person sees for a runtime whose adapter gives no way to update is to verify.
+- **Where it is missing:** `enclos runtime update` refuses and says the runtime has no updater. No supported runtime is in that case.
 
 ## Considered options
 

@@ -29,7 +29,7 @@ Reason: one listener per host is the least that reaches the phone, and dialing i
 - **Generic:** conversations between a person's paired device and an agent, carried by the bridge in enclos's protocol.
 - **Hermes:** a gateway platform plugin, `channels/hermes`.
 - **OpenClaw:** a channel plugin, `channels/openclaw`, on `main`.
-- **Where it is missing:** a runtime with no channel plugin (Claude Code, Codex) is reached through `enclos exec` only and does not appear in the app. What an agent's runtime can do in the app is what its plugin's `hello` announces.
+- **Where it is missing:** a runtime with no channel plugin (Claude Code, Codex) is reached through `enclos exec` only and does not appear in the app; to verify, since enclos has no adapter for either yet. What an agent's runtime can do in the app is what its plugin's `hello` announces.
 
 ## Considered options
 

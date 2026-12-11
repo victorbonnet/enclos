@@ -27,7 +27,7 @@ Reason: the network namespace that keeps the sandbox off the host's loopback and
 - **Generic:** a runtime's dashboard, a page for a browser on the host, opened with `enclos dashboard <sandbox>`.
 - **Hermes:** its adapter declares one, and enclos runs `hermes dashboard` as a recorded session.
 - **OpenClaw:** not supported, because its adapter declares no dashboard.
-- **Where it is missing:** `enclos dashboard` refuses and says the sandbox's runtime has no dashboard.
+- **Where it is missing:** `enclos dashboard` refuses and says the sandbox's runtime has no dashboard. For OpenClaw, `enclos connect <sandbox> -- openclaw dashboard --json` is the way ([OpenClaw on a Mac](../openclaw.md)).
 
 ## Considered options
 

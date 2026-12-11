@@ -63,7 +63,7 @@ work  stopped   Hermes, logged in
       <section class="policy wrap" aria-labelledby="policy-heading">
         <div class="policy-intro">
           <h2 id="policy-heading">One policy, compiled for each backend.</h2>
-          <p>You write one small file. enclos compiles it to what your sandbox’s backend enforces. What that backend cannot enforce is refused, except a few cases on Linux that run unapplied and that enclos names: a memory limit you accepted, <code>listen = false</code>, and a kernel without Landlock. The network stays with the sandbox’s proxy, so a change there needs no restart.</p>
+          <p>You write one small file. enclos compiles it to what your sandbox’s backend enforces. What that backend cannot enforce is refused, except a few cases on Linux that run unapplied and that enclos names: a memory limit you accepted, <code>listen = false</code>, and the Landlock rules on a kernel without Landlock. The network stays with the sandbox’s proxy, so a change there needs no restart.</p>
         </div>
         <div class="policy-compile">
           <figure class="terminal">
