@@ -1069,6 +1069,10 @@ fn name_revision(row: &rusqlite::Row, column: usize) -> rusqlite::Result<u64> {
     u64::try_from(revision).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(column, revision))
 }
 
+/// The most characters of a person's message a notice that it was not
+/// delivered quotes.
+const TEXT_REFUSAL_QUOTE: usize = 80;
+
 impl Store {
     /// The host's shared display name, or the stable identifier at revision zero.
     pub fn agent_name(
@@ -2612,6 +2616,52 @@ impl Store {
         tx.execute("UPDATE messages SET pending=0 WHERE id=?1", [id])?;
         tx.commit()?;
         Ok((inserted == 1).then(|| (device.to_owned(), operation.to_owned())))
+    }
+
+    /// Settle a person's pending text message that the agent's plugin
+    /// answered with an error: it is no longer pending, so it is not sent
+    /// again, and one status notice in its conversation says so. Returns the
+    /// device and the operation it came from, once. A message with files is
+    /// [`Self::refuse_incoming`]'s; one already acknowledged, or settled
+    /// before, is left as it is.
+    pub fn refuse_text(
+        &self,
+        id: &str,
+        agent: &str,
+        label: &str,
+        reason: &str,
+    ) -> rusqlite::Result<Option<(String, String)>> {
+        let Some((sandbox, name)) = agent.split_once('/') else {
+            return Ok(None);
+        };
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.db,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        let source: Option<(String, String, String)> = tx.query_row(
+            "SELECT m.origin, m.conversation, m.text FROM messages m JOIN conversations c ON c.id=m.conversation
+             WHERE m.id=?1 AND m.pending=1 AND m.origin IS NOT NULL AND c.sandbox=?2 AND c.agent=?3
+             AND NOT EXISTS (SELECT 1 FROM attachments a WHERE a.message=m.id)",
+            params![id, sandbox, name], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).optional()?;
+        let Some((origin, conversation, text)) = source else {
+            return Ok(None);
+        };
+        let Some((device, operation)) = origin.split_once('/') else {
+            return Ok(None);
+        };
+        let mut start: String = text.chars().take(TEXT_REFUSAL_QUOTE).collect();
+        if start.len() < text.len() {
+            start.push('…');
+        }
+        let notice = format!("{label}: \"{start}\". {reason}");
+        tx.execute(
+            "INSERT INTO messages (id, conversation, text, kind, at) VALUES (?1, ?2, ?3, 'status', ?4)",
+            params![format!("incoming-refusal/{id}"), conversation, notice, now()],
+        )?;
+        tx.execute("UPDATE messages SET pending=0 WHERE id=?1", [id])?;
+        tx.commit()?;
+        Ok(Some((device.to_owned(), operation.to_owned())))
     }
 
     /// The messages of `owner`'s conversations after `since`, in order.
@@ -4220,6 +4270,90 @@ mod tests {
             assert!(!store.has_attachment(&format!("f-{n}")).unwrap());
         }
         assert!(store.has_attachment("f-m-1").unwrap());
+    }
+
+    #[test]
+    fn a_refused_text_message_is_settled_once_with_a_notice() {
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::open(&folder.path().join("db")).unwrap();
+        store.conversation("c", "lab", "main", "p").unwrap();
+        store
+            .add_from_device("d/op", "text", "c", "p", "hello")
+            .unwrap();
+        // Another agent's plugin settles nothing.
+        assert!(
+            store
+                .refuse_text("text", "lab/other", "Not delivered", "refused")
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(store.pending("lab", "main").unwrap().len(), 1);
+        assert_eq!(
+            store
+                .refuse_text("text", "lab/main", "Not delivered", "refused")
+                .unwrap(),
+            Some(("d".to_owned(), "op".to_owned()))
+        );
+        assert!(store.pending("lab", "main").unwrap().is_empty());
+        // A second error for the same message adds nothing.
+        assert!(
+            store
+                .refuse_text("text", "lab/main", "Not delivered", "refused")
+                .unwrap()
+                .is_none()
+        );
+        let notices: Vec<_> = store
+            .messages_after("c", 0)
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.kind == "status")
+            .collect();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].text, "Not delivered: \"hello\". refused");
+    }
+
+    #[test]
+    fn a_notice_of_a_refused_text_quotes_its_start_only() {
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::open(&folder.path().join("db")).unwrap();
+        store.conversation("c", "lab", "main", "p").unwrap();
+        let long = "é".repeat(200);
+        store
+            .add_from_device("d/op", "text", "c", "p", &long)
+            .unwrap();
+        store
+            .refuse_text("text", "lab/main", "Not delivered", "refused")
+            .unwrap();
+        let history = store.messages_after("c", 0).unwrap();
+        let notice = history.iter().find(|m| m.kind == "status").unwrap();
+        assert_eq!(
+            notice.text,
+            format!("Not delivered: \"{}…\". refused", "é".repeat(80))
+        );
+    }
+
+    #[test]
+    fn a_text_message_the_plugin_acknowledged_is_not_refused_later() {
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::open(&folder.path().join("db")).unwrap();
+        store.conversation("c", "lab", "main", "p").unwrap();
+        store
+            .add_from_device("d/op", "text", "c", "p", "hello")
+            .unwrap();
+        store.delivered("text", "lab/main").unwrap();
+        assert!(
+            store
+                .refuse_text("text", "lab/main", "Not delivered", "refused")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .messages_after("c", 0)
+                .unwrap()
+                .iter()
+                .all(|m| m.kind != "status")
+        );
     }
 
     #[test]
