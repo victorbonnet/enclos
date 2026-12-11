@@ -210,6 +210,13 @@ mod tests {
             assert!(host.iter().any(|c| c == capability), "{host:?}");
         }
         assert_eq!(host.len(), 17, "{host:?}");
+        // Every word the bridge announces is a named host capability.
+        for capability in &host {
+            assert!(
+                enclos_protocol::device::HOST_CAPABILITIES.contains(&capability.as_str()),
+                "{capability} is not in HOST_CAPABILITIES"
+            );
+        }
         // Every person reads the usage of their own conversations.
         assert_eq!(
             hub.capabilities("guest"),

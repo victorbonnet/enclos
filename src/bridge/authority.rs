@@ -33,11 +33,11 @@ impl Hub {
 
     fn capabilities_for_host(&self, host: Option<&str>, person: &str) -> Vec<String> {
         let mut capabilities = vec![
-            "open_items".to_owned(),
-            "held_task.get".to_owned(),
-            "open_item.dismiss".to_owned(),
-            "question.close".to_owned(),
-            "suggested_replies".to_owned(),
+            enclos_protocol::device::OPEN_ITEMS.to_owned(),
+            enclos_protocol::device::HELD_TASK_GET.to_owned(),
+            enclos_protocol::device::OPEN_ITEM_DISMISS.to_owned(),
+            enclos_protocol::device::QUESTION_CLOSE.to_owned(),
+            enclos_protocol::device::SUGGESTED_REPLIES.to_owned(),
             enclos_protocol::device::USAGE.to_owned(),
             enclos_protocol::device::USAGE_SERIES.to_owned(),
             enclos_protocol::device::USAGE_COST.to_owned(),
@@ -45,15 +45,15 @@ impl Hub {
             enclos_protocol::device::ARTEFACTS.to_owned(),
         ];
         if host == Some(person) {
-            capabilities.push("audit".to_owned());
-            capabilities.push("held_task_decisions".to_owned());
-            capabilities.push("feature_progress.get".to_owned());
+            capabilities.push(enclos_protocol::device::AUDIT.to_owned());
+            capabilities.push(enclos_protocol::device::HELD_TASK_DECISIONS.to_owned());
+            capabilities.push(enclos_protocol::device::FEATURE_PROGRESS_GET.to_owned());
             capabilities.push(enclos_protocol::device::HELD_TASK_BOARD.to_owned());
             capabilities.push(enclos_protocol::device::HELD_TASK_ANSWER.to_owned());
             capabilities.push(enclos_protocol::device::APPROVAL_CLOSE.to_owned());
             capabilities.push(enclos_protocol::device::AGENT_FORGET.to_owned());
             if self.provisioning.is_some() {
-                capabilities.push("sandboxes".to_owned());
+                capabilities.push(enclos_protocol::device::SANDBOXES.to_owned());
             }
             if self.pausing.is_some() {
                 capabilities.push(enclos_protocol::device::PAUSE.to_owned());
