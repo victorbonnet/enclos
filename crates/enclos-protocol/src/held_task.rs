@@ -319,9 +319,10 @@ pub struct HeldTask {
     /// as from an older plugin, it reads as true.
     #[serde(default = "resumable")]
     pub resumable: bool,
-    /// Who this hold waits for. A plugin writes `person` or `team`; the
-    /// bridge writes `unknown` too, on the device leg, for a hold of a
-    /// decision-snapshot source whose owner is not established. Absent, or
+    /// Who this hold waits for: `person`, `team` or `unknown`. The plugins
+    /// of this repository write the first two; the bridge writes `unknown`
+    /// for a hold of a decision-snapshot source whose owner is not
+    /// established, and passes on one a plugin wrote. Absent, or
     /// any value other than `"team"` and `"unknown"`, reads as
     /// [`WaitsOn::Person`] and never refuses the message (unlike
     /// `resumable`, which gates an action and refuses a non-boolean).
