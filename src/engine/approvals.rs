@@ -147,6 +147,56 @@ impl Engine {
         )
     }
 
+    /// What to tell an agent that asks to write where sandbox `name` already
+    /// may, if `access` is such a request (#456). No approval can add to it:
+    /// a folder inside one the sandbox writes is never a grant of its own, so
+    /// the person would get a request they cannot approve, and the agent
+    /// would wait for a grant that cannot come. A path the policy keeps
+    /// unreadable or read-only gets no such answer: the sandbox cannot write
+    /// it, and the request is planned, and refused, as before.
+    pub fn already_writable(&self, name: &SandboxName, access: &Access) -> Result<Option<String>> {
+        use crate::policy::paths::{FsPaths, Kept, PathContext, is_within, real_path};
+        let path = std::path::Path::new(&access.target);
+        if access.kind != AccessKind::Write || !path.is_absolute() {
+            return Ok(None);
+        }
+        let policy = self.policy(name)?.snapshot.policy;
+        let ctx = PathContext {
+            user_home: self.layout.user_home().to_owned(),
+            sandbox_home: self.layout.sandbox_home(name.as_str()),
+        };
+        let protected = self.layout.protected();
+        let kept = Kept {
+            protected: &protected,
+            program: self.exe.as_slice(),
+        };
+        let paths = FsPaths::of(&policy.fs, &ctx, kept).map_err(refused)?;
+        let real = real_path(path);
+        let held = |list: &[std::path::PathBuf]| list.iter().any(|p| is_within(&real, p));
+        let in_home = is_within(&real, &paths.home);
+        // enclos's own folders hold the sandbox home, the one part of them
+        // a sandbox writes.
+        if held(&paths.read_deny)
+            || held(&paths.read_only)
+            || (!in_home && held(&paths.protected))
+            || held(&paths.program)
+            || held(&paths.links)
+        {
+            return Ok(None);
+        }
+        let outer = if in_home {
+            "the sandbox home".to_owned()
+        } else if let Some(folder) = paths.writes.iter().find(|w| is_within(&real, w)) {
+            folder.display().to_string()
+        } else {
+            return Ok(None);
+        };
+        Ok(Some(format!(
+            "{} is inside {outer}, which {name}'s policy already lets the sandbox write, so there is nothing for the person to approve and no request was sent. If a write or a command there was refused, the refusal did not come from missing access in the enclos policy: look at the runtime's own command approval, the file's permissions, or whether the path exists.",
+            real.display()
+        )))
+    }
+
     pub fn access_plan(&self, name: &SandboxName, access: &Access) -> Result<AccessPlan> {
         let view = self.policy(name)?;
         if view.pending.is_some() {
