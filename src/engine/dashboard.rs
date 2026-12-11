@@ -31,7 +31,6 @@ use crate::backend::NamespaceHolder;
 use crate::error::{Error, Result};
 use crate::model::audit::Actor;
 use crate::model::now;
-use crate::model::runtime::RuntimeKind;
 use crate::model::sandbox::{SandboxName, SandboxRecord};
 use crate::model::session::SessionId;
 use crate::relay::inward::WayIn;
@@ -175,7 +174,11 @@ impl Engine {
             OpenFor::TaskBoard { session_life, .. } => Some(session_life.as_secs().div_ceil(60)),
         };
         let task_board = task_board_session_minutes.is_some();
-        if task_board && runtime.kind() != RuntimeKind::Hermes {
+        if task_board
+            && runtime
+                .dashboard()
+                .is_none_or(|dashboard| dashboard.task_board.is_none())
+        {
             return Err(Error::Dashboard {
                 what: format!("the runtime of sandbox {name} has no supported task board"),
             });

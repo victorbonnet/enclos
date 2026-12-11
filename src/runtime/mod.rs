@@ -8,6 +8,7 @@ pub mod hermes;
 pub mod home;
 pub mod openclaw;
 pub mod settings;
+pub mod task_board;
 
 use std::ffi::OsString;
 use std::fmt;
@@ -850,6 +851,10 @@ pub struct RuntimeDashboard {
     /// A server on a host-bound inherited Unix listener, for a backend
     /// that shares the host's network. No TCP fallback is permitted.
     pub socket: Option<RuntimeSocketDashboard>,
+    /// The runtime's task board in this dashboard, which the bridge relays
+    /// to the browser of the host's person (ADR 0070, proposed). `None`: the
+    /// runtime has no board the bridge can open.
+    pub task_board: Option<&'static task_board::RuntimeTaskBoard>,
 }
 
 #[derive(Debug, Clone)]
