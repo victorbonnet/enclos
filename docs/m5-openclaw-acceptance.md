@@ -114,8 +114,8 @@ requires separate evidence.
 To check OpenClaw 2026.12.8 with an explicit exact-version expectation:
 
 ```sh
-ENCLOS_OPENCLAW_PACKAGE=/path/to/openclaw \\
-ENCLOS_OPENCLAW_EXPECTED_VERSION=2026.12.8 \\
+ENCLOS_OPENCLAW_PACKAGE=/path/to/openclaw \
+ENCLOS_OPENCLAW_EXPECTED_VERSION=2026.12.8 \
   node --test channels/openclaw/tests/*.test.js
 ```
 
