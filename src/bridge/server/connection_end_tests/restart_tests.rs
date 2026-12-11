@@ -136,6 +136,7 @@ fn bytes(size: usize, seed: u8) -> Vec<u8> {
 
 fn begin(device: &mut PhoneLink, id: &str, conversation: &str, text: &str, files: &[IncomingFile]) {
     let begin = Begin {
+        spoken: false,
         conversation: ConversationId::new(conversation).unwrap(),
         text: text.into(),
         files: files.to_vec(),
@@ -435,6 +436,7 @@ fn an_agent_the_app_forgot_keeps_its_own_answer() {
     device.send(
         "m-2",
         FromDevice::MessageSend {
+            spoken: false,
             conversation: ConversationId::new("c-2").unwrap(),
             text: "after forget".to_owned(),
         },

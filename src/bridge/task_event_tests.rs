@@ -97,6 +97,7 @@ fn sent(id: &str, conversation: &str, kind: OutKind, event: Option<TaskEvent>) -
     encode_line(&Envelope::new(
         MessageId::new(id).unwrap(),
         FromPlugin::MessageOut {
+            spoken: false,
             suggested_replies: vec!["Open it".into()],
             conversation: ConversationId::new(conversation).unwrap(),
             text: PING.into(),
@@ -212,6 +213,8 @@ fn a_task_event_without_a_usable_task_is_kept_as_its_text_a_notify() {
 #[test]
 fn a_device_that_does_not_draw_task_events_gets_the_runtimes_text_as_a_notify() {
     let line = ConversationMessage {
+        heard: None,
+        spoken: false,
         suggested_replies: Vec::new(),
         question: None,
         held_task: None,

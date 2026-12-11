@@ -114,6 +114,26 @@ never a path or symlink. There are at most ten files and 25 MiB total per messag
 The prompt explains markdown, files and the app's static HTML behavior. The app
 continues to own rendering and blocking scripts/network assets in artefacts.
 
+A spoken turn (`voice.js`, ADR 0085, proposed) is heard and answered by OpenClaw.
+The channel names `voice` only to a bridge that names it, and only when the
+runtime has both `mediaUnderstanding.transcribeAudioFile` and `tts.textToSpeech`
+and the media folder is available; otherwise a spoken `message.in` is refused as
+`unsupported`. The voice clip is the only file a person sends that this channel
+takes: its `message.part`s are written to
+`incoming/<account>/<random>/turn.wav` beside the socket (mode 0600, made new,
+through no link), a part that is not the next one refuses the message as
+`bad_message`, a connection that ends first drops the partial clip, and the clip
+is removed once it was transcribed or refused, and on start. The transcript,
+trimmed and cut to 4,000 characters, is reported in `message.heard` and then
+dispatched exactly as a typed message with that text, with
+`sourceModality: 'voice'`, no media facts and never the owner sender: a signature
+on a spoken turn is ignored. `before_prompt_build` prepends the instruction to
+answer for the ear to that turn only. The final reply is synthesized and sent as
+one `message.out` with `spoken` and one audio attachment; audio OpenClaw made
+itself for the reply (auto-TTS) is marked `spoken` instead of being synthesized
+again, and a reply that cannot be synthesized, or has other files, is sent as
+its text.
+
 Native question presentations retain the complete public text fallback, including
 batches and multiple selections. Credential requests retain their native trusted
 Control UI guidance. No structured question capability is advertised; see

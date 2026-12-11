@@ -816,6 +816,8 @@ fn chat(
             .and_then(|id| MessageId::new(id).ok())
             .ok_or_else(|| failed("cannot make a message id".to_owned()))?;
         let whole = ConversationMessage {
+            heard: None,
+            spoken: false,
             suggested_replies: Vec::new(),
             question: None,
             held_task: None,
@@ -861,6 +863,7 @@ fn chat(
 /// buttons alone (ADR 0060).
 fn typed_message(conversation: &ConversationId, person: &Person, text: &str) -> FromBridge {
     FromBridge::MessageIn {
+        spoken: false,
         conversation: conversation.clone(),
         person: person.clone(),
         text: text.to_owned(),
@@ -946,6 +949,8 @@ fn read_agent(
                 &server::pieces(
                     &message.id,
                     &ConversationMessage {
+                        heard: None,
+                        spoken: false,
                         suggested_replies: Vec::new(),
                         question: None,
                         held_task: None,
@@ -1086,6 +1091,7 @@ mod tests {
                 send(
                     id,
                     FromPlugin::MessageOut {
+                        spoken: false,
                         suggested_replies: Vec::new(),
                         conversation: ConversationId::new(*conversation).unwrap(),
                         text: (*text).into(),
@@ -1196,6 +1202,7 @@ mod tests {
             assert_eq!(
                 typed_message(&conversation, &person, text),
                 FromBridge::MessageIn {
+                    spoken: false,
                     conversation: conversation.clone(),
                     person: person.clone(),
                     text: text.into(),

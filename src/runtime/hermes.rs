@@ -79,6 +79,7 @@ const APP_PLUGIN_SUGGESTED_REPLIES: &str =
 const APP_PLUGIN_IMAGE_ELIGIBILITY: &str =
     include_str!("../../channels/hermes/enclos/image_eligibility.py");
 const APP_PLUGIN_INCOMING: &str = include_str!("../../channels/hermes/enclos/incoming.py");
+const APP_PLUGIN_VOICE: &str = include_str!("../../channels/hermes/enclos/voice.py");
 const APP_PLUGIN_QUESTIONS_SKILL: &str =
     include_str!("../../channels/hermes/enclos/skills/app-questions/SKILL.md");
 const GATEWAY: ServiceName = ServiceName::new("gateway");
@@ -386,6 +387,7 @@ impl RuntimeAdapter for Hermes {
                 file("suggested_replies.py", APP_PLUGIN_SUGGESTED_REPLIES)?,
                 file("incoming.py", APP_PLUGIN_INCOMING)?,
                 file("image_eligibility.py", APP_PLUGIN_IMAGE_ELIGIBILITY)?,
+                file("voice.py", APP_PLUGIN_VOICE)?,
                 file("skills/app-questions/SKILL.md", APP_PLUGIN_QUESTIONS_SKILL)?,
             ],
             commands: vec![SandboxCommand::from_words(&[
@@ -1445,6 +1447,7 @@ mod tests {
                 ".hermes/profiles/main/plugins/enclos/suggested_replies.py",
                 ".hermes/profiles/main/plugins/enclos/incoming.py",
                 ".hermes/profiles/main/plugins/enclos/image_eligibility.py",
+                ".hermes/profiles/main/plugins/enclos/voice.py",
                 ".hermes/profiles/main/plugins/enclos/skills/app-questions/SKILL.md",
             ]
         );

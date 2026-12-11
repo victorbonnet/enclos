@@ -694,6 +694,10 @@ impl RuntimeAdapter for OpenClaw {
                     include_str!("../../channels/openclaw/host-messages.js"),
                 ),
                 (
+                    plugin.child("voice.js")?,
+                    include_str!("../../channels/openclaw/voice.js"),
+                ),
+                (
                     plugin.child("openclaw.plugin.json")?,
                     include_str!("../../channels/openclaw/openclaw.plugin.json"),
                 ),

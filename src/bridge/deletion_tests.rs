@@ -438,6 +438,7 @@ fn kept_message(conversation: &str) -> Vec<u8> {
     encode_line(&Envelope::new(
         MessageId::new("out-1").unwrap(),
         FromPlugin::MessageOut {
+            spoken: false,
             suggested_replies: Vec::new(),
             conversation: ConversationId::new(conversation).unwrap(),
             text: "kept".into(),

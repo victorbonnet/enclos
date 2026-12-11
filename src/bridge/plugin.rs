@@ -295,6 +295,7 @@ fn open_on(
                 Capability::FeatureProgress,
                 Capability::AgentUsage,
                 Capability::TaskEvents,
+                Capability::Voice,
             ],
             home: ConversationId::new(home).ok(),
         })
@@ -408,6 +409,7 @@ impl PluginWriter {
         host: bool,
     ) -> Result<MessageId, PluginError> {
         self.send(FromBridge::MessageIn {
+            spoken: false,
             conversation: conversation.clone(),
             person: person.clone(),
             text: text.to_owned(),
@@ -700,6 +702,7 @@ mod tests {
                     send(
                         &mut out,
                         FromPlugin::MessageOut {
+                            spoken: false,
                             suggested_replies: Vec::new(),
                             conversation,
                             text: format!("echo: {text}"),
@@ -854,6 +857,7 @@ mod tests {
 
     fn out_line(id: &str, text: &str) -> Vec<u8> {
         let body = FromPlugin::MessageOut {
+            spoken: false,
             suggested_replies: Vec::new(),
             conversation: ConversationId::new("c-1").unwrap(),
             text: text.into(),

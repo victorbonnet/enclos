@@ -4,7 +4,7 @@ import { randomUUID, timingSafeEqual } from 'node:crypto';
 export const VERSION = 1;
 export const MAX_MESSAGE_BYTES = 1024 * 1024;
 const utf8 = new TextDecoder('utf-8', { fatal: true });
-const known = new Set(['hello', 'message.in', 'ack', 'error', 'policy.context',
+const known = new Set(['hello', 'message.in', 'message.part', 'ack', 'error', 'policy.context',
   'conversation.rename', 'conversation.delete', 'held_task.resume', 'task.get', 'turn.abort', 'routine.request', 'model.request', 'question.answer', 'question.sync']);
 
 export class ProtocolError extends Error {
@@ -39,6 +39,12 @@ export function decode(line) {
       checkedId(value.conversation, 'conversation'); checkedId(value.person, 'person');
       if (typeof value.text !== 'string') throw new Error('text must be text');
       if (value.attachments != null && !Array.isArray(value.attachments)) throw new Error('attachments must be an array');
+      if (value.files != null && !Array.isArray(value.files)) throw new Error('files must be an array');
+      if (value.spoken != null && typeof value.spoken !== 'boolean') throw new Error('spoken must be true or false');
+    } else if (value.type === 'message.part') {
+      // Its other fields are checked by the clip's receiver, whose refusal
+      // names the `message.in` the part belongs to.
+      checkedId(value.message, 'message');
     } else if (value.type === 'conversation.delete') {
       checkedId(value.conversation, 'conversation');
     } else if (value.type === 'held_task.resume') {

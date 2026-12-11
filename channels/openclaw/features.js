@@ -1,5 +1,6 @@
 import path from 'node:path';
 import { checkedId, message } from './protocol.js';
+import { SPOKEN_INSTRUCTION } from './voice.js';
 
 const line = (text, maximum) => [...String(text).replace(/[\x00-\x1f\x7f-\x9f]/gu, ' ').replace(/\s+/gu, ' ').trim()].slice(0, maximum).join('');
 
@@ -18,7 +19,7 @@ export function commandCatalog(native, cfg) {
 }
 
 export function registerFeatures(api, { findTurn, assertTurn, running }) {
-  if (typeof api.on !== 'function') return { tools: false, policy: false };
+  if (typeof api.on !== 'function') return { tools: false, policy: false, context: false };
   const observe = (phase, event, ctx) => {
     const turn = findTurn(ctx);
     if (!turn) return;
@@ -48,14 +49,16 @@ export function registerFeatures(api, { findTurn, assertTurn, running }) {
   api.on('before_tool_call', (event, ctx) => { observe('start', event, ctx); });
   api.on('after_tool_call', (event, ctx) => { observe('end', event, ctx); });
   const policy = typeof api.registerTool === 'function';
+  // A turn's own context: that it is spoken (ADR 0085), and the sandbox's
+  // policy where the agent can ask for access.
+  api.on('before_prompt_build', (_event, ctx) => {
+    const turn = findTurn(ctx);
+    if (!turn) return;
+    assertTurn(turn);
+    const text = [turn.spoken ? SPOKEN_INSTRUCTION : undefined, policy ? turn.active.transport.state.policyContext : undefined].filter(Boolean).join('\n\n');
+    if (text) return { prependContext: text };
+  });
   if (policy) {
-    api.on('before_prompt_build', (_event, ctx) => {
-      const turn = findTurn(ctx);
-      if (!turn) return;
-      assertTurn(turn);
-      const text = turn.active.transport.state.policyContext;
-      if (text) return { prependContext: text };
-    });
     api.registerTool({ contextVersion: 2, create(ctx) {
       const turn = findTurn(ctx);
       if (!turn || typeof ctx.assertInvocationCurrent !== 'function') return null;
@@ -85,5 +88,5 @@ export function registerFeatures(api, { findTurn, assertTurn, running }) {
       };
     } }, { name: 'enclos_request_access', workspaceAccess: false });
   }
-  return { tools: true, policy };
+  return { tools: true, policy, context: true };
 }

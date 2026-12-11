@@ -68,6 +68,7 @@ def _hermes_stand_ins() -> dict:
         TEXT = "text"
         PHOTO = "photo"
         DOCUMENT = "document"
+        VOICE = "voice"
 
     modules = {
         "gateway": types.ModuleType("gateway"),
@@ -112,7 +113,7 @@ def setUpModule():
     from gateway.config import PlatformConfig
 
 
-from enclos import held_tasks, protocol, questions, runtime_approvals, task_events  # noqa: E402
+from enclos import held_tasks, protocol, questions, runtime_approvals, task_events, voice  # noqa: E402
 
 TOKEN = "t" * 64
 
@@ -911,6 +912,323 @@ class AdapterTest(unittest.IsolatedAsyncioTestCase):
         self.adapter._incoming.cleanup(now=10**12)
         self.assertFalse(os.path.exists(event.media_urls[0]))
         self.assertEqual(os.listdir(root), [])
+        writer.close()
+
+    # Spoken turns (ADR 0085, proposed), with a stand-in for Hermes's speech.
+
+    async def spoken_hello(self, reader, writer, bridge=("voice",), hermes=True) -> list:
+        """The hello of a bridge that sends spoken turns, and the capabilities named back.
+        Whether Hermes hears and speaks is `hermes`, never read from an installed Hermes:
+        reading it imports Hermes's speech modules into every later test."""
+        writer.write(line("hello", token=TOKEN, capabilities=list(bridge)))
+        await writer.drain()
+        if hermes is None:
+            answer = json.loads(await asyncio.wait_for(reader.readline(), 5))
+        else:
+            with patch.object(voice, "available", return_value=hermes):
+                answer = json.loads(await asyncio.wait_for(reader.readline(), 5))
+        self.assertEqual(answer["type"], "hello")
+        return answer["capabilities"]
+
+    def clip(self, data: bytes = b"RIFF", **fields) -> tuple[bytes, str]:
+        """A spoken `message.in` with its voice clip's bytes, and its id."""
+        import base64
+        begin = line("message.in", conversation="c-1", person="alice@example.com", text="",
+                     files=[{"name": "turn.wav", "mime": "audio/wav", "size": len(data)}], **{"spoken": True, **fields})
+        message_id = json.loads(begin)["id"]
+        part = line("message.part", message=message_id, file=0, offset=0,
+                    data=base64.urlsafe_b64encode(data).decode().rstrip("="))
+        return begin + part, message_id
+
+    async def frames(self, reader, count: int) -> list:
+        return [json.loads(await asyncio.wait_for(reader.readline(), 5)) for _ in range(count)]
+
+    def audio(self, name: str) -> str:
+        path = os.path.join(self.dir, name)
+        with open(path, "wb") as f:
+            f.write(b"ID3")
+        return path
+
+    async def test_voice_is_named_only_when_the_bridge_and_hermes_both_allow(self):
+        for bridge, hermes, named in ((("voice",), True, True), (("voice",), False, False), ((), True, False)):
+            with self.subTest(bridge=bridge, hermes=hermes):
+                reader, writer = await self.bridge()
+                self.assertEqual("voice" in await self.spoken_hello(reader, writer, bridge, hermes), named)
+                writer.close()
+                for _ in range(250):
+                    if self.adapter._bridge is None:
+                        break
+                    await asyncio.sleep(0.02)
+
+    async def test_hermes_without_its_speech_modules_names_no_voice(self):
+        # No speech module of Hermes's can be imported, whatever is installed.
+        absent = {name: None for name in ("speech", "speech.transcription", "speech.transcription.transcriber",
+                                          "tools", "tools.tts_tool")}
+        with patch.dict(sys.modules, absent):
+            self.assertFalse(voice.available(self.adapter))
+            reader, writer = await self.bridge()
+            self.assertNotIn("voice", await self.spoken_hello(reader, writer, hermes=None))
+            writer.close()
+
+    async def test_a_voice_clip_is_heard_then_given_to_the_runtime_as_the_persons_words(self):
+        reader, writer = await self.bridge()
+        await self.spoken_hello(reader, writer)
+        sent, message_id = self.clip()
+        heard_paths = []
+
+        def hear(adapter, path):
+            with open(path, "rb") as f:
+                heard_paths.append((path, f.read()))
+            return "What is the weather in Paris?"
+
+        with patch.object(voice, "heard", side_effect=hear):
+            writer.write(sent)
+            await writer.drain()
+            heard, ack = await self.frames(reader, 2)
+        root = os.path.join(self.dir, "app", "incoming", "main")
+        self.assertTrue(heard_paths[0][0].startswith(root + os.sep))
+        self.assertEqual(heard_paths[0][1], b"RIFF")
+        self.assertEqual({k: v for k, v in heard.items() if k not in ("v", "id")},
+                         {"type": "message.heard", "of": message_id, "text": "What is the weather in Paris?"})
+        self.assertEqual((ack["type"], ack["of"]), ("ack", message_id))
+        # Not kept: the bridge does not acknowledge it
+        self.assertEqual(self.adapter._outbox.pending(), [])
+        [event] = self.adapter.received
+        self.assertEqual((event.text, event.message_type, event.message_id),
+                         ("What is the weather in Paris?", "voice", message_id))
+        self.assertEqual(event.channel_prompt, protocol.SPOKEN_PROMPT)
+        self.assertFalse(hasattr(event, "media_urls"))
+        # The words it was given are the message's, as a typed one's are
+        self.assertEqual(event.raw_message["text"], event.text)
+        self.assertNotIn("signed", event.raw_message)
+        # Sent again once the runtime has it: acknowledged, not heard twice
+        with patch.object(voice, "heard", side_effect=AssertionError("heard twice")):
+            writer.write(sent)
+            await writer.drain()
+            [again] = await self.frames(reader, 1)
+        self.assertEqual((again["type"], again["of"]), ("ack", message_id))
+        self.assertEqual(len(self.adapter.received), 1)
+        writer.close()
+
+    async def test_a_clip_that_cannot_be_transcribed_is_refused_and_starts_no_turn(self):
+        reader, writer = await self.bridge()
+        await self.spoken_hello(reader, writer)
+        sent, message_id = self.clip()
+        with patch.object(voice, "heard", return_value=None):
+            writer.write(sent)
+            await writer.drain()
+            [error] = await self.frames(reader, 1)
+        self.assertEqual((error["type"], error["code"], error["of"]), ("error", "unsupported", message_id))
+        self.assertEqual(error["message"], voice.NOT_HEARD)
+        self.assertEqual(self.adapter.received, [])
+        self.assertIsNone(self.adapter._spoken_turn("c-1"))
+        self.assertNotIn(message_id, self.adapter._seen)
+        writer.close()
+
+    async def test_a_voice_clip_outside_a_spoken_message_or_another_file_in_one_is_refused(self):
+        import base64
+        reader, writer = await self.bridge()
+        await self.spoken_hello(reader, writer)
+        wav = {"name": "turn.wav", "mime": "audio/wav", "size": 4}
+        pdf = {"name": "doc.pdf", "mime": "application/pdf", "size": 4}
+        with patch.object(voice, "heard", side_effect=AssertionError("heard")):
+            for fields in ({"files": [wav]}, {"files": [wav], "spoken": False}, {"files": [pdf], "spoken": True},
+                           {"files": [wav, wav], "spoken": True}, {"spoken": True}, {"files": [wav], "spoken": "yes"}):
+                with self.subTest(fields=fields):
+                    begin = line("message.in", conversation="c-1", person="alice@example.com", text="", **fields)
+                    writer.write(begin)
+                    await writer.drain()
+                    [error] = await self.frames(reader, 1)
+                    self.assertEqual((error["type"], error["code"], error["of"]),
+                                     ("error", "bad_message", json.loads(begin)["id"]))
+                    # Its bytes, which follow, are passed over
+                    writer.write(line("message.part", message=json.loads(begin)["id"], file=0, offset=0,
+                                      data=base64.urlsafe_b64encode(b"RIFF").decode().rstrip("=")))
+            writer.write(line("message.in", conversation="c-1", person="alice@example.com", text="typed"))
+            await writer.drain()
+            [ack] = await self.frames(reader, 1)
+        self.assertEqual(ack["type"], "ack")
+        self.assertEqual([e.text for e in self.adapter.received], ["typed"])
+        self.assertEqual(os.listdir(os.path.join(self.dir, "app")).count("incoming"), 0)
+        writer.close()
+
+    async def test_spoken_words_need_no_transcription(self):
+        reader, writer = await self.bridge()
+        await self.spoken_hello(reader, writer)
+        begin = line("message.in", conversation="c-1", person="alice@example.com", text="Catch me up.", spoken=True)
+        with patch.object(voice, "heard", side_effect=AssertionError("heard")):
+            writer.write(begin)
+            await writer.drain()
+            # No `message.heard`: the bridge has the words
+            [ack] = await self.frames(reader, 1)
+        self.assertEqual((ack["type"], ack["of"]), ("ack", json.loads(begin)["id"]))
+        [event] = self.adapter.received
+        self.assertEqual((event.text, event.message_type, event.channel_prompt),
+                         ("Catch me up.", "voice", protocol.SPOKEN_PROMPT))
+        self.assertEqual(self.adapter._spoken_turn("c-1"), json.loads(begin)["id"])
+        writer.close()
+
+    async def test_the_answer_to_a_spoken_turn_is_sent_said_and_only_while_it_is_answered(self):
+        reader, writer = await self.bridge()
+        await self.spoken_hello(reader, writer)
+        self.assertFalse(self.adapter._should_auto_tts_for_chat("c-1"))
+        begin = line("message.in", conversation="c-1", person="alice@example.com", text="Catch me up.", spoken=True)
+        message_id = json.loads(begin)["id"]
+        writer.write(begin)
+        await writer.drain()
+        await self.frames(reader, 1)
+        [event] = self.adapter.received
+        self.assertTrue(self.adapter._should_auto_tts_for_chat("c-1"))
+        self.assertFalse(self.adapter._should_auto_tts_for_chat("c-2"))
+        # Hermes's automatic speech, as its adapter calls it, then the answer's text
+        result = await self.adapter.play_tts(chat_id="c-1", audio_path=self.audio("tts_reply_1.mp3"),
+                                             caption=None, metadata={"notify": True})
+        self.assertTrue(result.success)
+        await self.adapter.send("c-1", "Sunny, around twenty degrees.", reply_to=message_id)
+        said, text = await self.frames(reader, 2)
+        self.assertEqual((said["type"], said["kind"], said["reply_to"], said["text"], said["spoken"]),
+                         ("message.out", "reply", message_id, "", True))
+        [audio] = said["attachments"]
+        self.assertEqual((audio["mime"], audio["name"], audio["size"]), ("audio/mpeg", "tts_reply_1.mp3", 3))
+        self.assertTrue(os.path.isfile(os.path.join(self.dir, "app", "media", audio["file"])))
+        self.assertEqual((text["text"], text["reply_to"]), ("Sunny, around twenty degrees.", message_id))
+        self.assertNotIn("spoken", text)
+        self.assertNotIn("attachments", text)
+        # Kept until the bridge acknowledges it, as every message of the agent's
+        self.assertIn(said["id"], [kept["id"] for kept in self.adapter._outbox.pending()])
+        # An Ogg file the agent sends meanwhile is said too; a file that is no audio goes as a file
+        await self.adapter.send_voice("c-1", self.audio("own.ogg"), caption="Listen")
+        await self.adapter.send_voice("c-1", self.audio("notes.bin"))
+        own, other = await self.frames(reader, 2)
+        self.assertEqual((own["spoken"], own["text"], own["attachments"][0]["mime"]), (True, "Listen", "audio/ogg"))
+        self.assertNotIn("spoken", other)
+        # The turn ended: nothing is said any more
+        await self.adapter.on_processing_complete(event, None)
+        self.assertFalse(self.adapter._should_auto_tts_for_chat("c-1"))
+        await self.adapter.play_tts(chat_id="c-1", audio_path=self.audio("later.mp3"))
+        [later] = await self.frames(reader, 1)
+        self.assertNotIn("spoken", later)
+        self.assertEqual(len(later["attachments"]), 1)
+        writer.close()
+
+    async def test_a_spoken_message_that_comes_while_a_turn_runs_is_said_only_from_its_own_turn(self):
+        reader, writer = await self.bridge()
+        await self.spoken_hello(reader, writer)
+        with patch.object(self.adapter, "_session_busy", return_value=True):
+            begin = line("message.in", conversation="c-1", person="alice@example.com", text="And then?", spoken=True)
+            writer.write(begin)
+            await writer.drain()
+            await self.frames(reader, 1)
+        [event] = self.adapter.received
+        # The turn that runs is another message's: its answer is not said
+        self.assertFalse(self.adapter._should_auto_tts_for_chat("c-1"))
+        await self.adapter.on_processing_complete(types.SimpleNamespace(message_id="another"), None)
+        self.assertFalse(self.adapter._should_auto_tts_for_chat("c-1"))
+        # Hermes starts the spoken message's own turn: said from here, until it ends
+        await self.adapter.on_processing_start(event)
+        self.assertTrue(self.adapter._should_auto_tts_for_chat("c-1"))
+        await self.adapter.on_processing_complete(event, None)
+        self.assertFalse(self.adapter._should_auto_tts_for_chat("c-1"))
+        self.assertFalse(self.adapter._spoken_waiting)
+        writer.close()
+
+    async def test_a_spoken_turn_stopped_while_its_clip_is_transcribed_starts_no_turn(self):
+        import threading
+        reader, writer = await self.bridge()
+        await self.spoken_hello(reader, writer)
+        sent, message_id = self.clip()
+        transcribing, go_on = threading.Event(), threading.Event()
+
+        def hear(adapter, path):
+            transcribing.set()
+            go_on.wait(5)
+            return "Never mind."
+
+        with patch.object(voice, "heard", side_effect=hear):
+            writer.write(sent)
+            await writer.drain()
+            await asyncio.to_thread(transcribing.wait, 5)
+            stop = line("turn.abort", conversation="c-1", of=message_id)
+            writer.write(stop)
+            await writer.drain()
+            [stopped] = await self.frames(reader, 1)
+            self.assertEqual((stopped["type"], stopped["of"]), ("ack", json.loads(stop)["id"]))
+            go_on.set()
+            heard, ack = await self.frames(reader, 2)
+        # The person sees what was heard; the runtime is given nothing, and the
+        # message is done with
+        self.assertEqual((heard["type"], heard["text"]), ("message.heard", "Never mind."))
+        self.assertEqual((ack["type"], ack["of"]), ("ack", message_id))
+        self.assertEqual(self.adapter.received, [])
+        self.assertFalse(self.adapter._unheard)
+        self.assertFalse(self.adapter._should_auto_tts_for_chat("c-1"))
+        writer.close()
+
+    async def test_a_typed_message_or_a_turn_the_runtime_did_not_take_ends_the_spoken_turn(self):
+        reader, writer = await self.bridge()
+        await self.spoken_hello(reader, writer)
+        writer.write(line("message.in", conversation="c-1", person="alice@example.com", text="Go on.", spoken=True))
+        await writer.drain()
+        await self.frames(reader, 1)
+        self.assertTrue(self.adapter._should_auto_tts_for_chat("c-1"))
+        writer.write(line("message.in", conversation="c-1", person="alice@example.com", text="typed instead"))
+        await writer.drain()
+        await self.frames(reader, 1)
+        self.assertFalse(self.adapter._should_auto_tts_for_chat("c-1"))
+        # The runtime fails to take a spoken message: the connection ends, and nothing is said
+        self.adapter.failures.append(RuntimeError("no room"))
+        writer.write(line("message.in", conversation="c-1", person="alice@example.com", text="Again.", spoken=True))
+        await writer.drain()
+        self.assertEqual(await asyncio.wait_for(reader.readline(), 5), b"")
+        self.assertFalse(self.adapter._should_auto_tts_for_chat("c-1"))
+        writer.close()
+
+    async def test_a_clip_the_runtime_did_not_take_closes_the_connection_to_be_sent_again(self):
+        reader, writer = await self.bridge()
+        await self.spoken_hello(reader, writer)
+        sent, message_id = self.clip()
+        self.adapter.failures.append(RuntimeError("no room"))
+        with patch.object(voice, "heard", return_value="Hello."):
+            writer.write(sent)
+            await writer.drain()
+            [heard] = await self.frames(reader, 1)
+            self.assertEqual(heard["type"], "message.heard")
+            self.assertEqual(await asyncio.wait_for(reader.readline(), 5), b"")
+            writer.close()
+            self.assertNotIn(message_id, self.adapter._seen)
+            self.assertIsNone(self.adapter._spoken_turn("c-1"))
+            # Sent again whole on the next connection: one turn
+            for _ in range(250):
+                if self.adapter._bridge is None:
+                    break
+                await asyncio.sleep(0.02)
+            reader, writer = await self.bridge()
+            await self.spoken_hello(reader, writer)
+            writer.write(sent)
+            await writer.drain()
+            heard, ack = await self.frames(reader, 2)
+        self.assertEqual((ack["type"], ack["of"]), ("ack", message_id))
+        self.assertEqual([e.text for e in self.adapter.received], ["Hello."])
+        writer.close()
+
+    async def test_a_transcript_is_checked_as_the_typed_text_it_would_be(self):
+        reader, writer = await self.bridge()
+        await self.spoken_hello(reader, writer)
+        for transcript, answer in (("/approve", runtime_approvals.TYPED_ANSWER), ("/deny always", runtime_approvals.TYPED_ANSWER),
+                                   ("/sethome", protocol.HOME_ANSWER)):
+            with self.subTest(transcript=transcript):
+                sent, message_id = self.clip()
+                with patch.object(voice, "heard", return_value=transcript):
+                    writer.write(sent)
+                    await writer.drain()
+                    heard, refusal, ack = await self.frames(reader, 3)
+                self.assertEqual((heard["type"], heard["text"]), ("message.heard", transcript))
+                self.assertEqual((refusal["type"], refusal["text"], refusal["reply_to"]),
+                                 ("message.out", answer, message_id))
+                self.assertNotIn("spoken", refusal)
+                self.assertEqual((ack["type"], ack["of"]), ("ack", message_id))
+                self.assertEqual(self.adapter.received, [])
+                self.assertFalse(self.adapter._should_auto_tts_for_chat("c-1"))
         writer.close()
 
     async def test_a_line_over_the_limit_closes_the_connection(self):
