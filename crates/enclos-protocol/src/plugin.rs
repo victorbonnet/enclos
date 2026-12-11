@@ -612,8 +612,8 @@ mod capability_list_tests {
     use super::Capability;
 
     /// A capability added to the enum is added to `Capability::ALL`: the
-    /// match below stops compiling until it is named here, and the count
-    /// beside it is the list's length.
+    /// list holds as many as the enum has variants in this file, less
+    /// `Unknown`, each once, and the match below names each.
     #[test]
     fn every_capability_is_listed_once_under_its_wire_name() {
         fn named(capability: Capability) -> bool {
@@ -655,7 +655,19 @@ mod capability_list_tests {
                 Capability::Unknown => false,
             }
         }
-        assert_eq!(Capability::ALL.len(), 34);
+        let source = include_str!("plugin.rs");
+        let body = &source[source.find("pub enum Capability {").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        // A variant starts a line at the enum's indent with a capital.
+        let variants = body
+            .lines()
+            .filter(|line| {
+                line.strip_prefix("    ")
+                    .and_then(|rest| rest.chars().next())
+                    .is_some_and(|first| first.is_ascii_uppercase())
+            })
+            .count();
+        assert_eq!(Capability::ALL.len() + 1, variants);
         let mut names = Vec::new();
         for capability in Capability::ALL {
             assert!(named(*capability));
