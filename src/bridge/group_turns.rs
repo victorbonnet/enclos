@@ -514,6 +514,7 @@ impl Hub {
             .send_as(
                 sent,
                 FromBridge::MessageIn {
+                    spoken: false,
                     conversation,
                     person,
                     text: text.to_owned(),

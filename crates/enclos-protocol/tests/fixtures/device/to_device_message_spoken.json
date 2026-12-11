@@ -1,0 +1,1 @@
+{"v":1,"id":"m-9","type":"message","conversation":"c-42","agent":"lab/main","from":"alice@example.com","text":"","kind":"message","time":1763164801,"seq":44,"attachments":[{"id":"0f8fad5b-d9cb-469f-a165-70867728950e","mime":"audio/wav","name":"turn.wav","size":96044}],"spoken":true,"heard":"What is the weather in Paris?"}

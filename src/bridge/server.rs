@@ -1599,7 +1599,28 @@ impl Hub {
                         attachments,
                         reply_to,
                         task_event,
+                        spoken,
                     } => {
+                        // A spoken reply is its audio, one file (ADR 0085,
+                        // proposed): anything else would come back after
+                        // every `hello`, so it is refused and acknowledged.
+                        if spoken
+                            && !(!matches!(
+                                kind,
+                                enclos_protocol::plugin::OutKind::Status
+                                    | enclos_protocol::plugin::OutKind::TaskEvent
+                            ) && incoming::takes_voice(&hub, &agent)
+                                && matches!(&attachments[..], [a] if a.mime.to_ascii_lowercase().starts_with("audio/")))
+                        {
+                            let _ = acks.send(FromBridge::Error(ErrorBody {
+                                of: Some(message.id.clone()),
+                                code: ErrorCode::BadMessage,
+                                message: "a spoken message.out is the agent's, with one audio attachment, from a plugin that names `voice`"
+                                    .to_owned(),
+                            }));
+                            let _ = acks.ack(&message.id);
+                            continue;
+                        }
                         match store.deletion_started(conversation.as_str()) {
                             Ok(false) => {}
                             // Its conversation is going: dropped, and
@@ -1715,6 +1736,8 @@ impl Hub {
                             From::Agent
                         };
                         let whole = ConversationMessage {
+                            heard: None,
+                            spoken,
                             suggested_replies: if kind == "status" || kind == "task_event" {
                                 vec![]
                             } else {
@@ -1815,6 +1838,46 @@ impl Hub {
                                 }
                             }
                             Err(e) => eprintln!("enclos app: {agent}: cannot record an ack: {e}"),
+                        }
+                    }
+                    // What the runtime heard in a spoken turn's voice clip
+                    // (ADR 0085, proposed): kept once, for a spoken message
+                    // of this agent's own, and passed on; anything else is
+                    // dropped. Not acknowledged.
+                    FromPlugin::MessageHeard { of, text } => {
+                        hub.pace_signals(&agent);
+                        let text: String = text
+                            .trim()
+                            .chars()
+                            .take(enclos_protocol::device::MAX_HEARD_CHARS)
+                            .collect();
+                        let to = agent.split_once('/').unwrap_or_default();
+                        if text.is_empty() || enclos_protocol::visible::has_hidden(&text, true) {
+                            eprintln!(
+                                "enclos app: {agent}: what it heard is not text to show: dropped"
+                            );
+                        } else {
+                            match store.set_heard(of.as_str(), to, &text) {
+                                Ok(Some((conversation, seq))) => {
+                                    if let (Ok(Some(owner)), Ok(conversation)) = (
+                                        store.owner(&conversation),
+                                        ConversationId::new(conversation),
+                                    ) {
+                                        hub.deliver(
+                                            &owner,
+                                            ToDevice::MessageHeard {
+                                                conversation,
+                                                seq,
+                                                text,
+                                            },
+                                        );
+                                    }
+                                }
+                                Ok(None) => {}
+                                Err(e) => {
+                                    eprintln!("enclos app: {agent}: what it heard is not kept: {e}")
+                                }
+                            }
                         }
                     }
                     FromPlugin::Typing { conversation, on } => {
@@ -2073,6 +2136,23 @@ impl Hub {
             }
             t.release();
         }
+        // Marked after it is stored, and only with its audio kept: not
+        // marked (no audio, a write that failed, a crash between the two),
+        // a spoken reply is shown as the message it also is, and is still
+        // delivered.
+        let spoken = whole.spoken
+            && !stored.is_empty()
+            && pieces.first().is_some_and(|(first, _)| {
+                store
+                    .mark_spoken(first)
+                    .inspect_err(|e| {
+                        eprintln!(
+                            "enclos app: {}: a spoken reply is not marked as one: {e}",
+                            whole.agent
+                        )
+                    })
+                    .is_ok()
+            });
         let last = seqs.last().copied();
         let mut files: Vec<Attachment> = stored.into_iter().map(attachment_info).collect();
         if let Some(owner) = store.owner(conversation).map_err(|e| e.to_string())? {
@@ -2082,6 +2162,8 @@ impl Hub {
             if let Some(last) = last
                 && whole.kind != "status"
                 && whole.kind != "task_event"
+                // A spoken reply's audio alone says nothing to push
+                && !(whole.spoken && whole.text.is_empty())
             {
                 self.push_if_away(store, &owner, &whole.agent, conversation, last, &whole.text);
             }
@@ -2096,6 +2178,8 @@ impl Hub {
                         } else {
                             vec![]
                         },
+                        // The piece that carries the audio
+                        spoken: spoken && !files.is_empty(),
                         attachments: std::mem::take(&mut files),
                         ..whole.clone()
                     }),
@@ -2126,6 +2210,34 @@ impl Hub {
         Ok(())
     }
 
+    /// Settles a stored spoken turn `agent`'s plugin takes no more, and
+    /// tells the device it came from: a voice clip as a message with files
+    /// that failed, with its notice in the conversation; spoken words as
+    /// the refusal a new one would get.
+    fn refuse_spoken(&self, store: &Store, agent: &str, id: &str) -> Result<(), String> {
+        if !store
+            .attachments_of(id)
+            .map_err(|e| e.to_string())?
+            .is_empty()
+        {
+            return self.refuse_incoming(store, agent, id, incoming::NO_VOICE);
+        }
+        if let Some((device, operation)) = store
+            .refuse_spoken_words(id, agent)
+            .map_err(|e| e.to_string())?
+        {
+            let devices = self.devices.lock().expect("not poisoned");
+            if let Some((_, sender, _)) = devices.get(&device) {
+                let _ = sender.send(ToDevice::Error(ErrorBody {
+                    of: Some(MessageId::new(operation).map_err(|e| e.to_string())?),
+                    code: ErrorCode::Unsupported,
+                    message: incoming::NO_VOICE.to_owned(),
+                }));
+            }
+        }
+        Ok(())
+    }
+
     /// Gives `agent`'s plugin the messages still pending for it, opening
     /// its connection if it is not open, each with the id it was stored
     /// with: the plugin drops one it has had already.
@@ -2150,7 +2262,7 @@ impl Hub {
         self.open_plugin(agent, wait)?;
         // The plugins lock is let go before writing: a write waits for the
         // plugin to read, up to the plugin leg's write timeout
-        let (out, generation, takes_files, takes_images) = {
+        let (out, generation, takes_files, takes_images, takes_voice) = {
             let plugins = self.plugins.lock().expect("not poisoned");
             let Some(plugin) = plugins.get(agent) else {
                 return Err(format!("{agent}'s app channel closed").into());
@@ -2160,6 +2272,7 @@ impl Hub {
                 plugin.generation,
                 plugin.capabilities.contains(&Capability::IncomingFiles),
                 plugin.capabilities.contains(&Capability::IncomingImages),
+                plugin.capabilities.contains(&Capability::Voice),
             )
         };
         let host = store.host_person().map_err(|e| e.to_string())?;
@@ -2185,11 +2298,23 @@ impl Hub {
                 }
                 continue;
             }
+            // A spoken turn goes only to a plugin that takes one (ADR 0085,
+            // proposed). Stored for one that no longer does (its runtime
+            // came back without speech), it is refused and settled: waiting
+            // would hold every later message of its conversation behind it.
+            if message.spoken && !takes_voice {
+                self.refuse_spoken(store, agent, &message.id)?;
+                eprintln!(
+                    "enclos app: {agent}: a spoken turn is refused: its app channel takes none now"
+                );
+                continue;
+            }
             // A message with files goes whole, to a plugin that takes them,
             // or waits: never as its text alone (ADR 0076, proposed).
             let files = match incoming::stored_files(self, store, &message.id) {
                 Ok(files)
                     if files.is_empty()
+                        || message.spoken
                         || (takes_files
                             && (takes_images
                                 || !files.iter().any(|(f, _)| f.mime.starts_with("image/")))) =>
@@ -2221,7 +2346,10 @@ impl Hub {
             // A message with files is never signed: the signature covers its
             // text, not its files, so it would vouch for bytes it never saw
             // (ADR 0077, proposed).
-            let signed = if files.is_empty() {
+            // Nor is a spoken turn: its words are to be answered as speech
+            // heard inside the sandbox would be (ADR 0085, proposed).
+            let spoken = message.spoken;
+            let signed = if files.is_empty() && !spoken {
                 self.host_signature(store, agent, &message, from_host)
             } else {
                 None
@@ -2237,6 +2365,7 @@ impl Hub {
                 person: Person::new(message.person).map_err(|e| e.to_string())?,
                 text: message.text,
                 signed,
+                spoken,
             };
             let id = MessageId::new(message.id.clone()).map_err(|e| e.to_string())?;
             if let Err(e) = incoming::send_with_files(&mut plugin.writer, &id, body, files) {
@@ -2439,6 +2568,8 @@ pub(super) fn message_frame(store: &Store, m: super::store::Message) -> Result<T
         .map(attachment_info)
         .collect();
     Ok(ToDevice::Message(ConversationMessage {
+        heard: m.heard,
+        spoken: m.spoken,
         suggested_replies: m.suggested_replies,
         question: m.question,
         held_task: m.held_task,
@@ -4330,16 +4461,34 @@ fn run_session(
             FromDevice::GroupStop { conversation } => {
                 group_turns::stop_group(hub, store, person, conversation.as_str())?;
             }
-            FromDevice::MessageSend { conversation, text } => {
-                if let Some(answer) = send(
-                    hub,
-                    store,
-                    device,
-                    &conversation,
-                    message.id,
-                    text,
-                    SendWait::ForRestart,
-                )? {
+            FromDevice::MessageSend {
+                conversation,
+                text,
+                spoken,
+            } => {
+                let answered = if spoken {
+                    send_written(
+                        hub,
+                        store,
+                        device,
+                        &conversation,
+                        message.id,
+                        text,
+                        SendWait::ForRestart,
+                        Wrote::Spoken,
+                    )
+                } else {
+                    send(
+                        hub,
+                        store,
+                        device,
+                        &conversation,
+                        message.id,
+                        text,
+                        SendWait::ForRestart,
+                    )
+                };
+                if let Some(answer) = answered? {
                     // After the echo, which the outbox holds
                     drain(hub, store, link, &device.id, person, outbox, &mut sent)?;
                     link.send(answer)?;
@@ -4765,8 +4914,28 @@ fn send_history(
                 .map_err(|e| e.to_string())?;
         }
     }
+    // What was heard in a spoken message this device already has: its words
+    // can have come while it was away, and no later `seq` carries them
+    // (ADR 0085, proposed). The latest few, which a device takes again.
+    if since > 0 {
+        for (conversation, seq, text) in store
+            .heard_until(person, since, HEARD_AGAIN)
+            .map_err(|e| e.to_string())?
+        {
+            if let Ok(conversation) = ConversationId::new(conversation) {
+                link.send(ToDevice::MessageHeard {
+                    conversation,
+                    seq,
+                    text,
+                })?;
+            }
+        }
+    }
     Ok(HistoryCursor { synced, sent })
 }
+
+/// How many heard spoken messages a sync tells again.
+const HEARD_AGAIN: usize = 20;
 
 /// The person forgot this host on `device`: its row goes, so its keys
 /// open no connection again ("an unknown device"), and the log says so.
@@ -5540,6 +5709,10 @@ enum Wrote {
     /// the task's title and question, which the agent wrote. Sent as the
     /// person's message, and never signed as their own words.
     Bridge,
+    /// The person, to be answered aloud: a spoken turn whose words need no
+    /// transcription (ADR 0085, proposed). Only for one agent whose plugin
+    /// names `voice`; never signed.
+    Spoken,
 }
 
 /// [`send`], saying who wrote `text`.
@@ -5622,7 +5795,44 @@ fn send_written(
         .map_err(|e| e.to_string())?
         .is_some();
     let name = format!("{sandbox}/{agent}");
+    if wrote == Wrote::Spoken {
+        let refused = |code, message: &str| {
+            Ok(Some(ToDevice::Error(ErrorBody {
+                of: Some(id.clone()),
+                code,
+                message: message.to_owned(),
+            })))
+        };
+        if group {
+            let why = "A spoken turn goes to one agent, not to a group.";
+            return refused(ErrorCode::NotAllowed, why);
+        }
+        if text.is_empty() {
+            return refused(ErrorCode::BadMessage, "a spoken message.send has a text");
+        }
+        // Nothing is stored for a plugin that takes no spoken turn, or
+        // that cannot be asked now: the device says so and sends again.
+        // One sent again was stored the first time, and is not refused as
+        // new: "nothing was sent" would have the device send it twice.
+        let sent_before = store
+            .has_origin(&format!("{}/{}", device.id, id.as_str()))
+            .map_err(|e| e.to_string())?;
+        if !sent_before {
+            if let Err(failure) = hub.open_plugin(&name, plugin::HELLO_TIMEOUT) {
+                let why = format!(
+                    "{}: nothing was sent; send it again once the agent can be reached",
+                    failure.why
+                );
+                return refused(ErrorCode::AgentUnavailable, &why);
+            }
+            if !incoming::takes_voice(hub, &name) {
+                return refused(ErrorCode::Unsupported, incoming::NO_VOICE);
+            }
+        }
+    }
     let echo = ConversationMessage {
+        heard: None,
+        spoken: wrote == Wrote::Spoken,
         suggested_replies: Vec::new(),
         question: None,
         held_task: None,
@@ -5690,6 +5900,13 @@ fn send_written(
             person,
             &echo.text,
         ),
+        Wrote::Spoken => store.add_spoken_from_device(
+            &origin,
+            &stored_as,
+            conversation.as_str(),
+            person,
+            &echo.text,
+        ),
     };
     if let Added::New(seq) = added.map_err(|e| e.to_string())? {
         hub.deliver(
@@ -5743,6 +5960,7 @@ mod connection_end_tests {
     mod artefacts_tests;
     mod incoming_tests;
     mod restart_tests;
+    mod spoken_tests;
 
     /// A bridge on a free port of the loopback, serving `lab/main`, whose
     /// plugin listens at `<folder>/main.sock`, with the transport's WhoIs
@@ -6148,6 +6366,7 @@ mod connection_end_tests {
                             answer(FromPlugin::Ack { of: message.id });
                             if long {
                                 answer(FromPlugin::MessageOut {
+                                    spoken: false,
                                     suggested_replies: Vec::new(),
                                     conversation,
                                     text: "é".repeat(150_000),
@@ -7100,6 +7319,7 @@ printf '%s\n' '{"sandbox":"lab","runtime":"hermes","installed":true,"login":"enc
         device.send(
             id,
             FromDevice::MessageSend {
+                spoken: false,
                 conversation: ConversationId::new("c-1").unwrap(),
                 text: text.to_owned(),
             },
@@ -7764,6 +7984,7 @@ printf '%s\n' '{"sandbox":"lab","runtime":"hermes","installed":true,"login":"enc
         plugin_that(&bridge.socket, move |mut lines, mut out| {
             // What its outbox holds, sent after each hello.
             let said = FromPlugin::MessageOut {
+                spoken: false,
                 suggested_replies: Vec::new(),
                 conversation: ConversationId::new("c-1").unwrap(),
                 text: "the answer".into(),

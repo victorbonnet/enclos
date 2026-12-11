@@ -64,6 +64,21 @@ pub const FILE_TYPES: &[(&str, &str, bool)] = &[
     ),
 ];
 
+/// The one type of a voice clip, the file of a spoken turn (ADR 0085,
+/// proposed): extension and media type. Taken only in a message marked
+/// `spoken`, which carries nothing else.
+pub const VOICE_TYPES: &[(&str, &str)] = &[(".wav", "audio/wav")];
+
+/// Whether a file of type `mime` named `name` is a voice clip
+/// ([`VOICE_TYPES`]). Declared, not proven.
+pub fn is_voice_clip(mime: &str, name: &str) -> bool {
+    name.rfind('.').filter(|&at| at > 0).is_some_and(|dot| {
+        VOICE_TYPES
+            .iter()
+            .any(|(ext, typed)| ext.eq_ignore_ascii_case(&name[dot..]) && *typed == mime)
+    })
+}
+
 /// Why a file or a part was refused.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum IncomingError {
@@ -77,6 +92,10 @@ pub enum IncomingError {
     Count,
     #[error("a part holds 1 to 45,000 bytes, as unpadded base64url")]
     Part,
+    #[error(
+        "a spoken message carries one voice clip and no text, or text and no file; a voice clip comes only in a spoken message"
+    )]
+    Spoken,
 }
 
 /// A file's name, which is only ever shown: one component (no `/` or `\`),
@@ -142,22 +161,81 @@ impl TryFrom<RawFile> for IncomingFile {
 impl IncomingFile {
     pub fn new(name: String, mime: String, size: u64) -> Result<Self, IncomingError> {
         check_name(&name)?;
-        is_photo(&mime, &name)?;
+        if !is_voice_clip(&mime, &name) {
+            is_photo(&mime, &name)?;
+        }
         if size == 0 || size > MAX_FILE_BYTES {
             return Err(IncomingError::Size);
         }
         Ok(Self { name, mime, size })
+    }
+
+    /// Whether it is a voice clip, the file of a spoken turn.
+    pub fn is_voice_clip(&self) -> bool {
+        is_voice_clip(&self.mime, &self.name)
     }
 }
 
 /// A message with files from a device (`message.begin`): its text and the
 /// files whose bytes follow.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RawBegin")]
 pub struct Begin {
     pub conversation: crate::ids::ConversationId,
     pub text: String,
-    #[serde(deserialize_with = "files")]
     pub files: Vec<IncomingFile>,
+    /// A spoken turn (ADR 0085, proposed): `files` is one voice clip and
+    /// `text` is empty.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub spoken: bool,
+}
+
+#[derive(Deserialize)]
+struct RawBegin {
+    conversation: crate::ids::ConversationId,
+    text: String,
+    #[serde(deserialize_with = "files")]
+    files: Vec<IncomingFile>,
+    #[serde(default)]
+    spoken: bool,
+}
+
+impl TryFrom<RawBegin> for Begin {
+    type Error = IncomingError;
+
+    fn try_from(raw: RawBegin) -> Result<Self, IncomingError> {
+        check_spoken(raw.spoken, &raw.text, &raw.files, true)?;
+        Ok(Self {
+            conversation: raw.conversation,
+            text: raw.text,
+            files: raw.files,
+            spoken: raw.spoken,
+        })
+    }
+}
+
+/// What a spoken message may carry, and that no other carries a voice
+/// clip: spoken, one voice clip and no text, or (when `clip` is not
+/// required, as on the plugin leg) text and no file.
+pub fn check_spoken(
+    spoken: bool,
+    text: &str,
+    files: &[IncomingFile],
+    clip: bool,
+) -> Result<(), IncomingError> {
+    let clips = files.iter().filter(|f| f.is_voice_clip()).count();
+    let fine = if !spoken {
+        clips == 0
+    } else if files.is_empty() {
+        !clip && !text.is_empty()
+    } else {
+        files.len() == 1 && clips == 1 && text.is_empty()
+    };
+    if fine {
+        Ok(())
+    } else {
+        Err(IncomingError::Spoken)
+    }
 }
 
 /// A message's files: 1 to [`MAX_FILES`].
@@ -241,6 +319,33 @@ impl From<PartData> for String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_voice_clip_comes_only_in_a_spoken_message_and_alone() {
+        let clip = || IncomingFile::new("turn.wav".into(), "audio/wav".into(), 10).unwrap();
+        let photo = || IncomingFile::new("a.png".into(), "image/png".into(), 10).unwrap();
+        assert!(clip().is_voice_clip() && !photo().is_voice_clip());
+        // The type is exact, and belongs to its extension
+        assert!(IncomingFile::new("turn.wav".into(), "audio/mpeg".into(), 10).is_err());
+        assert!(IncomingFile::new("turn.mp3".into(), "audio/wav".into(), 10).is_err());
+        let ok = |spoken, text: &str, files: &[IncomingFile], clip| {
+            check_spoken(spoken, text, files, clip).is_ok()
+        };
+        assert!(ok(true, "", &[clip()], true));
+        assert!(ok(false, "see", &[photo()], true));
+        // Not spoken, a clip is refused; spoken, anything but one clip is
+        assert!(!ok(false, "", &[clip()], true));
+        assert!(!ok(true, "", &[photo()], true));
+        assert!(!ok(true, "", &[clip(), clip()], true));
+        assert!(!ok(true, "words too", &[clip()], true));
+        // Words to answer aloud carry no file, on the plugin leg only
+        assert!(ok(true, "Catch me up.", &[], false));
+        assert!(!ok(true, "Catch me up.", &[], true));
+        assert!(!ok(true, "", &[], false));
+        let begin = |json: &str| serde_json::from_str::<Begin>(json);
+        assert!(begin(r#"{"conversation":"c-1","text":"","files":[{"name":"t.wav","mime":"audio/wav","size":4}],"spoken":true}"#).is_ok());
+        assert!(begin(r#"{"conversation":"c-1","text":"","files":[{"name":"t.wav","mime":"audio/wav","size":4}]}"#).is_err());
+    }
+
     use super::*;
 
     fn file(name: &str, mime: &str, size: u64) -> Result<IncomingFile, IncomingError> {

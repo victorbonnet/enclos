@@ -211,6 +211,14 @@ _Avoid_: grant (a secret's or policy's word), permission
 One exchange with an agent through the mobile app, started by one person, who owns it. The runtime keeps it apart from the agent's other conversations.
 _Avoid_: session (a sandbox's word), chat, thread
 
+**Spoken turn**:
+A message a person says to an agent rather than types, with the agent's answer said back: the agent's runtime hears the one and speaks the other, and both stay in the conversation as text.
+_Avoid_: voice message, voice note, call, dictation
+
+**Voice clip**:
+The recording of what a person said in a spoken turn, as the app sends it.
+_Avoid_: audio file, voice note, recording (alone)
+
 **Archived conversation**:
 A conversation other than Home that its owner has set aside from the active list, with its identity and history kept until restored.
 _Avoid_: deleted conversation, closed conversation

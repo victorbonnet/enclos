@@ -17,6 +17,7 @@ const requiredProbes = [
     'installed native inbound dispatch retains each exact upstream run abort signal',
     'an installed native resolver failure reaches the app and settles answering',
     'the native message target resolver accepts owned bridge conversations without directory lookup',
+    'the installed SDK has the speech a spoken turn is heard and answered with (ADR 0085)',
     'the installed SDK builds the model catalogue the app lists, per agent and per view',
     'with no login, the installed SDK lists model providers the agent cannot use',
   ]],

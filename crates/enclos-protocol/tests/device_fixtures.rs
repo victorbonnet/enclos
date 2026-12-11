@@ -69,6 +69,14 @@ const TO_DEVICE: &[(&str, &str)] = &[
         "pause_result",
         include_str!("fixtures/device/to_device_pause_result.json"),
     ),
+    (
+        "to_device_message_spoken",
+        include_str!("fixtures/device/to_device_message_spoken.json"),
+    ),
+    (
+        "to_device_message_heard",
+        include_str!("fixtures/device/to_device_message_heard.json"),
+    ),
 ];
 
 const FROM_DEVICE: &[(&str, &str)] = &[
@@ -115,6 +123,14 @@ const FROM_DEVICE: &[(&str, &str)] = &[
     (
         "resume",
         include_str!("fixtures/device/from_device_resume.json"),
+    ),
+    (
+        "from_device_message_send_spoken",
+        include_str!("fixtures/device/from_device_message_send_spoken.json"),
+    ),
+    (
+        "from_device_message_begin_spoken",
+        include_str!("fixtures/device/from_device_message_begin_spoken.json"),
     ),
 ];
 

@@ -2408,6 +2408,7 @@ fn no_one_can_type_a_runtime_approval() {
         let reply = guest_send(
             &id,
             FromDevice::MessageSend {
+                spoken: false,
                 conversation: ConversationId::new("foreign").unwrap(),
                 text: text.into(),
             },
@@ -2426,6 +2427,7 @@ fn no_one_can_type_a_runtime_approval() {
     guest_send(
         "hello",
         FromDevice::MessageSend {
+            spoken: false,
             conversation: ConversationId::new("foreign").unwrap(),
             text: "hello".into(),
         },
@@ -2441,6 +2443,7 @@ fn no_one_can_type_a_runtime_approval() {
         let reply = host_send(
             &id,
             FromDevice::MessageSend {
+                spoken: false,
                 conversation: ConversationId::new("owned").unwrap(),
                 text: text.into(),
             },
@@ -2454,6 +2457,7 @@ fn no_one_can_type_a_runtime_approval() {
     host_send(
         "host-hello",
         FromDevice::MessageSend {
+            spoken: false,
             conversation: ConversationId::new("owned").unwrap(),
             text: "hello".into(),
         },
@@ -2469,6 +2473,7 @@ fn a_message_the_bridge_composed_is_not_signed_as_the_hosts_persons_own() {
     // agent wrote: signed, it would carry the person's authority.
     let (_dir, hub, store, _device, _rx) = fixture();
     let message = |composed| crate::bridge::store::Pending {
+        spoken: false,
         id: "m-1".into(),
         conversation: "owned".into(),
         person: OWNER.into(),
@@ -2556,6 +2561,7 @@ fn another_person_is_shown_no_agent_and_talks_to_none() {
     let refused = guest_send(
         "guest-hello",
         FromDevice::MessageSend {
+            spoken: false,
             conversation: ConversationId::new("foreign").unwrap(),
             text: "hello".into(),
         },
@@ -3135,6 +3141,7 @@ fn only_the_hosts_persons_direct_message_is_signed() {
     guest_send(
         "guest-hello",
         FromDevice::MessageSend {
+            spoken: false,
             conversation: ConversationId::new("foreign").unwrap(),
             text: "hello".into(),
         },
@@ -3148,6 +3155,7 @@ fn only_the_hosts_persons_direct_message_is_signed() {
     host_send(
         "host-hello",
         FromDevice::MessageSend {
+            spoken: false,
             conversation: ConversationId::new("owned").unwrap(),
             text: "show my schedules".into(),
         },
@@ -3160,6 +3168,7 @@ fn only_the_hosts_persons_direct_message_is_signed() {
         host,
         files,
         signed,
+        ..
     } = message.body
     else {
         panic!("not a message.in");
@@ -5280,6 +5289,7 @@ fn withheld_pending_question_recovers_original_text_across_reconnect_when_client
     native.send(
         "later-msg-1",
         FromPlugin::MessageOut {
+            spoken: false,
             suggested_replies: Vec::new(),
             conversation: ConversationId::new("foreign").unwrap(),
             text: "intervening update".into(),
@@ -5558,6 +5568,7 @@ fn withheld_pending_question_does_not_replay_later_history_on_each_live_message(
         native.send(
             &format!("msg-{i}"),
             FromPlugin::MessageOut {
+                spoken: false,
                 suggested_replies: Vec::new(),
                 conversation: ConversationId::new("foreign").unwrap(),
                 text: label.into(),

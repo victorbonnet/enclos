@@ -13,6 +13,7 @@ import { createNativeTurns } from './native-turns.js';
 import { createActivity } from './activity.js';
 import { registerUsage } from './usage.js';
 import { hostSender } from './host-messages.js';
+import { audioMime, ClipReceiver, heardText, SPOKEN_INSTRUCTION } from './voice.js';
 
 export const TESTED_OPENCLAW = '2026.12.3';
 const MINIMUM_OPENCLAW = '2026.11.5';
@@ -63,8 +64,16 @@ export function createChannel(sdk = {}) {
   const sessionRoutes = new Map();
   const routines = new RoutineInventory();
   const models = new ModelSettings({ catalogue: sdk.models, runtime: () => runtime });
-  let hooks = { tools: false, policy: false }, usage = false;
+  let hooks = { tools: false, policy: false, context: false }, usage = false;
   const hasMedia = typeof sdk.loadMedia === 'function' && typeof sdk.mediaRoots === 'function';
+  // Spoken turns (ADR 0085) need the runtime to hear and to speak, and the
+  // media folder its audio leaves through. An older OpenClaw has neither.
+  const speech = () => hasMedia && typeof runtime?.mediaUnderstanding?.transcribeAudioFile === 'function' &&
+    typeof runtime?.tts?.textToSpeech === 'function';
+  // Not where the runtime's own configuration turns audio understanding off
+  // (`tools.media.audio.enabled: false`): every voice clip would be refused.
+  const takesVoice = (hello, cfg) => speech() && cfg?.tools?.media?.audio?.enabled !== false &&
+    Array.isArray(hello?.capabilities) && hello.capabilities.includes('voice');
   const currentConfig = fallback => runtime?.config?.current?.() ?? fallback;
   const assertCurrent = (cfg, account, transport) => {
     const now = resolveAccount(currentConfig(cfg), account.accountId), active = running.get(account.accountId);
@@ -155,15 +164,45 @@ export function createChannel(sdk = {}) {
     const senders = new WeakMap();
     const senderOf = incoming => {
       const sandbox = process.env.ENCLOS_SANDBOX;
-      const sender = hostSender(account.bridgeKey, sandbox && `${sandbox}/${account.agentId}`, incoming);
+      // A spoken turn is never the host's person's signed message: its words
+      // are the runtime's reading of a clip, so a signature on one is ignored.
+      const sender = hostSender(account.bridgeKey, sandbox && `${sandbox}/${account.agentId}`,
+        incoming.spoken === true ? { ...incoming, signed: undefined } : incoming);
       if (sender.failure) (ctx.log?.warn ?? console.warn)(`enclos: a signed message goes on as its person's, without OpenClaw's owner authority: ${sender.failure}`);
       if (sender.refused) throw new ProtocolError('not_allowed', sender.refused);
       return sender;
     };
+    const clips = new ClipReceiver(account);
+    clips.clear();
+    // What the runtime heard in a clip, or a refusal naming the `message.in`.
+    const hear = async (clip, cfg, incoming) => {
+      let result;
+      try { result = await runtime.mediaUnderstanding.transcribeAudioFile({ filePath: clip, cfg, agentId: account.agentId, mime: 'audio/wav' }); }
+      catch { throw new ProtocolError('unsupported', 'the runtime could not transcribe the voice clip'); }
+      finally { clips.release(incoming); }
+      const text = heardText(result?.text);
+      if (!text) throw new ProtocolError('unsupported', 'the runtime heard no words in the voice clip');
+      return text;
+    };
+    // The reply's audio from the runtime's speech synthesis: a local file,
+    // or nothing when it cannot be synthesized.
+    // Said in the log each time: a spoken turn answered as text alone is
+    // otherwise a failure nobody is told of.
+    const unsaid = why => (ctx.log?.warn ?? console.warn)(`enclos: a spoken reply goes as text, not said: ${why}`);
+    const speak = async (text, cfg) => {
+      try {
+        const result = await runtime.tts.textToSpeech({ text, cfg, channel: 'enclos', agentId: account.agentId, accountId: account.accountId });
+        if (result?.success && typeof result.audioPath === 'string' && audioMime(result.audioPath)) return result.audioPath;
+        unsaid(result?.success ? 'the runtime synthesized no audio file this channel sends' : 'the runtime could not synthesize it');
+      } catch { unsaid('the runtime\'s speech synthesis failed'); }
+      return undefined;
+    };
+    const takes = hello => takesVoice(hello, currentConfig(ctx.cfg));
     transport = new ChannelTransport(account, {
       supportsAttachments: hasMedia,
+      voice: { takes, clips },
       admit: incoming => { senders.set(incoming, senderOf(incoming)); },
-      capabilities: hello => ['typing', 'abort', ...(hasMedia ? ['attachments'] : []), ...(sdk.commands ? ['commands'] : []), ...(hooks.tools ? ['tools'] : []), ...(hooks.policy ? ['approval'] : []), ...(titles?.available ? ['titles'] : []), ...(routines.available() ? ['routines'] : []), ...(models.available() ? ['model'] : []), ...(usage ? ['usage', 'agent_usage'] : []), ...controllers().flatMap(controller => controller.capabilities?.(hello) ?? [])],
+      capabilities: hello => ['typing', 'abort', ...(hasMedia ? ['attachments'] : []), ...(sdk.commands ? ['commands'] : []), ...(hooks.tools ? ['tools'] : []), ...(hooks.policy ? ['approval'] : []), ...(titles?.available ? ['titles'] : []), ...(routines.available() ? ['routines'] : []), ...(models.available() ? ['model'] : []), ...(usage ? ['usage', 'agent_usage'] : []), ...(takes(hello) ? ['voice'] : []), ...controllers().flatMap(controller => controller.capabilities?.(hello) ?? [])],
       canDeliver: (frame, hello) => controllers().every(controller => controller.canDeliver?.(frame, hello) !== false),
       onHello(hello, owner) {
         if (sdk.commands) owner.write(message('commands', { commands: commandCatalog(sdk.commands, currentConfig(ctx.cfg)) }));
@@ -209,15 +248,27 @@ export function createChannel(sdk = {}) {
         const assertAuthority = () => { assertCurrent(cfg, account, transport); execution.signal.throwIfAborted(); };
         assertAuthority();
         const sender = senders.get(incoming) ?? senderOf(incoming);
-        const media = hasMedia ? inboundMedia(account, incoming.attachments, incoming.id) : [];
+        const spoken = incoming.spoken === true;
+        const clip = clips.clipOf(incoming);
+        // The words of a spoken turn are what the runtime heard; from here
+        // they are the person's message, checked as a typed one is.
+        let text = incoming.text;
+        if (clip) {
+          text = await hear(clip, cfg, incoming);
+          assertAuthority();
+          // Best effort, as `typing` is: not kept, and no `ack` is awaited.
+          if (!transport.closed) transport.write(message('message.heard', { of: incoming.id, text }));
+        }
+        const media = hasMedia && !spoken ? inboundMedia(account, incoming.attachments, incoming.id) : [];
         const nativeRoute = channel.routing.resolveAgentRoute({ cfg, channel: 'enclos', accountId: account.accountId,
           peer: { kind: 'direct', id: incoming.conversation }, dmScope: 'per-account-channel-peer' });
         if (nativeRoute.agentId !== account.agentId || nativeRoute.matchedBy === 'default') throw new Error('enclos account needs an explicit native binding to its agent');
         const sessionKey = channel.routing.buildAgentSessionKey({ agentId: account.agentId, channel: 'enclos',
           accountId: account.accountId, peer: { kind: 'direct', id: route.peer }, dmScope: 'per-account-channel-peer' });
         titles?.watch(incoming.conversation);
-        sessionRoutes.set(sessionKey, { active: running.get(account.accountId), conversation: incoming.conversation });
-        const isCommand = channel.text?.hasControlCommand?.(incoming.text, cfg) ?? incoming.text.trimStart().startsWith('/');
+        const turn = { active: running.get(account.accountId), conversation: incoming.conversation, spoken };
+        sessionRoutes.set(sessionKey, turn);
+        const isCommand = channel.text?.hasControlCommand?.(text, cfg) ?? text.trimStart().startsWith('/');
         const ingress = await channel.inbound.ingress.resolve({
           channelId: 'enclos', accountId: account.accountId,
           identity: { primary: { key: 'enclos-person', normalize: value => value, authentication: 'verified', sensitivity: 'pii' } },
@@ -246,9 +297,13 @@ export function createChannel(sdk = {}) {
           route: { agentId: account.agentId, accountId: account.accountId,
             routeSessionKey: sessionKey, dispatchSessionKey: sessionKey, persistedSessionKey: sessionKey, dmScope: 'per-account-channel-peer' },
           reply: { to: incoming.conversation, originatingTo: incoming.conversation, nativeChannelId: incoming.conversation, sourceReplyDeliveryMode: 'direct' },
-          message: { body: incoming.text, rawBody: incoming.text, bodyForAgent: incoming.text, commandBody: incoming.text, inboundEventKind: 'user_request' },
+          // A spoken turn's body stays the words heard. The instruction to
+          // answer for the ear goes in the turn's context (features.js), or
+          // before the agent's copy of the words where that hook is missing.
+          message: { body: text, rawBody: text, bodyForAgent: spoken && !hooks.context ? `${SPOKEN_INSTRUCTION}\n\n${text}` : text, commandBody: text,
+            inboundEventKind: 'user_request', ...(spoken ? { sourceModality: 'voice' } : {}) },
           media,
-          command: { kind: isCommand ? 'text-slash' : 'normal', body: incoming.text, authorized: isCommand && ingress.commandAccess?.authorized === true },
+          command: { kind: isCommand ? 'text-slash' : 'normal', body: text, authorized: isCommand && ingress.commandAccess?.authorized === true },
           channelIngress: ingress,
         });
         const typing = on => { if (!transport.closed) transport.write(message('typing', { conversation: incoming.conversation, on })); };
@@ -261,6 +316,7 @@ export function createChannel(sdk = {}) {
           failureReported = true;
         };
         const caller = { agentId: nativeRoute.agentId, live: true, assertAuthority };
+        let spokeReply = false;
         try { await outboundCaller.run(caller, () => channel.inbound.dispatch({
           cfg, channel: 'enclos', accountId: account.accountId,
           route: { agentId: account.agentId, sessionKey, dmScope: 'per-account-channel-peer' },
@@ -269,14 +325,41 @@ export function createChannel(sdk = {}) {
           dispatcherOptions: { onReplyStart: () => typing(true), onIdle: () => typing(false), onCleanup: () => typing(false) },
           delivery: {
             onError: reportFailure,
-            async deliver(payload) {
+            async deliver(payload, info) {
             assertAuthority();
+            const ownSpeech = payload.spokenText != null || payload.ttsSupplement != null || payload.audioAsVoice === true;
             // Preserve the complete native fallback for batches, forms and
             // presentations that this channel cannot faithfully control.
             if (sdk.renderPayload) payload = await sdk.renderPayload(payload);
             assertAuthority();
             const urls = [...new Set([...(payload.mediaUrl ? [payload.mediaUrl] : []), ...(payload.mediaUrls ?? [])])];
             if (urls.length && !hasMedia) throw new Error('enclos OpenClaw channel media is not enabled');
+            // Only the final reply of a spoken turn is said back, in one
+            // `message.out` with one audio attachment.
+            if (spoken && info?.kind === 'final' && !payload.isError && !payload.isReasoning && !payload.isStatusNotice && !payload.isCompactionNotice) {
+              const own = urls.length === 1 && ownSpeech && audioMime(urls[0]);
+              // OpenClaw's own speech for text this channel has already said.
+              if (own && spokeReply && !payload.text) return undefined;
+              const audio = own ? urls[0] : !urls.length && payload.text?.trim() ? await speak(payload.text, cfg) : undefined;
+              assertAuthority();
+              if (audio) {
+                let staged = false;
+                try {
+                  return await withStagedMedia(account, [audio], { sdk, cfg, assertCurrent: assertAuthority }, attachments => {
+                    staged = true;
+                    assertAuthority();
+                    spokeReply = true;
+                    return { messageId: transport.send(incoming.conversation, payload.text ?? '',
+                      { replyTo: incoming.id, attachments: [{ ...attachments[0], mime: audioMime(audio) }], spoken: true }) };
+                  });
+                } catch (error) {
+                  // Audio that cannot leave is no reason to lose the words.
+                  if (staged || own) throw error;
+                  assertAuthority();
+                  unsaid('its audio could not be taken from where the runtime wrote it');
+                }
+              }
+            }
             return withStagedMedia(account, urls, { sdk, cfg, assertCurrent: assertAuthority }, attachments => {
               assertAuthority();
               if (payload.text || attachments.length) return { messageId: transport.send(incoming.conversation, payload.text ?? '',
@@ -288,7 +371,11 @@ export function createChannel(sdk = {}) {
           // Native dispatch may have started work before failing. Preserve the
           // uncertain receipt so reconnects cannot replay that work.
           throw error;
-        } finally { caller.live = false; finishActivity(); typing(false); void titles?.refresh(incoming.conversation); }
+        } finally {
+          caller.live = false; finishActivity(); typing(false); void titles?.refresh(incoming.conversation);
+          // What runs next in this native chat is not spoken unless it says so.
+          turn.spoken = false;
+        }
         } finally { execution.finish(); }
       },
     });

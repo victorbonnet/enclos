@@ -20,6 +20,7 @@ fn bytes(size: usize, seed: u8) -> Vec<u8> {
 
 fn begin(device: &mut PhoneLink, id: &str, conversation: &str, text: &str, files: &[IncomingFile]) {
     let begin = Begin {
+        spoken: false,
         conversation: ConversationId::new(conversation).unwrap(),
         text: text.into(),
         files: files.to_vec(),
@@ -280,6 +281,7 @@ fn a_message_with_files_from_the_hosts_person_is_never_signed() {
     device.send(
         "m-0",
         FromDevice::MessageSend {
+            spoken: false,
             conversation: ConversationId::new("c-1").unwrap(),
             text: "plain".into(),
         },

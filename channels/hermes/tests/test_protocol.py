@@ -177,6 +177,39 @@ class ToTheBridge(unittest.TestCase):
                                  source="cron", model_provider="openai-codex"),
             "from_plugin_usage_agent.json")
 
+    def test_a_spoken_turns_messages_have_the_fixtures_shape(self):
+        heard = json.loads(fixture("from_plugin_message_heard.json"))
+        self.assert_like_fixture(protocol.heard(heard["of"], protocol.heard_text(heard["text"])),
+                                 "from_plugin_message_heard.json")
+        said = json.loads(fixture("from_plugin_message_out_spoken.json"))
+        self.assert_like_fixture(
+            protocol.message_out(said["conversation"], said["text"], said["reply_to"],
+                                 [protocol.attachment(**said["attachments"][0])], kind="reply", spoken=True),
+            "from_plugin_message_out_spoken.json")
+        # Only a spoken turn's answer carries the field
+        self.assertNotIn("spoken", protocol.message_out("c-42", "typed", said["reply_to"]))
+
+    def test_what_was_heard_is_plain_trimmed_and_cut(self):
+        self.assertEqual(protocol.heard_text("  What is\tthe\x00 weather?\r\nIn Paris. \n"),
+                         "What is the  weather? \nIn Paris.")
+        self.assertEqual(len(protocol.heard_text("é" * 5000)), protocol.MAX_HEARD_CHARS)
+        self.assertEqual(protocol.heard_text("a" * 3999 + " " + "b" * 10), "a" * 3999)
+        for nothing in ("", " \n\t ", "\x00\x1b", None, 7):
+            self.assertIsNone(protocol.heard_text(nothing))
+
+    def test_a_spoken_message_is_one_voice_clip_or_words(self):
+        clip = json.loads(fixture("from_bridge_message_in_spoken.json"))
+        words = json.loads(fixture("from_bridge_message_in_spoken_text.json"))
+        pdf = {"name": "a.pdf", "mime": "application/pdf", "size": 1}
+        for bad in ({**clip, "spoken": False}, {k: v for k, v in clip.items() if k != "spoken"},
+                    {**clip, "files": [pdf]}, {**clip, "files": clip["files"] * 2},
+                    {**clip, "files": [{**clip["files"][0], "mime": "audio/x-wav"}]},
+                    {**clip, "files": [{**clip["files"][0], "name": "turn.mp3", "mime": "audio/mpeg"}]},
+                    {**clip, "spoken": 1}, {**words, "text": " "}, {**words, "spoken": "true"}):
+            with self.subTest(bad=bad), self.assertRaises(protocol.DecodeError) as raised:
+                protocol.decode_from_bridge(json.dumps(bad).encode())
+            self.assertEqual((raised.exception.code, raised.exception.message_id), ("bad_message", bad["id"]))
+
     def test_held_tasks_have_the_fixtures_shape(self):
         tasks = json.loads(fixture("from_plugin_held_tasks.json"))["tasks"]
         self.assert_like_fixture(protocol.held_tasks(tasks), "from_plugin_held_tasks.json")

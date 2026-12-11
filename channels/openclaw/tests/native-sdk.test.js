@@ -333,6 +333,23 @@ test('the native message target resolver accepts owned bridge conversations with
   assert.equal((await resolve(account.home)).ok, false, 'a stopped account cannot resolve a target');
 });
 
+test('the installed SDK has the speech a spoken turn is heard and answered with (ADR 0085)', { skip: !installed }, async t => {
+  // What `api.runtime.mediaUnderstanding.transcribeAudioFile` and
+  // `api.runtime.tts.textToSpeech` are in the installed package.
+  const load = name => import(pathToFileURL(path.join(installed, `dist/plugin-sdk/${name}.js`)));
+  const [hearing, speaking] = await Promise.all(['media-understanding-runtime', 'tts-runtime'].map(load));
+  assert.equal(typeof hearing.transcribeAudioFile, 'function');
+  assert.equal(typeof speaking.textToSpeech, 'function');
+  // A clip nothing transcribes is answered with no text, not an exception:
+  // the channel refuses that spoken turn.
+  const folder = mkdtempSync(path.join(tmpdir(), 'enclos-native-voice-'));
+  t.after(() => rmSync(folder, { recursive: true, force: true }));
+  const clip = path.join(folder, 'turn.wav'); writeFileSync(clip, Buffer.alloc(64));
+  const heard = await hearing.transcribeAudioFile({ filePath: clip, mime: 'audio/wav',
+    cfg: { tools: { media: { audio: { enabled: false } } } } });
+  assert.equal(heard.text, undefined);
+});
+
 test('the installed SDK builds the model catalogue the app lists, per agent and per view', { skip: !installed }, async () => {
   const sdk = await import(pathToFileURL(path.join(installed, 'dist/plugin-sdk/models-provider-runtime.js')));
   assert.equal(typeof sdk.buildModelsProviderData, 'function');

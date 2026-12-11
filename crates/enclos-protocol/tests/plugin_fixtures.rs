@@ -58,6 +58,14 @@ const FROM_BRIDGE: &[(&str, &str)] = &[
         "from_bridge_task_get_held",
         include_str!("fixtures/plugin/from_bridge_task_get_held.json"),
     ),
+    (
+        "message_in_spoken",
+        include_str!("fixtures/plugin/from_bridge_message_in_spoken.json"),
+    ),
+    (
+        "message_in_spoken_text",
+        include_str!("fixtures/plugin/from_bridge_message_in_spoken_text.json"),
+    ),
 ];
 
 const FROM_PLUGIN: &[(&str, &str)] = &[
@@ -153,6 +161,14 @@ const FROM_PLUGIN: &[(&str, &str)] = &[
         "from_plugin_message_out_suggested_replies",
         include_str!("fixtures/plugin/from_plugin_message_out_suggested_replies.json"),
     ),
+    (
+        "message_out_spoken",
+        include_str!("fixtures/plugin/from_plugin_message_out_spoken.json"),
+    ),
+    (
+        "message_heard",
+        include_str!("fixtures/plugin/from_plugin_message_heard.json"),
+    ),
 ];
 
 fn json(bytes: &[u8]) -> serde_json::Value {
@@ -224,6 +240,7 @@ fn a_message_reads_as_its_fields_say() {
         host,
         files,
         signed,
+        ..
     } = message.body
     else {
         panic!("not a message.in: {:?}", message.body);

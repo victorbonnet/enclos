@@ -137,6 +137,12 @@ pub enum FromBridge {
         /// runtime's owner authority, after checking it (ADR 0077, proposed).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         signed: Option<crate::decision::SignedDecision>,
+        /// A spoken turn (ADR 0085, proposed), only to a plugin that names
+        /// [`Capability::Voice`]: `files` is one voice clip for its runtime
+        /// to transcribe, or there is none and `text` is to be answered
+        /// aloud. Never signed.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        spoken: bool,
     },
     /// The next bytes of a file of a `message.in` with files.
     #[serde(rename = "message.part")]
@@ -270,7 +276,16 @@ pub enum FromPlugin {
             skip_serializing_if = "Option::is_none"
         )]
         task_event: Option<crate::task_event::TaskEvent>,
+        /// The reply to a spoken turn, said aloud (ADR 0085, proposed):
+        /// its one attachment is the audio of its runtime's speech
+        /// synthesis.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        spoken: bool,
     },
+    /// What the runtime heard in the voice clip of the spoken `message.in`
+    /// `of` (ADR 0085, proposed). Not acknowledged.
+    #[serde(rename = "message.heard")]
+    MessageHeard { of: MessageId, text: String },
     /// The agent is, or stops, working on an answer.
     #[serde(rename = "typing")]
     Typing {
@@ -335,6 +350,7 @@ pub const FROM_PLUGIN_TYPES: &[&str] = &[
     "hello",
     "approval.request",
     "message.out",
+    "message.heard",
     "typing",
     "conversation.title",
     "tool",
@@ -490,6 +506,9 @@ pub enum Capability {
     IncomingFiles,
     /// It accepts images as well as documents; requires `incoming_files`.
     IncomingImages,
+    /// It takes a spoken turn: its runtime transcribes the voice clip and
+    /// speaks the reply (ADR 0085, proposed).
+    Voice,
     /// It sends its runtime's task events as `message.out` of `kind:
     /// task_event`; a bridge that takes them names it in its `hello`, a
     /// device that draws them in its `auth`, and each gets them as `notify`

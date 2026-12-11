@@ -58,6 +58,16 @@ PLATFORM_HINT = (
     "message HTML shows as literal text."
 )
 
+# What the agent is told for the one turn that answers a spoken turn (Hermes: the
+# event's `channel_prompt`), beside PLATFORM_HINT: its answer is said aloud.
+SPOKEN_PROMPT = (
+    "This turn is spoken: the user said this message aloud and your reply is read aloud to them. "
+    "Answer in a few short, plain sentences, as you would say them. No markdown, lists, tables, "
+    "code or links. Offer the details and let the user ask for them."
+)
+# The most characters of what the runtime heard in a voice clip (`message.heard`).
+MAX_HEARD_CHARS = 4000
+
 
 HOME_COMMANDS = ("/sethome", "/set-home")
 # Commands of the runtime the app does not offer: /sethome is answered here,
@@ -227,9 +237,14 @@ def decode_from_bridge(line: bytes) -> dict[str, Any]:
             _check_text(message.get("text"), "text")
             if not isinstance(message.get("host", False), bool):
                 raise ValueError("host must be a boolean")
+            spoken = message.get("spoken", False)
+            if not isinstance(spoken, bool):
+                raise ValueError("spoken must be a boolean")
             if message.get("files") is not None:
                 from .incoming import check_files
-                check_files(message["files"])
+                check_files(message["files"], spoken)
+            elif spoken and not message["text"].strip():
+                raise ValueError("a spoken message holds one voice clip or a text")
         elif kind == "message.part":
             from .incoming import check_part
             check_part(message)
@@ -351,11 +366,13 @@ def commands(listed: list[tuple[str, str, str]]) -> dict[str, Any]:
 
 def message_out(conversation: str, text: str, reply_to: str | None = None,
                 attachments: list[dict[str, Any]] | None = None,
-                kind: str | None = None, task_event: dict[str, Any] | None = None) -> dict[str, Any]:
+                kind: str | None = None, task_event: dict[str, Any] | None = None,
+                spoken: bool = False) -> dict[str, Any]:
     """A reply when it answers a message, `notify` otherwise (a cron job, background work),
     or the `kind` given (`status`: the runtime about itself); with the files it carries,
     each already in the channel's media folder (`attachment`). With `task_event` (the
-    runtime about one of its tasks, `task_events.py`), its kind is `task_event`."""
+    runtime about one of its tasks, `task_events.py`), its kind is `task_event`. With
+    `spoken`, it is a spoken turn's answer, said: its one attachment is the audio."""
     fields: dict[str, Any] = {"conversation": conversation, "text": text,
                               "kind": "task_event" if task_event else kind or ("reply" if reply_to else "notify")}
     if reply_to:
@@ -364,7 +381,25 @@ def message_out(conversation: str, text: str, reply_to: str | None = None,
         fields["attachments"] = attachments
     if task_event:
         fields["task_event"] = task_event
+    if spoken:
+        fields["spoken"] = True
     return _message("message.out", **fields)
+
+
+def heard_text(text: Any) -> str | None:
+    """What a runtime heard in a voice clip, as `message.heard` carries it and as the
+    runtime gets it: no control character but a line break, no space at either end, at
+    most MAX_HEARD_CHARS characters; None when no word is left."""
+    if not isinstance(text, str):
+        return None
+    plain = "".join(" " if c != "\n" and (ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F) else c for c in text)
+    return plain.strip()[:MAX_HEARD_CHARS].strip() or None
+
+
+def heard(of: str, text: str) -> dict[str, Any]:
+    """The words the runtime heard in the voice clip of the spoken `message.in` `of`
+    (`heard_text`). The bridge does not acknowledge it, and it is not kept."""
+    return _message("message.heard", of=of, text=text)
 
 
 def for_bridge(message: dict[str, Any], task_events: bool) -> dict[str, Any]:

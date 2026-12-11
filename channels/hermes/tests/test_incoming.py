@@ -50,6 +50,16 @@ class Checks(unittest.TestCase):
             with self.assertRaises(ValueError, msg=files):
                 incoming.check_files(files)
 
+    def test_a_voice_clip_is_the_one_file_of_a_spoken_message_and_of_no_other(self):
+        clip = {"name": "turn.WAV", "mime": "audio/wav", "size": incoming.MAX_FILE_BYTES}
+        text = {"name": "a.txt", "mime": "text/plain", "size": 1}
+        incoming.check_files([clip], spoken=True)
+        for files, spoken in (([clip], False), ([text], True), ([clip, clip], True), ([clip, text], True),
+                              ([{**clip, "mime": "audio/wave"}], True), ([{**clip, "size": 0}], True),
+                              ([{**clip, "name": "../turn.wav"}], True)):
+            with self.assertRaises(ValueError, msg=(files, spoken)):
+                incoming.check_files(files, spoken)
+
     def test_the_decoder_refuses_a_bad_part_or_file_list(self):
         import json
         good = part(0, 0, b"hi")

@@ -250,6 +250,10 @@ pub enum FromDevice {
     MessageSend {
         conversation: ConversationId,
         text: String,
+        /// To be answered aloud, as a spoken turn whose words need no
+        /// transcription (ADR 0085, proposed).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        spoken: bool,
     },
     /// A message with files (ADR 0076, proposed): its text and the files it
     /// carries, whose bytes follow on this connection in `message.part`s
@@ -640,6 +644,14 @@ pub enum ToDevice {
     Conversation(ConversationInfo),
     #[serde(rename = "message")]
     Message(ConversationMessage),
+    /// What the agent's runtime heard in the spoken message `seq` (ADR
+    /// 0085, proposed).
+    #[serde(rename = "message.heard")]
+    MessageHeard {
+        conversation: ConversationId,
+        seq: i64,
+        text: String,
+    },
     #[serde(rename = "typing")]
     Typing {
         conversation: ConversationId,
@@ -795,6 +807,7 @@ pub const TO_DEVICE_TYPES: &[&str] = &[
     "conversation",
     "conversation.deleted",
     "message",
+    "message.heard",
     "typing",
     "tool",
     "usage",
@@ -1108,7 +1121,19 @@ pub struct ConversationMessage {
     /// Its files, which the device fetches with `attachment.get`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<Attachment>,
+    /// Part of a spoken turn (ADR 0085, proposed): a person's, whose
+    /// attachment is the voice clip, or the agent's, whose attachment is
+    /// the reply said aloud.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub spoken: bool,
+    /// What the agent's runtime heard in a person's spoken message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heard: Option<String>,
 }
+
+/// The most characters of what a runtime heard in a voice clip
+/// (`message.heard`).
+pub const MAX_HEARD_CHARS: usize = 4_000;
 
 /// A file of a message, as a device sees it before fetching it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1189,6 +1214,8 @@ mod tests {
 
     fn agent_text(text: &str) -> ConversationMessage {
         ConversationMessage {
+            heard: None,
+            spoken: false,
             suggested_replies: Vec::new(),
             question: None,
             held_task: None,
@@ -1437,6 +1464,7 @@ mod tests {
             FromDevice::Audit { before: None },
             FromDevice::Audit { before: Some(42) },
             FromDevice::MessageSend {
+                spoken: false,
                 conversation: ConversationId::new("c-1").unwrap(),
                 text: "hi".into(),
             },
@@ -1479,6 +1507,8 @@ mod tests {
             Err(DecodeError::Bad { .. })
         ));
         let body = ToDevice::Message(ConversationMessage {
+            heard: None,
+            spoken: false,
             suggested_replies: Vec::new(),
             conversation: ConversationId::new("c-1").unwrap(),
             agent: "lab/main".into(),
