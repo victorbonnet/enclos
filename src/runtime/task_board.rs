@@ -236,6 +236,19 @@ mod tests {
             // The board is served by the dashboard's private socket alone.
             assert!(dashboard.socket.is_some(), "{kind:?}");
             assert!(component(board.page), "{kind:?}");
+            // What the bridge's code takes for granted: the boot page's own
+            // check of the page name, a header name compared in lower case,
+            // and one place for the board and the task in each script.
+            assert!(board.page.len() <= 64, "{kind:?}");
+            if let Some(header) = board.session_header {
+                assert_eq!(header, header.to_ascii_lowercase(), "{kind:?}");
+            }
+            if let Some(script) = board.select_board {
+                assert_eq!(script.matches("BOARD").count(), 1, "{kind:?}");
+            }
+            if let Some(script) = board.open_task {
+                assert_eq!(script.matches("TASK").count(), 1, "{kind:?}");
+            }
             assert!(
                 board.withheld_query.contains(&board.board_query),
                 "{kind:?}"
