@@ -7690,11 +7690,22 @@ printf '%s\n' '{"sandbox":"lab","runtime":"hermes","installed":true,"login":"enc
         )));
         // Once they leave, the device gets in
         drop(quiet);
-        std::thread::sleep(Duration::from_millis(500));
+        assert!(eventually(|| bridge
+            .hub
+            .waiting_callers
+            .lock()
+            .unwrap()
+            .is_empty()));
         assert!(matches!(
             connect(&bridge, &phone).1,
             Some(ToDevice::Authenticated { .. })
         ));
+        assert!(eventually(|| bridge
+            .hub
+            .waiting_callers
+            .lock()
+            .unwrap()
+            .is_empty()));
         assert!(bridge.hub.waiting_callers.lock().unwrap().is_empty());
     }
 
