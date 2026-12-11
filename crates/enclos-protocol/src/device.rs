@@ -1005,7 +1005,7 @@ pub struct ConversationInfo {
     #[serde(default, skip_serializing_if = "revision_is_zero")]
     pub revision: u64,
     /// The agent's Home: where what has no conversation of its own goes
-    /// (cron jobs, the runtime's notices). Shown first when active, even empty.
+    /// (routines, the runtime's notices). Shown first when active, even empty.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub home: bool,
     /// A group's members, `<sandbox>/<agent>` each, in its order; none for

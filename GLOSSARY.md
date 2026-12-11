@@ -5,16 +5,23 @@ enclos creates sandboxes, installs agent runtimes in them and runs agents there,
 ## Language
 
 **Host**:
-A machine where the enclos CLI runs and keeps its state. Each host is managed locally, by running enclos on it.
+A computer where the enclos CLI runs and keeps its state. Each host is managed locally, by running enclos on it.
 _Avoid_: machine, node, server
 
 **Host assistant**:
 An AI assistant the user runs on the host, outside any sandbox, such as Claude Code or Codex. It operates enclos through the CLI, as the user would.
 _Avoid_: agent (an agent lives in a sandbox), operator agent
 
+**enclos plugin**:
+What teaches a host assistant what enclos is and every command it has. It runs nothing itself: the host assistant runs the CLI.
+_Avoid_: channel plugin, skill (a part of it)
+
 **Sandbox**:
-A named, persistent isolated environment created by enclos, with its own backend, policy, home folder and lifecycle state. The sandbox is the permission boundary.
+A named, persistent isolated space created by enclos, with its own backend, policy, home folder and lifecycle state. The sandbox is the permission boundary.
 _Avoid_: container, jail, environment, enclosure
+
+**Sandbox home**:
+The folder that is a sandbox's own home, where its runtime and agents keep their files, and which the sandbox writes by default.
 
 **Backend**:
 The isolation technology a sandbox is built on, such as Seatbelt or bubblewrap.
@@ -28,6 +35,10 @@ _Avoid_: missing feature, fallback mode
 What a sandbox may do with files, programs, network, resources and secrets. Built on a template, and stored as policy snapshots.
 _Avoid_: rules, permissions, config
 
+**Grant**:
+One thing a policy gives a sandbox, or one agent of it: a destination, a path or a secret.
+_Avoid_: permission, scope (a session's systemd unit)
+
 **Policy request**:
 A proposed grant of access for a sandbox, such as one destination or one writable path, which the host's person may approve, deny or close without a new decision. Approving it changes the sandbox's policy for all of its agents; closing puts it aside without accepting or rejecting it.
 _Avoid_: tool approval or command approval (a runtime approval is a runtime's own decision), scope (a session's systemd unit)
@@ -37,7 +48,7 @@ A runtime's request for a person's decision before an operation continues, with 
 _Avoid_: policy request, question (a request for information), command approval
 
 **Command confirmation**:
-A runtime's request that a person confirm a command they gave it before it runs, such as Hermes's before `/new` drops what the agent holds of a conversation. It grants the agent nothing and changes no access, so it is not a runtime approval; the app shows it as a question card.
+A runtime's request that a person confirm a command they gave it before it runs, such as Hermes's before `/new` drops what the agent holds of a conversation. It grants the agent nothing and changes no access, so it is not a runtime approval; the app shows it as a question.
 _Avoid_: runtime approval (an operation of the agent's), slash confirm
 
 **Signed decision**:
@@ -63,6 +74,12 @@ _Avoid_: revision, policy file
 Which destinations a sandbox may reach: `public`, any public address on the web ports (or on every port, when its policy says so) as well as what its policy lists, or `allowlist`, only what its policy lists.
 _Avoid_: open mode, internet access
 
+**Proxy**:
+The process, one for each sandbox and outside it, through which alone the sandbox reaches the network. It applies the policy's network mode and records each connection it decides on.
+
+**Network log**:
+The record of each connection a sandbox's proxy allowed or refused.
+
 **Active policy**:
 The policy snapshot every new session in a sandbox starts under.
 _Avoid_: current policy, live policy
@@ -76,11 +93,14 @@ A reusable policy that a sandbox's policy extends, such as `minimal`, `assistant
 _Avoid_: preset, base policy
 
 **Runtime**:
-The software installed in a sandbox to run its agents, such as Hermes, Claude Code or Codex. A sandbox holds at most one runtime.
+The software installed in a sandbox to run its agents, such as Hermes, OpenClaw, Claude Code or Codex. A sandbox holds at most one runtime.
 _Avoid_: agent (for the software), platform, program
 
+**Runtime adapter**:
+The part of enclos that knows one runtime: how to install it, which services it declares and how its agents map onto enclos's.
+
 **Agent**:
-A named identity of the sandbox's runtime, with its own configuration, memory, skills, sessions and channels. It shares the sandbox's runtime, policy, proxy and secrets, and may be granted secrets of its own, such as its bot's token. It is not a process and not a permission boundary: the runtime adapter decides how many processes run it, and the sandbox is the boundary. A runtime may have a built-in agent; a runtime without several agents has only its built-in one.
+A named identity of the sandbox's runtime, with its own configuration, memory, skills, native chats and channels. It shares the sandbox's runtime, policy, proxy and secrets, and may be granted secrets of its own, such as its bot's token. It is not a process and not a permission boundary: the runtime adapter decides how many processes run it, and the sandbox is the boundary. A runtime may have a built-in agent; a runtime without several agents has only its built-in one.
 _Avoid_: profile (Hermes's word for it), instance, persona, bot (for an agent)
 
 **Built-in agent**:
@@ -183,13 +203,23 @@ _Avoid_: agent (an agent is the runtime's identity, not the account)
 The part of an install that the mobile app reaches through its transport, and that talks to each agent's channel plugin inside its sandbox.
 _Avoid_: daemon, server, gateway (the runtime's word), relay (the proxy's)
 
+**Channel plugin**:
+The part of enclos that runs inside an agent's runtime, in the sandbox, and through which the bridge and that agent exchange messages. Each runtime has its own.
+_Avoid_: plugin alone (where the enclos plugin could be meant), enclos plugin (the host assistant's)
+
 **Transport**:
 What puts the bridge, which listens on the host's loopback only, on a network the person's devices are on, and tells the bridge who each caller is. Tailscale is the only one for now.
 _Avoid_: tunnel (the proxy's word), front, VPN (one kind of transport)
 
+**Capability**:
+A word by which one side of a connection names what it supports, so that the other shows or sends only that: a plugin capability for what an agent's runtime does, a host capability for what a bridge offers a device, a device capability for what a device draws or sends. It grants no authority.
+
 **Paired device**:
 A phone or other device that a bridge accepts, because the host's user paired it there and it holds the key it was paired with.
 _Avoid_: client, session (a sandbox's word)
+
+**Pairing**:
+What the host's user does at the host's terminal to make a device a paired device.
 
 **Push**:
 A message the bridge sends a paired device through its platform's push service while none of its person's devices is connected, holding a preview of what came that only that device can open.
@@ -209,7 +239,7 @@ _Avoid_: grant (a secret's or policy's word), permission
 
 **Conversation**:
 One exchange with an agent through the mobile app, started by one person, who owns it. The runtime keeps it apart from the agent's other conversations.
-_Avoid_: session (a sandbox's word), chat, thread
+_Avoid_: session (a sandbox's word), chat (a native chat is the runtime's record), thread
 
 **Archived conversation**:
 A conversation other than Home that its owner has set aside from the active list, with its identity and history kept until restored.
@@ -219,7 +249,7 @@ _Avoid_: deleted conversation, closed conversation
 An agent's permanent conversation for messages that have no other destination, including scheduled output and the runtime's notices.
 
 **Group**:
-A conversation between one person and several agents of one sandbox, which the bridge keeps and whose turns it runs. Each agent answers in turn, when addressed by its handle (`@main`), by `@all`, or by another member.
+A conversation between one person and several agents of one sandbox, which the bridge keeps and whose turns it runs. Each agent answers in turn, when addressed by its handle (`@main`), by `@all`, or by another agent of the group.
 _Avoid_: room (Hermes's word), channel (a messaging account), team
 
 **Artefact**:
@@ -268,6 +298,9 @@ _Avoid_: runtime approval, policy request (different authority)
 
 **Open item**:
 A question, runtime approval, held task or policy request still waiting for a person on a host. An unanswered ordinary question can remain an open item after its native waiting call expires.
+
+**Needs you**:
+The app's list of the open items waiting for a person, across their hosts.
 
 **Suggested reply**:
 An agent's proposed literal response to an ordinary message, which a person can choose to send as their own message.
@@ -326,6 +359,9 @@ _Avoid_: stub, overlay
 **Own place**:
 A place each session of a sandbox has its own of instead of the host's, such as bubblewrap's `/run`, `/tmp` and `/proc`. No workspace may put the host's back over one, by its path or through a link.
 _Avoid_: reserved path, private mount
+
+**Deny list**:
+The sensitive paths a sandbox may not read although it reads broadly, such as `~/.ssh`.
 
 **Protected path**:
 A path enclos always denies to sandboxes whatever the policy says, such as the audit log, the state database and other sandboxes.
