@@ -931,6 +931,7 @@ fn approval_closed_after_a_policy_change_stays_closed_under_that_policy() {
 
 #[test]
 fn a_write_request_inside_the_sandbox_home_is_answered_to_the_agent_not_sent() {
+    use enclos_protocol::approval::{Access, AccessKind};
     let (dir, engine, name, hub, store, _device) = sandbox_approval_hub();
     let agent = format!("{name}/main");
     let write = |path: std::path::PathBuf| Access {
