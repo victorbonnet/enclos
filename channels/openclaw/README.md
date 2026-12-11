@@ -4,7 +4,7 @@ One channel package runs inside a sandbox's OpenClaw gateway. Each configured
 account belongs to an agent and listens on that agent's Unix socket. The host's
 bridge dials in and presents the agent's token; the sandbox gains no outbound
 route to the host. Text and unsolicited output are baseline. Typing, native
-command discovery, files, exact tool events and sandbox policy requests are negotiated
+command discovery, exact tool events and sandbox policy requests are negotiated
 only when their native adapters/hooks have been registered.
 
 CI runs the native SDK tests on Linux and macOS with **OpenClaw 2026.12.8**
@@ -109,8 +109,10 @@ The native scoped media loader reads permitted local files, preserving native
 local-root/reader policy. Remote output URLs are not fetched automatically. Files
 are copied into the existing media folder with opaque names before a reply is
 queued; HTML is an ordinary `text/html` attachment whose bytes are preserved.
-Inbound metadata names only a bounded regular file of that same media folder,
-never a path or symlink. There are at most ten files and 25 MiB total per message.
+A person's files are not taken yet: the channel names no `incoming_files`, so
+the bridge keeps such a message waiting, and a `message.in` that carries files
+is refused as `unsupported`. An agent sends at most ten files and 25 MiB total
+per message.
 The prompt explains markdown, files and the app's static HTML behavior. The app
 continues to own rendering and blocking scripts/network assets in artefacts.
 
