@@ -91,48 +91,6 @@ fn rpc_id(device: &str, person: &str, original: &MessageId) -> MessageId {
     MessageId::new(format!("question-{suffix}")).expect("bounded digest")
 }
 
-/// Whether a character is whitespace to Python's `str.split` and `lstrip`,
-/// which Hermes parses commands with: Unicode's whitespace and also the
-/// separators U+001C to U+001F, which Rust's `char::is_whitespace` is not.
-fn python_space(c: char) -> bool {
-    c.is_whitespace() || ('\u{1C}'..='\u{1F}').contains(&c)
-}
-
-/// Whether a runtime reads `text` as one of its commands that decide or
-/// skip approvals: `/approve`, `/deny`, `/yolo` (no approval for the rest
-/// of the session) or `/approvals` (sets the approval mode, `off`
-/// included), in any case, with or without arguments or an `@name` suffix,
-/// after any leading `@image:`, `@file:` or `@url:` lines (Hermes's own
-/// parsing of a command message, `MessageEvent.get_command`). The bridge
-/// passes none on, whoever types it: a message carries no proof of its
-/// person the plugin could check, and the runtime reads it from whoever the
-/// plugin names, so runtime approvals are decided with the app's buttons,
-/// whose decisions the bridge signs (ADR 0060). The channel answers them
-/// itself too, read with Hermes's own parser and aliases; this is the
-/// bridge's own line, for a channel that does not.
-pub(super) fn typed_approval(text: &str) -> bool {
-    let mut rest = text.trim_start_matches(python_space);
-    while ["@image:", "@file:", "@url:"].iter().any(|prefix| {
-        rest.get(..prefix.len())
-            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
-    }) {
-        rest = rest.split_once('\n').map_or("", |(_, after)| after);
-        rest = rest.trim_start_matches(python_space);
-    }
-    let Some(name) = rest
-        .split(python_space)
-        .find(|word| !word.is_empty())
-        .and_then(|word| word.strip_prefix('/'))
-    else {
-        return false;
-    };
-    let name = name.to_lowercase();
-    matches!(
-        name.split('@').next(),
-        Some("approve" | "deny" | "yolo" | "approvals")
-    )
-}
-
 /// Whether a settlement is what `requested` asked for.
 fn settles_as(
     requested: &QuestionAnswer,

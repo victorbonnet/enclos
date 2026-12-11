@@ -21,3 +21,12 @@ Decision (proposed):
 Reason: approving a command is the one message from the bridge that grants the agent something it does not have, so it is the one that needs a proof the agent cannot make. A signature the plugin checks needs no secret in the sandbox, unlike a shared key, and a configure-time key, unlike one in the `hello`, cannot be swapped by the program it guards against. Binding the signature to the plugin's own card, the request's id and a recent time makes a decision good for one approval, once.
 
 Considered options: signing typed approval commands too, so that the host's person could still type `/approve`. It would keep a typed path that resolves the oldest pending request rather than an exact one, and needs a second signed message; the owner chose the buttons alone.
+
+## Runtimes
+
+Generic: a typed command that decides, skips or weakens a runtime's approvals is refused by the bridge from everyone, and approvals are decided with the app's buttons. The bridge holds no runtime's command names: it asks the adapter of the runtime the agent's sandbox records (`RuntimeAdapter::typed_approval`, through `src/runtime/commands.rs`). For an agent whose runtime it cannot name, it refuses what any runtime reads. In a group, it refuses what any member's runtime reads.
+
+- **Hermes**: `/approve`, `/deny`, `/yolo` and `/approvals`, as the first word, in any case, with an `@name` suffix or arguments, after leading `@image:`, `@file:` or `@url:` lines, with Python's whitespace (`src/runtime/hermes/commands.rs`). The plugin answers them itself too.
+- **OpenClaw**: in a message that starts with `/`, any word that is `/approve`, `/elevated`, `/elev`, `/exec` or `/allowlist`, or `/codex` or `/acp` followed by `permissions`, in any case, with a `:` or an `@name` after the name (`src/runtime/openclaw/commands.rs`). To verify: the list was read in OpenClaw's documentation on 2026-12-11, not in its source and not run. Not refused: `/config`, `/debug` and `/bash` (and `!`), which OpenClaw turns off by default and which can change more than approvals.
+
+What a person sees: the message is refused with "Runtime approvals are decided with the app's buttons, not typed commands." A runtime with no approval of its own names no command, and nothing is refused for it.

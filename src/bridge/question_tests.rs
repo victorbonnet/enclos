@@ -2281,46 +2281,6 @@ fn newline_heavy_command_is_preserved_in_bounded_native_and_legacy_history_frame
     assert!(history[0].text.contains(&command));
 }
 
-#[test]
-fn typed_approval_commands_are_read_as_the_runtime_reads_them() {
-    for text in [
-        "/approve",
-        "  /approve always",
-        "/APPROVE session",
-        "/approve@enclos_bot all",
-        "/deny",
-        "/Deny because no",
-        "@file:/tmp/x.txt\n/approve always",
-        "@IMAGE:/tmp/a.png\n@url:https://example.com\n  /deny all",
-        "\n\t/approve",
-        // Python's `lstrip` and `split`, which Hermes uses, take U+001C to
-        // U+001F for whitespace.
-        "\u{1F}/approve always",
-        "/approve\u{1F}always",
-        "\u{1C}\u{1D}\u{1E}/deny",
-        "@file:/tmp/x\n\u{1F}/approve",
-        // No approval for the rest of the session, or none at all.
-        "/yolo",
-        "/YOLO@enclos_bot",
-        "/approvals off",
-    ] {
-        assert!(super::typed_approval(text), "{text:?}");
-    }
-    for text in [
-        "approve",
-        "please /approve",
-        "/approved",
-        "/approve/x",
-        "/denyall",
-        "",
-        "   ",
-        "\u{200B}/approve",
-        "/sethome",
-    ] {
-        assert!(!super::typed_approval(text), "{text:?}");
-    }
-}
-
 type DeviceSend = Box<dyn FnMut(&str, FromDevice) -> Option<ToDevice>>;
 
 /// An encrypted device session with the bridge, run on a thread: `send`
