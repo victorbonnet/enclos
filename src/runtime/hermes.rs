@@ -4,7 +4,9 @@
 //! profile under `~/.hermes/profiles`, all sharing the sandbox's one Hermes
 //! login (`~/.hermes/auth.json`) (design §14: to verify in this build).
 
+mod commands;
 mod facts;
+mod task_board;
 
 use std::ffi::OsString;
 use std::path::Path;
@@ -723,6 +725,15 @@ impl RuntimeAdapter for Hermes {
         })
     }
 
+    fn typed_approval(&self, text: &str) -> bool {
+        commands::typed_approval(text)
+    }
+
+    fn plugin_answers(&self, text: &str) -> bool {
+        // `/sethome`: enclos keeps the home channel (ADR 0044).
+        commands::home_command(text)
+    }
+
     fn dashboard(&self) -> Option<RuntimeDashboard> {
         // `hermes dashboard` puts its session token in its page, which the
         // gateway's own port withholds, so the page works there alone.
@@ -753,6 +764,7 @@ impl RuntimeAdapter for Hermes {
                     "enclos-dashboard",
                 ]),
             }),
+            task_board: Some(&task_board::TASK_BOARD),
         })
     }
 

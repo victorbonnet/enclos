@@ -2281,46 +2281,6 @@ fn newline_heavy_command_is_preserved_in_bounded_native_and_legacy_history_frame
     assert!(history[0].text.contains(&command));
 }
 
-#[test]
-fn typed_approval_commands_are_read_as_the_runtime_reads_them() {
-    for text in [
-        "/approve",
-        "  /approve always",
-        "/APPROVE session",
-        "/approve@enclos_bot all",
-        "/deny",
-        "/Deny because no",
-        "@file:/tmp/x.txt\n/approve always",
-        "@IMAGE:/tmp/a.png\n@url:https://example.com\n  /deny all",
-        "\n\t/approve",
-        // Python's `lstrip` and `split`, which Hermes uses, take U+001C to
-        // U+001F for whitespace.
-        "\u{1F}/approve always",
-        "/approve\u{1F}always",
-        "\u{1C}\u{1D}\u{1E}/deny",
-        "@file:/tmp/x\n\u{1F}/approve",
-        // No approval for the rest of the session, or none at all.
-        "/yolo",
-        "/YOLO@enclos_bot",
-        "/approvals off",
-    ] {
-        assert!(super::typed_approval(text), "{text:?}");
-    }
-    for text in [
-        "approve",
-        "please /approve",
-        "/approved",
-        "/approve/x",
-        "/denyall",
-        "",
-        "   ",
-        "\u{200B}/approve",
-        "/sethome",
-    ] {
-        assert!(!super::typed_approval(text), "{text:?}");
-    }
-}
-
 type DeviceSend = Box<dyn FnMut(&str, FromDevice) -> Option<ToDevice>>;
 
 /// An encrypted device session with the bridge, run on a thread: `send`
@@ -2383,6 +2343,59 @@ fn device_session(
         }
     };
     (Box::new(send), thread)
+}
+
+/// The bridge asks the runtime the agent's sandbox records: OpenClaw's
+/// commands are refused for an OpenClaw agent, and Hermes's are not its.
+#[test]
+fn a_typed_approval_is_read_as_the_agents_runtime_reads_it() {
+    let (dir, hub, _store, device, rx) = fixture();
+    *hub.agents.write().unwrap() = Arc::new(vec![AgentEndpoint {
+        name: AGENT.into(),
+        runtime: "openclaw".into(),
+        socket: dir.path().join("plugin.sock"),
+        token: "secret".into(),
+    }]);
+    let mut native = native(&hub, vec![Capability::RuntimeApprovals]);
+    let (mut send, _session) = device_session(&hub, device, OWNER, rx);
+    for (index, text) in [
+        "/elevated full",
+        "\u{FEFF}/exec ask=off",
+        "/approve abc allow-always",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let reply = send(
+            &format!("typed-{index}"),
+            FromDevice::MessageSend {
+                conversation: ConversationId::new("owned").unwrap(),
+                text: text.into(),
+            },
+        );
+        assert!(
+            matches!(&reply, Some(ToDevice::Error(error)) if error.code == ErrorCode::NotAllowed
+                && error.message.contains("buttons")),
+            "{text:?}: {reply:?}"
+        );
+    }
+    // `/yolo` is Hermes's: OpenClaw has no such command, so it is a message.
+    send(
+        "not-openclaws",
+        FromDevice::MessageSend {
+            conversation: ConversationId::new("owned").unwrap(),
+            text: "/yolo".into(),
+        },
+    );
+    assert!(matches!(native.receive().body, FromBridge::MessageIn { text, .. } if text == "/yolo"));
+    // An agent whose runtime the bridge cannot name is refused what any
+    // runtime reads.
+    assert_eq!(hub.runtime_of("lab/gone"), "");
+    assert!(crate::runtime::commands::typed_approval("", "/yolo"));
+    assert!(crate::runtime::commands::typed_approval(
+        "",
+        "/elevated full"
+    ));
 }
 
 #[test]

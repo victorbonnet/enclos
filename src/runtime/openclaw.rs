@@ -2,6 +2,8 @@
 //! Source observations cited for 2026.11.5 remain unverified for later releases.
 //! All native mutations remain SandboxCommands executed by the engine.
 
+mod commands;
+
 use std::ffi::OsString;
 use std::path::Path;
 
@@ -254,6 +256,10 @@ fn credential_file_field(path: &str, value: &Value) -> bool {
 }
 
 impl RuntimeAdapter for OpenClaw {
+    fn typed_approval(&self, text: &str) -> bool {
+        commands::typed_approval(text)
+    }
+
     fn kind(&self) -> RuntimeKind {
         RuntimeKind::OpenClaw
     }

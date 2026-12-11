@@ -937,6 +937,16 @@ impl Hub {
         self
     }
 
+    /// The runtime of `agent` (`sandbox/agent`) as its sandbox records it;
+    /// empty for an agent the bridge does not serve now.
+    pub(super) fn runtime_of(&self, agent: &str) -> String {
+        self.agents()
+            .iter()
+            .find(|endpoint| endpoint.name == agent)
+            .map(|endpoint| endpoint.runtime.clone())
+            .unwrap_or_default()
+    }
+
     /// The agents served now: a snapshot, which a change of enclos's
     /// state replaces rather than alters.
     fn agents(&self) -> Arc<Vec<AgentEndpoint>> {
@@ -5710,12 +5720,16 @@ fn send_written(
             message: "This agent is not shared with you.".into(),
         })));
     }
-    // A runtime reads `/approve`, `/deny`, `/yolo` and `/approvals` as its
-    // own approval commands, from whoever it is told speaks; and a message
-    // carries no proof of who sent it that the plugin could check. So no
-    // one's is passed on: a runtime approval is decided with the app's
-    // buttons, whose decision the bridge signs (ADR 0060).
-    if questions::typed_approval(&text) {
+    // A runtime reads some commands as deciding or skipping its approvals,
+    // from whoever it is told speaks; and a message carries no proof of who
+    // sent it that the plugin could check. So no one's is passed on: a
+    // runtime approval is decided with the app's buttons, whose decision
+    // the bridge signs (ADR 0060). Which commands is each runtime's adapter
+    // to say; in a group, any member's.
+    if to
+        .iter()
+        .any(|agent| crate::runtime::commands::typed_approval(&hub.runtime_of(agent), &text))
+    {
         return Ok(Some(ToDevice::Error(ErrorBody {
             of: Some(id),
             code: ErrorCode::NotAllowed,
@@ -7700,6 +7714,8 @@ printf '%s\n' '{"sandbox":"lab","runtime":"hermes","installed":true,"login":"enc
             connect(&bridge, &phone).1,
             Some(ToDevice::Authenticated { .. })
         ));
+        // The bridge gives the place back on its own thread, which may be
+        // after the device read its answer.
         assert!(eventually(|| bridge
             .hub
             .waiting_callers

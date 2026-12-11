@@ -4,10 +4,12 @@
 //! [`SandboxCommand`]s, which only the engine's session code can start.
 //! `login` and `talk` are text enclos shows, never runs (ADR 0024).
 
+pub mod commands;
 pub mod hermes;
 pub mod home;
 pub mod openclaw;
 pub mod settings;
+pub mod task_board;
 
 use std::ffi::OsString;
 use std::fmt;
@@ -387,6 +389,20 @@ pub trait RuntimeAdapter {
     /// (ADR 0063, proposed). `None` (the default): the runtime has none.
     fn dashboard(&self) -> Option<RuntimeDashboard> {
         None
+    }
+    /// Whether the runtime reads `text`, a person's message, as a command
+    /// that decides, skips or weakens its approvals. The bridge passes none
+    /// on (ADR 0060; asked through [`commands::typed_approval`]). `false`
+    /// (the default) is for a runtime with no approval of its own: one that
+    /// has any names every such command here.
+    fn typed_approval(&self, _text: &str) -> bool {
+        false
+    }
+    /// Whether the runtime's plugin answers `text` itself and gives it to
+    /// no agent ([`commands::plugin_answers`]). `false` (the default): it
+    /// answers none.
+    fn plugin_answers(&self, _text: &str) -> bool {
+        false
     }
     /// The service's protected-file consumers. A declared plan is never
     /// replaced by startup-environment delivery, even with no folder
@@ -850,6 +866,10 @@ pub struct RuntimeDashboard {
     /// A server on a host-bound inherited Unix listener, for a backend
     /// that shares the host's network. No TCP fallback is permitted.
     pub socket: Option<RuntimeSocketDashboard>,
+    /// The runtime's task board in this dashboard, which the bridge relays
+    /// to the browser of the host's person (ADR 0070, proposed). `None`: the
+    /// runtime has no board the bridge can open.
+    pub task_board: Option<&'static task_board::RuntimeTaskBoard>,
 }
 
 #[derive(Debug, Clone)]

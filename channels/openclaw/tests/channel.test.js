@@ -355,7 +355,7 @@ test('typing, exact tool events, native commands and policy requests keep their 
   await assert.rejects(tool.execute('tool-call', { kind: 'read', target: requestedPath, action: 'Read it again' }), /retired invocation/);
 });
 
-test('files enter the native context and an HTML artefact leaves through ordinary media', async t => {
+test('a person\'s files are refused, not read in a shape of the channel\'s own, and an HTML artefact leaves through ordinary media', async t => {
   const account = accountFixture(t), cfg = configured(account), folder = path.dirname(account.socket);
   const sdk = { mediaRoots: () => [folder], async loadMedia(url, options) {
     assert.deepEqual(options.localRoots, [folder]);
@@ -364,11 +364,20 @@ test('files enter the native context and an HTML artefact leaves through ordinar
   const channel = createChannel(sdk), native = nativeHarness(cfg);
   channel.setRuntime(native.api); await start(t, channel, cfg, account);
   const owner = await bridge(account.socket); t.after(() => owner.close());
-  assert.ok((await owner.hello()).capabilities.includes('attachments'));
+  // Neither the reserved `attachments` nor `incoming_files`: the bridge sends this channel no file.
+  const { capabilities } = await owner.hello();
+  assert.ok(!capabilities.includes('attachments') && !capabilities.includes('incoming_files'));
   writeFileSync(path.join(mediaFolder(account), 'input.txt'), 'hello file', { mode: 0o600 });
-  const input = message('message.in', { conversation: 'files', person: 'alice', text: '', attachments: [{ file: 'input.txt', name: 'input.txt', mime: 'text/plain', size: 10 }] });
+  for (const field of ['files', 'attachments']) {
+    const refused = message('message.in', { conversation: 'files', person: 'alice', text: '', [field]: [{ file: 'input.txt', name: 'input.txt', mime: 'text/plain', size: 10 }] });
+    owner.send(refused);
+    const error = await owner.next('error', refused.id);
+    assert.equal(error.code, 'unsupported', field);
+  }
+  assert.equal(native.calls.contexts.length, 0);
+  const input = message('message.in', { conversation: 'files', person: 'alice', text: 'Make the page' });
   owner.send(input); await owner.next('ack', input.id);
-  assert.deepEqual(native.calls.contexts[0].media, [{ path: path.join(mediaFolder(account), 'input.txt'), contentType: 'text/plain', messageId: input.id }]);
+  assert.deepEqual(native.calls.contexts[0].media, []);
   const html = path.join(folder, 'answer.html'); writeFileSync(html, '<!doctype html><p>Static answer</p>');
   await owner.next('message.out');
   await channel.plugin.outbound.sendMedia({ cfg, accountId: 'main', to: 'files', text: 'Open the page', mediaUrl: html });

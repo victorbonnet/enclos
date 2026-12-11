@@ -1,5 +1,7 @@
-//! Relays the authenticated browser's Kanban requests to a private runtime
-//! dashboard. The browser cannot select the upstream or change boards.
+//! Relays the authenticated browser's task-board requests to a private
+//! runtime dashboard. The browser cannot select the upstream or change
+//! boards. Which requests are the board's, and what is changed in them, is
+//! the runtime's to declare ([`RuntimeTaskBoard`]).
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
@@ -7,89 +9,13 @@ use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
 use crate::engine::TaskBoardUpstream;
+use crate::runtime::task_board::{Relay, RuntimeTaskBoard, component};
 
 const IO_WAIT: Duration = Duration::from_secs(15);
 const MAX_HEADER: usize = 64 * 1024;
 const MAX_DOCUMENT: usize = 4 * 1024 * 1024;
 const MAX_RESPONSE: u64 = 64 * 1024 * 1024;
-const API: &str = "/api/plugins/kanban/";
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Route {
-    Document,
-    Plugins,
-    Boards,
-    Download,
-    Other,
-}
-
-fn component(value: &str) -> bool {
-    !matches!(value, "" | "." | "..")
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-_.@".contains(&b))
-}
-
-fn routes(method: &str, path: &str, task: &str) -> Option<Route> {
-    let parts: Vec<_> = path.strip_prefix('/')?.split('/').collect();
-    if parts.len() > 8 || parts.iter().any(|part| !component(part)) {
-        return None;
-    }
-    if let Some(api) = path.strip_prefix(API) {
-        return match (method, api.split('/').collect::<Vec<_>>().as_slice()) {
-            ("GET", ["boards"]) => Some(Route::Boards),
-            ("GET", ["attachments", _]) => Some(Route::Download),
-            (
-                "GET",
-                [
-                    "board" | "config" | "diagnostics" | "home-channels" | "stats" | "assignees"
-                    | "model-options" | "projects" | "profiles" | "workflow" | "orchestration",
-                ],
-            )
-            | ("GET", ["tasks", _])
-            | ("GET", ["tasks", _, "attachments" | "log"]) => Some(Route::Other),
-            ("PATCH", ["tasks", id]) | ("POST", ["tasks", id, "comments" | "specify"])
-                if *id == task =>
-            {
-                Some(Route::Other)
-            }
-            _ => None,
-        };
-    }
-    if method != "GET" {
-        return None;
-    }
-    match parts.as_slice() {
-        ["kanban"] => Some(Route::Document),
-        ["api", "dashboard", "plugins"] => Some(Route::Plugins),
-        ["api", "auth", "me"]
-        | ["api", "status"]
-        | ["api", "profiles"]
-        | ["api", "profiles", "active"]
-        | ["api", "dashboard", "theme" | "themes" | "font"]
-        | ["favicon.ico"]
-        | [
-            "assets" | "fonts" | "fonts-terminal" | "ds-assets" | "locales",
-            ..,
-        ]
-        | [
-            "dashboard-plugins",
-            "kanban",
-            "dist",
-            "index.js" | "style.css",
-        ] => Some(Route::Other),
-        [
-            "dashboard-plugins",
-            profile,
-            "kanban",
-            "dist",
-            "index.js" | "style.css",
-        ] if *profile == "@default" => Some(Route::Other),
-        _ => None,
-    }
-}
-
-fn scoped_target(target: &str, board: &str) -> Option<String> {
+fn scoped_target(surface: &RuntimeTaskBoard, target: &str, board: &str) -> Option<String> {
     if !component(board)
         || !board
             .bytes()
@@ -107,16 +33,16 @@ fn scoped_target(target: &str, board: &str) -> Option<String> {
     let mut pairs = Vec::new();
     for pair in query.split('&').filter(|pair| !pair.is_empty()) {
         let (key, _) = pair.split_once('=')?;
-        // No alternate encodings of `board` or `profile` can reach the server.
+        // No alternate encoding of a withheld parameter can reach the server.
         if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
             return None;
         }
-        if !matches!(key, "board" | "profile") {
+        if !surface.withheld_query.contains(&key) {
             pairs.push(pair);
         }
     }
-    let board_query = format!("board={board}");
-    if path.starts_with(API) {
+    let board_query = format!("{}={board}", surface.board_query);
+    if path.starts_with(surface.scoped) {
         pairs.push(&board_query);
     }
     if pairs.is_empty() {
@@ -223,42 +149,49 @@ fn bad_dashboard(client: &mut TcpStream) -> io::Result<()> {
     )
 }
 
-/// Opens the held task's details once the board has drawn its card. Hermes's
-/// Kanban page (0.23.2's bundle) keeps the open task in page state only, with
-/// no URL or stored setting for it; each card is a `.hermes-kanban-card` with
-/// `data-task-id`. The card is
-/// tapped once, so a person who closes the details stays on the board. When
-/// no card with that id is drawn within 30 seconds (a filter hides it, or the
-/// board is slow), the page stays on the board. `open_task.test.mjs` runs it.
-const OPEN_TASK: &str = include_str!("open_task.js");
-
-fn rewrite_body(route: Route, raw: &[u8], board: &str, task: &str) -> io::Result<Vec<u8>> {
-    if route == Route::Document {
+fn rewrite_body(
+    surface: &RuntimeTaskBoard,
+    relay: Relay,
+    raw: &[u8],
+    board: &str,
+    task: &str,
+) -> io::Result<Vec<u8>> {
+    if relay == Relay::Page {
         let page = std::str::from_utf8(raw).map_err(|_| invalid())?;
         let (head, rest) = page.split_once("<head>").ok_or_else(invalid)?;
-        // Hermes initializes Kanban from localStorage, not the URL. Seed
-        // the board selected by the held task before the bundle starts.
-        let mut script = format!(
-            "try{{localStorage.setItem('hermes.kanban.selectedBoard','{board}')}}catch{{}}\n"
-        );
+        // Before the page's own scripts start. `board` holds only letters,
+        // digits, `-` and `_` (`scoped_target`), so it cannot end the string
+        // or the element.
+        let mut script = surface
+            .select_board
+            .map(|select| select.replace("BOARD", &format!("'{board}'")))
+            .unwrap_or_default();
         // Only an id of the characters a path component allows is written
         // into the script, so it cannot end the string or the element.
-        if component(task) {
-            script.push_str(&OPEN_TASK.replace("TASK", &format!("'{task}'")));
+        if let Some(open) = surface.open_task
+            && component(task)
+        {
+            script.push_str(&open.replace("TASK", &format!("'{task}'")));
+        }
+        if script.is_empty() {
+            return Ok(raw.to_vec());
         }
         return Ok(format!("{head}<head><script>{script}</script>{rest}").into_bytes());
     }
     let mut data: serde_json::Value = serde_json::from_slice(raw).map_err(|_| invalid())?;
-    match route {
-        Route::Plugins => data.as_array_mut().ok_or_else(invalid)?.retain(|plugin| {
-            plugin.get("name").and_then(serde_json::Value::as_str) == Some("kanban")
+    match relay {
+        Relay::Plugins => data.as_array_mut().ok_or_else(invalid)?.retain(|plugin| {
+            plugin.get("name").and_then(serde_json::Value::as_str) == Some(surface.plugin)
         }),
-        Route::Boards => {
-            data.get_mut("boards")
+        Relay::Boards => {
+            let fields = surface.boards;
+            data.get_mut(fields.list)
                 .and_then(serde_json::Value::as_array_mut)
                 .ok_or_else(invalid)?
-                .retain(|item| item.get("slug").and_then(serde_json::Value::as_str) == Some(board));
-            data["current"] = serde_json::Value::String(board.into());
+                .retain(|item| {
+                    item.get(fields.id).and_then(serde_json::Value::as_str) == Some(board)
+                });
+            data[fields.current] = serde_json::Value::String(board.into());
         }
         _ => unreachable!(),
     }
@@ -268,6 +201,7 @@ fn rewrite_body(route: Route, raw: &[u8], board: &str, task: &str) -> io::Result
 #[allow(clippy::too_many_arguments)]
 pub(super) fn forward(
     client: &mut TcpStream,
+    surface: &RuntimeTaskBoard,
     upstream: &TaskBoardUpstream,
     method: &str,
     target: &str,
@@ -280,14 +214,14 @@ pub(super) fn forward(
 ) -> io::Result<()> {
     client.set_write_timeout(Some(IO_WAIT))?;
     let path = target.split('?').next().unwrap_or_default();
-    let Some(route) = routes(method, path, task) else {
+    let Some(route) = surface.relay(method, path, task) else {
         return refuse(
             client,
             "404 Not Found",
             "This request is outside the task board.\n",
         );
     };
-    let Some(target) = scoped_target(target, board) else {
+    let Some(target) = scoped_target(surface, target, board) else {
         return refuse(client, "400 Bad Request", "Invalid task board request.\n");
     };
     if headers.iter().any(|(name, _)| {
@@ -304,7 +238,7 @@ pub(super) fn forward(
     {
         return refuse(client, status, message);
     }
-    let mut response = match request(upstream, method, &target, headers, body, prefix) {
+    let mut response = match request(surface, upstream, method, &target, headers, body, prefix) {
         Ok(response) => response,
         Err(_) => {
             return refuse(
@@ -324,8 +258,7 @@ pub(super) fn forward(
             "The private dashboard redirected or refused this request.\n",
         );
     }
-    let rewrite =
-        status == 200 && matches!(route, Route::Document | Route::Plugins | Route::Boards);
+    let rewrite = status == 200 && matches!(route, Relay::Page | Relay::Plugins | Relay::Boards);
     let Ok(length) = body_size(&headers) else {
         return bad_dashboard(client);
     };
@@ -355,7 +288,7 @@ pub(super) fn forward(
         {
             return bad_dashboard(client);
         }
-        let Ok(rewritten) = rewrite_body(route, &output, board, task) else {
+        let Ok(rewritten) = rewrite_body(surface, route, &output, board, task) else {
             return bad_dashboard(client);
         };
         output = rewritten;
@@ -380,7 +313,7 @@ pub(super) fn forward(
     } else if let Some(length) = length {
         write!(client, "Content-Length: {length}\r\n")?;
     }
-    if route == Route::Download {
+    if route == Relay::Download {
         client.write_all(b"Content-Disposition: attachment\r\n")?;
     }
     client.write_all(b"\r\n")?;
@@ -392,6 +325,7 @@ pub(super) fn forward(
 }
 
 fn request(
+    surface: &RuntimeTaskBoard,
     upstream: &TaskBoardUpstream,
     method: &str,
     target: &str,
@@ -412,8 +346,8 @@ fn request(
         let name = name.to_ascii_lowercase();
         let allowed = matches!(
             name.as_str(),
-            "accept" | "accept-language" | "content-type" | "range" | "x-hermes-session-token"
-        );
+            "accept" | "accept-language" | "content-type" | "range"
+        ) || surface.session_header == Some(name.as_str());
         if allowed && safe_header(value) {
             header(&mut socket, &name, value)?;
         }
@@ -432,6 +366,18 @@ mod tests {
     use super::*;
     use std::net::TcpListener;
     use std::os::unix::net::UnixListener;
+
+    /// The one board a runtime declares today, Hermes's, which these tests
+    /// relay: what the proxy does with a declared board is shown on it.
+    fn hermes() -> &'static RuntimeTaskBoard {
+        crate::runtime::task_board::task_board("hermes").unwrap()
+    }
+
+    fn routes(method: &str, path: &str, task: &str) -> Option<Relay> {
+        hermes().relay(method, path, task)
+    }
+
+    const OPEN_TASK: &str = include_str!("../runtime/hermes/open_task.js");
 
     fn relay(
         method: &str,
@@ -469,6 +415,7 @@ mod tests {
         let (mut client, _) = listener.accept().unwrap();
         forward(
             &mut client,
+            hermes(),
             &TaskBoardUpstream::test_socket(path),
             method,
             target,
@@ -583,15 +530,23 @@ mod tests {
 
     #[test]
     fn an_api_request_always_uses_the_board_of_the_held_task() {
-        assert_eq!(scoped_target("/api/plugins/kanban/board?board=other&include_archived=true&board=third&profile=fourth", "reviews").unwrap(), "/api/plugins/kanban/board?include_archived=true&board=reviews");
-        assert!(scoped_target("/api/plugins/kanban/board?bo%61rd=other", "reviews").is_none());
-        assert!(scoped_target("/api/plugins/kanban/board", "bad&escape").is_none());
+        assert_eq!(scoped_target(hermes(), "/api/plugins/kanban/board?board=other&include_archived=true&board=third&profile=fourth", "reviews").unwrap(), "/api/plugins/kanban/board?include_archived=true&board=reviews");
+        assert!(
+            scoped_target(
+                hermes(),
+                "/api/plugins/kanban/board?bo%61rd=other",
+                "reviews"
+            )
+            .is_none()
+        );
+        assert!(scoped_target(hermes(), "/api/plugins/kanban/board", "bad&escape").is_none());
     }
 
     #[test]
     fn only_kanban_and_the_selected_board_reach_the_dashboard_shell() {
         let plugins = rewrite_body(
-            Route::Plugins,
+            hermes(),
+            Relay::Plugins,
             br#"[{"name":"kanban"},{"name":"diagnostics"}]"#,
             "reviews",
             "t1",
@@ -599,7 +554,8 @@ mod tests {
         .unwrap();
         assert_eq!(plugins, br#"[{"name":"kanban"}]"#);
         let boards = rewrite_body(
-            Route::Boards,
+            hermes(),
+            Relay::Boards,
             br#"{"boards":[{"slug":"default"},{"slug":"reviews"}],"current":"default"}"#,
             "reviews",
             "t1",
@@ -610,7 +566,8 @@ mod tests {
             br#"{"boards":[{"slug":"reviews"}],"current":"reviews"}"#
         );
         let document = rewrite_body(
-            Route::Document,
+            hermes(),
+            Relay::Page,
             b"<html><head><script src=\"kanban.js\"></script></head></html>",
             "reviews",
             "t1",
@@ -632,7 +589,7 @@ mod tests {
         assert_eq!(OPEN_TASK.matches("TASK").count(), 1);
         for task in ["t_ab12", "a.b-c@d"] {
             let document =
-                rewrite_body(Route::Document, b"<head></head>", "reviews", task).unwrap();
+                rewrite_body(hermes(), Relay::Page, b"<head></head>", "reviews", task).unwrap();
             assert!(
                 String::from_utf8(document)
                     .unwrap()
@@ -650,7 +607,7 @@ mod tests {
             "t\u{2028}1",
         ] {
             let document =
-                rewrite_body(Route::Document, b"<head></head>", "reviews", task).unwrap();
+                rewrite_body(hermes(), Relay::Page, b"<head></head>", "reviews", task).unwrap();
             assert_eq!(
                 String::from_utf8(document).unwrap(),
                 format!("<head><script>{SEED}</script></head>"),
