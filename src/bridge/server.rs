@@ -1561,7 +1561,23 @@ impl Hub {
                                         );
                                     }
                                 }
-                                _ => {}
+                                // A text message the plugin did not take
+                                // is settled too: left pending, it would go
+                                // again on every connection and the person
+                                // would never learn of it.
+                                Ok(_) => {
+                                    if let Err(e) = hub.refuse_text(
+                                        &store,
+                                        &agent,
+                                        of.as_str(),
+                                        text_refusal(error.code),
+                                    ) {
+                                        eprintln!(
+                                            "enclos app: text refusal could not be stored: {e}"
+                                        );
+                                    }
+                                }
+                                Err(_) => {}
                             }
                         }
                         hub.question_error(&store, origin(), error.clone());
@@ -2170,6 +2186,39 @@ impl Hub {
                 let _ = sender.send(operation_failed(of, reason));
             }
         }
+        Ok(())
+    }
+
+    /// Settles a person's text message the agent's plugin answered with an
+    /// error, and tells the device that sent it if it is connected; the
+    /// notice reaches devices with the conversation's history. The reason is
+    /// the bridge's own words, as for files.
+    fn refuse_text(
+        self: &Arc<Hub>,
+        store: &Store,
+        agent: &str,
+        id: &str,
+        reason: &str,
+    ) -> Result<(), String> {
+        let Some((device, operation)) = store
+            .refuse_text(id, agent, reason)
+            .map_err(|e| e.to_string())?
+        else {
+            return Ok(());
+        };
+        {
+            let devices = self.devices.lock().expect("not poisoned");
+            if let Some((_, sender, _)) = devices.get(&device) {
+                let of = MessageId::new(operation).map_err(|e| e.to_string())?;
+                let _ = sender.send(operation_failed(of, reason));
+            }
+        }
+        let _ = store.log(
+            None,
+            None,
+            "message refused by the agent's channel",
+            Some(agent),
+        );
         Ok(())
     }
 
@@ -2939,6 +2988,20 @@ const TOO_SLOW: &str = "no first message in time";
 /// or the installer's words, cut so it fits one device-leg message: an
 /// installer's message is read from up to 64 KiB of its output, and one
 /// that could not be sealed would end the device's connection.
+/// What a person reads when the agent's plugin answered their text message
+/// with an error: whether the runtime refused it, or whether it may or may
+/// not have had it. Never the plugin's own text.
+fn text_refusal(code: ErrorCode) -> &'static str {
+    match code {
+        ErrorCode::NotAllowed | ErrorCode::Unsupported | ErrorCode::Conflict => {
+            "The agent's runtime refused it."
+        }
+        _ => {
+            "The agent's runtime could not take it, and may not have received it. Send it again if no answer comes."
+        }
+    }
+}
+
 fn operation_failed(of: MessageId, message: &str) -> ToDevice {
     ToDevice::Error(ErrorBody {
         of: Some(of),

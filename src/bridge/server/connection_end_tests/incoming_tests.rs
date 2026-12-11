@@ -1073,3 +1073,69 @@ fn successive_file_uploads(refuse: bool) {
     assert_eq!(texts.iter().filter(|t| **t == "second").count(), 1);
     assert!(texts.iter().position(|t| *t == "first") < texts.iter().position(|t| *t == "second"));
 }
+
+/// A plugin that answers a person's text message with an error, as
+/// OpenClaw's does for a busy agent: the bridge settles the message, so it
+/// is not sent again, says so in the conversation in its own words, and
+/// tells the device that sent it.
+#[test]
+fn a_plugin_error_for_a_text_message_settles_it_and_tells_the_person() {
+    let folder = tempfile::tempdir().unwrap();
+    let socket = folder.path().join("main.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut out = stream.try_clone().unwrap();
+        let mut lines = BufReader::new(stream);
+        let mut line = Vec::new();
+        while lines.read_until(b'\n', &mut line).unwrap_or(0) > 0 {
+            let message = decode_from_bridge(&line).unwrap();
+            line.clear();
+            let body = match message.body {
+                FromBridge::Hello { .. } => FromPlugin::Hello {
+                    runtime: "openclaw".into(),
+                    agent: "main".into(),
+                    capabilities: vec![],
+                },
+                FromBridge::MessageIn { .. } => {
+                    FromPlugin::Error(enclos_protocol::plugin::ErrorBody {
+                        of: Some(message.id),
+                        code: enclos_protocol::plugin::ErrorCode::AgentUnavailable,
+                        message: "PRIVATE PATH MUST NOT BE SHOWN".into(),
+                    })
+                }
+                _ => continue,
+            };
+            out.write_all(&encode_line(&Envelope::new(
+                MessageId::new(new_id().unwrap()).unwrap(),
+                body,
+            )))
+            .unwrap();
+        }
+    });
+    let (bridge, mut device) = ready(folder.path(), socket);
+    device.send(
+        "said",
+        FromDevice::MessageSend {
+            conversation: ConversationId::new("c-1").unwrap(),
+            text: "are you there".into(),
+        },
+    );
+    assert_eq!(
+        answer_to(&mut device, "said"),
+        Some(ErrorCode::OperationFailed)
+    );
+    let store = Store::open(&bridge.store).unwrap();
+    assert!(eventually(|| store
+        .pending("lab", "main")
+        .unwrap()
+        .is_empty()));
+    let history = store.messages_after("c-1", 0).unwrap();
+    let notices: Vec<_> = history.iter().filter(|m| m.kind == "status").collect();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(
+        notices[0].text,
+        "Not delivered: \"are you there\". The agent's runtime could not take it, and may not have received it. Send it again if no answer comes."
+    );
+    assert!(history.iter().all(|m| !m.text.contains("PRIVATE")));
+}
