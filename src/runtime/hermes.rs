@@ -4,6 +4,7 @@
 //! profile under `~/.hermes/profiles`, all sharing the sandbox's one Hermes
 //! login (`~/.hermes/auth.json`) (design §14: to verify in this build).
 
+mod commands;
 mod facts;
 mod task_board;
 
@@ -722,6 +723,15 @@ impl RuntimeAdapter for Hermes {
             service: GATEWAY,
             ports: ListenerPorts::Ephemeral,
         })
+    }
+
+    fn typed_approval(&self, text: &str) -> bool {
+        commands::typed_approval(text)
+    }
+
+    fn plugin_answers(&self, text: &str) -> bool {
+        // `/sethome`: enclos keeps the home channel (ADR 0044).
+        commands::home_command(text)
     }
 
     fn dashboard(&self) -> Option<RuntimeDashboard> {
