@@ -7695,7 +7695,14 @@ printf '%s\n' '{"sandbox":"lab","runtime":"hermes","installed":true,"login":"enc
             connect(&bridge, &phone).1,
             Some(ToDevice::Authenticated { .. })
         ));
-        assert!(bridge.hub.waiting_callers.lock().unwrap().is_empty());
+        // The bridge gives the place back on its own thread, which may be
+        // after the device read its answer.
+        assert!(eventually(|| bridge
+            .hub
+            .waiting_callers
+            .lock()
+            .unwrap()
+            .is_empty()));
     }
 
     #[test]
