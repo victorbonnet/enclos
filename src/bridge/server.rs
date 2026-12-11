@@ -1566,12 +1566,10 @@ impl Hub {
                                 // again on every connection and the person
                                 // would never learn of it.
                                 Ok(_) => {
-                                    if let Err(e) = hub.refuse_text(
-                                        &store,
-                                        &agent,
-                                        of.as_str(),
-                                        text_refusal(error.code),
-                                    ) {
+                                    let (label, reason) = text_refusal(error.code);
+                                    if let Err(e) =
+                                        hub.refuse_text(&store, &agent, of.as_str(), label, reason)
+                                    {
                                         eprintln!(
                                             "enclos app: text refusal could not be stored: {e}"
                                         );
@@ -2198,10 +2196,11 @@ impl Hub {
         store: &Store,
         agent: &str,
         id: &str,
+        label: &str,
         reason: &str,
     ) -> Result<(), String> {
         let Some((device, operation)) = store
-            .refuse_text(id, agent, reason)
+            .refuse_text(id, agent, label, reason)
             .map_err(|e| e.to_string())?
         else {
             return Ok(());
@@ -2210,7 +2209,7 @@ impl Hub {
             let devices = self.devices.lock().expect("not poisoned");
             if let Some((_, sender, _)) = devices.get(&device) {
                 let of = MessageId::new(operation).map_err(|e| e.to_string())?;
-                let _ = sender.send(operation_failed(of, reason));
+                let _ = sender.send(operation_failed(of, &format!("{label}. {reason}")));
             }
         }
         let _ = store.log(
@@ -2984,24 +2983,27 @@ const STALLED: &str = "took nothing the bridge sent for too long";
 /// The caller sent no first message within [`HANDSHAKE`].
 const TOO_SLOW: &str = "no first message in time";
 
+/// What a person reads when the agent's plugin answered their text message
+/// with an error: the notice's label and its reason. A refusal says the
+/// message was not delivered. Any other code says only that it was not
+/// confirmed, since the runtime may have it: OpenClaw's plugin answers so
+/// when a turn it started failed. Never the plugin's own text.
+fn text_refusal(code: ErrorCode) -> (&'static str, &'static str) {
+    match code {
+        ErrorCode::NotAllowed | ErrorCode::Unsupported | ErrorCode::Conflict => {
+            ("Not delivered", "The agent's runtime refused it.")
+        }
+        _ => (
+            "Not confirmed",
+            "The agent's runtime did not confirm it took this message. If no answer comes, send it again.",
+        ),
+    }
+}
+
 /// The answer to provisioning operation `of` that failed, in the engine's
 /// or the installer's words, cut so it fits one device-leg message: an
 /// installer's message is read from up to 64 KiB of its output, and one
 /// that could not be sealed would end the device's connection.
-/// What a person reads when the agent's plugin answered their text message
-/// with an error: whether the runtime refused it, or whether it may or may
-/// not have had it. Never the plugin's own text.
-fn text_refusal(code: ErrorCode) -> &'static str {
-    match code {
-        ErrorCode::NotAllowed | ErrorCode::Unsupported | ErrorCode::Conflict => {
-            "The agent's runtime refused it."
-        }
-        _ => {
-            "The agent's runtime could not take it, and may not have received it. Send it again if no answer comes."
-        }
-    }
-}
-
 fn operation_failed(of: MessageId, message: &str) -> ToDevice {
     ToDevice::Error(ErrorBody {
         of: Some(of),

@@ -2628,6 +2628,7 @@ impl Store {
         &self,
         id: &str,
         agent: &str,
+        label: &str,
         reason: &str,
     ) -> rusqlite::Result<Option<(String, String)>> {
         let Some((sandbox, name)) = agent.split_once('/') else {
@@ -2653,7 +2654,7 @@ impl Store {
         if start.len() < text.len() {
             start.push('…');
         }
-        let notice = format!("Not delivered: \"{start}\". {reason}");
+        let notice = format!("{label}: \"{start}\". {reason}");
         tx.execute(
             "INSERT INTO messages (id, conversation, text, kind, at) VALUES (?1, ?2, ?3, 'status', ?4)",
             params![format!("incoming-refusal/{id}"), conversation, notice, now()],
@@ -4282,20 +4283,22 @@ mod tests {
         // Another agent's plugin settles nothing.
         assert!(
             store
-                .refuse_text("text", "lab/other", "refused")
+                .refuse_text("text", "lab/other", "Not delivered", "refused")
                 .unwrap()
                 .is_none()
         );
         assert_eq!(store.pending("lab", "main").unwrap().len(), 1);
         assert_eq!(
-            store.refuse_text("text", "lab/main", "refused").unwrap(),
+            store
+                .refuse_text("text", "lab/main", "Not delivered", "refused")
+                .unwrap(),
             Some(("d".to_owned(), "op".to_owned()))
         );
         assert!(store.pending("lab", "main").unwrap().is_empty());
         // A second error for the same message adds nothing.
         assert!(
             store
-                .refuse_text("text", "lab/main", "refused")
+                .refuse_text("text", "lab/main", "Not delivered", "refused")
                 .unwrap()
                 .is_none()
         );
@@ -4318,7 +4321,9 @@ mod tests {
         store
             .add_from_device("d/op", "text", "c", "p", &long)
             .unwrap();
-        store.refuse_text("text", "lab/main", "refused").unwrap();
+        store
+            .refuse_text("text", "lab/main", "Not delivered", "refused")
+            .unwrap();
         let history = store.messages_after("c", 0).unwrap();
         let notice = history.iter().find(|m| m.kind == "status").unwrap();
         assert_eq!(
@@ -4338,7 +4343,7 @@ mod tests {
         store.delivered("text", "lab/main").unwrap();
         assert!(
             store
-                .refuse_text("text", "lab/main", "refused")
+                .refuse_text("text", "lab/main", "Not delivered", "refused")
                 .unwrap()
                 .is_none()
         );

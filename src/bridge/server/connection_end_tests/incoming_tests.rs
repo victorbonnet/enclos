@@ -1135,7 +1135,29 @@ fn a_plugin_error_for_a_text_message_settles_it_and_tells_the_person() {
     assert_eq!(notices.len(), 1);
     assert_eq!(
         notices[0].text,
-        "Not delivered: \"are you there\". The agent's runtime could not take it, and may not have received it. Send it again if no answer comes."
+        "Not confirmed: \"are you there\". The agent's runtime did not confirm it took this message. If no answer comes, send it again."
     );
     assert!(history.iter().all(|m| !m.text.contains("PRIVATE")));
+}
+
+/// Only a code that says the runtime refused the message reads as not
+/// delivered; any other leaves open that the runtime has it.
+#[test]
+fn only_a_refusal_reads_as_not_delivered() {
+    use enclos_protocol::plugin::ErrorCode as Code;
+    for code in [Code::NotAllowed, Code::Unsupported, Code::Conflict] {
+        assert_eq!(
+            text_refusal(code),
+            ("Not delivered", "The agent's runtime refused it.")
+        );
+    }
+    for code in [
+        Code::AgentUnavailable,
+        Code::Internal,
+        Code::BadMessage,
+        Code::Version,
+        Code::Unknown,
+    ] {
+        assert_eq!(text_refusal(code).0, "Not confirmed");
+    }
 }
