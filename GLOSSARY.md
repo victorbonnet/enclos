@@ -48,7 +48,7 @@ A runtime's request for a person's decision before an operation continues, with 
 _Avoid_: policy request, question (a request for information), command approval
 
 **Command confirmation**:
-A runtime's request that a person confirm a command they gave it before it runs, such as Hermes's before `/new` drops what the agent holds of a conversation. It grants the agent nothing and changes no access, so it is not a runtime approval; the app shows it as a question.
+A runtime's request that a person confirm a command they gave it before it runs, such as Hermes's before `/new` drops what the agent holds of a conversation. It grants the agent nothing and changes no access, so it is not a runtime approval; the app shows it the way it shows a question.
 _Avoid_: runtime approval (an operation of the agent's), slash confirm
 
 **Signed decision**:
@@ -152,7 +152,7 @@ A sandbox a pause names. It is paused when the pause stopped its runtime service
 _Avoid_: paused sandbox (for one that was already stopped)
 
 **Covered sandbox**:
-A sandbox a pause in force holds: a member not yet resumed, a member whose resume did not complete, and, under a pause of the whole host, any sandbox of the host, including one created after the pause.
+A sandbox a pause in force holds: a pause member not yet resumed, a pause member whose resume did not complete, and, under a pause of the whole host, any sandbox of the host, including one created after the pause.
 _Avoid_: locked, frozen
 
 **Partly paused**:
@@ -212,7 +212,7 @@ What puts the bridge, which listens on the host's loopback only, on a network th
 _Avoid_: tunnel (the proxy's word), front, VPN (one kind of transport)
 
 **Capability**:
-A word by which one side of a connection names what it supports, so that the other shows or sends only that: a plugin capability for what an agent's runtime does, a host capability for what a bridge offers a device, a device capability for what a device draws or sends. It grants no authority.
+A word by which one side of a connection names what it supports, so that the other shows or sends only that: a plugin capability for what an agent's runtime does, a host capability for what a bridge offers a device, a device capability for what a device draws or sends. It grants no authority. A backend capability is another thing: what a backend enforces on this host.
 
 **Paired device**:
 A phone or other device that a bridge accepts, because the host's user paired it there and it holds the key it was paired with.
