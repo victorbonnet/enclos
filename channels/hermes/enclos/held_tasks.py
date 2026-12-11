@@ -333,8 +333,10 @@ def _waits_on(kind: str, payload: dict, asked: bool = False) -> str:
     """Who the hold waits for: the person, or the team's own schedule."""
     if asked:
         return "person"           # the agent put a question to the person: that is their decision
-    if kind != "blocked":
-        return "person"           # gave_up, block_loop_detected, no bound at all
+    if kind not in ("blocked", _LOOP):
+        return "person"           # gave_up, no bound at all
+    # The loop breaker's event carries the kind the task kept being blocked
+    # for: a task routed to triage over a team wait is still the team's.
     block_kind = payload.get("kind")
     if isinstance(block_kind, str) and block_kind.strip().lower() in _TEAM_KINDS:
         return "team"

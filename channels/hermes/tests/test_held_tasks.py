@@ -672,8 +672,15 @@ class Reading(FakeBoardCase):
     def test_waits_on_loop_triaged_card(self):
         self.kb.create("t_loop_team")
         self.kb.loop("t_loop_team", payload={"reason": "Looped", "kind": "transient", "recurrences": 2, "limit": 2})
-        [entry] = self.board.read("main")
-        self.assertEqual(entry["waits_on"], "person")
+        # Routed to triage over an input block, or with no kind: the block
+        # kind alone does not say who must decide (ADR 0080).
+        self.kb.create("t_loop_input")
+        self.kb.loop("t_loop_input", payload={"reason": "Looped", "kind": "needs_input", "recurrences": 2, "limit": 2})
+        self.kb.create("t_loop_bare")
+        self.kb.loop("t_loop_bare", payload={"reason": "Looped"})
+        got = {entry["task"]: (entry["waits_on"], entry["decision_owner"]) for entry in self.board.read("main")}
+        self.assertEqual(got, {"t_loop_team": ("team", "team"), "t_loop_input": ("person", "unknown"),
+                               "t_loop_bare": ("person", "unknown")})
 
     def test_waits_on_blocked_with_no_bound_event(self):
         self.kb.create("t_nobound", status="blocked", at=4_000)
