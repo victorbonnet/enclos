@@ -60,6 +60,8 @@ Templates are reusable policies: `minimal`, `assistant`, and, proposed, `autonom
 
 **The sandbox is the permission boundary, the agent is not** ([ADR 0003](adr/0003-sandbox-is-the-permission-boundary.md)). Agents in one sandbox can read each other's files, because they share one policy. Agents that need different permissions go in different sandboxes.
 
+**Proposed supervision.** [Host goals and checkpoints](adr/0087-supervise-goals-with-runtime-checkpoints.md), [admission before spending](adr/0088-admit-bounded-runtime-work.md) and [answer receipts](adr/0089-track-decision-receipts.md) are independent proposals. None is implemented on the host.
+
 ## 4. Architecture
 
 There is no daemon ([ADR 0002](adr/0002-no-daemon.md)). The CLI is a thin layer over a core library. A sandbox's services, its proxy and its runtime's, are ordinary launchd agents (macOS, in the user's login session) or systemd user units (Linux) that `sandbox start` installs. A `connect` with no proxy running and no services installed starts one as a plain process and records it as a session, which `sandbox stop` ends. On Linux the folder units go in comes from the caller's `XDG_CONFIG_HOME`, and the user's manager searches by its own environment: `sandbox start` refuses, before anything is written, when the manager's `UnitPath` does not hold that folder, and a sandbox recorded running with nothing in the folder is refused the same way, since its units may be running from another one. A unit restarts 1 second after a failure, the delay growing to 10 seconds over a crash loop. Interactive sessions run in the user's terminal.
