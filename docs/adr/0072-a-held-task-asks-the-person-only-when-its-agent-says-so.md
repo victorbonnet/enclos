@@ -24,6 +24,13 @@ Reason: the agent that asked for a task knows whether its assignee's question is
 
 [ADR 0073](0073-the-person-answers-a-held-task-from-its-card.md) (proposed) extends this: the agent writes the card for the person (the decision, what is blocked, up to four choices) and the person answers on it.
 
+## Runtimes
+
+- **Generic:** a held task becomes the person's open item only when the agent that created it says so (as amended by 0080).
+- **Hermes:** the channel plugin gives the agent a tool to ask the person, and reports the hold once the agent has asked.
+- **OpenClaw:** not supported, because its channel plugin announces no held tasks.
+- **Where it is missing:** a person sees no held tasks for that agent. Whether the app says so is to verify.
+
 ## Considered options
 
 - **Hold every `needs_input` block, as in 0066.** Rejected: an assignee's question for its assigning agent reaches the person, worded as theirs.

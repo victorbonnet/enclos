@@ -15,3 +15,10 @@ The existing dashboard lock, audited start and end, session policy, secrets, lim
 CLI JSON moves to schema 2: the unused `dashboard` URL fact and `RuntimeListener::page` are removed; consumers use `dashboard_command`, which may be null when prerequisites are absent. State, audit-file and app-protocol schemas do not change.
 
 Kernel tests on the development Mac show inherited-socket acceptance, Unix IPC binds in the home, and refusal of TCP binds and direct socket-path connections; real Hermes serves HTML, assets, authenticated APIs and WebSockets through the protected path. Owner parsing and missing/incorrect capabilities have regression tests. The second-user test, with a working loopback control, passed on the macOS 15 and 26 CI runners at 8d1945cd; local noninteractive sudo is unavailable. CI reruns it for these changes.
+
+## Runtimes
+
+- **Generic:** a runtime's dashboard, a page for a browser on the host, opened with `enclos dashboard <sandbox>`.
+- **Hermes:** its adapter declares one with a socket launcher, and enclos runs Hermes's dashboard module on the inherited socket, as a recorded session.
+- **OpenClaw:** not supported, because its adapter declares no dashboard.
+- **Where it is missing:** `enclos dashboard` refuses and says the sandbox's runtime has no dashboard. For OpenClaw, `enclos connect <sandbox> -- openclaw dashboard --json` is the way ([OpenClaw on a Mac](../openclaw.md)).
