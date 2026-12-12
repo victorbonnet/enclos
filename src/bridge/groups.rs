@@ -1,4 +1,4 @@
-//! Group conversations' rules, without I/O (ADR 0045, proposed;
+//! Group conversations' rules, without I/O (ADR 0045;
 //! `docs/protocol.md`, Groups): who a message addresses, whether a reply
 //! passes, and what a member is given for its turn. The semantics are
 //! Hermes's hosted rooms': handles, `@all`, `(pass)`, rounds and bounds.

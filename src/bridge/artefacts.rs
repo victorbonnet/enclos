@@ -1,4 +1,4 @@
-//! Per-sandbox artefacts folder (ADR 0078, proposed; `docs/protocol.md`,
+//! Per-sandbox artefacts folder (ADR 0078; `docs/protocol.md`,
 //! Artefacts): the bridge reads `<sandbox home>/.enclos-app/artefacts/`
 //! component by component without following a link, and lists eligible
 //! files newest-first within its count and total-size bounds. It serves no

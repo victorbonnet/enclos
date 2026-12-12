@@ -245,7 +245,7 @@ impl Layout {
     }
 
     /// The socket an agent's app channel plugin listens on, in the sandbox
-    /// home, and enclos's bridge connects to (ADR 0042, proposed).
+    /// home, and enclos's bridge connects to (ADR 0042).
     pub fn agent_app_socket(&self, name: &str, agent: &str) -> PathBuf {
         self.sandbox_home(name)
             .join(".enclos-app")
@@ -298,7 +298,7 @@ impl Layout {
     }
 
     /// The bridge's database: its conversations, their messages, and the
-    /// paired devices (ADR 0042, proposed). For the host alone.
+    /// paired devices (ADR 0042). For the host alone.
     pub fn app_store(&self) -> PathBuf {
         self.data.join("app.db")
     }
@@ -309,8 +309,8 @@ impl Layout {
         self.data.join("app-bridge.key")
     }
 
-    /// The key the bridge signs runtime-approval decisions with (ADR 0060,
-    /// proposed): no sandbox may read it, or an agent could sign its own.
+    /// The key the bridge signs runtime-approval decisions with (ADR 0060):
+    /// no sandbox may read it, or an agent could sign its own.
     pub fn app_approval_key(&self) -> PathBuf {
         self.data.join("app-approvals.key")
     }

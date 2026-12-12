@@ -122,7 +122,7 @@ impl SettingsWatch {
 }
 
 /// Each file's part that needs a restart: a change the runtime applies on
-/// its own (ADR 0069, proposed) compares equal.
+/// its own (ADR 0069) compares equal.
 fn read_all(home: &Path, files: &[HomePath], relevant: &Relevant) -> Vec<Read> {
     files
         .iter()

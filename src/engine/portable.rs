@@ -471,7 +471,7 @@ impl Engine {
         let conversations = match &state {
             Some(s) => {
                 // The destination's Home: a new one if an agent of its name
-                // was forgotten (ADR 0067, proposed).
+                // was forgotten (ADR 0067).
                 let home = crate::bridge::store::setup_home(
                     &self.app_store_path(),
                     &format!("{name}/{agent}"),

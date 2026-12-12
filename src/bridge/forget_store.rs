@@ -1,4 +1,4 @@
-//! Forgetting a removed agent (ADR 0067, proposed): its Home and the direct
+//! Forgetting a removed agent (ADR 0067): its Home and the direct
 //! conversations of one person with it, at once, and the Home id the agent
 //! gets if it is made again.
 use super::*;
@@ -83,7 +83,7 @@ impl Store {
 
     /// Forgets `agent` for `owner`, the host's person: deletes their
     /// direct conversations with it, its Home among them, as a completed
-    /// deletion each (ADR 0062, proposed), so every device of theirs drops
+    /// deletion each (ADR 0062), so every device of theirs drops
     /// them at sync; leaves its groups; and keeps the agent's Home
     /// forgotten until it is set up again. When it deletes any, one
     /// `agent.forget` log entry names the agent and every id; with none

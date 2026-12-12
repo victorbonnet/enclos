@@ -386,7 +386,7 @@ pub trait RuntimeAdapter {
     /// The runtime's dashboard, a page for a browser on the host, served by
     /// a command of its own through `enclos dashboard`: a namespace relay
     /// on Linux (ADR 0040), or an inherited private socket on macOS
-    /// (ADR 0063, proposed). `None` (the default): the runtime has none.
+    /// (ADR 0063). `None` (the default): the runtime has none.
     fn dashboard(&self) -> Option<RuntimeDashboard> {
         None
     }
@@ -428,7 +428,7 @@ pub trait RuntimeAdapter {
     /// The part of `text`, the settings file `file`, whose change needs
     /// the services restarted (ADR 0031): a runtime leaves out what it
     /// applies on its own, such as an agent's model it reads again for each
-    /// turn (ADR 0069, proposed). By default, all of it.
+    /// turn (ADR 0069). By default, all of it.
     fn restart_relevant(&self, _file: &HomePath, text: &str) -> String {
         text.to_owned()
     }
@@ -611,14 +611,14 @@ pub trait RuntimeAdapter {
         None
     }
 
-    /// The mobile app's channel for `agent` (ADR 0042, proposed): the
+    /// The mobile app's channel for `agent` (ADR 0042): the
     /// plugin the runtime loads, the commands that turn it on once it is in
     /// place, and the settings that tell it its socket, `socket`, a path in
     /// the sandbox home that enclos's bridge connects to, and its `home`
-    /// conversation, the runtime's home channel (ADR 0044, proposed), and
+    /// conversation, the runtime's home channel (ADR 0044), and
     /// `bridge_key`, the public key (SEC1, base64url) the bridge signs
     /// runtime-approval decisions with, which the plugin checks each one
-    /// against (ADR 0060, proposed). The agent's token is a secret the
+    /// against (ADR 0060). The agent's token is a secret the
     /// policy grants it as `MOBILE_APP_TOKEN`. `None`: the runtime has no
     /// such channel.
     /// `token_file` is the core-owned protected per-agent secret file,
@@ -867,7 +867,7 @@ pub struct RuntimeDashboard {
     /// that shares the host's network. No TCP fallback is permitted.
     pub socket: Option<RuntimeSocketDashboard>,
     /// The runtime's task board in this dashboard, which the bridge relays
-    /// to the browser of the host's person (ADR 0070, proposed). `None`: the
+    /// to the browser of the host's person (ADR 0070). `None`: the
     /// runtime has no board the bridge can open.
     pub task_board: Option<&'static task_board::RuntimeTaskBoard>,
 }

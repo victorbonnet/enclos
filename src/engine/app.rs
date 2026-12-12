@@ -1,4 +1,4 @@
-//! What the mobile app's bridge needs of the engine (ADR 0042, proposed):
+//! What the mobile app's bridge needs of the engine (ADR 0042):
 //! where an agent's app channel listens, and the token that opens it.
 
 use std::path::PathBuf;
@@ -172,20 +172,20 @@ impl Engine {
     }
 
     /// The file of the key the bridge signs runtime-approval decisions
-    /// with (ADR 0060, proposed).
+    /// with (ADR 0060).
     pub fn app_approval_key_path(&self) -> PathBuf {
         self.layout.app_approval_key()
     }
 
-    /// The file of the key the bridge pushes through FCM with (ADR 0065,
-    /// proposed).
+    /// The file of the key the bridge pushes through FCM with (ADR 0065).
+    ///
     pub fn app_push_key_path(&self) -> PathBuf {
         self.layout.app_push_key()
     }
 
     /// The public key (SEC1, base64url) the bridge signs runtime-approval
     /// decisions with, which `runtime configure --channel app` gives the
-    /// plugin (ADR 0060, proposed): made when the bridge has none yet. A
+    /// plugin (ADR 0060): made when the bridge has none yet. A
     /// dry run, which writes nothing, names it instead of making it.
     pub fn app_approval_public_key(&self, confirm: super::Confirm) -> Result<String> {
         let path = self.app_approval_key_path();

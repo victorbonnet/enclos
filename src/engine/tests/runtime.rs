@@ -3825,7 +3825,7 @@ fn grant_app_token(lab: &Lab, confirm: Confirm) {
         .unwrap();
 }
 
-/// The app channel (ADR 0042, proposed): refused, with nothing run or
+/// The app channel (ADR 0042): refused, with nothing run or
 /// staged, while its token is not the agent's own or when asked for
 /// people or a token variable the bridge decides instead; a dry run
 /// stages nothing; set up, the plugin is in the agent's home, turned on,
@@ -3975,7 +3975,7 @@ fn the_app_channel_is_set_up_once_the_agent_alone_holds_its_token() {
 }
 
 /// An agent forgotten in the app and set up again gets a Home id never
-/// used (ADR 0067, proposed): `runtime configure` claims it in the
+/// used (ADR 0067): `runtime configure` claims it in the
 /// bridge's database and gives it to the runtime; a dry run claims none.
 #[test]
 fn an_agent_forgotten_in_the_app_is_set_up_with_a_new_home() {
@@ -5079,7 +5079,7 @@ fn portable_agent_moves_between_sandboxes_on_one_host_with_name_and_image() {
         .unwrap();
     let policy_before = lab.engine.policy(&other).unwrap().snapshot.policy;
     // An agent of the destination's name was forgotten in the app: the
-    // import claims a new Home for it (ADR 0067, proposed).
+    // import claims a new Home for it (ADR 0067).
     let host = store.host_person().unwrap().unwrap();
     store
         .forget_agent("other/comptoir-dev", &host, "phone")

@@ -1,4 +1,4 @@
-//! Held tasks (ADR 0066, proposed; `docs/protocol.md`, Held tasks):
+//! Held tasks (ADR 0066; `docs/protocol.md`, Held tasks):
 //! background work an agent's runtime started that has stopped and waits
 //! for a person before it runs again (a blocked task on Hermes's kanban
 //! board). The runtime keeps the task; the bridge keeps a card for it in
@@ -47,7 +47,7 @@ pub const ANSWERED_IN_CONVERSATION: &str = "Answered in the conversation.";
 pub const ASKED_THE_AGENT: &str = "Asked the agent to look into it.";
 
 /// What the agent that started a held task wrote for the person when it
-/// handed the hold to them (ADR 0073, proposed): the card shows it first,
+/// handed the hold to them (ADR 0073): the card shows it first,
 /// and the person answers it from the app.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HeldTaskAsk {

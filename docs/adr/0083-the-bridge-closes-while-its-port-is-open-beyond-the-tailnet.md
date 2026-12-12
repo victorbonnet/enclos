@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # The bridge closes while its transport opens its port beyond the network's named nodes

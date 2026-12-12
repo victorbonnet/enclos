@@ -1,4 +1,4 @@
-//! `enclos app`: the mobile app's side of enclos (ADR 0042, proposed). For
+//! `enclos app`: the mobile app's side of enclos (ADR 0042). For
 //! now `app chat`, which talks to an agent through its app channel from the
 //! terminal, the way the bridge will for a phone.
 
@@ -95,7 +95,7 @@ enum AppVerb {
         #[arg(short = 'n', default_value_t = 50)]
         lines: i64,
     },
-    /// Push to paired devices through FCM (ADR 0065, proposed): give the
+    /// Push to paired devices through FCM (ADR 0065): give the
     /// bridge a key to send with, or take it away.
     Push {
         #[command(subcommand)]
@@ -770,7 +770,7 @@ fn chat(
     )
     .map_err(failed)?;
     let plugin_error = |e: PluginError| failed(e.to_string());
-    // The Home the bridge chose for the agent (ADR 0067, proposed).
+    // The Home the bridge chose for the agent (ADR 0067).
     let home = store
         .home_of(&format!("{sandbox}/{agent}"))
         .map_err(|e| failed(format!("cannot read the bridge's database: {e}")))?
@@ -918,7 +918,7 @@ fn read_agent(
             continue;
         };
         // A task event is kept here as its text alone, a `notify`, as a
-        // bridge keeps one whose task it cannot use (ADR 0071, proposed).
+        // bridge keeps one whose task it cannot use (ADR 0071).
         let kind = match kind {
             OutKind::Reply => "reply",
             OutKind::Notify | OutKind::TaskEvent => "notify",

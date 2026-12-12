@@ -4,7 +4,7 @@ status: accepted
 
 # The proxy connects only to addresses it has validated
 
-Proposed amendment: [0082](0082-the-proxy-refuses-the-hosts-own-addresses.md) adds the host's own addresses to what is always blocked, and global addresses on a network the host is attached to to what is private.
+Amendment: [0082](0082-the-proxy-refuses-the-hosts-own-addresses.md) adds the host's own addresses to what is always blocked, and global addresses on a network the host is attached to to what is private.
 
 Checking the syntax of allowlist entries is not enough: an allowed hostname can resolve, or later re-resolve, to a loopback, link-local or private address. So the proxy resolves every hostname itself (the sandbox is denied DNS of its own, see [0016](0016-seatbelt-blocks-host-service-delegation.md)), checks every resolved IPv4 and IPv6 address against the blocked ranges, and connects only to addresses that passed, by address, never by handing the hostname to a client that would resolve it again. Retries and fallbacks between addresses use the same validated list; a retry that resolves again validates again. If every address is blocked, the request is denied and logged with the reason.
 

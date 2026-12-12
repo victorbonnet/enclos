@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # Paired devices open a held task's board through the bridge

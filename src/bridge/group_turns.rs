@@ -1,4 +1,4 @@
-//! The bridge's side of group conversations (ADR 0045, proposed;
+//! The bridge's side of group conversations (ADR 0045;
 //! `docs/protocol.md`, Groups): the discussions it runs, what a member's
 //! messages do to them, and the person's `group.new` and `group.stop`. The
 //! rules themselves, without I/O, are in `bridge::groups`.
@@ -222,7 +222,7 @@ impl Hub {
         files: bool,
         kind: &str,
     ) -> Option<bool> {
-        // Its runtime about one of its tasks (ADR 0071, proposed): kept, and
+        // Its runtime about one of its tasks (ADR 0071): kept, and
         // neither its reply nor something it says, whose mentions would ask
         // the members it names for a turn.
         if kind == "task_event" {

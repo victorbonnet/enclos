@@ -1,4 +1,4 @@
-//! Held tasks (ADR 0066, proposed; `docs/protocol.md`, Held tasks): the
+//! Held tasks (ADR 0066; `docs/protocol.md`, Held tasks): the
 //! cards of a runtime's stopped background work, and the one control, a
 //! resume from the host's person, passed live to the plugin and never
 //! queued.
@@ -1217,7 +1217,7 @@ impl Hub {
         Ok(card)
     }
 
-    /// A device's `held_task.answer` (ADR 0073, proposed), checked as a
+    /// A device's `held_task.answer` (ADR 0073), checked as a
     /// resume is and taken: logged, then the card marked `answered`, at its
     /// revision, so the same answer is never taken twice, and sent to the
     /// person's devices. What the caller then sends the agent as the

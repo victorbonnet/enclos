@@ -2,7 +2,7 @@
 //! user's alone (0600), in files no sandbox reads (`Layout::hidden_files`):
 //! its static X25519 key pair, which every paired device pins, in
 //! `app-bridge.key`, and the P-256 key it signs runtime-approval decisions
-//! with (ADR 0060, proposed), in `app-approvals.key`.
+//! with (ADR 0060), in `app-approvals.key`.
 
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;

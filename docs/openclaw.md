@@ -527,8 +527,8 @@ the host's policy context only to enclos-owned turns.
 
 App configuration also adds `enclos:host` to `commands.ownerAllowFrom`, after
 the sandbox's other owners, which it keeps, just before it enables the account
-([ADR 0077](adr/0077-the-hosts-person-speaks-to-openclaw-with-its-owner-authority.md),
-proposed). The channel passes a message to OpenClaw from the sender `host` only
+([ADR 0077](adr/0077-the-hosts-person-speaks-to-openclaw-with-its-owner-authority.md)).
+The channel passes a message to OpenClaw from the sender `host` only
 when the bridge signed it as the host's person's, in a direct conversation.
 By OpenClaw 2026.11.5's source, those turns, Home's included, then have its
 owner-only tools, such as `automations` for the agent's scheduled jobs; other

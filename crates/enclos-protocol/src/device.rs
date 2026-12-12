@@ -53,7 +53,7 @@ pub enum FromDevice {
         task: HeldTaskId,
         revision: u64,
     },
-    /// Answer a held task from its card (ADR 0073, proposed): the host's
+    /// Answer a held task from its card (ADR 0073): the host's
     /// person, on a still-paired device, at the card's current revision.
     /// The bridge gives the agent the person's message; it changes nothing
     /// on the runtime itself.
@@ -186,11 +186,11 @@ pub enum FromDevice {
     #[serde(rename = "agents")]
     Agents,
     /// Asks which of the person's agents the host confirmed removed: the
-    /// bridge answers `agents.removed.list` (ADR 0067, proposed).
+    /// bridge answers `agents.removed.list` (ADR 0067).
     #[serde(rename = "agents.removed")]
     AgentsRemoved,
     /// Forgets a removed agent: its Home and every direct conversation of
-    /// the host's person with it are deleted (ADR 0067, proposed).
+    /// the host's person with it are deleted (ADR 0067).
     #[serde(rename = "agent.forget")]
     AgentForget {
         /// `<sandbox>/<agent>`.
@@ -287,7 +287,7 @@ pub enum FromDevice {
     /// `offset`: the bridge answers with one `attachment.data`.
     #[serde(rename = "attachment.get")]
     AttachmentGet { attachment: String, offset: u64 },
-    /// Lists the files in a sandbox's artefacts folder (ADR 0078, proposed):
+    /// Lists the files in a sandbox's artefacts folder (ADR 0078):
     /// answered with one or more `artefacts.list` frames, by a bridge whose
     /// `authenticated` names [`ARTEFACTS`].
     #[serde(rename = "artefacts")]
@@ -344,13 +344,13 @@ pub const USAGE_SERIES: &str = "usage.series";
 /// agent (`usage.get`'s `sandbox` and `agent`) with its sum over time.
 pub const USAGE_COST: &str = "usage.cost";
 
-/// The host feature of forgetting a removed agent (ADR 0067, proposed):
+/// The host feature of forgetting a removed agent (ADR 0067):
 /// the message type a device sends to forget one, advertised in
 /// `authenticated`'s capabilities.
 pub const AGENT_FORGET: &str = "agent.forget";
 /// The bridge can open a held task's board through its HTTPS origin.
 pub const HELD_TASK_BOARD: &str = "held_task.board";
-/// The bridge takes a person's answer to a held card (ADR 0073, proposed).
+/// The bridge takes a person's answer to a held card (ADR 0073).
 pub const HELD_TASK_ANSWER: &str = "held_task.answer";
 /// The bridge takes a message with files (`message.begin`, ADR 0076,
 /// proposed), for an agent whose capabilities name `incoming_files`.
@@ -361,8 +361,8 @@ pub const PAUSE: &str = "pause";
 /// The bridge accepts `pause`/`resume` with a `sandboxes` subset field,
 /// offered to the host's person only.
 pub const PAUSE_SUBSET: &str = "pause.subset";
-/// The bridge lists a sandbox's artefacts folder (`artefacts`, ADR 0078,
-/// proposed). It names the list alone, not a fetch: every bridge refuses
+/// The bridge lists a sandbox's artefacts folder (`artefacts`, ADR 0078).
+/// It names the list alone, not a fetch: every bridge refuses
 /// `artefact.get`.
 pub const ARTEFACTS: &str = "artefacts";
 
@@ -380,7 +380,7 @@ pub const SUGGESTED_REPLIES: &str = "suggested_replies";
 /// The bridge answers `audit` with the host's audit pages.
 pub const AUDIT: &str = "audit";
 /// The bridge keeps held decisions quiet for a device that names the same
-/// word in its `auth` (ADR 0080, proposed).
+/// word in its `auth` (ADR 0080).
 pub const HELD_TASK_DECISIONS: &str = "held_task_decisions";
 /// The bridge answers `feature_progress.get`.
 pub const FEATURE_PROGRESS_GET: &str = "feature_progress.get";
@@ -1178,7 +1178,7 @@ pub struct Attachment {
 }
 
 /// A file in a sandbox's artefacts folder, as `artefacts.list` shows it
-/// (ADR 0078, proposed).
+/// (ADR 0078).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Artefact {
     /// The bridge's id for the file's name.
