@@ -351,14 +351,13 @@ def validate(args: dict[str, Any]) -> tuple[str, dict[str, Any]]:
 MAX_KEPT = 50
 
 
-def _store_decision(asks: "Asks", entry: dict[str, Any], ask: dict[str, Any] | None) -> None:
-    """Apply a validated question or settlement to the observed hold."""
-    task, since, hold = entry["task"], entry["since"], entry.get(held_tasks.HOLD)
-    if ask is None:
-        asks.settle(task, since, entry.get("title", ""), entry.get("reason", ""),
-                    hold=hold, alone=entry.get(held_tasks.ALONE, False))
-    else:
-        asks.put(task, since, ask, hold=hold)
+def _put_ask(asks: "Asks", entry: dict[str, Any], ask: dict[str, Any]) -> None:
+    asks.put(entry["task"], entry["since"], ask, hold=entry.get(held_tasks.HOLD))
+
+
+def _settle(asks: "Asks", entry: dict[str, Any]) -> None:
+    asks.settle(entry["task"], entry["since"], entry.get("title", ""), entry.get("reason", ""),
+                hold=entry.get(held_tasks.HOLD), alone=entry.get(held_tasks.ALONE, False))
 
 
 def apply(asks: "Asks", record: dict[str, Any], held: dict[str, dict[str, Any]]) -> None:
@@ -381,9 +380,9 @@ def apply(asks: "Asks", record: dict[str, Any], held: dict[str, dict[str, Any]])
         if not isinstance(ask, dict):
             raise ValueError("not an ask")
         task, ask = validate({**ask, "task": task})
-        _store_decision(asks, entry, ask)
+        _put_ask(asks, entry, ask)
     elif op == "answered":
-        _store_decision(asks, entry, None)
+        _settle(asks, entry)
     else:
         raise ValueError("neither an ask nor an answer")
 
@@ -491,7 +490,7 @@ def register(ctx, adapters: list, current_agent: Callable[[], Optional[str]],
                     "passes it on, normally within seconds, and can answer with one tap. Their answer comes back to "
                     "you as their message naming the task, in your conversation with them, not in this run. Do not "
                     "repeat the question.")})
-            _store_decision(adapter._asks, entry, wanted)
+            _put_ask(adapter._asks, entry, wanted)
             adapter._loop.call_soon_threadsafe(adapter._held.poke)
             logger.info("Held task %s: handed to the person", task)
             return json.dumps({"status": "asked", "message": (
@@ -513,7 +512,7 @@ def register(ctx, adapters: list, current_agent: Callable[[], Optional[str]],
                 return json.dumps({"status": "answered", "message": (
                     "Kept for the app: the task's card stops waiting on the person once your connection to the "
                     "app passes it on, normally within seconds.")})
-            _store_decision(adapter._asks, entry, None)
+            _settle(adapter._asks, entry)
             adapter._loop.call_soon_threadsafe(adapter._held.poke)
             return json.dumps({"status": "answered", "message": "The task's card no longer waits on the person."})
         except Exception as error:

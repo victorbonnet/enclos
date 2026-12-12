@@ -314,6 +314,7 @@ impl Hub {
         // told so at once: the person could not approve it, and would only
         // see a request to close (#456).
         if agent.contains('/')
+            && matches!(access.kind, AccessKind::Write | AccessKind::Read)
             && let Ok(name) = sandbox.parse::<SandboxName>()
             && let Ok(Some(told)) =
                 Engine::open(self.layout.clone(), crate::state::Wait::Background)
