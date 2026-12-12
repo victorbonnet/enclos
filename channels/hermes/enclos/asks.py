@@ -395,12 +395,18 @@ async def apply_kept(adapter) -> None:
 
     def take() -> None:
         board = adapter._held.board
-        held = ({entry["task"]: entry for entry in held_tasks._fresh(board.read, adapter._agent)}
-                if board is not None else {})
+        held = None
 
         def handle(record: dict[str, Any]) -> bool:
+            nonlocal held
             if board is None:
                 raise ValueError("this Hermes has no kanban board the app can read")
+            # drops.take has already fixed the batch before calling this handler.
+            if held is None:
+                reading = held_tasks._fresh(board.read, adapter._agent)
+                if getattr(reading, "current", getattr(board, "current", True)) is False:
+                    return False
+                held = {entry["task"]: entry for entry in reading}
             apply(adapter._asks, record, held)
             applied.append(record.get("task"))
             return True
