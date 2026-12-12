@@ -456,5 +456,185 @@ class Hint(unittest.TestCase):
         self.assertNotIn("minutes", asks.HINT)
 
 
+class BoardRun(unittest.TestCase):
+    """Hermes runs a board task's turn in a worker process of its own: the
+    tools find no connection there, read the board themselves and keep the
+    call for the agent's connection, which applies it in its own process."""
+
+    def setUp(self):
+        self.folder = tempfile.TemporaryDirectory()
+        self.addCleanup(self.folder.cleanup)
+        self.held = {"main": [entry("t_1", 100, **{held_tasks.HOLD: 7})], "other": [entry("t_9", 100)]}
+        self.agent = "main"
+        self.ctx = Context()
+        self.boards = 0
+
+        def board():
+            self.boards += 1
+            return Board(self.held)
+
+        # The worker's settings may name the sandbox's first agent's socket.
+        asks.register(self.ctx, [], lambda: self.agent, lambda: os.path.join(self.folder.name, "first.sock"), board)
+        # The agent's connection, in the gateway.
+        self.main = Channel("main", self.held, self.folder.name)
+        self.main.name = "enclos"
+        self.main._path = os.path.join(self.folder.name, "main.sock")
+        self.pokes = 0
+        self.main._held.poke = lambda: setattr(self, "pokes", self.pokes + 1)
+        # The agent's socket, which its connection listens on.
+        Path(self.main._path).touch()
+
+    def call(self, tool, args):
+        return json.loads(self.ctx.tools[tool][0](args))
+
+    def kept(self, agent="main"):
+        folder = Path(self.folder.name, f"{agent}.sock.asks")
+        return [json.loads(p.read_text()) for p in sorted(folder.glob("*.json"))] if folder.exists() else []
+
+    def apply(self):
+        asyncio.run(asks.apply_kept(self.main))
+
+    def test_an_ask_is_kept_in_the_agent_s_own_folder_for_its_hold(self):
+        said = self.call("enclos_ask_person", GOOD)
+        self.assertEqual(said["status"], "asked")
+        self.assertIn("within seconds", said["message"])
+        [kept] = self.kept()
+        self.assertEqual((kept["op"], kept["task"], kept["since"], kept["hold"]), ("ask", "t_1", 100, 7))
+        self.assertEqual(kept["ask"]["decision"], GOOD["decision"])
+        self.assertEqual(self.kept("first"), [])
+        folder = Path(self.folder.name, "main.sock.asks")
+        self.assertEqual(stat.S_IMODE(folder.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(next(folder.glob("*.json")).stat().st_mode), 0o600)
+        # Nothing is written to the asks file from the worker.
+        self.assertFalse(os.path.exists(self.main._asks.path))
+
+    def test_the_connection_applies_it_and_reads_the_held_tasks_again(self):
+        self.call("enclos_ask_person", GOOD)
+        self.apply()
+        self.assertEqual(self.kept(), [])
+        self.assertEqual(self.pokes, 1)
+        listed = self.main._asks.attach(self.held["main"])
+        self.assertEqual(listed[0]["ask"]["decision"], GOOD["decision"])
+        self.assertEqual(listed[0]["ask"]["recommended"], 0)
+        # Nothing left: no second poke.
+        self.apply()
+        self.assertEqual(self.pokes, 1)
+
+    def test_an_ask_kept_for_a_hold_that_ended_is_never_attached_to_the_next(self):
+        self.call("enclos_ask_person", GOOD)
+        self.apply()
+        later = [entry("t_1", 200, **{held_tasks.HOLD: 9})]
+        self.assertNotIn("ask", self.main._asks.attach(later)[0])
+
+    def test_a_record_kept_for_a_hold_that_ended_leaves_the_current_hold_s_ask(self):
+        # The bridge was away while the task was resumed, held again and
+        # asked about in the conversation: the record left from the first
+        # hold must not replace the second hold's ask.
+        self.call("enclos_ask_person", GOOD)
+        self.call("enclos_person_answered", {"task": "t_1"})
+        self.held["main"] = [entry("t_1", 200, **{held_tasks.HOLD: 9})]
+        _, fresh = asks.validate({**GOOD, "decision": "Ship it now?"})
+        self.main._asks.put("t_1", 200, fresh, hold=9)
+        self.apply()
+        self.assertEqual(self.kept(), [])
+        self.assertEqual(self.pokes, 0)
+        listed = self.main._asks.attach(self.held["main"])
+        self.assertEqual(listed[0]["ask"]["decision"], "Ship it now?")
+        self.assertNotIn("settled", listed[0]["ask"])
+
+    def test_the_person_answered_is_applied_the_same_way(self):
+        self.call("enclos_ask_person", GOOD)
+        said = self.call("enclos_person_answered", {"task": "t_1"})
+        self.assertEqual(said["status"], "answered")
+        self.apply()
+        self.assertTrue(self.main._asks.attach(self.held["main"])[0]["ask"]["settled"])
+
+    def test_a_task_not_held_or_another_agent_s_keeps_nothing(self):
+        for task in ("t_2", "t_9"):
+            self.assertIn("not held now", self.call("enclos_ask_person", {**GOOD, "task": task})["error"])
+        self.assertIn("error", self.call("enclos_ask_person", {**GOOD, "decision": ""}))
+        self.assertEqual(self.kept(), [])
+        # The board is read once per process, not once per call.
+        self.assertEqual(self.boards, 1)
+
+    def test_without_a_board_an_agent_or_a_socket_nothing_is_kept(self):
+        ctx = Context()
+
+        def none():
+            raise held_tasks.Unavailable("no board")
+
+        asks.register(ctx, [], lambda: "main", lambda: os.path.join(self.folder.name, "first.sock"), none)
+        self.assertIn("no kanban board", json.loads(ctx.tools["enclos_ask_person"][0](GOOD))["error"])
+        self.agent = None
+        self.assertIn("not connected", self.call("enclos_ask_person", GOOD)["error"])
+        ctx = Context()
+        asks.register(ctx, [], lambda: "main", lambda: "", lambda: Board(self.held))
+        self.assertIn("not connected", json.loads(ctx.tools["enclos_ask_person"][0](GOOD))["error"])
+        # An agent whose socket is not there has no connection to apply it.
+        self.agent = "other"
+        self.assertIn("not connected", self.call("enclos_ask_person", {**GOOD, "task": "t_9"})["error"])
+        self.assertEqual(self.kept(), [])
+        self.assertEqual(self.kept("other"), [])
+
+    def test_a_connection_without_a_board_removes_what_it_cannot_check(self):
+        self.call("enclos_ask_person", GOOD)
+        self.main._held.board = None
+        self.apply()
+        self.assertEqual(self.kept(), [])
+        self.assertEqual(self.pokes, 0)
+
+    def test_a_full_folder_refuses_the_ask(self):
+        with mock.patch.object(asks, "MAX_KEPT", 1):
+            self.assertEqual(self.call("enclos_ask_person", GOOD)["status"], "asked")
+            self.assertIn("already wait", self.call("enclos_ask_person", GOOD)["error"])
+        self.assertEqual(len(self.kept()), 1)
+
+    def test_a_kept_file_of_another_shape_is_removed_and_the_rest_applied(self):
+        self.call("enclos_ask_person", GOOD)
+        folder = Path(self.folder.name, "main.sock.asks")
+        bad = [{"op": "ask", "task": "t_1", "since": 100, "hold": 7, "ask": {**GOOD, "choices": ["a"] * 5}},
+               {"op": "ask", "task": "t_1", "since": True, "hold": 7, "ask": GOOD},
+               {"op": "ask", "task": "t_1", "since": 100, "hold": 8, "ask": GOOD},
+               {"op": "ask", "task": "t_9", "since": 100, "ask": GOOD},
+               {"op": "resume", "task": "t_1", "since": 100, "hold": 7}]
+        for n, record in enumerate(bad):
+            (folder / (f"{n:x}" * 32)[:32].ljust(32, "0")).with_suffix(".json").write_text(json.dumps(record))
+        (folder / "notes.txt").write_text("left alone")
+        self.apply()
+        self.assertEqual(sorted(os.listdir(folder)), ["notes.txt"])
+        self.assertEqual(self.main._asks.attach(self.held["main"])[0]["ask"]["decision"], GOOD["decision"])
+
+    def test_an_ask_that_cannot_be_saved_waits_for_the_next_pass(self):
+        self.call("enclos_ask_person", GOOD)
+        Path(self.main._asks.path).write_text("not json")
+        self.apply()
+        self.apply()
+        self.assertEqual(len(self.kept()), 1)
+        self.assertEqual(self.pokes, 0)
+        self.assertEqual(Path(self.main._asks.path).read_text(), "not json")
+        Path(self.main._asks.path).write_text("{}")
+        self.apply()
+        self.assertEqual(self.kept(), [])
+
+    def test_the_connection_s_watch_applies_what_the_worker_kept(self):
+        from enclos import drops
+        self.call("enclos_ask_person", GOOD)
+        self.main._bridge = writer = object()
+
+        async def run():
+            task = asyncio.ensure_future(drops.watch(self.main, writer, [asks.apply_kept]))
+            for _ in range(100):
+                await asyncio.sleep(0.01)
+                if self.pokes:
+                    break
+            self.main._bridge = None
+            await asyncio.wait_for(task, 1)
+
+        with mock.patch.object(drops, "SECONDS", 0.01):
+            asyncio.run(run())
+        self.assertEqual(self.pokes, 1)
+        self.assertEqual(self.kept(), [])
+
+
 if __name__ == "__main__":
     unittest.main()

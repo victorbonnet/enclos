@@ -36,6 +36,7 @@ from . import lines, protocol
 from .outbox import Outbox
 from . import approvals
 from . import decisions
+from . import drops
 from . import asks
 from . import held_tasks
 from . import model, image_eligibility
@@ -560,11 +561,12 @@ class EnclosAdapter(BasePlatformAdapter):
             # The agent's held tasks, the whole list now when the bridge takes
             # them, then on changes.
             self._held.start()
-            # Policy requests the agent made where this connection is not (a
-            # task's worker process), at once and then every few seconds.
-            drops = asyncio.create_task(approvals.watch(self, writer))
-            self._routine_tasks.add(drops)
-            drops.add_done_callback(self._routine_tasks.discard)
+            # What the agent's turns kept where this connection is not (a
+            # task's worker process): policy requests and asks on held tasks,
+            # at once and then every few seconds.
+            kept = asyncio.create_task(drops.watch(self, writer, (approvals.send_kept, asks.apply_kept)))
+            self._routine_tasks.add(kept)
+            kept.add_done_callback(self._routine_tasks.discard)
             while True:
                 try:
                     line = await lines.read_line(reader)
@@ -1537,6 +1539,11 @@ def _usage(background: bool, usage: Any = None, model: Any = None, platform: Any
     `enclos usage` still counts it from Hermes's records. A failed call
     carries no usage.
 
+    A board task's run is made in a worker process of Hermes's own, where
+    no connection is (`_ADAPTERS` is empty): its calls are not sent, and the
+    bridge counts them for the host's person from Hermes's records instead
+    (docs/protocol.md, Usage, issue #366).
+
     It never fails the turn: what goes wrong is logged, as a warning the
     first time, so that a Hermes whose hooks changed says so once."""
     if not _USAGE_HOOKS:
@@ -1700,7 +1707,7 @@ def _env_enablement() -> dict | None:
 def register(ctx) -> None:
     questions.register_skill(ctx)
     suggested_replies.register(ctx, _ADAPTERS, PLATFORM)
-    asks.register(ctx, _ADAPTERS, _current_agent)
+    asks.register(ctx, _ADAPTERS, _current_agent, lambda: _setting(None, "socket", "MOBILE_APP_SOCKET"))
     approvals.register(ctx, _ADAPTERS, lambda: _setting(None, "socket", "MOBILE_APP_SOCKET"), PLATFORM,
                        _current_agent)
     ctx.register_platform(

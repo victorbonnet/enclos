@@ -8,31 +8,24 @@ a routine) is the calling agent's, filed under its Home conversation and naming
 the task it works on. Hermes runs a kanban task's turn in a worker process of
 its own (`gateway/session_managed_worker.py`), where the plugin is loaded but
 has no connection to the bridge: there the request is written to the agent's
-drop folder (`drops`, beside its socket), which the agent's connection in the
-gateway reads (`watch`) and sends through its outbox. The drop folder is as
-private as the outbox beside it: every process of the sandbox may write both.
+drop folder (`folder`, beside its socket; `drops`), which the agent's
+connection in the gateway reads (`send_kept`) and sends through its outbox.
 """
 import asyncio
 import json
 import logging
 import os
-import re
-import uuid
 from pathlib import Path
 from typing import Any, Callable, Optional
-from . import protocol
+from . import drops, protocol
 
 logger = logging.getLogger(__name__)
 
 # How long the tool waits for the bridge to keep or refuse a request.
 ANSWER_SECONDS = 10
-# How often an agent's connection reads its drop folder.
-DROP_SECONDS = 5.0
 # The bridge keeps at most 50 pending requests per sandbox: a drop folder
 # holding as many takes no more.
 MAX_DROPS = 50
-MAX_DROP_BYTES = 8192
-_DROP = re.compile(r"^[0-9a-f]{32}\.json$")
 # How much of a task's title a request names.
 MAX_TASK_CHARS = 80
 
@@ -89,31 +82,23 @@ def current_task() -> Optional[str]:
     return task[:MAX_TASK_CHARS]
 
 
-def agent_socket(socket: str, agent: str) -> str:
-    """The agent's own socket: enclos names each `<agent>.sock`, in one folder,
-    and a process's settings may name the sandbox's first agent's."""
-    return os.path.join(os.path.dirname(socket), f"{agent}.sock")
+agent_socket = drops.agent_socket
 
 
-def drops(socket: str) -> str:
+def folder(socket: str) -> str:
     """The folder of requests made where the agent's connection is not."""
-    return socket + ".requests"
+    return drops.folder(socket, "requests")
 
 
 def drop(socket: str, kind: str, target: str, action: str, private: bool = False) -> None:
-    """Keeps a request for the agent's connection to send: written whole under
-    a temporary name, then renamed. Raises when the folder holds `MAX_DROPS`."""
+    """Keeps a request for the agent's connection to send (`drops.put`).
+    Raises when the folder holds `MAX_DROPS`."""
     _checked(kind, target, private)
-    folder = drops(socket)
-    os.makedirs(folder, mode=0o700, exist_ok=True)
-    if sum(1 for name in os.listdir(folder) if _DROP.match(name)) >= MAX_DROPS:
-        raise RuntimeError(f"{MAX_DROPS} requests already wait to reach the person; wait for them to decide.")
-    name = uuid.uuid4().hex
-    temp = os.path.join(folder, f".{name}.tmp")
-    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, "w") as f:
-        json.dump({"kind": kind, "target": target, "action": action[:240], "private": private}, f)
-    os.replace(temp, os.path.join(folder, name + ".json"))
+    try:
+        drops.put(folder(socket), {"kind": kind, "target": target, "action": action[:240], "private": private},
+                  MAX_DROPS)
+    except drops.Full:
+        raise RuntimeError(f"{MAX_DROPS} requests already wait to reach the person; wait for them to decide.") from None
 
 
 def take_drops(socket: str, home: str, room: Callable[[dict], bool]) -> list[dict]:
@@ -121,49 +106,20 @@ def take_drops(socket: str, home: str, room: Callable[[dict], bool]) -> list[dic
     filed under `home`, for which `room` (the outbox's `put`) found room. A
     file this plugin did not write, or cannot read as a request, is removed
     and logged; one with no room yet is kept for the next pass."""
-    folder = drops(socket)
-    try:
-        names = [n for n in os.listdir(folder) if _DROP.match(n)]
-    except FileNotFoundError:
-        return []
-    found = []
-    for name in names:
-        try:
-            found.append((os.stat(os.path.join(folder, name), follow_symlinks=False).st_mtime, name))
-        except OSError:
-            continue
     taken = []
-    for _, name in sorted(found)[:MAX_DROPS]:
-        path = os.path.join(folder, name)
-        try:
-            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-            with os.fdopen(fd, "rb") as f:
-                raw = f.read(MAX_DROP_BYTES + 1)
-            if len(raw) > MAX_DROP_BYTES:
-                raise ValueError("too long")
-            kept = json.loads(raw)
-            if not isinstance(kept, dict) or not isinstance(kept.get("action", ""), str):
-                raise ValueError("not a request")
-            message = request(home, kept.get("kind"), kept.get("target"), kept.get("action", ""),
-                              kept.get("private", False))
-        except FileNotFoundError:
-            continue
-        except (OSError, ValueError) as error:
-            logger.warning("[enclos] A kept policy request could not be read and was removed (%s)", error)
-            _remove(path)
-            continue
+
+    def handle(kept: dict) -> bool:
+        if not isinstance(kept.get("action", ""), str):
+            raise ValueError("not a request")
+        message = request(home, kept.get("kind"), kept.get("target"), kept.get("action", ""),
+                          kept.get("private", False))
         if not room(message):
-            break
-        _remove(path)
+            return False
         taken.append(message)
+        return True
+
+    drops.take(folder(socket), handle, MAX_DROPS, "policy request")
     return taken
-
-
-def _remove(path: str) -> None:
-    try:
-        os.unlink(path)
-    except FileNotFoundError:
-        pass
 
 
 def home_of(adapter) -> Optional[str]:
@@ -171,20 +127,14 @@ def home_of(adapter) -> Optional[str]:
     return getattr(getattr(adapter, "_routines", None), "home_channel", None) or None
 
 
-async def watch(adapter, writer) -> None:
-    """While `writer` is the agent's connection: sends what its drop folder
-    holds, at once and every `DROP_SECONDS`. Without a Home the requests wait."""
-    while adapter._bridge is writer:
-        try:
-            home = home_of(adapter)
-            if home:
-                for message in await asyncio.to_thread(take_drops, adapter._path, home, adapter._outbox.put):
-                    logger.info("[%s] A policy request made outside the app was sent", adapter.name)
-                    await adapter._write(message)
-        except Exception:
-            logger.warning("[%s] Kept policy requests were not sent", getattr(adapter, "name", "enclos"),
-                           exc_info=True)
-        await asyncio.sleep(DROP_SECONDS)
+async def send_kept(adapter) -> None:
+    """A pass of the agent's connection (`drops.watch`): sends what its drop
+    folder holds, filed under its Home. Without a Home the requests wait."""
+    home = home_of(adapter)
+    if home:
+        for message in await asyncio.to_thread(take_drops, adapter._path, home, adapter._outbox.put):
+            logger.info("[%s] A policy request made outside the app was sent", adapter.name)
+            await adapter._write(message)
 
 
 def answered(answers: dict, message: dict) -> None:
