@@ -16,12 +16,19 @@ the person only with an ask (ADR 0072); any other hold, a task the agent
 created for itself already blocked among them, is listed at once, and an
 ask attached to it when given.
 
+Hermes runs a board task's turn in a worker process of its own, where the
+agent's connection is not: there the tool reads the board itself and keeps
+the ask (or the answer) in a folder beside the agent's socket (`drops`),
+which the agent's connection applies to the file within seconds
+(`apply_kept`), as it would the tool's own call.
+
 The same file keeps, for the same hold, what `held_tasks.Manager` must still
 know after a restart: that a list the bridge acknowledged carried it (`shown`).
 A file that cannot be read is never written over: every call reads it first
 and raises.
 """
 
+import asyncio
 import json
 import logging
 import os
@@ -30,7 +37,7 @@ import threading
 import time
 from typing import Any, Callable, Optional
 
-from . import held_tasks, visible
+from . import drops, held_tasks, visible
 
 logger = logging.getLogger(__name__)
 
@@ -338,32 +345,174 @@ def validate(args: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     return task, ask
 
 
-def register(ctx, adapters: list, current_agent: Callable[[], Optional[str]]) -> None:
+# What an agent's board runs may keep for its connection at once (`drops`):
+# a worker asks about one task at a time, and its connection applies them
+# within seconds.
+MAX_KEPT = 50
+
+
+def _put_ask(asks: "Asks", entry: dict[str, Any], ask: dict[str, Any]) -> None:
+    asks.put(entry["task"], entry["since"], ask, hold=entry.get(held_tasks.HOLD))
+
+
+def _settle(asks: "Asks", entry: dict[str, Any]) -> None:
+    asks.settle(entry["task"], entry["since"], entry.get("title", ""), entry.get("reason", ""),
+                hold=entry.get(held_tasks.HOLD), alone=entry.get(held_tasks.ALONE, False))
+
+
+def apply(asks: "Asks", record: dict[str, Any], held: dict[str, dict[str, Any]]) -> None:
+    """Applies, in the connection's process, an ask or an answer a worker
+    process kept (`register`), when the hold it was made for is still one of
+    the agent's held tasks now (`held`, by task, as the board reads). Only the
+    task, its hold and the ask are taken from the record, the ask checked as
+    the tool checks its arguments; the rest is read from the board. A record
+    of any other shape, or for a hold that ended, raises ValueError: applied,
+    it would replace what was kept for the hold that stands."""
+    op, since, hold = record.get("op"), record.get("since"), record.get("hold")
+    task = _line(record.get("task"), "the task's id", 256)
+    if type(since) is not int or not (hold is None or type(hold) is int):
+        raise ValueError("not a hold")
+    entry = held.get(task)
+    if entry is None or not _same_int(since, entry["since"]) or not _same_int(hold, entry.get(held_tasks.HOLD)):
+        raise ValueError(f"task {task} is no longer held as it was when asked")
+    if op == "ask":
+        ask = record.get("ask")
+        if not isinstance(ask, dict):
+            raise ValueError("not an ask")
+        task, ask = validate({**ask, "task": task})
+        _put_ask(asks, entry, ask)
+    elif op == "answered":
+        _settle(asks, entry)
+    else:
+        raise ValueError("neither an ask nor an answer")
+
+
+# The connections whose asks file could not be saved, said once until it can.
+_UNSAVED: set[str] = set()
+
+
+async def apply_kept(adapter) -> None:
+    """A pass of the agent's connection (`drops.watch`): applies what its
+    board runs kept against a reading taken after listing the batch. A failed
+    listing defers the batch. On a partial read only fresh matching holds can
+    be applied. Other records wait for a complete read before refusal.
+    Without a board, nothing kept can be checked: it is
+    removed. An ask the asks file cannot save waits for the next pass."""
+    folder = drops.folder(adapter._path, "asks")
+    if not os.path.isdir(folder):
+        return
+    applied: list[str] = []
+    deferred = False
+
+    def take() -> None:
+        board = adapter._held.board
+        held = None
+        partial = False
+
+        def handle(record: dict[str, Any]) -> bool:
+            nonlocal held, partial, deferred
+            if board is None:
+                raise ValueError("this Hermes has no kanban board the app can read")
+            # drops.take has already fixed the batch before calling this handler.
+            if held is None:
+                try:
+                    reading = held_tasks._fresh(board.read, adapter._agent)
+                    partial = not getattr(reading, "current", getattr(board, "current", True))
+                    cached = getattr(reading, "cached", ())
+                    held = {entry["task"]: entry for entry in reading if entry["task"] not in cached}
+                except Exception as error:
+                    # A listing error is never a refusal of this worker's record.
+                    raise OSError("the task boards could not be read") from error
+            try:
+                apply(adapter._asks, record, held)
+            except ValueError:
+                if not partial:
+                    raise
+                deferred = True
+                raise drops.Deferred from None
+            applied.append(record.get("task"))
+            return True
+
+        drops.take(folder, handle, MAX_KEPT, "ask on a held task")
+
+    name = getattr(adapter, "name", "enclos")
+    try:
+        await asyncio.to_thread(take)
+        if deferred:
+            raise OSError("some task boards are unavailable")
+    except OSError as error:
+        # The asks file cannot be read or written, which the held tasks say too.
+        (logger.debug if name in _UNSAVED else logger.warning)(
+            "[%s] Asks on held tasks made in a board run wait: %s", name, error)
+        _UNSAVED.add(name)
+    else:
+        _UNSAVED.discard(name)
+    finally:
+        if applied:
+            logger.info("[%s] %d asks on held tasks made in a board run were kept", name, len(applied))
+            adapter._held.poke()
+
+
+def register(ctx, adapters: list, current_agent: Callable[[], Optional[str]],
+             socket_path: Callable[[], Optional[str]] = lambda: None,
+             board: Callable[[], Any] = held_tasks.native) -> None:
     """Registers the two tools. `adapters` are the connected channels; a call
-    acts for the one of the agent (Hermes profile) it runs for."""
+    acts for the one of the agent (Hermes profile) it runs for. Where that
+    agent has none in this process (a board run, which Hermes runs in a
+    worker process of its own), the call reads the board itself (`board`)
+    and keeps what it would have saved beside the agent's socket
+    (`socket_path`, `drops`), for its connection to apply (`apply_kept`)."""
+    boards: list[Any] = []
 
     def channel():
         agent = current_agent()
         for adapter in list(adapters):
             if adapter._agent == agent:
-                return adapter
-        raise ValueError("This agent is not connected to the enclos app.")
+                return agent, adapter
+        socket = socket_path()
+        if not agent or not socket or not os.path.exists(drops.agent_socket(socket, agent)):
+            raise ValueError("This agent is not connected to the enclos app.")
+        return agent, None
 
-    def held_now(adapter, task: str) -> dict[str, Any]:
-        manager = adapter._held
-        if manager.board is None:
+    def held_now(agent: str, adapter, task: str) -> dict[str, Any]:
+        if adapter is not None:
+            found = adapter._held.board
+        else:
+            if not boards:
+                try:
+                    boards.append(board())
+                except held_tasks.Unavailable:
+                    boards.append(None)
+            found = boards[0]
+        if found is None:
             raise ValueError("This Hermes has no kanban board the app can read.")
-        for entry in held_tasks._fresh(manager.board.read, adapter._agent):
+        for entry in held_tasks._fresh(found.read, agent):
             if entry["task"] == task:
                 return entry
         raise ValueError(f"Task {task} is not held now, or you did not create it. Nothing was sent.")
 
+    def keep(agent: str, record: dict[str, Any]) -> None:
+        """Keeps `record` for the agent's connection, in another process."""
+        try:
+            drops.put(drops.folder(drops.agent_socket(socket_path(), agent), "asks"), record, MAX_KEPT)
+        except drops.Full:
+            raise ValueError(f"{MAX_KEPT} asks already wait to reach the app; try again in a minute.") from None
+
     def ask(args, **_):
         try:
             task, wanted = validate(args)
-            adapter = channel()
-            entry = held_now(adapter, task)
-            adapter._asks.put(task, entry["since"], wanted, hold=entry.get(held_tasks.HOLD))
+            agent, adapter = channel()
+            entry = held_now(agent, adapter, task)
+            if adapter is None:
+                keep(agent, {"op": "ask", "task": task, "since": entry["since"],
+                             "hold": entry.get(held_tasks.HOLD), "ask": wanted})
+                logger.info("Held task %s: handed to the person from a board run", task)
+                return json.dumps({"status": "asked", "message": (
+                    "Kept for the app: the person sees this on the task's card once your connection to the app "
+                    "passes it on, normally within seconds, and can answer with one tap. Their answer comes back to "
+                    "you as their message naming the task, in your conversation with them, not in this run. Do not "
+                    "repeat the question.")})
+            _put_ask(adapter._asks, entry, wanted)
             adapter._loop.call_soon_threadsafe(adapter._held.poke)
             logger.info("Held task %s: handed to the person", task)
             return json.dumps({"status": "asked", "message": (
@@ -377,10 +526,15 @@ def register(ctx, adapters: list, current_agent: Callable[[], Optional[str]]) ->
     def answered(args, **_):
         try:
             task = _line(args.get("task"), "the task's id", 256)
-            adapter = channel()
-            entry = held_now(adapter, task)
-            adapter._asks.settle(task, entry["since"], entry.get("title", ""), entry.get("reason", ""),
-                                 hold=entry.get(held_tasks.HOLD), alone=entry.get(held_tasks.ALONE, False))
+            agent, adapter = channel()
+            entry = held_now(agent, adapter, task)
+            if adapter is None:
+                keep(agent, {"op": "answered", "task": task, "since": entry["since"],
+                             "hold": entry.get(held_tasks.HOLD)})
+                return json.dumps({"status": "answered", "message": (
+                    "Kept for the app: the task's card stops waiting on the person once your connection to the "
+                    "app passes it on, normally within seconds.")})
+            _settle(adapter._asks, entry)
             adapter._loop.call_soon_threadsafe(adapter._held.poke)
             return json.dumps({"status": "answered", "message": "The task's card no longer waits on the person."})
         except Exception as error:

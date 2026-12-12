@@ -71,6 +71,7 @@ const APP_PLUGIN_RUNTIME_APPROVALS: &str =
 const APP_PLUGIN_SLASH_CONFIRMS: &str =
     include_str!("../../channels/hermes/enclos/slash_confirms.py");
 const APP_PLUGIN_DECISIONS: &str = include_str!("../../channels/hermes/enclos/decisions.py");
+const APP_PLUGIN_DROPS: &str = include_str!("../../channels/hermes/enclos/drops.py");
 const APP_PLUGIN_HELD_TASKS: &str = include_str!("../../channels/hermes/enclos/held_tasks.py");
 const APP_PLUGIN_ASKS: &str = include_str!("../../channels/hermes/enclos/asks.py");
 const APP_PLUGIN_VISIBLE: &str = include_str!("../../channels/hermes/enclos/visible.py");
@@ -380,6 +381,7 @@ impl RuntimeAdapter for Hermes {
                 file("runtime_approvals.py", APP_PLUGIN_RUNTIME_APPROVALS)?,
                 file("slash_confirms.py", APP_PLUGIN_SLASH_CONFIRMS)?,
                 file("decisions.py", APP_PLUGIN_DECISIONS)?,
+                file("drops.py", APP_PLUGIN_DROPS)?,
                 file("held_tasks.py", APP_PLUGIN_HELD_TASKS)?,
                 file("asks.py", APP_PLUGIN_ASKS)?,
                 file("visible.py", APP_PLUGIN_VISIBLE)?,
@@ -1449,6 +1451,7 @@ mod tests {
                 ".hermes/profiles/main/plugins/enclos/runtime_approvals.py",
                 ".hermes/profiles/main/plugins/enclos/slash_confirms.py",
                 ".hermes/profiles/main/plugins/enclos/decisions.py",
+                ".hermes/profiles/main/plugins/enclos/drops.py",
                 ".hermes/profiles/main/plugins/enclos/held_tasks.py",
                 ".hermes/profiles/main/plugins/enclos/asks.py",
                 ".hermes/profiles/main/plugins/enclos/visible.py",

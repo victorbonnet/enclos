@@ -1,5 +1,6 @@
 import json
 import os
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -7,7 +8,7 @@ from pathlib import Path
 import types
 from unittest.mock import Mock, patch
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from enclos import approvals, protocol
+from enclos import approvals, drops, protocol
 
 class Approvals(unittest.TestCase):
     def test_only_a_concrete_denied_file_operation_is_automatically_reported(self):
@@ -39,7 +40,7 @@ class Approvals(unittest.TestCase):
         # Before any message came: every connected agent; the bridge keeps it for the right one.
         self.assertCountEqual(approvals.routes({main, coder}, "new"), [main, coder])
 
-    def test_only_an_enclos_conversation_files_a_request(self):
+    def test_a_request_outside_the_app_never_names_another_platforms_chat(self):
         env = {"HERMES_SESSION_PLATFORM": "telegram", "HERMES_SESSION_CHAT_ID": "12345"}
         module = types.ModuleType("gateway.session_context")
         module.get_session_env = lambda name: env.get(name)
@@ -47,9 +48,10 @@ class Approvals(unittest.TestCase):
             self.assertIsNone(approvals.session("enclos"))
             adapter = Mock(_last_in={"12345": ("m", 0.0)})
             ctx = Mock()
+            # Hermes cannot say which agent runs: no one to file it for.
             approvals.register(ctx, {adapter}, lambda: "/absent/main.sock", "enclos")
             handler = ctx.register_tool.call_args.kwargs["handler"]
-            self.assertIn("error", json.loads(handler({"kind": "write", "target": "/work/a"})))
+            self.assertIn("which agent", json.loads(handler({"kind": "write", "target": "/work/a"}))["error"])
             adapter._outbox.put.assert_not_called()
             env["HERMES_SESSION_PLATFORM"] = "enclos"
             self.assertEqual(approvals.session("enclos"), "12345")
@@ -105,3 +107,194 @@ class Approvals(unittest.TestCase):
         self.assertEqual(request["type"], "approval.request")
         self.assertNotIn("approve", request)
         with self.assertRaises(ValueError): approvals.request("c1", "exec", "rm")
+
+
+class OutsideAConversation(unittest.TestCase):
+    """A policy request made while the agent works on a task or runs a routine,
+    with no app conversation: the calling agent's, under its Home."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.dir = Path(folder.name)
+        # A worker's settings may name the sandbox's first agent's socket.
+        self.first_socket = str(self.dir / "default.sock")
+        # The agents' channels listen: their sockets exist.
+        for agent in ("default", "designer"):
+            (self.dir / f"{agent}.sock").touch()
+        self.board = self.dir / "kanban.db"
+        conn = sqlite3.connect(self.board)
+        conn.execute("CREATE TABLE tasks (id TEXT PRIMARY KEY, title TEXT)")
+        conn.execute("INSERT INTO tasks VALUES ('t_1', 'Draw the  onboarding\nscreens')")
+        conn.commit()
+        conn.close()
+        # A kanban run's worker process: no app session, the task named in its environment.
+        self.session = {}
+        module = types.ModuleType("gateway.session_context")
+        module.get_session_env = lambda name: self.session.get(name)
+        modules = patch.dict(sys.modules, {"gateway": types.ModuleType("gateway"), "gateway.session_context": module})
+        modules.start()
+        self.addCleanup(modules.stop)
+        environment = patch.dict(os.environ, {"HERMES_KANBAN_TASK": "t_1", "HERMES_KANBAN_DB": str(self.board)})
+        environment.start()
+        self.addCleanup(environment.stop)
+
+    def register(self, adapters=(), agent="designer"):
+        ctx = Mock()
+        approvals.register(ctx, list(adapters), lambda: self.first_socket, "enclos", lambda: agent)
+        return ctx
+
+    def tool(self, ctx, args):
+        return json.loads(ctx.register_tool.call_args.kwargs["handler"](args))
+
+    def kept(self, agent="designer"):
+        folder = Path(approvals.folder(str(self.dir / f"{agent}.sock")))
+        return [json.loads(p.read_text()) for p in sorted(folder.glob("*.json"))] if folder.exists() else []
+
+    def test_a_kanban_runs_request_is_kept_for_the_agents_connection_naming_its_task(self):
+        answer = self.tool(self.register(), {"kind": "write", "target": "/work/design", "action": "Save the mockups"})
+        self.assertEqual(answer["status"], "queued")
+        self.assertIn("Access has not been granted", answer["message"])
+        [kept] = self.kept()
+        self.assertEqual(kept["kind"], "write")
+        self.assertEqual(kept["target"], "/work/design")
+        self.assertFalse(kept["private"])
+        self.assertEqual(kept["action"], "Save the mockups (for the task \u201cDraw the onboarding screens\u201d)")
+        # The agent's own folder, never the first agent's.
+        self.assertEqual(self.kept("default"), [])
+        folder = approvals.folder(str(self.dir / "designer.sock"))
+        self.assertEqual(os.stat(folder).st_mode & 0o777, 0o700)
+        self.assertEqual([n for n in os.listdir(folder) if not n.endswith(".json")], [])
+
+    def test_a_refused_file_operation_in_a_kanban_run_is_kept_too(self):
+        ctx = self.register()
+        after = next(c.args[1] for c in ctx.register_hook.call_args_list if c.args[0] == "post_tool_call")
+        after(tool_name="write_file", args={"path": "/work/a.svg"}, result={"error": "Permission denied"})
+        [kept] = self.kept()
+        self.assertEqual((kept["kind"], kept["target"]), ("write", "/work/a.svg"))
+        self.assertIn("Draw the onboarding screens", kept["action"])
+
+    def test_a_task_without_a_readable_title_is_named_by_its_id(self):
+        with patch.dict(os.environ, {"HERMES_KANBAN_DB": str(self.dir / "absent.db")}):
+            self.tool(self.register(), {"kind": "network", "target": "example.com:443"})
+        self.assertEqual(self.kept()[0]["action"], "Network example.com:443 (for the task \u201ct_1\u201d)")
+
+    def test_the_task_name_is_kept_whole_and_the_action_cut(self):
+        action = approvals.for_task("x" * 300, "write", "/w", "A title")
+        self.assertEqual(len(action), 240)
+        self.assertTrue(action.endswith("(for the task \u201cA title\u201d)"))
+        self.assertEqual(approvals.for_task("", "read", "/w", None), "Read /w")
+
+    def test_without_an_agent_or_a_socket_nothing_is_kept(self):
+        self.assertIn("which agent", self.tool(self.register(agent=None), {"kind": "write", "target": "/w"})["error"])
+        ctx = Mock()
+        approvals.register(ctx, [], lambda: "", "enclos", lambda: "designer")
+        self.assertIn("no enclos socket", self.tool(ctx, {"kind": "write", "target": "/w"})["error"])
+        self.assertIn("error", self.tool(self.register(), {"kind": "exec", "target": "rm"}))
+        self.assertIn("error", self.tool(self.register(), {"kind": "write", "target": "/w", "private": "yes"}))
+        self.assertEqual(self.kept(), [])
+
+    def test_without_the_agents_channel_running_nothing_is_kept(self):
+        (self.dir / "designer.sock").unlink()
+        self.assertIn("not running", self.tool(self.register(), {"kind": "write", "target": "/w"})["error"])
+        self.assertEqual(self.kept(), [])
+
+    def test_a_full_drop_folder_refuses_the_request(self):
+        ctx = self.register()
+        with patch.object(approvals, "MAX_DROPS", 2):
+            for n in range(2):
+                self.assertEqual(self.tool(ctx, {"kind": "write", "target": f"/w/{n}"})["status"], "queued")
+            self.assertIn("wait for them to decide", self.tool(ctx, {"kind": "write", "target": "/w/2"})["error"])
+        self.assertEqual(len(self.kept()), 2)
+
+    def test_the_agents_connection_sends_what_it_finds_under_its_home(self):
+        ctx = self.register()
+        for target in ("/w/a", "/w/b"):
+            self.tool(ctx, {"kind": "write", "target": target})
+        socket = str(self.dir / "designer.sock")
+        folder = Path(approvals.folder(socket))
+        (folder / ("0" * 32 + ".json")).write_text("not json")
+        (folder / "notes.txt").write_text("left alone")
+        sent = approvals.take_drops(socket, "home-1", lambda message: True)
+        self.assertEqual([m["access"]["target"] for m in sent], ["/w/a", "/w/b"])
+        self.assertTrue(all(m["type"] == "approval.request" and m["conversation"] == "home-1" for m in sent))
+        self.assertIn("Draw the onboarding screens", sent[0]["action"])
+        # Sent or unreadable, each is gone; a file it did not write is not its own.
+        self.assertEqual(sorted(os.listdir(folder)), ["notes.txt"])
+
+    def test_a_request_the_outbox_has_no_room_for_waits_for_the_next_pass(self):
+        self.tool(self.register(), {"kind": "write", "target": "/w/a"})
+        socket = str(self.dir / "designer.sock")
+        self.assertEqual(approvals.take_drops(socket, "home-1", lambda message: False), [])
+        self.assertEqual(len(self.kept()), 1)
+        self.assertEqual(len(approvals.take_drops(socket, "home-1", lambda message: True)), 1)
+        self.assertEqual(self.kept(), [])
+
+    def test_the_watch_sends_through_the_outbox_once_a_home_is_known(self):
+        import asyncio
+        self.tool(self.register(), {"kind": "write", "target": "/w/a"})
+        written = []
+
+        class Connection:
+            name = "enclos"
+            _path = str(self.dir / "designer.sock")
+            _routines = types.SimpleNamespace(home_channel=None)
+            _outbox = Mock()
+
+            async def _write(self, message):
+                written.append(message)
+                adapter._bridge = None   # the connection ends after one send
+                return True
+
+        adapter = Connection()
+        adapter._outbox.put.return_value = True
+        adapter._bridge = writer = object()
+
+        async def run():
+            task = asyncio.ensure_future(drops.watch(adapter, writer, [approvals.send_kept]))
+            await asyncio.sleep(0.05)
+            self.assertEqual(written, [])        # no Home yet: it waits
+            adapter._routines.home_channel = "home-1"
+            await asyncio.wait_for(task, 1)
+
+        with patch.object(drops, "SECONDS", 0.01):
+            asyncio.run(run())
+        [message] = written
+        self.assertEqual(message["conversation"], "home-1")
+        adapter._outbox.put.assert_called_once_with(message)
+        self.assertEqual(self.kept(), [])
+
+    def test_a_routine_in_the_gateway_goes_straight_to_the_agents_home(self):
+        import asyncio
+        import threading
+        loop = asyncio.new_event_loop()
+        threading.Thread(target=loop.run_forever, daemon=True).start()
+        self.addCleanup(loop.call_soon_threadsafe, loop.stop)
+        sent = []
+
+        class Connection:
+            def __init__(self, agent, home):
+                self._agent, self._loop, self._answers = agent, loop, {}
+                self._routines = types.SimpleNamespace(home_channel=home)
+                self._outbox = Mock()
+                self._outbox.put.return_value = True
+
+            async def _write(self, message):
+                sent.append((self._agent, message))
+                approvals.answered(self._answers, protocol.ack(message["id"]))
+                return True
+
+        with patch.dict(os.environ, {"HERMES_KANBAN_TASK": ""}):
+            ctx = self.register([Connection("default", "home-0"), Connection("designer", "home-1")])
+            answer = self.tool(ctx, {"kind": "network", "target": "example.com:443", "action": "Fetch fonts"})
+        self.assertEqual(answer["status"], "requested")
+        [(agent, message)] = sent
+        self.assertEqual((agent, message["conversation"], message["action"]), ("designer", "home-1", "Fetch fonts"))
+        self.assertEqual(self.kept(), [])
+
+    def test_the_policy_context_outside_the_app_is_the_agents_own(self):
+        Path(str(self.dir / "designer.sock") + ".policy-context").write_text("designer may write /work")
+        Path(self.first_socket + ".policy-context").write_text("default's")
+        ctx = self.register()
+        context = next(c.args[1] for c in ctx.register_hook.call_args_list if c.args[0] == "pre_llm_call")
+        self.assertTrue(context()["context"].startswith("designer may write /work"))
