@@ -51,7 +51,7 @@ impl RuntimeUsage {
     /// read, if any, at once. A read that fails gives the last one too.
     fn get(&self, read: impl FnOnce() -> Option<RuntimeHours>) -> Option<Arc<RuntimeHours>> {
         let last = {
-            let mut state = self.state.lock().expect("not poisoned");
+            let mut state = self.state.lock().unwrap_or_else(crate::bridge::poisoned);
             let last = state.last.as_ref().map(|(at, h)| (*at, Arc::clone(h)));
             match &last {
                 Some((at, hours)) if at.elapsed() < FRESH => return Some(Arc::clone(hours)),
@@ -73,7 +73,7 @@ impl RuntimeUsage {
         match read() {
             Some(hours) => {
                 let hours = Arc::new(hours);
-                let mut state = self.state.lock().expect("not poisoned");
+                let mut state = self.state.lock().unwrap_or_else(crate::bridge::poisoned);
                 state.last = Some((Instant::now(), Arc::clone(&hours)));
                 Some(hours)
             }

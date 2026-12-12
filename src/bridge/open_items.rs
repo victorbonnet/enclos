@@ -31,7 +31,10 @@ impl Hub {
         store: &Store,
         person: &str,
     ) -> Result<Vec<ToDevice>, String> {
-        let mut serial = self.open_items.lock().expect("not poisoned");
+        let mut serial = self
+            .open_items
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned);
         let next = serial.entry(person.to_owned()).or_default();
         *next = next.checked_add(1).ok_or("Open-item revision exhausted")?;
         let revision = *next;
@@ -301,7 +304,11 @@ impl Hub {
     }
 
     pub(super) fn publish_open_items(&self, store: &Store, person: &str) {
-        let subscribed = self.open_item_devices.lock().expect("not poisoned").clone();
+        let subscribed = self
+            .open_item_devices
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned)
+            .clone();
         if subscribed.is_empty() {
             return;
         }
@@ -316,7 +323,7 @@ impl Hub {
                         return;
                     }
                 };
-                let devices = self.devices.lock().expect("not poisoned");
+                let devices = self.devices.lock().unwrap_or_else(crate::bridge::poisoned);
                 for (id, (owner, sender, _)) in devices.iter() {
                     if owner == person
                         && subscribed.contains(id)

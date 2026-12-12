@@ -412,7 +412,11 @@ struct CallerPlace(Arc<Hub>, String);
 
 impl Drop for CallerPlace {
     fn drop(&mut self) {
-        let mut callers = self.0.waiting_callers.lock().expect("not poisoned");
+        let mut callers = self
+            .0
+            .waiting_callers
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned);
         if let Some(held) = callers.get_mut(&self.1) {
             *held = held.saturating_sub(1);
             if *held == 0 {
@@ -500,7 +504,10 @@ impl Hub {
             })?;
         let sandbox = operation.sandbox().to_owned();
         let verb = operation.verb().to_owned();
-        let mut busy = self.provisioning_busy.lock().expect("not poisoned");
+        let mut busy = self
+            .provisioning_busy
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned);
         if !busy.insert(sandbox.clone()) {
             return Err(ErrorBody {
                 of: Some(of),
@@ -558,7 +565,7 @@ impl Hub {
             // Release before completing: a next request may follow at once.
             hub.provisioning_busy
                 .lock()
-                .expect("not poisoned")
+                .unwrap_or_else(crate::bridge::poisoned)
                 .remove(&sandbox);
             hub.deliver(&person, response);
             if let Ok(listed) = hub
@@ -826,7 +833,7 @@ impl Hub {
     fn pace_as(&self, key: String, make: fn(std::time::Instant) -> Pace) {
         loop {
             let wait = {
-                let mut paces = self.paces.lock().expect("not poisoned");
+                let mut paces = self.paces.lock().unwrap_or_else(crate::bridge::poisoned);
                 let now = std::time::Instant::now();
                 match paces
                     .entry(key.clone())
@@ -958,7 +965,7 @@ impl Hub {
     /// The agents served now: a snapshot, which a change of enclos's
     /// state replaces rather than alters.
     fn agents(&self) -> Arc<Vec<AgentEndpoint>> {
-        Arc::clone(&self.agents.read().expect("not poisoned"))
+        Arc::clone(&self.agents.read().unwrap_or_else(crate::bridge::poisoned))
     }
 
     /// Whether `agent` (`<sandbox>/<agent>`) is served now.
@@ -970,7 +977,7 @@ impl Hub {
     /// agents ([`Hub::serve_agents`]): a test's fixture.
     #[cfg(test)]
     fn add_served(&self, more: impl IntoIterator<Item = AgentEndpoint>) {
-        let mut agents = self.agents.write().expect("not poisoned");
+        let mut agents = self.agents.write().unwrap_or_else(crate::bridge::poisoned);
         let mut list = agents.as_ref().clone();
         list.extend(more);
         *agents = Arc::new(served::sorted(list));
@@ -982,7 +989,7 @@ impl Hub {
     /// none for anyone else.
     #[cfg(test)]
     fn show_to(&self, person: &str, agents: impl IntoIterator<Item = &'static str>) {
-        let mut audience = self.audience.lock().expect("not poisoned");
+        let mut audience = self.audience.lock().unwrap_or_else(crate::bridge::poisoned);
         audience.get_or_insert_with(HashMap::new).insert(
             person.to_owned(),
             agents.into_iter().map(str::to_owned).collect(),
@@ -1029,7 +1036,7 @@ impl Hub {
         if self
             .devices
             .lock()
-            .expect("not poisoned")
+            .unwrap_or_else(crate::bridge::poisoned)
             .values()
             .any(|(owner, _, _)| owner == person)
         {
@@ -1116,7 +1123,7 @@ impl Hub {
 
     /// Sends `message` to one connected device by id, if still connected.
     fn deliver_device(&self, device_id: &str, message: ToDevice) {
-        let devices = self.devices.lock().expect("not poisoned");
+        let devices = self.devices.lock().unwrap_or_else(crate::bridge::poisoned);
         if let Some((_, sender, _)) = devices.get(device_id) {
             let _ = sender.send(message);
         }
@@ -1163,8 +1170,11 @@ impl Hub {
                 "enclos app: pause.state for shared person does not fit one device message; skipped"
             );
         }
-        let devices = self.devices.lock().expect("not poisoned");
-        let pause_devices = self.pause_devices.lock().expect("not poisoned");
+        let devices = self.devices.lock().unwrap_or_else(crate::bridge::poisoned);
+        let pause_devices = self
+            .pause_devices
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned);
         for (device_id, (owner, sender, generation)) in devices.iter() {
             if pause_devices.get(device_id) != Some(generation) {
                 continue;
@@ -1182,7 +1192,7 @@ impl Hub {
 
     /// Sends `message` to every connected device of `person`.
     fn deliver(&self, person: &str, message: ToDevice) {
-        let devices = self.devices.lock().expect("not poisoned");
+        let devices = self.devices.lock().unwrap_or_else(crate::bridge::poisoned);
         for (owner, sender, _) in devices.values() {
             if owner == person {
                 let _ = sender.send(message.clone());
@@ -1198,7 +1208,7 @@ impl Hub {
         let devices: Vec<(String, Sender<ToDevice>)> = self
             .devices
             .lock()
-            .expect("not poisoned")
+            .unwrap_or_else(crate::bridge::poisoned)
             .values()
             .map(|(person, sender, _)| (person.clone(), sender.clone()))
             .collect();
@@ -1241,7 +1251,7 @@ impl Hub {
             Err(why) => return Ok(Err(why)),
         };
         let host = store.host_person().map_err(|e| e.to_string())?;
-        let commands = self.commands.lock().expect("not poisoned");
+        let commands = self.commands.lock().unwrap_or_else(crate::bridge::poisoned);
         for (agent, commands) in commands.iter() {
             // Only for agents this person is shown
             if self.sees_agent_with_host(host.as_deref(), person, agent) {
@@ -1329,7 +1339,7 @@ impl Hub {
         let open = |hub: &Hub| {
             hub.plugins
                 .lock()
-                .expect("not poisoned")
+                .unwrap_or_else(crate::bridge::poisoned)
                 .contains_key(agent)
         };
         if open(self) {
@@ -1348,11 +1358,11 @@ impl Hub {
         let opening = Arc::clone(
             self.opening
                 .lock()
-                .expect("not poisoned")
+                .unwrap_or_else(crate::bridge::poisoned)
                 .entry(agent.to_owned())
                 .or_default(),
         );
-        let _opening = opening.lock().expect("not poisoned");
+        let _opening = opening.lock().unwrap_or_else(crate::bridge::poisoned);
         if open(self) {
             return Ok(());
         }
@@ -1416,7 +1426,7 @@ impl Hub {
         let reports_activity = hello.capabilities.contains(&Capability::Activity);
         let reports_tasks = hello.capabilities.contains(&Capability::Tasks);
         {
-            let mut plugins = self.plugins.lock().expect("not poisoned");
+            let mut plugins = self.plugins.lock().unwrap_or_else(crate::bridge::poisoned);
             if plugins.contains_key(agent) {
                 // Opened meanwhile: the plugin takes one bridge connection
                 // at a time, and that one is it
@@ -1451,7 +1461,7 @@ impl Hub {
             // be undone by this insert.
             self.answered
                 .lock()
-                .expect("not poisoned")
+                .unwrap_or_else(crate::bridge::poisoned)
                 .insert(agent.to_owned());
         }
         // A plugin that no longer lists its commands: the ones it listed
@@ -1460,7 +1470,7 @@ impl Hub {
             && self
                 .commands
                 .lock()
-                .expect("not poisoned")
+                .unwrap_or_else(crate::bridge::poisoned)
                 .remove(agent)
                 .is_some();
         if dropped {
@@ -1920,7 +1930,7 @@ impl Hub {
                         let commands = commands_for_devices(commands);
                         hub.commands
                             .lock()
-                            .expect("not poisoned")
+                            .unwrap_or_else(crate::bridge::poisoned)
                             .insert(agent.clone(), commands.clone());
                         hub.deliver_about(
                             &agent,
@@ -2046,7 +2056,7 @@ impl Hub {
             hub.task_details_disconnected(&store, &agent, &routine_connection);
             // Closed: the next message to this agent opens it again. A group
             // turn it was running gets no reply on this connection.
-            let mut plugins = hub.plugins.lock().expect("not poisoned");
+            let mut plugins = hub.plugins.lock().unwrap_or_else(crate::bridge::poisoned);
             let current = plugins.get(&agent).map(|p| p.generation) == Some(generation);
             if current {
                 plugins.remove(&agent);
@@ -2186,7 +2196,7 @@ impl Hub {
             .refuse_incoming(id, agent, reason)
             .map_err(|e| e.to_string())?
         {
-            let devices = self.devices.lock().expect("not poisoned");
+            let devices = self.devices.lock().unwrap_or_else(crate::bridge::poisoned);
             if let Some((_, sender, _)) = devices.get(&device) {
                 let of = MessageId::new(operation).map_err(|e| e.to_string())?;
                 let _ = sender.send(operation_failed(of, reason));
@@ -2214,7 +2224,7 @@ impl Hub {
             return Ok(());
         };
         {
-            let devices = self.devices.lock().expect("not poisoned");
+            let devices = self.devices.lock().unwrap_or_else(crate::bridge::poisoned);
             if let Some((_, sender, _)) = devices.get(&device) {
                 let of = MessageId::new(operation).map_err(|e| e.to_string())?;
                 let _ = sender.send(operation_failed(of, &format!("{label}. {reason}")));
@@ -2254,7 +2264,7 @@ impl Hub {
         // The plugins lock is let go before writing: a write waits for the
         // plugin to read, up to the plugin leg's write timeout
         let (out, generation, takes_files, takes_images) = {
-            let plugins = self.plugins.lock().expect("not poisoned");
+            let plugins = self.plugins.lock().unwrap_or_else(crate::bridge::poisoned);
             let Some(plugin) = plugins.get(agent) else {
                 return Err(format!("{agent}'s app channel closed").into());
             };
@@ -2266,7 +2276,7 @@ impl Hub {
             )
         };
         let host = store.host_person().map_err(|e| e.to_string())?;
-        let mut plugin = out.lock().expect("not poisoned");
+        let mut plugin = out.lock().unwrap_or_else(crate::bridge::poisoned);
         let mut blocked = HashSet::new();
         for message in pending {
             if blocked.contains(&message.conversation) {
@@ -2346,7 +2356,7 @@ impl Hub {
                 // Ended: the next try opens a new one
                 plugin.writer.shutdown();
                 drop(plugin);
-                let mut plugins = self.plugins.lock().expect("not poisoned");
+                let mut plugins = self.plugins.lock().unwrap_or_else(crate::bridge::poisoned);
                 if plugins.get(agent).map(|p| p.generation) == Some(generation) {
                     plugins.remove(agent);
                 }
@@ -2406,7 +2416,11 @@ impl Hub {
                 // The guard is released here, before a retry takes the plugin
                 // locks: `open_plugin` inserts into this set while it holds
                 // `plugins`, so the two are never taken the other way round.
-                let answered = self.answered.lock().expect("not poisoned").contains(agent);
+                let answered = self
+                    .answered
+                    .lock()
+                    .unwrap_or_else(crate::bridge::poisoned)
+                    .contains(agent);
                 if !answered {
                     return Hold::Fallback(failure.why.clone());
                 }
@@ -2926,7 +2940,12 @@ fn serve_on(listener: TcpListener, hub: Arc<Hub>, retry: Duration) {
     }
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
-        if hub.closed.lock().expect("not poisoned").is_some() {
+        if hub
+            .closed
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned)
+            .is_some()
+        {
             // Open to callers the transport does not name: closed, as the
             // stream drops, the pairing page and the boards included
             continue;
@@ -3269,7 +3288,7 @@ impl Hub {
     /// without a line in the log or a question to the transport.
     fn may_refuse_aloud(&self, address: &str) -> bool {
         let minute = now() / 60;
-        let mut refusals = self.refusals.lock().expect("not poisoned");
+        let mut refusals = self.refusals.lock().unwrap_or_else(crate::bridge::poisoned);
         if refusals.len() > 1024 {
             refusals.retain(|_, (m, _)| *m == minute);
         }
@@ -3298,7 +3317,7 @@ impl Hub {
         }
         self.exposure_unread.store(false, Ordering::Relaxed);
         let why = exposure.closes();
-        let mut closed = self.closed.lock().expect("not poisoned");
+        let mut closed = self.closed.lock().unwrap_or_else(crate::bridge::poisoned);
         if *closed == why {
             return;
         }
@@ -3315,7 +3334,10 @@ impl Hub {
     /// A place among the waiting callers at `address`, unless it holds
     /// [`MAX_WAITING_PER_CALLER`] already.
     fn caller_place(self: &Arc<Hub>, address: &str) -> Option<CallerPlace> {
-        let mut callers = self.waiting_callers.lock().expect("not poisoned");
+        let mut callers = self
+            .waiting_callers
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned);
         let held = callers.entry(address.to_owned()).or_insert(0);
         if *held >= MAX_WAITING_PER_CALLER {
             return None;
@@ -3328,7 +3350,7 @@ impl Hub {
         let minute = now() / 60;
         self.refusals
             .lock()
-            .expect("not poisoned")
+            .unwrap_or_else(crate::bridge::poisoned)
             .get(address)
             .is_some_and(|(m, count)| *m == minute && *count >= REFUSALS_PER_MINUTE)
     }
@@ -3561,7 +3583,7 @@ fn connection(
     };
     hub.open_item_devices
         .lock()
-        .expect("not poisoned")
+        .unwrap_or_else(crate::bridge::poisoned)
         .remove(&device.id);
     store
         .set_quiet_decisions(
@@ -3588,10 +3610,13 @@ fn connection(
     link.pause_subset = device_capabilities.contains(&Capability::PauseSubset);
     let this = hub.generations.fetch_add(1, Ordering::Relaxed);
     {
-        let mut devices = hub.devices.lock().expect("not poisoned");
+        let mut devices = hub.devices.lock().unwrap_or_else(crate::bridge::poisoned);
         hub.question_device_capabilities(&device.id, &device_capabilities);
         devices.insert(device.id.clone(), (person.clone(), sender, this));
-        let mut pause_devices = hub.pause_devices.lock().expect("not poisoned");
+        let mut pause_devices = hub
+            .pause_devices
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned);
         if link.pause_state {
             pause_devices.insert(device.id.clone(), this);
         } else {
@@ -3605,11 +3630,14 @@ fn connection(
     let ended = run_session(hub, &store, &mut link, &device, &person, &outbox);
     {
         // Only this connection's route: the device may have connected again
-        let mut devices = hub.devices.lock().expect("not poisoned");
+        let mut devices = hub.devices.lock().unwrap_or_else(crate::bridge::poisoned);
         if devices.get(&device.id).map(|d| d.2) == Some(this) {
             devices.remove(&device.id);
             hub.question_device_capabilities(&device.id, &[]);
-            let mut pause_devices = hub.pause_devices.lock().expect("not poisoned");
+            let mut pause_devices = hub
+                .pause_devices
+                .lock()
+                .unwrap_or_else(crate::bridge::poisoned);
             if pause_devices.get(&device.id) == Some(&this) {
                 pause_devices.remove(&device.id);
             }
@@ -3833,7 +3861,12 @@ fn run_session(
             Err(Unread::Ended(why)) => return Err(why),
         };
         #[cfg(test)]
-        if let Some(hook) = hub.received.lock().expect("not poisoned").as_ref() {
+        if let Some(hook) = hub
+            .received
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned)
+            .as_ref()
+        {
             hook(&message.body);
         }
         match message.body {
@@ -4421,7 +4454,7 @@ fn run_session(
                 if open_items {
                     hub.open_item_devices
                         .lock()
-                        .expect("not poisoned")
+                        .unwrap_or_else(crate::bridge::poisoned)
                         .insert(device.id.clone());
                 }
                 for id in store.deletions(person).map_err(|e| e.to_string())? {
@@ -5258,7 +5291,7 @@ impl Hub {
     /// bridge could not store.
     fn ended_unstored(&self, agent: &str) {
         let now = std::time::Instant::now();
-        let mut unstored = self.unstored.lock().expect("not poisoned");
+        let mut unstored = self.unstored.lock().unwrap_or_else(crate::bridge::poisoned);
         let failures = match unstored.get(agent) {
             // In a row: within the longest wait, and the pass after it
             Some((n, at)) if now.duration_since(*at) <= Duration::from_secs(120) => n + 1,
@@ -5272,7 +5305,7 @@ impl Hub {
     fn may_reopen(&self, agent: &str) -> bool {
         self.unstored
             .lock()
-            .expect("not poisoned")
+            .unwrap_or_else(crate::bridge::poisoned)
             .get(agent)
             .is_none_or(|(n, at)| at.elapsed() >= reopen_after(*n))
     }
@@ -5485,13 +5518,13 @@ fn rename(
     if hub.plugin(&name).is_ok() {
         // Written outside the plugins lock, as in forward
         let out = {
-            let plugins = hub.plugins.lock().expect("not poisoned");
+            let plugins = hub.plugins.lock().unwrap_or_else(crate::bridge::poisoned);
             plugins.get(&name).map(|plugin| Arc::clone(&plugin.out))
         };
         if let Some(out) = out {
             let _ = out
                 .lock()
-                .expect("not poisoned")
+                .unwrap_or_else(crate::bridge::poisoned)
                 .writer
                 .send(FromBridge::Rename {
                     conversation: conversation.clone(),

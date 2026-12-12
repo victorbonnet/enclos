@@ -756,7 +756,7 @@ impl Hub {
         {
             // Written outside the plugins lock, each through its plugin's own
             let outs: Vec<_> = {
-                let plugins = self.plugins.lock().expect("not poisoned");
+                let plugins = self.plugins.lock().unwrap_or_else(crate::bridge::poisoned);
                 plugins
                     .iter()
                     .filter(|(agent, plugin)| {
@@ -769,7 +769,7 @@ impl Hub {
             for out in outs {
                 let _ = out
                     .lock()
-                    .expect("not poisoned")
+                    .unwrap_or_else(crate::bridge::poisoned)
                     .writer
                     .send(FromBridge::PolicyContext { text: text.clone() });
             }

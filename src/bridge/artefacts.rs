@@ -395,7 +395,7 @@ pub(super) fn log_once(
         file: file.to_owned(),
         reason: reason.to_owned(),
     };
-    let mut set = seen.lock().expect("not poisoned");
+    let mut set = seen.lock().unwrap_or_else(crate::bridge::poisoned);
     if set.contains(&key) {
         return None;
     }

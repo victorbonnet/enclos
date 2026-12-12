@@ -114,7 +114,7 @@ impl Hub {
                 eprintln!("enclos app: forgetting {agent}: attachment {file} is left in app media");
             }
         }
-        let mut groups = self.groups.lock().expect("not poisoned");
+        let mut groups = self.groups.lock().unwrap_or_else(crate::bridge::poisoned);
         for id in &ids {
             groups.remove(id);
         }
