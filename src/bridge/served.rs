@@ -398,27 +398,30 @@ impl Hub {
             .filter(|old| !agents.iter().any(|new| new.name == old.name))
             .map(|old| old.name.clone())
             .collect();
-        *self.agents.write().expect("not poisoned") = Arc::new(agents);
+        *self.agents.write().unwrap_or_else(crate::bridge::poisoned) = Arc::new(agents);
         // After the change, with `plugins` locked: a connection still being
         // opened with an old endpoint either is found here, or finds the
         // change itself (`Hub::plugin`). Its reader ends as with any closed
         // connection: what it was doing ends, its turns fail, and it leaves
         // `plugins`. A shutdown does not wait, so it is done locked.
         {
-            let plugins = self.plugins.lock().expect("not poisoned");
+            let mut plugins = self.plugins.lock().unwrap_or_else(crate::bridge::poisoned);
             self.decision_projection
                 .lock()
-                .expect("not poisoned")
+                .unwrap_or_else(crate::bridge::poisoned)
                 .remove_sources(&changed);
-            for plugin in changed.iter().filter_map(|agent| plugins.get(agent)) {
-                plugin.closer.shutdown();
+            for agent in &changed {
+                if let Some(plugin) = plugins.get_mut(agent) {
+                    plugin.endpoint = None;
+                    plugin.closer.shutdown();
+                }
             }
         }
         // An agent no longer served is a stranger to this run again: if it
         // comes back, a channel that answered before is not remembered as
         // having answered in this run (#376).
         if !removed.is_empty() {
-            let mut answered = self.answered.lock().expect("not poisoned");
+            let mut answered = self.answered.lock().unwrap_or_else(crate::bridge::poisoned);
             for agent in &removed {
                 answered.remove(agent);
             }
@@ -451,7 +454,7 @@ impl Hub {
         let people: HashSet<String> = self
             .devices
             .lock()
-            .expect("not poisoned")
+            .unwrap_or_else(crate::bridge::poisoned)
             .values()
             .map(|(person, _, _)| person.clone())
             .collect();

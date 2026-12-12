@@ -4,7 +4,9 @@
 //! profile under `~/.hermes/profiles`, all sharing the sandbox's one Hermes
 //! login (`~/.hermes/auth.json`) (design §14: to verify in this build).
 
+mod commands;
 mod facts;
+mod task_board;
 
 use std::ffi::OsString;
 use std::path::Path;
@@ -15,8 +17,8 @@ use super::home::{entry_stat, io, open_folder, open_home, unreadable};
 use super::{
     AgentFacts, AppChannel, BuiltinAgent, DiskPart, HomeFile, HomePath, Installer, ListenerPorts,
     NotRead, ProviderAt, RuntimeAdapter, RuntimeAgentName, RuntimeDashboard, RuntimeFacts,
-    RuntimeListener, RuntimeService, RuntimeSocketDashboard, SandboxCommand, SecretFileFormat,
-    SecretFiles, ServiceName, Signal, Unreadable, ValueAt,
+    RuntimeListener, RuntimeService, RuntimeSocketDashboard, RuntimeUpdate, SandboxCommand,
+    SecretFileFormat, SecretFiles, ServiceName, Signal, Unreadable, ValueAt,
 };
 use crate::model::agent::AgentName;
 use crate::model::channel::{Channel, ChannelUser};
@@ -163,6 +165,13 @@ impl RuntimeAdapter for Hermes {
 
     fn endpoints(&self) -> &'static str {
         include_str!("hermes/endpoints.toml")
+    }
+
+    fn update(&self) -> RuntimeUpdate {
+        RuntimeUpdate {
+            installer: false,
+            commands: vec![SandboxCommand::from_words(&[HERMES, "update"])],
+        }
     }
 
     fn installer(&self) -> Installer {
@@ -643,7 +652,7 @@ impl RuntimeAdapter for Hermes {
     fn restart_relevant(&self, file: &HomePath, text: &str) -> String {
         // By Hermes's source, its gateway loads `config.yaml` for each turn
         // (`_load_gateway_config`; to verify on a host, design §14): a change
-        // of the `model` block alone restarts nothing (ADR 0069, proposed).
+        // of the `model` block alone restarts nothing (ADR 0069).
         // YAML this reader does not follow is compared whole, as before; the
         // channel's `model.py` follows the same rules for its `applies`.
         let config = file.as_path().file_name() == Some(std::ffi::OsStr::new("config.yaml"));
@@ -716,6 +725,15 @@ impl RuntimeAdapter for Hermes {
         })
     }
 
+    fn typed_approval(&self, text: &str) -> bool {
+        commands::typed_approval(text)
+    }
+
+    fn plugin_answers(&self, text: &str) -> bool {
+        // `/sethome`: enclos keeps the home channel (ADR 0044).
+        commands::home_command(text)
+    }
+
     fn dashboard(&self) -> Option<RuntimeDashboard> {
         // `hermes dashboard` puts its session token in its page, which the
         // gateway's own port withholds, so the page works there alone.
@@ -746,6 +764,7 @@ impl RuntimeAdapter for Hermes {
                     "enclos-dashboard",
                 ]),
             }),
+            task_board: Some(&task_board::TASK_BOARD),
         })
     }
 

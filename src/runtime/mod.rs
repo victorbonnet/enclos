@@ -4,10 +4,12 @@
 //! [`SandboxCommand`]s, which only the engine's session code can start.
 //! `login` and `talk` are text enclos shows, never runs (ADR 0024).
 
+pub mod commands;
 pub mod hermes;
 pub mod home;
 pub mod openclaw;
 pub mod settings;
+pub mod task_board;
 
 use std::ffi::OsString;
 use std::fmt;
@@ -27,6 +29,17 @@ pub struct Installer {
     pub url: String,
     /// The arguments it runs with, after the downloaded file.
     pub args: Vec<String>,
+}
+
+/// The runtime's own updater, run in the sandbox by `enclos runtime update`,
+/// in order (ADR 0074).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RuntimeUpdate {
+    /// Whether the update runs the adapter's installer as served, staged as
+    /// `runtime install` stages it (ADR 0029).
+    pub installer: bool,
+    /// The runtime's own commands after it, in order.
+    pub commands: Vec<SandboxCommand>,
 }
 
 /// How a runtime consumer reads its protected secrets file. The filenames
@@ -273,6 +286,44 @@ impl fmt::Display for BuiltinAgent {
     }
 }
 
+/// What a fresh install finds, once its installer ran, where the settings
+/// it created ([`RuntimeAdapter::fresh_settings`]) set their default
+/// ([`RuntimeAdapter::fresh_defaults`]). Whoever changed them since, the
+/// installer or a person, enclos reads and says what is there, and never
+/// writes it back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FreshDefaults {
+    /// Not set any more.
+    Absent,
+    /// Still what the fresh settings set.
+    Applied,
+    /// Set to something else: kept as it is, and the install says so.
+    /// Names the setting and what it holds, never a secret.
+    Kept(String),
+}
+
+/// The settings file a fresh install of a runtime creates in the sandbox
+/// home before its installer runs, and only when nothing of the runtime's
+/// is there yet ([`RuntimeAdapter::fresh_settings`]): the folder `folder`,
+/// made by enclos, holding the file `file`, written by enclos whole, which
+/// holds `contents` and nothing else. Creating them shows only that enclos
+/// made that file with those bytes then, not who wrote what is there later.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FreshSettings {
+    /// One name in the home, such as `.openclaw`: the install creates it,
+    /// and an install that finds anything there creates nothing.
+    pub folder: &'static str,
+    /// The file's name in `folder`.
+    pub file: &'static str,
+    /// The file's whole contents.
+    pub contents: &'static str,
+    /// The setting they set, as a person reads it, such as
+    /// `browser.extensionRelay.allowLegacyAuth`.
+    pub setting: &'static str,
+    /// What they set it to, as a person reads it, such as `false`.
+    pub value: &'static str,
+}
+
 pub trait RuntimeAdapter {
     fn kind(&self) -> RuntimeKind;
     /// The adapter's version, recorded in policy snapshots (ADR 0018).
@@ -281,6 +332,11 @@ pub trait RuntimeAdapter {
     /// `[network] allow_add` and nothing else (design §7).
     fn endpoints(&self) -> &'static str;
     fn installer(&self) -> Installer;
+    /// The runtime's own updater, run in the sandbox by `enclos runtime update`,
+    /// in order (ADR 0074).
+    fn update(&self) -> RuntimeUpdate {
+        RuntimeUpdate::default()
+    }
     /// What the install puts in the sandbox's home, for a sandbox of
     /// `backend`: a fix for a host tool goes only where that tool needs it.
     fn home_files(&self, backend: BackendKind) -> Vec<HomeFile>;
@@ -289,6 +345,21 @@ pub trait RuntimeAdapter {
     /// enclos shows it, never runs it (ADR 0024).
     fn login(&self) -> String;
     fn create_agent(&self, name: &AgentName) -> SandboxCommand;
+    /// The settings a first install creates in the home before its
+    /// installer runs, when no runtime is recorded and nothing is at their
+    /// folder yet. Never on a reinstall, nor in a home that already has
+    /// that folder, whatever it holds. `None` (the default): none.
+    fn fresh_settings(&self) -> Option<FreshSettings> {
+        None
+    }
+    /// What `home` holds, once a fresh install's installer ran, where
+    /// [`fresh_settings`](Self::fresh_settings) set their default: read with
+    /// bounded, link-safe host reads (ADR 0023), to say what is in force,
+    /// never to decide who wrote it. [`FreshDefaults::Applied`] (the
+    /// default): a runtime with no fresh settings has nothing to say.
+    fn fresh_defaults(&self, _home: &Path) -> Result<FreshDefaults, Unreadable> {
+        Ok(FreshDefaults::Applied)
+    }
     /// The runtime's own commands run in the sandbox right after
     /// [`create_agent`](Self::create_agent) made `name`, such as undoing
     /// what it copied from another agent that is that agent's alone. An
@@ -315,9 +386,23 @@ pub trait RuntimeAdapter {
     /// The runtime's dashboard, a page for a browser on the host, served by
     /// a command of its own through `enclos dashboard`: a namespace relay
     /// on Linux (ADR 0040), or an inherited private socket on macOS
-    /// (ADR 0063, proposed). `None` (the default): the runtime has none.
+    /// (ADR 0063). `None` (the default): the runtime has none.
     fn dashboard(&self) -> Option<RuntimeDashboard> {
         None
+    }
+    /// Whether the runtime reads `text`, a person's message, as a command
+    /// that decides, skips or weakens its approvals. The bridge passes none
+    /// on (ADR 0060; asked through [`commands::typed_approval`]). `false`
+    /// (the default) is for a runtime with no approval of its own: one that
+    /// has any names every such command here.
+    fn typed_approval(&self, _text: &str) -> bool {
+        false
+    }
+    /// Whether the runtime's plugin answers `text` itself and gives it to
+    /// no agent ([`commands::plugin_answers`]). `false` (the default): it
+    /// answers none.
+    fn plugin_answers(&self, _text: &str) -> bool {
+        false
     }
     /// The service's protected-file consumers. A declared plan is never
     /// replaced by startup-environment delivery, even with no folder
@@ -343,7 +428,7 @@ pub trait RuntimeAdapter {
     /// The part of `text`, the settings file `file`, whose change needs
     /// the services restarted (ADR 0031): a runtime leaves out what it
     /// applies on its own, such as an agent's model it reads again for each
-    /// turn (ADR 0069, proposed). By default, all of it.
+    /// turn (ADR 0069). By default, all of it.
     fn restart_relevant(&self, _file: &HomePath, text: &str) -> String {
         text.to_owned()
     }
@@ -526,14 +611,14 @@ pub trait RuntimeAdapter {
         None
     }
 
-    /// The mobile app's channel for `agent` (ADR 0042, proposed): the
+    /// The mobile app's channel for `agent` (ADR 0042): the
     /// plugin the runtime loads, the commands that turn it on once it is in
     /// place, and the settings that tell it its socket, `socket`, a path in
     /// the sandbox home that enclos's bridge connects to, and its `home`
-    /// conversation, the runtime's home channel (ADR 0044, proposed), and
+    /// conversation, the runtime's home channel (ADR 0044), and
     /// `bridge_key`, the public key (SEC1, base64url) the bridge signs
     /// runtime-approval decisions with, which the plugin checks each one
-    /// against (ADR 0060, proposed). The agent's token is a secret the
+    /// against (ADR 0060). The agent's token is a secret the
     /// policy grants it as `MOBILE_APP_TOKEN`. `None`: the runtime has no
     /// such channel.
     /// `token_file` is the core-owned protected per-agent secret file,
@@ -781,6 +866,10 @@ pub struct RuntimeDashboard {
     /// A server on a host-bound inherited Unix listener, for a backend
     /// that shares the host's network. No TCP fallback is permitted.
     pub socket: Option<RuntimeSocketDashboard>,
+    /// The runtime's task board in this dashboard, which the bridge relays
+    /// to the browser of the host's person (ADR 0070). `None`: the
+    /// runtime has no board the bridge can open.
+    pub task_board: Option<&'static task_board::RuntimeTaskBoard>,
 }
 
 #[derive(Debug, Clone)]

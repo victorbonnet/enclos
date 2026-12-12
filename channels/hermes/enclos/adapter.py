@@ -676,6 +676,8 @@ class EnclosAdapter(BasePlatformAdapter):
             self._questions.acknowledge(message["of"])
             approvals.answered(self._answers, message)
             self._reporter.acknowledged(message["of"])
+            # A held tasks' list the bridge stored: its holds are shown.
+            self._held.acknowledged(message["of"])
             if freed:
                 # Room in the outbox: what it could not take goes now, on this connection,
                 # not at the next one.
@@ -1486,9 +1488,7 @@ def _tool_step(phase: str, tool_name: str = "", args: Any = None, tool_call_id: 
             # Hermes says ok, error or blocked (a policy refused it).
             ok=None if phase == "start" else status in (None, "ok"),
             duration_ms=duration_ms if phase == "end" and isinstance(duration_ms, (int, float)) else None)
-        # Every connected adapter: the bridge keeps a step only for a
-        # conversation of its connection's agent.
-        for adapter in list(_ADAPTERS):
+        for adapter in _adapters_of_the_call():
             adapter._loop.call_soon_threadsafe(lambda a=adapter: asyncio.ensure_future(a._write(message)))
     except Exception:
         logger.debug("[enclos] A tool step was not passed on", exc_info=True)
@@ -1557,9 +1557,7 @@ def _usage(background: bool, usage: Any = None, model: Any = None, platform: Any
                 return None
             message = protocol.usage(chat_id, tokens, model=model, background=background,
                                      model_provider=provider)
-            # Every connected adapter whose bridge takes them: the bridge
-            # keeps usage only for a conversation of its connection's agent.
-            for adapter in list(_ADAPTERS):
+            for adapter in _adapters_of_the_call():
                 if getattr(adapter, "_bridge_usage", False):
                     adapter._loop.call_soon_threadsafe(lambda a=adapter: asyncio.ensure_future(a._write(message)))
             return None
@@ -1587,6 +1585,27 @@ def _usage(background: bool, usage: Any = None, model: Any = None, platform: Any
         _warn_once("outside", "[enclos] A model call's usage outside the app was not passed on",
                    exc_info=True)
     return None
+
+
+def _adapters_of_the_call() -> list:
+    """The adapters a call in an app conversation is reported on: the one of
+    the agent Hermes runs the call for. In a group of several Hermes agents
+    the bridge takes a report from each member's connection as that member's
+    own, so a call written to every adapter would count once per member.
+
+    A Hermes that cannot name the agent (`_AGENT_USAGE`), or names none,
+    gets every connected adapter, as before: the bridge still keeps a report
+    only for a conversation its connection's agent is in."""
+    agent = None
+    if _AGENT_USAGE:
+        try:
+            agent = _current_agent()
+        except Exception:
+            _warn_once("call-agent", "[enclos] Hermes did not name the agent of a call: "
+                       "it is reported on every connection", exc_info=True)
+    if agent is None:
+        return list(_ADAPTERS)
+    return [adapter for adapter in list(_ADAPTERS) if adapter._agent == agent]
 
 
 def _current_agent() -> Optional[str]:

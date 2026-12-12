@@ -91,48 +91,6 @@ fn rpc_id(device: &str, person: &str, original: &MessageId) -> MessageId {
     MessageId::new(format!("question-{suffix}")).expect("bounded digest")
 }
 
-/// Whether a character is whitespace to Python's `str.split` and `lstrip`,
-/// which Hermes parses commands with: Unicode's whitespace and also the
-/// separators U+001C to U+001F, which Rust's `char::is_whitespace` is not.
-fn python_space(c: char) -> bool {
-    c.is_whitespace() || ('\u{1C}'..='\u{1F}').contains(&c)
-}
-
-/// Whether a runtime reads `text` as one of its commands that decide or
-/// skip approvals: `/approve`, `/deny`, `/yolo` (no approval for the rest
-/// of the session) or `/approvals` (sets the approval mode, `off`
-/// included), in any case, with or without arguments or an `@name` suffix,
-/// after any leading `@image:`, `@file:` or `@url:` lines (Hermes's own
-/// parsing of a command message, `MessageEvent.get_command`). The bridge
-/// passes none on, whoever types it: a message carries no proof of its
-/// person the plugin could check, and the runtime reads it from whoever the
-/// plugin names, so runtime approvals are decided with the app's buttons,
-/// whose decisions the bridge signs (ADR 0060). The channel answers them
-/// itself too, read with Hermes's own parser and aliases; this is the
-/// bridge's own line, for a channel that does not.
-pub(super) fn typed_approval(text: &str) -> bool {
-    let mut rest = text.trim_start_matches(python_space);
-    while ["@image:", "@file:", "@url:"].iter().any(|prefix| {
-        rest.get(..prefix.len())
-            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
-    }) {
-        rest = rest.split_once('\n').map_or("", |(_, after)| after);
-        rest = rest.trim_start_matches(python_space);
-    }
-    let Some(name) = rest
-        .split(python_space)
-        .find(|word| !word.is_empty())
-        .and_then(|word| word.strip_prefix('/'))
-    else {
-        return false;
-    };
-    let name = name.to_lowercase();
-    matches!(
-        name.split('@').next(),
-        Some("approve" | "deny" | "yolo" | "approvals")
-    )
-}
-
 /// Whether a settlement is what `requested` asked for.
 fn settles_as(
     requested: &QuestionAnswer,
@@ -269,7 +227,10 @@ pub(super) fn acknowledge_ask(
 
 impl Hub {
     pub(super) fn question_device_capabilities(&self, device: &str, capabilities: &[Capability]) {
-        let mut requests = self.questions.lock().expect("not poisoned");
+        let mut requests = self
+            .questions
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned);
         if capabilities.contains(&Capability::RuntimeApprovalScopes) {
             requests.scope_devices.insert(device.into());
         } else {
@@ -289,16 +250,52 @@ impl Hub {
             || self
                 .questions
                 .lock()
-                .expect("not poisoned")
+                .unwrap_or_else(crate::bridge::poisoned)
                 .scope_devices
                 .contains(device)
     }
 
-    /// Whether `person`'s devices get `definition`'s structured metadata. A
-    /// runtime approval's controls are the host's person's alone; anyone else
-    /// reads its history text, which says who can answer it.
-    pub(super) fn shows_question(&self, person: &str, definition: &QuestionDefinition) -> bool {
-        definition.approval.is_none() || self.known_host().as_deref() == Some(person)
+    /// Whether `person`'s devices get `question`'s structured card and active
+    /// prompt surfaces. A runtime approval's controls are the host's person's
+    /// alone; a pending ordinary question is shown only while `person` may
+    /// currently talk to its agent (`may_talk_to_with_host`), so an
+    /// unauthorized person is not offered answer controls they cannot use.
+    /// Settled ordinary questions remain visible as historical records.
+    pub(super) fn shows_question_with_host(
+        &self,
+        host: Option<&str>,
+        person: &str,
+        question: &QuestionInfo,
+    ) -> bool {
+        if question.definition.approval.is_some() {
+            return host == Some(person);
+        }
+        question.state != QuestionState::Pending
+            || self.may_talk_to_with_host(host, person, &question.agent)
+    }
+
+    /// Whether `person`'s devices must withhold the complete active pending
+    /// question event (card, message text, push, open item, and unarchive),
+    /// without a placeholder. Settled ordinary questions remain readable as
+    /// history, and runtime approvals keep their history text for non-host
+    /// readers.
+    pub(super) fn withholds_question_event_with_host(
+        &self,
+        host: Option<&str>,
+        person: &str,
+        question: &QuestionInfo,
+    ) -> bool {
+        question.definition.approval.is_none()
+            && question.state == QuestionState::Pending
+            && !self.shows_question_with_host(host, person, question)
+    }
+
+    #[cfg(test)]
+    pub(super) fn shows_question(&self, person: &str, question: &QuestionInfo) -> bool {
+        let Ok(host) = self.known_host() else {
+            return false;
+        };
+        self.shows_question_with_host(host.as_deref(), person, question)
     }
 
     /// A channel connected. One without the `questions` capability cannot
@@ -314,7 +311,7 @@ impl Hub {
     ) {
         self.questions
             .lock()
-            .expect("not poisoned")
+            .unwrap_or_else(crate::bridge::poisoned)
             .connections
             .insert(origin.agent.into(), origin.connection.into());
         let Some(store) = store else { return };
@@ -383,7 +380,7 @@ impl Hub {
             && !self
                 .plugins
                 .lock()
-                .expect("not poisoned")
+                .unwrap_or_else(crate::bridge::poisoned)
                 .get(origin.agent)
                 .is_some_and(|plugin| {
                     plugin.capabilities.contains(&Capability::RuntimeApprovals)
@@ -426,19 +423,30 @@ impl Hub {
                 "The readable question history exceeds the device frame limit.".into(),
             ));
         }
-        let requests = self.questions.lock().expect("not poisoned");
+        let requests = self
+            .questions
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned);
         Self::current_connection(&requests, origin)?;
+        let host = store.host_person()?;
         let change = store.ask_question(
             origin.agent,
             conversation,
             question,
             id.as_str(),
-            self.known_host().as_deref(),
+            host.as_deref(),
         )?;
         drop(requests);
         // A question waits for the person: an archived conversation comes
         // back to the active Inbox first (ADR 0049), or nobody would see it.
-        if let Err(e) = self.unarchive_for_request(store, conversation.as_str()) {
+        // Do not unarchive when the complete pending event is withheld from
+        // an unauthorized person.
+        if !self.withholds_question_event_with_host(
+            host.as_deref(),
+            &change.question.owner,
+            &change.question.info,
+        ) && let Err(e) = self.unarchive_for_request(store, conversation.as_str())
+        {
             eprintln!("enclos app: a question's conversation could not be unarchived: {e}");
         }
         self.publish_question(store, change);
@@ -460,7 +468,10 @@ impl Hub {
             of,
         } = update;
         let answer = answer.map(canonical_answer);
-        let mut requests = self.questions.lock().expect("not poisoned");
+        let mut requests = self
+            .questions
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned);
         Self::current_connection(&requests, origin)?;
         let correlated = of.as_ref().and_then(|id| requests.pending.get(id.as_str()));
         if let Some(pending) = correlated
@@ -519,7 +530,10 @@ impl Hub {
     /// The bridge closes a question itself: its channel cannot answer it.
     fn expire_question(&self, store: &Store, agent: &str, id: &QuestionId) {
         let Ok(message) = new_id() else { return };
-        let mut requests = self.questions.lock().expect("not poisoned");
+        let mut requests = self
+            .questions
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned);
         let settlement = Settlement::reported(QuestionState::Expired, None);
         let change = match store.settle_question(agent, id, settlement, &message) {
             Ok(change) => change,
@@ -552,9 +566,12 @@ impl Hub {
         device: &Device,
         person: &str,
         id: &QuestionId,
+        enforce_audience: bool,
     ) -> Result<StoredQuestion, ErrorCode> {
         // Foreign and unknown questions read the same, `not_found`; a
-        // database the bridge cannot read is its fault, `internal`
+        // database the bridge cannot read is its fault, `internal`. Active
+        // answers to an ordinary question also enforce the current audience
+        // rule (`may_talk_to_with_host`), distinct from history reading.
         let storage = |e: rusqlite::Error| {
             eprintln!("enclos app: a question could not be checked: {e}");
             ErrorCode::Internal
@@ -564,19 +581,27 @@ impl Hub {
                 .devices()
                 .map_err(storage)?
                 .iter()
-                .any(|d| d.id == device.id && d.person == person)
+                .any(|d| d.id == device.id && d.person == person && d.noise_key == device.noise_key)
         {
             return Err(ErrorCode::NotFound);
         }
-        store
-            .question(id)
-            .map_err(storage)?
-            .filter(|question| {
-                question.owner == person
-                    && (question.info.definition.approval.is_none()
-                        || self.known_host().as_deref() == Some(person))
-            })
-            .ok_or(ErrorCode::NotFound)
+        let host = store.host_person().map_err(storage)?;
+        let Some(question) = store.question(id).map_err(storage)? else {
+            return Err(ErrorCode::NotFound);
+        };
+        if question.owner != person {
+            return Err(ErrorCode::NotFound);
+        }
+        if question.info.definition.approval.is_some() {
+            if host.as_deref() != Some(person) {
+                return Err(ErrorCode::NotFound);
+            }
+        } else if enforce_audience
+            && !self.may_talk_to_with_host(host.as_deref(), person, &question.info.agent)
+        {
+            return Err(ErrorCode::NotAllowed);
+        }
+        Ok(question)
     }
 
     pub(super) fn question_close(
@@ -588,7 +613,7 @@ impl Hub {
         question: QuestionId,
         revision: u64,
     ) -> Result<ToDevice, ErrorBody> {
-        self.question_authority(store, device, person, &question)
+        self.question_authority(store, device, person, &question, false)
             .map_err(|code| failure(original.clone(), code, "No such question."))?;
         store
             .close_expired_question(&question, revision, person, original.as_str())
@@ -625,7 +650,7 @@ impl Hub {
         let scopes = self
             .questions
             .lock()
-            .expect("not poisoned")
+            .unwrap_or_else(crate::bridge::poisoned)
             .scope_devices
             .contains(&device.id);
         self.question_answer_on_connection(store, device, person, original, request, scopes)
@@ -649,16 +674,20 @@ impl Hub {
         // the agent's current connection and written through its plugin's own
         // lock, never with the plugins lock held: a plugin slow to read holds
         // up only those writing to it.
+        let map_authority_error = |code: ErrorCode| match code {
+            ErrorCode::Internal => failure(
+                original.clone(),
+                code,
+                "The question could not be checked. Try again later.",
+            ),
+            ErrorCode::NotAllowed => {
+                failure(original.clone(), code, "This agent is not shared with you.")
+            }
+            code => failure(original.clone(), code, "No such question."),
+        };
         let current = self
-            .question_authority(store, device, person, &request.question)
-            .map_err(|code| match code {
-                ErrorCode::Internal => failure(
-                    original.clone(),
-                    code,
-                    "The question could not be checked. Try again later.",
-                ),
-                code => failure(original.clone(), code, "No such question."),
-            })?;
+            .question_authority(store, device, person, &request.question, true)
+            .map_err(&map_authority_error)?;
         if !scoped_approvals
             && current
                 .info
@@ -674,12 +703,15 @@ impl Hub {
             ));
         }
         let found = {
-            let plugins = self.plugins.lock().expect("not poisoned");
+            let plugins = self.plugins.lock().unwrap_or_else(crate::bridge::poisoned);
             plugins
                 .get(&current.info.agent)
                 .map(|plugin| (Arc::clone(&plugin.out), plugin.capabilities.clone()))
         };
-        let mut requests = self.questions.lock().expect("not poisoned");
+        let mut requests = self
+            .questions
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned);
         request
             .answer
             .validate(&current.info.definition)
@@ -825,7 +857,23 @@ impl Hub {
             }
             _ => None,
         };
-        let sent = out.lock().expect("not poisoned").writer.send_with_id(
+        let mut out = out.lock().unwrap_or_else(crate::bridge::poisoned);
+        // Pre-dispatch recheck of still-paired status, ownership, host
+        // identity, and current audience rule immediately before writing to
+        // the plugin socket.
+        if let Err(error) = self
+            .question_authority(store, device, person, &request.question, true)
+            .map_err(&map_authority_error)
+        {
+            drop(out);
+            self.questions
+                .lock()
+                .unwrap_or_else(crate::bridge::poisoned)
+                .pending
+                .remove(rpc.as_str());
+            return Err(error);
+        }
+        let sent = out.writer.send_with_id(
             rpc.clone(),
             FromBridge::QuestionAnswer {
                 conversation: current.info.conversation,
@@ -834,8 +882,12 @@ impl Hub {
                 signed,
             },
         );
+        drop(out);
         if let Err(error) = sent {
-            let mut requests = self.questions.lock().expect("not poisoned");
+            let mut requests = self
+                .questions
+                .lock()
+                .unwrap_or_else(crate::bridge::poisoned);
             let pending = requests.pending.remove(rpc.as_str());
             let error = failure(
                 original,
@@ -877,7 +929,11 @@ impl Hub {
             .iter()
             .any(|d| d.id == device && d.person == person);
         if paired
-            && let Some((owner, sender, _)) = self.devices.lock().expect("not poisoned").get(device)
+            && let Some((owner, sender, _)) = self
+                .devices
+                .lock()
+                .unwrap_or_else(crate::bridge::poisoned)
+                .get(device)
             && owner == person
             && self.question_supported_by_device(device, &current.info.definition)
         {
@@ -916,11 +972,36 @@ impl Hub {
                 attachments: vec![],
             })
         });
+        let shown = if current.info.definition.approval.is_none()
+            && current.info.state != QuestionState::Pending
+        {
+            true
+        } else {
+            match store.host_person() {
+                Ok(host) => {
+                    self.shows_question_with_host(host.as_deref(), &current.owner, &current.info)
+                }
+                Err(e) => {
+                    eprintln!(
+                        "enclos app: question broadcast skipped: cannot read host person: {e}"
+                    );
+                    false
+                }
+            }
+        };
+        if !shown
+            && current.info.definition.approval.is_none()
+            && current.info.state == QuestionState::Pending
+        {
+            return;
+        }
         // A question or a runtime approval waits for the person: one asked
-        // while they are away reaches them as a push. Its later states do not,
+        // while they are away reaches them as a push only when they are
+        // currently authorized to see and answer it. Its later states do not,
         // nor does an ask the channel sends again once it is closed; one sent
         // again while it waits has the same `seq`, which the app shows once.
-        if let Some(ToDevice::Message(m)) = &message
+        if shown
+            && let Some(ToDevice::Message(m)) = &message
             && matches!(m.kind.as_str(), "question" | "runtime_approval")
             && current.info.state == QuestionState::Pending
         {
@@ -941,14 +1022,13 @@ impl Hub {
             .as_ref()
             .is_some_and(|a| a.scopes.is_some());
         // Registration and cleanup use the same devices -> questions order.
-        let devices = self.devices.lock().expect("not poisoned");
+        let devices = self.devices.lock().unwrap_or_else(crate::bridge::poisoned);
         let scope_devices = self
             .questions
             .lock()
-            .expect("not poisoned")
+            .unwrap_or_else(crate::bridge::poisoned)
             .scope_devices
             .clone();
-        let shown = self.shows_question(&current.owner, &current.info.definition);
         for (device, (person, sender, _)) in devices.iter() {
             if person == &current.owner
                 && paired
@@ -974,7 +1054,10 @@ impl Hub {
         let Some(key) = error.of.as_ref().map(ToString::to_string) else {
             return;
         };
-        let mut requests = self.questions.lock().expect("not poisoned");
+        let mut requests = self
+            .questions
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned);
         let Some(pending) = requests.pending.get(&key) else {
             return;
         };
@@ -991,7 +1074,10 @@ impl Hub {
     }
 
     fn fail_questions(&self, store: &Store, origin: Option<Origin>) {
-        let mut requests = self.questions.lock().expect("not poisoned");
+        let mut requests = self
+            .questions
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned);
         if let Some(origin) = origin
             && requests
                 .connections
@@ -1035,7 +1121,10 @@ impl Hub {
     pub(super) fn expire_questions(&self, store: &Store) {
         self.fail_questions(store, None);
         let connected: HashSet<String> = {
-            let mut requests = self.questions.lock().expect("not poisoned");
+            let mut requests = self
+                .questions
+                .lock()
+                .unwrap_or_else(crate::bridge::poisoned);
             if requests.swept.is_some_and(|at| at.elapsed() < SWEEP) {
                 return;
             }

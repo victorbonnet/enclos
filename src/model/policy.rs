@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use super::Timestamp;
 use super::audit::Actor;
+use super::runtime::RuntimeKind;
 
 /// A policy with every layer applied: what a sandbox actually runs under.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -422,6 +423,18 @@ impl PolicySnapshot {
     pub fn overrides_text(&self) -> &str {
         &self.overrides
     }
+
+    /// The runtime whose layer this snapshot was resolved with, when the
+    /// sandbox does not have that runtime `recorded`: destinations only a
+    /// recorded runtime brings, which nothing grants without it (design §7).
+    /// None when it names no layer, or the recorded runtime's.
+    pub fn layer_without_its_runtime(&self, recorded: Option<RuntimeKind>) -> Option<&str> {
+        let layer = self.inputs.adapter.as_ref()?;
+        match recorded {
+            Some(kind) if kind.as_str() == layer.runtime => None,
+            _ => Some(&layer.runtime),
+        }
+    }
 }
 
 impl Policy {
@@ -485,6 +498,56 @@ mod tests {
         ] {
             assert!(bad.parse::<ByteSize>().is_err(), "{bad:?}");
         }
+    }
+
+    /// A runtime layer counts only with that runtime recorded: with none, or
+    /// another, the snapshot holds destinations nothing grants.
+    #[test]
+    fn a_runtime_layer_is_its_runtimes_alone() {
+        let overrides = String::new();
+        let inputs = |adapter: Option<&str>| PolicyInputs {
+            enclos_version: "0.1.0".into(),
+            defaults: "d".into(),
+            template: "assistant".parse().unwrap(),
+            template_hash: "t".into(),
+            adapter: adapter.map(|runtime| AdapterInput {
+                runtime: runtime.into(),
+                version: "1".into(),
+                hash: "h".into(),
+            }),
+            overrides: crate::policy::sha256_hex(overrides.as_bytes()),
+        };
+        let snapshot = |adapter| {
+            PolicySnapshot::new(
+                SnapshotId("s".into()),
+                inputs(adapter),
+                Policy::default(),
+                overrides.clone(),
+            )
+            .unwrap()
+        };
+        let none = snapshot(None);
+        assert_eq!(none.layer_without_its_runtime(None), None);
+        assert_eq!(
+            none.layer_without_its_runtime(Some(RuntimeKind::Hermes)),
+            None
+        );
+        let openclaw = snapshot(Some("openclaw"));
+        assert_eq!(openclaw.layer_without_its_runtime(None), Some("openclaw"));
+        assert_eq!(
+            openclaw.layer_without_its_runtime(Some(RuntimeKind::Hermes)),
+            Some("openclaw")
+        );
+        assert_eq!(
+            openclaw.layer_without_its_runtime(Some(RuntimeKind::OpenClaw)),
+            None
+        );
+        // A layer naming no runtime this enclos knows is nobody's.
+        let unknown = snapshot(Some("other"));
+        assert_eq!(
+            unknown.layer_without_its_runtime(Some(RuntimeKind::OpenClaw)),
+            Some("other")
+        );
     }
 
     #[test]

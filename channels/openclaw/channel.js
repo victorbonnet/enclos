@@ -7,14 +7,14 @@ import { checkedId, message, ProtocolError } from './protocol.js';
 import { commandCatalog, registerFeatures } from './features.js';
 import { RoutineInventory } from './routines.js';
 import { ModelSettings } from './model.js';
-import { inboundMedia, mediaFolder, withStagedMedia } from './media.js';
+import { mediaFolder, withStagedMedia } from './media.js';
 import { createNativeTitles } from './native-titles.js';
 import { createNativeTurns } from './native-turns.js';
 import { createActivity } from './activity.js';
 import { registerUsage } from './usage.js';
 import { hostSender } from './host-messages.js';
 
-export const TESTED_OPENCLAW = '2026.11.5';
+export const TESTED_OPENCLAW = '2026.12.8';
 const MINIMUM_OPENCLAW = '2026.11.5';
 const release = /^v?(\d+\.\d+\.\d+)([+-].+)?$/u;
 function supportsRelease(version) {
@@ -161,9 +161,8 @@ export function createChannel(sdk = {}) {
       return sender;
     };
     transport = new ChannelTransport(account, {
-      supportsAttachments: hasMedia,
       admit: incoming => { senders.set(incoming, senderOf(incoming)); },
-      capabilities: hello => ['typing', 'abort', ...(hasMedia ? ['attachments'] : []), ...(sdk.commands ? ['commands'] : []), ...(hooks.tools ? ['tools'] : []), ...(hooks.policy ? ['approval'] : []), ...(titles?.available ? ['titles'] : []), ...(routines.available() ? ['routines'] : []), ...(models.available() ? ['model'] : []), ...(usage ? ['usage', 'agent_usage'] : []), ...controllers().flatMap(controller => controller.capabilities?.(hello) ?? [])],
+      capabilities: hello => ['typing', 'abort', ...(sdk.commands ? ['commands'] : []), ...(hooks.tools ? ['tools'] : []), ...(hooks.policy ? ['approval'] : []), ...(titles?.available ? ['titles'] : []), ...(routines.available() ? ['routines'] : []), ...(models.available() ? ['model'] : []), ...(usage ? ['usage', 'agent_usage'] : []), ...controllers().flatMap(controller => controller.capabilities?.(hello) ?? [])],
       canDeliver: (frame, hello) => controllers().every(controller => controller.canDeliver?.(frame, hello) !== false),
       onHello(hello, owner) {
         if (sdk.commands) owner.write(message('commands', { commands: commandCatalog(sdk.commands, currentConfig(ctx.cfg)) }));
@@ -209,7 +208,6 @@ export function createChannel(sdk = {}) {
         const assertAuthority = () => { assertCurrent(cfg, account, transport); execution.signal.throwIfAborted(); };
         assertAuthority();
         const sender = senders.get(incoming) ?? senderOf(incoming);
-        const media = hasMedia ? inboundMedia(account, incoming.attachments, incoming.id) : [];
         const nativeRoute = channel.routing.resolveAgentRoute({ cfg, channel: 'enclos', accountId: account.accountId,
           peer: { kind: 'direct', id: incoming.conversation }, dmScope: 'per-account-channel-peer' });
         if (nativeRoute.agentId !== account.agentId || nativeRoute.matchedBy === 'default') throw new Error('enclos account needs an explicit native binding to its agent');
@@ -247,7 +245,8 @@ export function createChannel(sdk = {}) {
             routeSessionKey: sessionKey, dispatchSessionKey: sessionKey, persistedSessionKey: sessionKey, dmScope: 'per-account-channel-peer' },
           reply: { to: incoming.conversation, originatingTo: incoming.conversation, nativeChannelId: incoming.conversation, sourceReplyDeliveryMode: 'direct' },
           message: { body: incoming.text, rawBody: incoming.text, bodyForAgent: incoming.text, commandBody: incoming.text, inboundEventKind: 'user_request' },
-          media,
+          // A person's files are not taken yet: the channel names no `incoming_files`.
+          media: [],
           command: { kind: isCommand ? 'text-slash' : 'normal', body: incoming.text, authorized: isCommand && ingress.commandAccess?.authorized === true },
           channelIngress: ingress,
         });

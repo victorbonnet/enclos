@@ -1,4 +1,4 @@
-//! Push through FCM (ADR 0065, proposed; `docs/protocol.md`,
+//! Push through FCM (ADR 0065; `docs/protocol.md`,
 //! Notifications): when an agent's message, a question or a runtime
 //! approval reaches a person with none of their devices connected, the
 //! bridge sends each of their devices that gave a token a data message that
@@ -227,7 +227,7 @@ pub fn write_key(path: &Path, json: &[u8]) -> Result<PushKey, String> {
     let mut temporary = path.as_os_str().to_owned();
     temporary.push(format!(
         ".{}.new",
-        super::ids::new_id().map_err(|e| e.to_string())?
+        crate::ids::new_id().map_err(|e| e.to_string())?
     ));
     let temporary = PathBuf::from(temporary);
     let written = std::fs::OpenOptions::new()
@@ -558,7 +558,7 @@ pub struct Job {
     pub push_key: Vec<u8>,
     pub seq: i64,
     pub preview: Vec<u8>,
-    /// Optional final check specific to a delayed decision reminder.
+    /// Optional final check for a quiet decision alert.
     pub decision_is_current: Option<Box<dyn Fn() -> bool + Send>>,
 }
 
@@ -618,14 +618,14 @@ impl Pusher {
     }
 }
 
-/// Chat previews share a per-device message cursor. Decision reminders
-/// have independent claims and can refer to an older message sequence.
+/// Chat previews share a per-device message cursor. Keep every quiet
+/// decision alert for its own currentness check, independent of chat.
 fn batch(jobs: impl IntoIterator<Item = Job>) -> Vec<Job> {
     let mut newest: HashMap<String, Job> = HashMap::new();
-    let mut reminders = Vec::new();
+    let mut decisions = Vec::new();
     for job in jobs {
         if job.decision_is_current.is_some() {
-            reminders.push(job);
+            decisions.push(job);
             continue;
         }
         match newest.get(&job.device) {
@@ -635,8 +635,8 @@ fn batch(jobs: impl IntoIterator<Item = Job>) -> Vec<Job> {
             }
         }
     }
-    reminders.extend(newest.into_values());
-    reminders
+    decisions.extend(newest.into_values());
+    decisions
 }
 
 fn work(waiting: Receiver<Job>, mut service: Box<dyn PushService>, host: &str, store: &Path) {
@@ -776,7 +776,7 @@ fn record(path: &Path, job: &Job, outcome: &Outcome) {
 #[cfg(test)]
 pub(crate) fn test_push_key() -> Vec<u8> {
     static KEY: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
-    KEY.get_or_init(|| super::ids::random_bytes(32).expect("random bytes"))
+    KEY.get_or_init(|| crate::ids::random_bytes(32).expect("random bytes"))
         .clone()
 }
 

@@ -336,7 +336,7 @@ impl Engine {
             }
             let mut results = Vec::new();
             let mut notices: Vec<String> = Vec::new();
-            let tag: String = crate::bridge::ids::random_bytes(32)
+            let tag: String = crate::ids::random_bytes(32)
                 .map_err(|e| Error::Session {
                     what: e.to_string(),
                 })?

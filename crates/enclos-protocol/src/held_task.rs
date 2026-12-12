@@ -1,4 +1,4 @@
-//! Held tasks (ADR 0066, proposed; `docs/protocol.md`, Held tasks):
+//! Held tasks (ADR 0066; `docs/protocol.md`, Held tasks):
 //! background work an agent's runtime started that has stopped and waits
 //! for a person before it runs again (a blocked task on Hermes's kanban
 //! board). The runtime keeps the task; the bridge keeps a card for it in
@@ -47,7 +47,7 @@ pub const ANSWERED_IN_CONVERSATION: &str = "Answered in the conversation.";
 pub const ASKED_THE_AGENT: &str = "Asked the agent to look into it.";
 
 /// What the agent that started a held task wrote for the person when it
-/// handed the hold to them (ADR 0073, proposed): the card shows it first,
+/// handed the hold to them (ADR 0073): the card shows it first,
 /// and the person answers it from the app.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HeldTaskAsk {
@@ -319,21 +319,28 @@ pub struct HeldTask {
     /// as from an older plugin, it reads as true.
     #[serde(default = "resumable")]
     pub resumable: bool,
-    /// Who this hold waits for: the person, or the team's own schedule.
-    /// Absent or any value other than `"team"` reads as [`WaitsOn::Person`]
-    /// and never refuses the message (unlike `resumable`, which gates an
-    /// action and refuses a non-boolean).
+    /// Who this hold waits for: `person`, `team` or `unknown`. The plugins
+    /// of this repository write the first two; the bridge writes `unknown`
+    /// for a hold of a decision-snapshot source whose owner is not
+    /// established, and passes on one a plugin wrote. Absent, or
+    /// any value other than `"team"` and `"unknown"`, reads as
+    /// [`WaitsOn::Person`] and never refuses the message (unlike
+    /// `resumable`, which gates an action and refuses a non-boolean).
     #[serde(default)]
     pub waits_on: WaitsOn,
     /// Explicit classification from a source that negotiated decision snapshots.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision_owner: Option<DecisionOwner>,
+    /// Omitted or `null` is `None`; present but not readable as an
+    /// episode is `Some(Err(_))`, never a real episode, and the bridge
+    /// refuses it as evidence rather than read it as omitted.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "read_episode"
+        deserialize_with = "read_episode",
+        serialize_with = "write_episode"
     )]
-    pub episode: Option<HoldEpisode>,
+    pub episode: Option<Result<HoldEpisode, MalformedEpisode>>,
     /// What the agent wrote for the person when it handed this hold to
     /// them (ADR 0073), if it did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -359,11 +366,35 @@ impl<'de> Deserialize<'de> for DecisionOwner {
     }
 }
 
+/// An `episode` a source sent that does not read as one, kept as sent so
+/// the task encodes back unchanged. Only decoding makes one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MalformedEpisode(serde_json::Value);
+
 fn read_episode<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
-) -> Result<Option<HoldEpisode>, D::Error> {
+) -> Result<Option<Result<HoldEpisode, MalformedEpisode>>, D::Error> {
+    // Lenient like `decision_owner`: refusing it would refuse the whole
+    // snapshot. Only an omitted or `null` episode reads as absent.
     let value = serde_json::Value::deserialize(deserializer)?;
-    Ok(serde_json::from_value(value).ok())
+    if value.is_null() {
+        return Ok(None);
+    }
+    Ok(Some(match HoldEpisode::deserialize(&value) {
+        Ok(episode) => Ok(episode),
+        Err(_) => Err(MalformedEpisode(value)),
+    }))
+}
+
+fn write_episode<S: serde::Serializer>(
+    episode: &Option<Result<HoldEpisode, MalformedEpisode>>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match episode {
+        Some(Ok(episode)) => episode.serialize(serializer),
+        Some(Err(MalformedEpisode(value))) => value.serialize(serializer),
+        None => serializer.serialize_none(),
+    }
 }
 /// `resumable` where a plugin, bridge or card did not say.
 fn resumable() -> bool {
@@ -371,6 +402,11 @@ fn resumable() -> bool {
 }
 
 impl HeldTask {
+    /// The episode, when one was sent and reads as one.
+    pub fn episode(&self) -> Option<&HoldEpisode> {
+        self.episode.as_ref()?.as_ref().ok()
+    }
+
     /// The task as a person may read it: hidden characters dropped
     /// ([`crate::visible`]), each field cut to its bound, a blank title
     /// read as the task's id and a blank reason as [`NO_REASON`]. The
@@ -544,7 +580,8 @@ mod tests {
             snapshot.tasks[0].decision_owner,
             Some(DecisionOwner::Unknown)
         );
-        assert_eq!(snapshot.tasks[0].episode, None);
+        assert!(matches!(snapshot.tasks[0].episode, Some(Err(_))));
+        assert_eq!(snapshot.tasks[0].episode(), None);
         let response: ToDevice = serde_json::from_value(serde_json::json!({
             "type": "held_tasks.status", "of": "request", "agent": "lab/main",
             "availability": "future", "episodes": true, "reminders": false,
@@ -797,6 +834,69 @@ mod tests {
             assert_eq!(tasks[0].waits_on, *expected, "given {given:?}");
             let again: serde_json::Value = serde_json::to_value(&decoded).unwrap();
             assert_eq!(again["tasks"][0]["waits_on"], *wire, "given {given:?}");
+        }
+    }
+
+    /// `episode` reads three ways: omitted or `null` is absent, a readable
+    /// one is the episode, and anything else present is malformed, never
+    /// absent; each encodes back as it was sent.
+    #[test]
+    fn an_episode_reads_as_absent_valid_or_malformed() {
+        let read = |episode: Option<serde_json::Value>| {
+            let mut task = serde_json::json!({"task":"t_1","title":"t","reason":"r","since":1,
+                "revision":"e:42","resume":"","decision_owner":"person"});
+            if let Some(value) = episode {
+                task["episode"] = value;
+            }
+            let line = serde_json::json!({"v":1,"id":"h","type":"held_tasks.snapshot",
+                "revision":1,"observed_at":2000,"tasks":[task]});
+            let decoded = decode_from_plugin(line.to_string().as_bytes())
+                .unwrap_or_else(|e| panic!("{line}: {e}"));
+            let again: serde_json::Value = serde_json::to_value(&decoded).unwrap();
+            let FromPlugin::HeldTaskSnapshot(snapshot) = decoded.body else {
+                panic!("a decision snapshot");
+            };
+            let task = snapshot.tasks.into_iter().next().unwrap();
+            (task, again["tasks"][0].get("episode").cloned())
+        };
+
+        let (omitted, wire) = read(None);
+        assert_eq!(omitted.episode, None);
+        assert_eq!(wire, None);
+        let (null, wire) = read(Some(serde_json::Value::Null));
+        assert_eq!(null.episode, None);
+        assert_eq!(wire, None);
+
+        let valid = serde_json::json!({"id":"episode","started_at":1000,"reminder_eligible":true});
+        let (task, wire) = read(Some(valid.clone()));
+        let expected = HoldEpisode {
+            id: HeldTaskRevision::new("episode").unwrap(),
+            started_at: 1000,
+            reminder_eligible: true,
+        };
+        assert_eq!(task.episode, Some(Ok(expected.clone())));
+        assert_eq!(task.episode(), Some(&expected));
+        assert_eq!(wire, Some(valid));
+
+        for malformed in [
+            serde_json::json!({"id":"episode","started_at":"yesterday"}),
+            serde_json::json!({"id":"episode"}),
+            serde_json::json!({"id":"","started_at":1000}),
+            serde_json::json!({"id":"episode","started_at":1000,"reminder_eligible":"yes"}),
+            serde_json::json!("episode"),
+            serde_json::json!(0),
+            serde_json::json!(false),
+            serde_json::json!([]),
+            serde_json::json!({}),
+        ] {
+            let (task, wire) = read(Some(malformed.clone()));
+            assert!(
+                matches!(task.episode, Some(Err(_))),
+                "{malformed} read as {:?}",
+                task.episode
+            );
+            assert_eq!(task.episode(), None, "{malformed}");
+            assert_eq!(wire, Some(malformed));
         }
     }
 
@@ -1208,6 +1308,31 @@ mod tests {
         ];
         for bad in bad {
             assert!(decode_from_device(bad).is_err());
+        }
+    }
+}
+
+#[cfg(test)]
+mod waits_on_values_tests {
+    use super::WaitsOn;
+
+    /// The three values read back as themselves; anything else, of any JSON
+    /// type, reads as the person rather than refusing the message.
+    #[test]
+    fn waits_on_has_three_values_and_reads_any_other_as_the_person() {
+        for (wire, value) in [
+            ("\"person\"", WaitsOn::Person),
+            ("\"team\"", WaitsOn::Team),
+            ("\"unknown\"", WaitsOn::Unknown),
+        ] {
+            assert_eq!(serde_json::from_str::<WaitsOn>(wire).unwrap(), value);
+            assert_eq!(serde_json::to_string(&value).unwrap(), wire);
+        }
+        for other in ["\"later\"", "\"Team\"", "7", "null", "[]"] {
+            assert_eq!(
+                serde_json::from_str::<WaitsOn>(other).unwrap(),
+                WaitsOn::Person
+            );
         }
     }
 }

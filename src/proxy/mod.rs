@@ -25,8 +25,9 @@ use std::time::Duration;
 
 use crate::model::policy::Policy;
 use crate::model::sandbox::SandboxName;
-use crate::net::addr::{AddrClass, classify};
+use crate::net::addr::AddrClass;
 use crate::net::budget;
+use crate::net::local::classify_on_host;
 use crate::state::{NetLogStore, StateStore};
 
 pub use stream::Listener;
@@ -82,11 +83,32 @@ pub struct ActivePolicy<S> {
 }
 
 impl<S: StateStore + Send + Sync> PolicySource for ActivePolicy<S> {
+    /// An error, so no new connection is allowed, when the active policy was
+    /// resolved with a runtime's layer and the sandbox has no such runtime
+    /// recorded, as an install of an earlier enclos could leave it: those
+    /// destinations come with a recorded runtime alone, and the policy
+    /// without them cannot be told apart here. Read after the policy: a
+    /// runtime is recorded before its layer is saved, and never unrecorded.
     fn policy(&self) -> Result<Policy, String> {
-        match self.store.active_policy(&self.sandbox) {
-            Ok(Some((_, snapshot))) => Ok(snapshot.policy),
-            Ok(None) => Err(format!("sandbox {} has no policy", self.sandbox)),
-            Err(e) => Err(e.to_string()),
+        let snapshot = match self.store.active_policy(&self.sandbox) {
+            Ok(Some((_, snapshot))) => snapshot,
+            Ok(None) => return Err(format!("sandbox {} has no policy", self.sandbox)),
+            Err(e) => return Err(e.to_string()),
+        };
+        if snapshot.inputs.adapter.is_none() {
+            return Ok(snapshot.policy);
+        }
+        let recorded = match self.store.get(&self.sandbox) {
+            Ok(Some(record)) => record.runtime,
+            Ok(None) => return Err(format!("sandbox {} is not recorded", self.sandbox)),
+            Err(e) => return Err(e.to_string()),
+        };
+        match snapshot.layer_without_its_runtime(recorded) {
+            None => Ok(snapshot.policy),
+            Some(runtime) => Err(format!(
+                "the active policy of sandbox {} holds {runtime}'s destinations with no runtime recorded as {runtime}, which a launch or `enclos runtime install` in it revokes first",
+                self.sandbox
+            )),
         }
     }
 }
@@ -127,7 +149,7 @@ impl Proxy {
             policy,
             log,
             resolver: Arc::new(SystemResolver),
-            classify,
+            classify: classify_on_host,
             connect_timeout: CONNECT_TIMEOUT,
             idle_timeout: IDLE_TIMEOUT,
             max_connections,

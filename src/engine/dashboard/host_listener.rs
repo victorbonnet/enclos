@@ -4,10 +4,11 @@
 //! gives its page, with its session token, to whoever connects, so the
 //! owner of each connection's client socket is read from the kernel's
 //! tables, and another user's connection, or one whose owner cannot be
-//! told, is closed before a byte is read or passed on. Each other one goes
-//! through the namespace holder on Linux, or to the inherited private
-//! Unix listener on macOS after checking its URL capability. There is no
-//! raw TCP upstream on macOS. The owner check has no setting.
+//! told, is closed before a byte is read or passed on. Each other one is
+//! checked for its random URL capability, loopback `Host`, and loopback
+//! `Origin` before going through the namespace holder on Linux, or to the
+//! inherited private Unix listener on macOS. There is no raw TCP upstream
+//! on macOS. The owner check has no setting.
 
 use std::collections::BTreeSet;
 use std::io;
@@ -57,14 +58,16 @@ impl Drop for Listening {
 }
 
 /// Opens 127.0.0.1 at `port` to `user` alone, as `owner` tells each
-/// connection's: each of theirs goes to `service` in the sandbox's network
-/// namespace through `way_in`.
+/// connection's: each of theirs must carry `prefix` and loopback HTTP
+/// headers before going to `service` in the sandbox's network namespace
+/// through `way_in`.
 pub(super) fn open(
     port: u16,
     user: u32,
     owner: Owner,
     way_in: WayIn,
     service: u16,
+    prefix: String,
 ) -> io::Result<Listening> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
     serve_on(
@@ -72,6 +75,7 @@ pub(super) fn open(
         Door {
             user,
             owner,
+            prefix,
             upstream: Upstream::Namespace { way_in, service },
         },
     )
@@ -90,21 +94,22 @@ pub(super) fn open_local(
         Door {
             user,
             owner,
-            upstream: Upstream::Local { socket, prefix },
+            prefix,
+            upstream: Upstream::Local { socket },
         },
     )
 }
 
 enum Upstream {
     Namespace { way_in: WayIn, service: u16 },
-    Local { socket: PathBuf, prefix: String },
+    Local { socket: PathBuf },
 }
 
 impl Upstream {
     fn connect(&self) -> io::Result<UnixStream> {
         match self {
             Self::Namespace { way_in, service } => way_in.connect(*service),
-            Self::Local { socket, .. } => UnixStream::connect(socket),
+            Self::Local { socket } => UnixStream::connect(socket),
         }
     }
 }
@@ -128,6 +133,7 @@ fn serve_on(listener: TcpListener, door: Door) -> io::Result<Listening> {
 struct Door {
     user: u32,
     owner: Owner,
+    prefix: String,
     upstream: Upstream,
 }
 
@@ -181,20 +187,15 @@ impl Door {
         if client.set_nonblocking(false).is_err() {
             return;
         }
-        let first = match &self.upstream {
-            Upstream::Local { prefix, .. } => match super::http::authorize(&mut client, prefix) {
-                Ok(first) => Some(first),
-                Err(error) => {
-                    super::http::reject(&mut client, &error);
-                    return;
-                }
-            },
-            Upstream::Namespace { .. } => None,
+        let first = match super::http::authorize(&mut client, &self.prefix) {
+            Ok(first) => first,
+            Err(error) => {
+                super::http::reject(&mut client, &error);
+                return;
+            }
         };
         if let Ok(mut upstream) = self.upstream.connect() {
-            if let Some(first) = first
-                && super::http::begin(&mut client, &mut upstream, first).is_err()
-            {
+            if super::http::begin(&mut client, &mut upstream, first).is_err() {
                 return;
             }
             carry(&client, &upstream, crate::proxy::IDLE_TIMEOUT);
@@ -366,7 +367,7 @@ mod tests {
     }
 
     /// A stand-in for the namespace holder's way in, which answers each
-    /// connection with the port it named, then what it was sent.
+    /// connection with the port it named and the rewritten request line.
     fn way_in() -> (WayIn, tempfile::TempDir) {
         let folder = tempfile::tempdir().unwrap();
         let socket = folder.path().join("inward.sock");
@@ -376,12 +377,20 @@ mod tests {
                 let Ok(mut stream) = stream else { return };
                 thread::spawn(move || {
                     let mut named = [0; 2];
-                    stream.read_exact(&mut named).unwrap();
-                    let mut asked = [0; 3];
-                    stream.read_exact(&mut asked).unwrap();
+                    if stream.read_exact(&mut named).is_err() {
+                        return;
+                    }
+                    let mut buf = [0; 1024];
+                    let Ok(n) = stream.read(&mut buf) else { return };
                     let port = u16::from_be_bytes(named);
-                    let answer = format!("{port} {}", String::from_utf8_lossy(&asked));
-                    stream.write_all(answer.as_bytes()).unwrap();
+                    let first_line = String::from_utf8_lossy(&buf[..n])
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .to_owned();
+                    let answer =
+                        format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{port} {first_line}");
+                    let _ = stream.write_all(answer.as_bytes());
                 });
             }
         });
@@ -397,6 +406,7 @@ mod tests {
         let door = Door {
             user: ME,
             owner,
+            prefix: "/capability/".into(),
             upstream: Upstream::Namespace {
                 way_in,
                 service: 37000,
@@ -405,8 +415,9 @@ mod tests {
         (serve_on(listener, door).unwrap(), port, folder)
     }
 
-    /// What a client sending `GET` to `port` gets before the connection
-    /// closes, or within five seconds: nothing when it cannot connect.
+    /// What a client sending a valid capability request to `port` gets
+    /// before the connection closes, or within five seconds: nothing when
+    /// it cannot connect.
     fn fetched(port: u16) -> Vec<u8> {
         let Ok(mut client) = TcpStream::connect((Ipv4Addr::LOCALHOST, port)) else {
             return Vec::new();
@@ -414,14 +425,11 @@ mod tests {
         client
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
-        let _ = client.write_all(b"GET");
+        let _ = client.write_all(b"GET /capability/ HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
         let mut got = Vec::new();
         let mut chunk = [0; 64];
         while let Ok(n @ 1..) = client.read(&mut chunk) {
             got.extend_from_slice(&chunk[..n]);
-            if got.len() >= 9 {
-                break;
-            }
         }
         got
     }
@@ -429,7 +437,55 @@ mod tests {
     #[test]
     fn the_user_running_it_reaches_the_dashboards_port() {
         let (_listening, port, _folder) = listening(|_, _| Some(ME));
-        assert_eq!(fetched(port), b"37000 GET");
+        let answer = String::from_utf8(fetched(port)).unwrap();
+        assert!(answer.contains("Referrer-Policy: no-referrer\r\n"));
+        assert!(answer.ends_with("\r\n\r\n37000 GET / HTTP/1.1"));
+    }
+
+    #[test]
+    fn the_namespace_upstream_requires_capability_loopback_host_and_origin() {
+        let folder = tempfile::tempdir().unwrap();
+        let socket = folder.path().join("inward.sock");
+        let upstream = UnixListener::bind(&socket).unwrap();
+        upstream.set_nonblocking(true).unwrap();
+        let listener = crate::test_ports::tcp_listener(Ipv4Addr::LOCALHOST);
+        let port = listener.local_addr().unwrap().port();
+        let _serving = serve_on(
+            listener,
+            Door {
+                user: ME,
+                owner: |_, _| Some(ME),
+                prefix: "/capability/".into(),
+                upstream: Upstream::Namespace {
+                    way_in: WayIn::new(&socket),
+                    service: 37000,
+                },
+            },
+        )
+        .unwrap();
+        for request in [
+            "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+            "GET /wrong/ HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+            "GET /capability/ HTTP/1.1\r\nHost: evil.example:41003\r\n\r\n",
+            "GET /capability/ HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\n\r\n",
+        ] {
+            let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            client.write_all(request.as_bytes()).unwrap();
+            let mut answer = String::new();
+            client.read_to_string(&mut answer).unwrap();
+            assert!(
+                answer.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+                "{request:?} -> {answer:?}"
+            );
+            assert_eq!(
+                upstream.accept().unwrap_err().kind(),
+                io::ErrorKind::WouldBlock,
+                "refused request must not connect to the namespace holder"
+            );
+        }
     }
 
     #[test]
@@ -450,7 +506,9 @@ mod tests {
             client
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
-            client.write_all(b"GET").unwrap();
+            client
+                .write_all(b"GET /capability/ HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                .unwrap();
         }
         let deadline = Instant::now() + Duration::from_secs(1);
         while LOOKUPS.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
@@ -460,9 +518,9 @@ mod tests {
         RELEASE.store(true, Ordering::SeqCst);
         assert_eq!(count, 2, "owner lookups were serialized");
         for client in [&mut first, &mut second] {
-            let mut answer = [0; 9];
-            client.read_exact(&mut answer).unwrap();
-            assert_eq!(&answer, b"37000 GET");
+            let mut answer = String::new();
+            client.read_to_string(&mut answer).unwrap();
+            assert!(answer.ends_with("\r\n\r\n37000 GET / HTTP/1.1"));
         }
     }
 
@@ -500,9 +558,13 @@ mod tests {
     #[test]
     fn dropped_it_stops_listening() {
         let (listening, port, _folder) = listening(|_, _| Some(ME));
-        assert_eq!(fetched(port), b"37000 GET");
+        assert!(
+            String::from_utf8(fetched(port))
+                .unwrap()
+                .ends_with("\r\n\r\n37000 GET / HTTP/1.1")
+        );
         drop(listening);
-        assert_ne!(fetched(port), b"37000 GET");
+        assert!(fetched(port).is_empty());
     }
 
     #[test]

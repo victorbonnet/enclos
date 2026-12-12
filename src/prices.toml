@@ -506,18 +506,18 @@ source = "litellm@6c5aec07b49da18435ec19ba0879552f1951cc8a"
 [[models]]
 model_provider = "gemini"
 id = "gemini-4-argon"
-input = 2.0
-output = 10.0
-cache_read = 0.1
-source = "litellm@6c5aec07b49da18435ec19ba0879552f1951cc8a"
+input = 4.0
+output = 20.0
+cache_read = 0.2
+source = "litellm@526c065f4a526ef895efe6b35a29e7f5e416d1af"
 
 [[models]]
 model_provider = "gemini"
 id = "gemini-4-carbon"
-input = 2.0
-output = 10.0
-cache_read = 0.1
-source = "litellm@6c5aec07b49da18435ec19ba0879552f1951cc8a"
+input = 4.0
+output = 20.0
+cache_read = 0.2
+source = "litellm@526c065f4a526ef895efe6b35a29e7f5e416d1af"
 
 [[models]]
 model_provider = "gemini"
@@ -647,6 +647,13 @@ source = "litellm@6c5aec07b49da18435ec19ba0879552f1951cc8a"
 
 [[models]]
 model_provider = "gemini"
+id = "genie-4"
+input = 1.5
+output = 9.0
+source = "litellm@526c065f4a526ef895efe6b35a29e7f5e416d1af"
+
+[[models]]
+model_provider = "gemini"
 id = "learnlm-1.5-pro-experimental"
 input = 0.0
 output = 0.0
@@ -757,6 +764,14 @@ input = 1.4
 output = 4.4
 cache_read = 0.14
 source = "litellm@6c5aec07b49da18435ec19ba0879552f1951cc8a"
+
+[[models]]
+model_provider = "mistral"
+id = "glm-5-latest"
+input = 1.4
+output = 4.4
+cache_read = 0.14
+source = "litellm@526c065f4a526ef895efe6b35a29e7f5e416d1af"
 
 [[models]]
 model_provider = "mistral"
@@ -1048,17 +1063,17 @@ source = "litellm@6c5aec07b49da18435ec19ba0879552f1951cc8a"
 model_provider = "mistral"
 id = "voxtral-small-2507"
 input = 0.1
-output = 0.4
+output = 0.3
 cache_read = 0.01
-source = "litellm@6c5aec07b49da18435ec19ba0879552f1951cc8a"
+source = "litellm@526c065f4a526ef895efe6b35a29e7f5e416d1af"
 
 [[models]]
 model_provider = "mistral"
 id = "voxtral-small-latest"
 input = 0.1
-output = 0.4
+output = 0.3
 cache_read = 0.01
-source = "litellm@6c5aec07b49da18435ec19ba0879552f1951cc8a"
+source = "litellm@526c065f4a526ef895efe6b35a29e7f5e416d1af"
 
 [[models]]
 model_provider = "mistral"
@@ -1094,6 +1109,14 @@ source = "litellm@6c5aec07b49da18435ec19ba0879552f1951cc8a"
 
 [[models]]
 model_provider = "mistral"
+id = "zai-glm-5-4"
+input = 1.4
+output = 4.4
+cache_read = 0.14
+source = "litellm@526c065f4a526ef895efe6b35a29e7f5e416d1af"
+
+[[models]]
+model_provider = "mistral"
 id = "zai-glm-latest"
 input = 1.4
 output = 4.4
@@ -1125,11 +1148,11 @@ source = "litellm@6c5aec07b49da18435ec19ba0879552f1951cc8a"
 [[models]]
 model_provider = "openai"
 id = "daybreak-blue-latest"
-input = 4.0
-output = 20.0
-cache_read = 0.4
-cache_write = 5.0
-source = "litellm@6c5aec07b49da18435ec19ba0879552f1951cc8a"
+input = 5.0
+output = 30.0
+cache_read = 0.5
+cache_write = 6.25
+source = "litellm@526c065f4a526ef895efe6b35a29e7f5e416d1af"
 
 [[models]]
 model_provider = "openai"
@@ -1765,11 +1788,11 @@ source = "litellm@6c5aec07b49da18435ec19ba0879552f1951cc8a"
 [[models]]
 model_provider = "openai"
 id = "gpt-5.6"
-input = 4.0
-output = 20.0
-cache_read = 0.4
-cache_write = 5.0
-source = "litellm@6c5aec07b49da18435ec19ba0879552f1951cc8a"
+input = 5.0
+output = 30.0
+cache_read = 0.5
+cache_write = 6.25
+source = "litellm@526c065f4a526ef895efe6b35a29e7f5e416d1af"
 
 [[models]]
 model_provider = "openai"
@@ -1792,11 +1815,11 @@ source = "litellm@6c5aec07b49da18435ec19ba0879552f1951cc8a"
 [[models]]
 model_provider = "openai"
 id = "gpt-5.6-sol"
-input = 4.0
-output = 20.0
-cache_read = 0.4
-cache_write = 5.0
-source = "litellm@6c5aec07b49da18435ec19ba0879552f1951cc8a"
+input = 5.0
+output = 30.0
+cache_read = 0.5
+cache_write = 6.25
+source = "litellm@526c065f4a526ef895efe6b35a29e7f5e416d1af"
 
 [[models]]
 model_provider = "openai"
@@ -1815,6 +1838,14 @@ output = 50.0
 cache_read = 1.0
 cache_write = 12.5
 source = "litellm@6c5aec07b49da18435ec19ba0879552f1951cc8a"
+
+[[models]]
+model_provider = "openai"
+id = "gpt-6-astra-healthcare"
+input = 10.0
+output = 50.0
+cache_read = 1.0
+source = "litellm@526c065f4a526ef895efe6b35a29e7f5e416d1af"
 
 [[models]]
 model_provider = "openai"
@@ -1848,8 +1879,8 @@ id = "gpt-6-rosalind"
 input = 10.0
 output = 50.0
 cache_read = 1.0
-cache_write = 18.75
-source = "litellm@6c5aec07b49da18435ec19ba0879552f1951cc8a"
+cache_write = 12.5
+source = "litellm@526c065f4a526ef895efe6b35a29e7f5e416d1af"
 
 [[models]]
 model_provider = "openai"
@@ -1871,6 +1902,14 @@ source = "litellm@6c5aec07b49da18435ec19ba0879552f1951cc8a"
 
 [[models]]
 model_provider = "openai"
+id = "gpt-6.1-sol-healthcare"
+input = 2.0
+output = 10.0
+cache_read = 0.1
+source = "litellm@526c065f4a526ef895efe6b35a29e7f5e416d1af"
+
+[[models]]
+model_provider = "openai"
 id = "gpt-6.1-terra"
 input = 1.0
 output = 5.0
@@ -1889,6 +1928,15 @@ source = "litellm@6c5aec07b49da18435ec19ba0879552f1951cc8a"
 
 [[models]]
 model_provider = "openai"
+id = "gpt-6.2-astra-healthcare"
+input = 8.0
+output = 40.0
+cache_read = 0.4
+cache_write = 10.0
+source = "litellm@526c065f4a526ef895efe6b35a29e7f5e416d1af"
+
+[[models]]
+model_provider = "openai"
 id = "gpt-6.2-astra-law"
 input = 8.0
 output = 40.0
@@ -1904,6 +1952,15 @@ output = 10.0
 cache_read = 0.1
 cache_write = 2.5
 source = "litellm@6c5aec07b49da18435ec19ba0879552f1951cc8a"
+
+[[models]]
+model_provider = "openai"
+id = "gpt-6.2-sol-healthcare"
+input = 2.0
+output = 10.0
+cache_read = 0.1
+cache_write = 2.5
+source = "litellm@526c065f4a526ef895efe6b35a29e7f5e416d1af"
 
 [[models]]
 model_provider = "openai"
@@ -1950,11 +2007,11 @@ source = "litellm@6c5aec07b49da18435ec19ba0879552f1951cc8a"
 [[models]]
 model_provider = "openai"
 id = "gpt-daybreak-blue-latest"
-input = 4.0
-output = 20.0
-cache_read = 0.4
-cache_write = 5.0
-source = "litellm@6c5aec07b49da18435ec19ba0879552f1951cc8a"
+input = 5.0
+output = 30.0
+cache_read = 0.5
+cache_write = 6.25
+source = "litellm@526c065f4a526ef895efe6b35a29e7f5e416d1af"
 
 [[models]]
 model_provider = "openai"
@@ -2403,11 +2460,27 @@ source = "litellm@6c5aec07b49da18435ec19ba0879552f1951cc8a"
 
 [[models]]
 model_provider = "xai"
+id = "grok-4.6-latest"
+input = 2.0
+output = 6.0
+cache_read = 0.5
+source = "litellm@526c065f4a526ef895efe6b35a29e7f5e416d1af"
+
+[[models]]
+model_provider = "xai"
 id = "grok-4.7"
 input = 2.0
 output = 6.0
 cache_read = 0.5
 source = "litellm@6c5aec07b49da18435ec19ba0879552f1951cc8a"
+
+[[models]]
+model_provider = "xai"
+id = "grok-4.7-latest"
+input = 2.0
+output = 6.0
+cache_read = 0.5
+source = "litellm@526c065f4a526ef895efe6b35a29e7f5e416d1af"
 
 [[models]]
 model_provider = "xai"

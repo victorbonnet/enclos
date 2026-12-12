@@ -22,8 +22,8 @@ use serde::{Deserialize, Serialize, Serializer};
 use super::Engine;
 use super::import::opened_path;
 use super::status::{Fact, printable};
-use crate::bridge::ids::new_id;
 use crate::error::{Error, Result};
+use crate::ids::new_id;
 use crate::model::Timestamp;
 use crate::model::audit::Actor;
 use crate::model::runtime::RuntimeKind;
@@ -203,16 +203,15 @@ pub struct ChatUsage {
     pub tokens: Tokens,
 }
 
-/// What an agent used of one model, through one model provider, in the
-/// native chats last active in one hour: the runtime keeps no time per
-/// call, so a chat counts whole in the hour of its last activity, as it
-/// counts whole in a window (issue #366).
+/// What an agent used in the native chats last active in one hour, or a
+/// sum of folded hours. A chat counts whole at its last activity (issue #366).
 #[derive(Debug, Clone, PartialEq)]
 pub struct HourUsage {
-    /// The hour's start, Unix seconds.
+    /// The hour's start, Unix seconds. A folded row uses the latest hour it covers.
     pub at: i64,
-    /// None for an hour whose models the reader summed, past the most rows
-    /// it lists.
+    /// Earliest possible hour in a folded row, in Unix seconds.
+    pub folded_from: Option<i64>,
+    /// None when the reader folded the row or did not know the model.
     pub model: Option<String>,
     pub model_provider: Option<String>,
     pub calls: Option<u64>,
@@ -575,6 +574,11 @@ struct ReportHour {
     model: Option<String>,
     #[serde(default)]
     model_provider: Option<String>,
+    /// A sum with no model attribution, produced to fit the row or byte limit.
+    #[serde(default)]
+    folded: bool,
+    #[serde(default)]
+    folded_from: Option<i64>,
     calls: Option<u64>,
     tokens: Tokens,
 }
@@ -618,6 +622,18 @@ struct ReportChat {
 enum Parsed {
     Agents(Vec<AgentUsage>),
     Unread(String),
+}
+
+#[cfg(test)]
+pub(crate) fn parse_usage_fixture(text: &str, names: &[&str]) -> Vec<AgentUsage> {
+    let names = names
+        .iter()
+        .map(|name| RuntimeAgentName::new(name).unwrap())
+        .collect::<Vec<_>>();
+    match parse(text, &names) {
+        Ok(Parsed::Agents(agents)) => agents,
+        _ => panic!("expected a valid fixture with agents"),
+    }
 }
 
 /// The report, checked: format 1, each agent asked for at most once and
@@ -716,14 +732,24 @@ fn model(m: ReportModel) -> std::result::Result<ModelUsage, String> {
 }
 
 fn hour(h: ReportHour) -> std::result::Result<HourUsage, String> {
+    if h.folded && (h.model.is_some() || h.model_provider.is_some()) {
+        return Err("names a model or provider in a folded hour".into());
+    }
     if h.at < 0 || h.at % 3600 != 0 {
         return Err("has an hour that does not start on the hour".into());
     }
     if Timestamp::from_second(h.at).is_err() {
         return Err("has an hour out of range".into());
     }
+    if let Some(from) = h.folded_from
+        && (!h.folded || from < 0 || from > h.at || from % 3600 != 0)
+    {
+        return Err("has an invalid folded hour start".into());
+    }
     Ok(HourUsage {
         at: h.at,
+        // Without a recorded start, assume the widest possible span.
+        folded_from: h.folded.then(|| h.folded_from.unwrap_or(0)),
         model: shown(h.model),
         model_provider: shown(h.model_provider),
         calls: h.calls,
@@ -804,18 +830,33 @@ mod tests {
     fn a_readers_hours_are_kept_for_the_bridge_and_one_off_the_hour_is_refused() {
         let text = r#"{"format":1,"agents":[{"agent":"default","found":true,"models":[],"top":[],
             "hours":[{"at":7200,"model":"gpt","model_provider":"openai","calls":3,"tokens":{"input":10}},
-                     {"at":10800,"model":null,"calls":null,"tokens":{}}]}]}"#;
+                     {"at":10800,"model":null,"folded":true,"calls":7,"tokens":{"input":27}},
+                     {"at":14400,"model":null,"calls":null,"tokens":{}}]}]}"#;
         let Fact::Known(records) = &agents(text, &["default"])[0].usage else {
             panic!("not known");
         };
         let hours = records.hours.as_ref().unwrap();
-        assert_eq!(hours.len(), 2);
+        assert_eq!(hours.len(), 3);
         assert_eq!(
             (hours[0].at, hours[0].model.as_deref(), hours[0].calls),
             (7200, Some("gpt"), Some(3))
         );
         assert_eq!(hours[0].model_provider.as_deref(), Some("openai"));
         assert_eq!(hours[1].model, None);
+        assert_eq!(hours[1].folded_from, Some(0));
+        assert_eq!(hours[1].calls, Some(7));
+        assert_eq!(hours[1].tokens.input, Some(27));
+        assert_eq!(hours[2].model, None);
+        assert_eq!(hours[2].folded_from, None);
+        for invalid in [-3600, 7201, 14400] {
+            let invalid_span = text.replace(
+                "\"folded\":true",
+                &format!("\"folded\":true,\"folded_from\":{invalid}"),
+            );
+            assert!(refused(&invalid_span).contains("invalid folded hour start"));
+        }
+        let attributed = text.replace("\"model\":null,\"folded\"", "\"model\":\"gpt\",\"folded\"");
+        assert!(refused(&attributed).contains("in a folded hour"));
         // A reader that lists no hours: none, which the bridge does not use.
         let Fact::Known(records) = &agents(REPORT, &["default", "scout"])[0].usage else {
             panic!("not known");

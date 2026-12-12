@@ -83,6 +83,14 @@ pub(super) fn begin(
     let Some((sandbox, agent, _)) = owned else {
         return refuse(&id, NotAllowed, "No such conversation.");
     };
+    // Files go into the agent's sandbox: only from a person shown the
+    // agent (`Hub::sees_agent`).
+    if !hub
+        .may_talk_to_in(store, person, &format!("{sandbox}/{agent}"))
+        .map_err(|e| e.to_string())?
+    {
+        return refuse(&id, NotAllowed, "This agent is not shared with you.");
+    }
     if store
         .deletion_started(conversation.as_str())
         .map_err(|e| e.to_string())?
@@ -93,16 +101,18 @@ pub(super) fn begin(
     if group.is_some() {
         return refuse(&id, NotAllowed, "Files go to one agent, not to a group.");
     }
-    if questions::typed_approval(&text) {
+    let name = format!("{sandbox}/{agent}");
+    // What the agent's runtime reads as a command is its adapter's to say.
+    let runtime = hub.runtime_of(&name);
+    if crate::runtime::commands::typed_approval(&runtime, &text) {
         let why = "Runtime approvals are decided with the app's buttons, not typed commands.";
         return refuse(&id, NotAllowed, why);
     }
-    if home_command(&text) {
+    if crate::runtime::commands::plugin_answers(&runtime, &text) {
         // Answered by the plugin, not given to the runtime: its files would be lost
-        let why = "/sethome is answered, not run: send the files with another message.";
+        let why = "This command is answered, not run: send the files with another message.";
         return refuse(&id, NotAllowed, why);
     }
-    let name = format!("{sandbox}/{agent}");
     // Its echo, its files' ids as long as the bridge's, fits one message
     let echo = echo(&conversation, &name, person, &text, &files, "f".repeat(36));
     if split_text(&echo).len() > 1 {
@@ -334,20 +344,11 @@ pub(super) fn dropped(upload: &mut Option<Upload>) -> Option<ToDevice> {
 
 /// Whether `agent`'s plugin, connected now, names `incoming_files`.
 fn takes_files(hub: &Hub, agent: &str, images: bool) -> bool {
-    let plugins = hub.plugins.lock().expect("not poisoned");
+    let plugins = hub.plugins.lock().unwrap_or_else(crate::bridge::poisoned);
     plugins.get(agent).is_some_and(|p| {
         p.capabilities.contains(&Capability::IncomingFiles)
             && (!images || p.capabilities.contains(&Capability::IncomingImages))
     })
-}
-
-/// Whether `text` is `/sethome` (or `/set-home`), which the plugin answers
-/// without giving it to the runtime (ADR 0044).
-fn home_command(text: &str) -> bool {
-    let first = text.split_whitespace().next().unwrap_or_default();
-    ["/sethome", "/set-home"]
-        .iter()
-        .any(|c| first.eq_ignore_ascii_case(c))
 }
 
 /// The echo of a person's message with `files`, each named `id` until it is

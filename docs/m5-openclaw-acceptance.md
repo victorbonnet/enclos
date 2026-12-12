@@ -19,7 +19,7 @@ by an unconditional scheduler mutation substitutes for native revision checks.
 Native approvals negotiate independent offered scopes and preserve OpenClaw's
 persistence description. Once/Always/Deny does not invent Session. Structured
 cards require the exact native request and current account, conversation and person.
-Following proposed ADR 0060, the channel reads the bridge's public key at startup.
+Following ADR 0060, the channel reads the bridge's public key at startup.
 It verifies each decision against its own card, the answer request id and action.
 Decisions older than 60 seconds or more than five seconds ahead are refused.
 The channel logs and refuses invalid signatures with `not_allowed` and denies the
@@ -95,7 +95,8 @@ workspace, dependency policy, Hermes plugin, OpenClaw launchers, emitted entry
 point and channel tests. The channel uses only Node's standard library and public
 OpenClaw SDK entry points; generated JavaScript ships with the Rust binary.
 
-Native SDK tests additionally require the exact tested package:
+Native SDK tests additionally require the absolute path to an OpenClaw
+package that matches the expected version:
 
 ```sh
 ENCLOS_OPENCLAW_PACKAGE=/path/to/openclaw \
@@ -103,10 +104,237 @@ ENCLOS_OPENCLAW_PACKAGE=/path/to/openclaw \
 ```
 
 Without this variable, native-package tests explicitly skip. Standard transport,
-protocol, routing, files and authority tests still run. CI installs the tested
-2026.11.5 SDK package in a disposable prefix and runs the native tests too.
-Changing the tested runtime version requires updating and re-running the native
-contract probes; the runtime installer itself remains official/as served.
+protocol, routing, files and authority tests still run. CI runs the native SDK
+suite against both the tested release (2026.12.8) and retained minimum
+(2026.11.5) in separate matrix legs on Linux and macOS. SDK tests exercise
+selected interfaces. Source contracts cited for 2026.11.5 remain unverified for
+later releases. See the loader fixture results below. Live Gateway loading
+requires separate evidence.
+
+To check OpenClaw 2026.12.8 with an explicit exact-version expectation:
+
+```sh
+ENCLOS_OPENCLAW_PACKAGE=/path/to/openclaw \
+ENCLOS_OPENCLAW_EXPECTED_VERSION=2026.12.8 \
+  node --test channels/openclaw/tests/*.test.js
+```
+
+The override must be a nonempty release version and must exactly match the
+installed package. Without it, the expectation is `TESTED_OPENCLAW` (2026.12.8).
+The exact match catches cases where the package under test differs from the
+requested release. For a manual SDK run against the retained minimum, set
+`ENCLOS_OPENCLAW_EXPECTED_VERSION=2026.11.5` and point
+`ENCLOS_OPENCLAW_PACKAGE` at that release. The override applies only to tests.
+
+### Historical OpenClaw 2026.12.7 compatibility check
+
+On 2026-12-10, npm's `latest` tag resolved to OpenClaw 2026.12.7. The test target
+was updated from 2026.12.6 to follow stable `latest` and resolve the exact-version
+test guard mismatch. The [release notes](https://docs.openclaw.ai/releases/2026.12.7)
+and [upstream tag comparison](https://github.com/openclaw/openclaw/compare/v2026.12.6...v2026.12.7)
+were checked: the patch fixes Linux systemd user-service installation path and
+symlink validation, shell installer upgrades with custom config paths in
+`~/.openclaw/.env`, root global package updates reporting success without
+confirmed Gateway startup (restore/restart attempted, migrations not rolled
+back), and plugin SDK/loading issues. The SDK-loading fix covers static SDK
+references in inventory chunks and staged desktop plugins; dynamic SDK imports
+remain outside it. The upstream comparison covers
+`docs/cli/gateway/service.md`, `docs/install/updating.md`, plugin approvals docs,
+and the plugin prerelease workflow. It documents uninstall resolving the
+manager-loaded systemd unit and package update waiting for `/startupz`, rolling
+back the package on a failed start without undoing state migrations; no evidence
+here shows an enclos-used SDK call contract changed. Minimum release, peer
+dependency, and gateway minimum requirements remain unchanged.
+
+`org-runtime-check openclaw latest --enclos <candidate>` passed against OpenClaw
+2026.12.7 on a candidate based on enclos `9941ca03c745`: 199 tests, 198 passed
+and 1 Darwin-only launcher test skipped. The channel suite passed 150/150 with
+no skips; the native approval/SDK test files passed 32/32 with no skips. Linux
+only; macOS/hosted CI and live Gateway loading remain separate verification.
+The live VM runtime install stopped before OpenClaw was installed because the
+Node 24.22.1 download returned HTTP 403, so Gateway/plugin loading and service
+behavior remain unverified.
+
+### Current OpenClaw 2026.12.8 checked-release record
+
+The checked-release invariant now includes 2026.12.8, matching
+`TESTED_OPENCLAW` and the CI SDK install. The existing source and SDK evidence
+for 2026.12.7 above remains historical evidence and is not represented as a
+2026.12.8 live-install result. Live VM installation remains unverified: the
+previous Node 24.22.1 download returned HTTP 403; it was not retried or bypassed.
+
+### Historical OpenClaw 2026.12.6 compatibility check
+
+On 2026-12-09, npm's `latest` tag resolved to OpenClaw 2026.12.6. The test target
+was updated from 2026.12.3 after the native SDK and approval test files aborted
+at their exact-version guard before their assertions. The [release notes](https://docs.openclaw.ai/releases/2026.12.6)
+and [upstream tag comparison](https://github.com/openclaw/openclaw/compare/v2026.12.3...v2026.12.6)
+were checked; the comparison is broad, so this task addresses the guard mismatch
+and does not claim a complete source audit or live Gateway compatibility.
+
+`org-runtime-check openclaw latest --enclos <worktree>` passed against OpenClaw
+2026.12.6 on a candidate based on enclos `0fba9f545462`: 199 tests, 198 passed
+and 1 Darwin-only launcher test skipped.
+The runtime runner included the channel SDK tests, launcher tests and transfer
+tests. Separately, the required SDK runner passed 150/150 tests with the
+2026.12.6 package and exact expectation; the native approval/SDK test files
+passed 32/32 with no skips. Linux only; macOS/hosted CI and live Gateway loading
+remain separate verification.
+
+### Historical OpenClaw 2026.12.3 compatibility check
+
+The focused source review covered selected changes between upstream tags
+`v2026.12.2` and `v2026.12.3`.
+[Release notes](https://github.com/openclaw/openclaw/releases/tag/v2026.12.3),
+[tag comparison](https://github.com/openclaw/openclaw/compare/v2026.12.2...v2026.12.3).
+
+- Plugin discovery, metadata scans and hook directory scans skip
+  `.openclaw-install-` staging, rollback and backup trees. Explicit plugin paths
+  follow a distinct path through discovery and remain unverified.
+  (openclaw/openclaw#211376)
+- The Linux installer uses a hidden `--stage-only` refresh for inactive managed
+  Gateways so they stay stopped. It skips refresh when runtime state is unknown.
+  Active managed Gateways follow a different refresh path. (openclaw/openclaw#211294)
+- Doctor changes its compile-cache and respawn recommendations.
+  (openclaw/openclaw#211091)
+- OpenClaw changes how it handles approvals for concurrent duplicate Codex
+  native MCP calls. The enclos app's approval decision path remains unverified.
+  (openclaw/openclaw#211269)
+- Cron filters empty active windows for recurring and one-shot deferred
+  receivers. (openclaw/openclaw#211404)
+- The Gateway changes plugin planning and hot reload when selected providers
+  change. (openclaw/openclaw#211449)
+
+The remainder of the 284-commit comparison was unreviewed. The disposable VM
+smoke did not run. Live installer behavior, plugin loading and hot reload,
+Gateway startup and shutdown, chat, approvals, cron, paired-phone behavior and
+macOS/Seatbelt installation remain unverified. Hosted CI requires separate
+results.
+
+In a separate Linux run on 2026-12-05,
+`org-runtime-check openclaw latest --enclos <worktree>` passed against OpenClaw
+2026.12.3. The run record identifies enclos candidate `d6a98d8a8ffa` in the
+run directory name. The log records the check output. Of 171 tests, 170 passed:
+122 channel tests (including the native SDK assertions), 30 launcher tests and
+18 transfer tests. The one skip was a Darwin-only launcher test.
+
+### Historical OpenClaw 2026.12.2 compatibility check
+
+On 2026-12-04, npm's `latest` tag resolved to 2026.12.2. The source check
+covered the installer refresh and channel reload changes between upstream
+`v2026.12.1` (`6a27c358fd6c`) and `v2026.12.2` (`8c9b2cb02e83`).
+[npm package](https://www.npmjs.com/package/openclaw/v/2026.12.2),
+[release notes](https://github.com/openclaw/openclaw/releases/tag/v2026.12.2),
+[tag comparison](https://github.com/openclaw/openclaw/compare/v2026.12.1...v2026.12.2).
+
+- In the tagged `scripts/install-cli.sh`, the installer forwards the recorded
+  port to `gateway install --force` when refreshing a loaded Gateway service
+  it owns and the status reports the port source as `service args`. enclos
+  fetches the installer as served and passes its own port to `gateway run`.
+  The tagged change establishes the upstream service-refresh behavior.
+  [Installer change](https://github.com/openclaw/openclaw/commit/c62ebea79321b5328e64c1eae791722564e07b75).
+- After publishing the replacement plugin registry, the Gateway starts
+  affected channels concurrently and waits for their starts to settle.
+  `server-channel-start-fence.ts` reserves each affected channel before
+  account enumeration, then tracks pending starts by account.
+  `server-channels.ts` defers health-monitor and crash-loop recovery for
+  accounts still owned by the reload, so a disconnected account can recover
+  once its own start settles while another account is still starting.
+  [Reload change](https://github.com/openclaw/openclaw/commit/b736db4b48920570b369b340890a70939b465a55).
+
+The remainder of the upstream comparison remains unverified. The 16 SDK
+entry files were not compared for this tag range. Live installer behavior,
+Gateway loading and replacement, and reconnect with the shipped channel
+remain to be verified for this release.
+
+On Linux x86_64 with Node 24.22.3, `node --test channels/openclaw/tests/*.test.js`
+ran against both SDK packages on the uncommitted candidate based on enclos
+merge `01d7b08f`, later committed as `c839167b`. The 2026.12.2 run used the
+default version expectation. The 2026.11.5 run used the explicit minimum
+override.
+
+| OpenClaw target | Passed | Failed | Skipped |
+| --- | ---: | ---: | ---: |
+| 2026.12.2 | 122 | 0 | 0 |
+| 2026.11.5 | 122 | 0 | 0 |
+
+These runs exercise selected native SDK interfaces and check both shipped
+build metadata fields. The launcher and helper fixture suite passed 30
+tests with one Darwin-only skip. The loader fixture below applies to the
+earlier build metadata.
+
+### Historical OpenClaw 2026.12.1 compatibility check
+
+On 2026-12-02, npm's `latest` tag resolved to 2026.12.1. The source check
+compared selected files at upstream tags `v2026.11.13` (`4325eea797d9`) and
+`v2026.12.1` (`6a27c358fd6c`). The source check leaves the
+`v2026.11.12` to `v2026.11.13` interval unverified. The last previously
+checked release was 2026.11.12. [npm package](https://www.npmjs.com/package/openclaw/v/2026.12.1),
+[release notes](https://github.com/openclaw/openclaw/releases/tag/v2026.12.1),
+[tag comparison](https://github.com/openclaw/openclaw/compare/v2026.11.13...v2026.12.1).
+
+- The 16 SDK entries used by the enclos channel, runtime helpers and native
+  round-trip probe were compared byte-for-byte under `src/plugin-sdk/`.
+  Eleven were identical: `approval-delivery-runtime.ts`,
+  `approval-gateway-runtime.ts`, `approval-handler-runtime.ts`,
+  `channel-core.ts`, `channel-runtime-context.ts`, `config-mutation.ts`,
+  `media-local-roots.ts`, `models-provider-runtime.ts`,
+  `plugin-state-store-runtime.ts`, `secret-input-runtime.ts`, and
+  `web-media.ts`. Five differed: `agent-runtime.ts`, `gateway-runtime.ts`,
+  `interactive-runtime.ts`, `native-command-registry.ts`, and `provider-auth.ts`.
+  This comparison covers the entry files. Changes in their transitive
+  implementations and the rest of the upstream tag range remain unverified.
+- Of three additional SDK entries used by tests, `channel-inbound.ts` and
+  `routing.ts` were byte-identical. `session-store-runtime.ts` moved
+  `withSessionEntriesAsync` and its types to a separate module and re-exported
+  them. The routing implementations in
+  `src/routing/resolve-route.ts` and `src/routing/session-key.ts` and the
+  presentation fallback in `src/channels/plugins/outbound/presentation-delivery.ts`
+  were also byte-identical.
+- The Gateway account scheduler now wraps callbacks in
+  `runOutsideAsyncWorkScope` so transports can continue to dispatch inbound
+  turns after their job settles. Pending-input settlement has a branch that
+  relinquishes accepted, unconsumed input on restart or transient failure.
+  These changes are in `src/gateway/server-channel-account-lifetime.ts` and
+  `src/sessions/user-turn-transcript-processing.ts` respectively.
+- The plugin loader export surface added an async-load availability check,
+  and manifest parsing added validation for an optional `memoryBackends`
+  field. The enclos manifest does not declare that field.
+
+On 2026-12-02, the uncommitted candidate atop enclos merge `28fc0f5b` ran
+`node --test channels/openclaw/tests/*.test.js` on Linux x86_64 with
+Node 24.22.3. Each run pointed `ENCLOS_OPENCLAW_PACKAGE` at the local npm
+package and set `ENCLOS_OPENCLAW_EXPECTED_VERSION` to its exact release.
+
+| OpenClaw target | Passed | Failed | Skipped |
+| --- | ---: | ---: | ---: |
+| 2026.12.1 | 122 | 0 | 0 |
+| 2026.11.5 | 122 | 0 | 0 |
+
+The probes cover direct SDK registration, distinct session keys, approval
+context registration, media, presentation fallback, and native dispatch with
+fixture inputs. The suite also checks both shipped build metadata fields
+against the tested release. At the time of this 2026.12.1 run, CI installed
+only the tested release.
+
+A separate earlier 2026.12.1 runtime check on `28fc0f5b20fa+changes`
+recorded 169 passed and one macOS-only skip across 170 tests. It ran the
+generated-entry consistency check, channel suite (121 passed), launcher
+and helper suite (30 passed, one skipped), and transfer suite (18 passed).
+The log identifies a dirty tree and does not establish exact candidate
+contents. The focused 2026.11.5 run did not include launcher, helper, or
+transfer tests. Packed-entry imports remain unverified.
+
+On Linux x86_64 with Node 24.22.3, the upstream async loader in both local
+npm packages loaded a byte-for-byte copy of the 16 plugin files embedded by
+the enclos adapter, with both build metadata fields set to 2026.12.1. The
+config-path fixture used a synthetic account with activation and caching
+disabled. Both runs reported `status: "loaded"` and `origin: "config"`,
+registered the `enclos` channel, emitted no diagnostics, and exited zero.
+Live Gateway startup and plugin loading, installer behavior, reconnect and
+restart, live approvals, restore, paired-phone checks, Seatbelt socket
+reachability, and real model or scheduled output remained unverified for
+that candidate.
 
 ## Historical combined-stack checks (superseded)
 

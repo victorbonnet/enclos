@@ -240,7 +240,7 @@ enclos state repair [OPTIONS] [SANDBOX]
 
 ### `enclos runtime`
 
-Install a runtime in a sandbox, or configure an agent: its own secrets, its settings, a bot
+Install or update a runtime in a sandbox, or configure an agent: its own secrets, its settings, a bot
 
 #### `enclos runtime install`
 
@@ -266,6 +266,16 @@ enclos runtime configure [OPTIONS] <TARGET>
 - `--channel <CHANNEL>`: A bot on this messaging channel, its token a secret the policy grants the agent; or `app`, the enclos mobile app's channel, which enclos's bridge connects to.
 - `--token-env <VAR>`: With --channel: the variable the policy grants the bot's token as; the channel's usual one (TELEGRAM_BOT_TOKEN) when left out. Hermes keeps only the usual one from the agents' commands.
 - `--allow-user <ID>`: With --channel: someone the bot answers, a Telegram user's numeric id; repeat it for each person.
+
+#### `enclos runtime update`
+
+Update the sandbox's runtime with its own updater, restarting its services around it
+
+```text
+enclos runtime update [OPTIONS] <SANDBOX>
+```
+
+- `<SANDBOX>`
 
 ### `enclos agent`
 
@@ -333,7 +343,7 @@ The enclos mobile app's side of this host: serve the bridge, pair, list devices,
 
 #### `enclos app chat`
 
-Talk to an agent through its app channel, from this terminal: each line typed is a message, and what the agent says is printed, including what it sends on its own, such as a cron job's output
+Talk to an agent through its app channel, from this terminal: each line typed is a message, and what the agent says is printed, including what it sends on its own, such as a routine's result
 
 ```text
 enclos app chat [OPTIONS] <TARGET>
@@ -412,7 +422,7 @@ enclos app log [OPTIONS]
 
 #### `enclos app push`
 
-Push to paired devices through FCM (ADR 0065, proposed): give the bridge a key to send with, or take it away
+Push to paired devices through FCM (ADR 0065): give the bridge a key to send with, or take it away
 
 ##### `enclos app push key`
 

@@ -276,7 +276,7 @@ impl Hub {
             Ok(())
         };
         {
-            let requests = self.routines.lock().expect("not poisoned");
+            let requests = self.routines.lock().unwrap_or_else(crate::bridge::poisoned);
             match replay(&requests, &rpc, &request, &original)? {
                 Replay::Completed(response) => {
                     drop(requests);
@@ -291,7 +291,7 @@ impl Hub {
         // The plugins lock is let go before writing: the write goes through
         // the plugin's own lock
         let found = {
-            let plugins = self.plugins.lock().expect("not poisoned");
+            let plugins = self.plugins.lock().unwrap_or_else(crate::bridge::poisoned);
             plugins.get(agent).map(|plugin| {
                 (
                     Arc::clone(&plugin.out),
@@ -313,7 +313,7 @@ impl Hub {
                 "This agent's runtime does not support routines.",
             ));
         }
-        let mut requests = self.routines.lock().expect("not poisoned");
+        let mut requests = self.routines.lock().unwrap_or_else(crate::bridge::poisoned);
         // Another device thread may have claimed the same id while the connection opened.
         match replay(&requests, &rpc, &request, &original)? {
             Replay::Completed(response) => {
@@ -353,20 +353,24 @@ impl Hub {
             .into_iter()
             .map(|d| ConversationId::new(d.id).expect("stored conversation id"))
             .collect();
-        let sent = out.lock().expect("not poisoned").writer.send_with_id(
-            rpc.clone(),
-            FromBridge::RoutineRequest {
-                allowed_deliveries,
-                person: requester,
-                device: device.id.clone(),
-                request: Box::new(request),
-            },
-        );
+        let sent = out
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned)
+            .writer
+            .send_with_id(
+                rpc.clone(),
+                FromBridge::RoutineRequest {
+                    allowed_deliveries,
+                    person: requester,
+                    device: device.id.clone(),
+                    request: Box::new(request),
+                },
+            );
         if let Err(e) = sent {
             let pending = self
                 .routines
                 .lock()
-                .expect("not poisoned")
+                .unwrap_or_else(crate::bridge::poisoned)
                 .pending
                 .remove(rpc.as_str());
             if let Some(pending) = pending {
@@ -386,7 +390,7 @@ impl Hub {
     pub(super) fn agent_connection(&self, agent: &str) -> Option<String> {
         self.routines
             .lock()
-            .expect("not poisoned")
+            .unwrap_or_else(crate::bridge::poisoned)
             .connections
             .get(agent)
             .cloned()
@@ -396,7 +400,7 @@ impl Hub {
         let connection = new_id().expect("system randomness available");
         self.routines
             .lock()
-            .expect("not poisoned")
+            .unwrap_or_else(crate::bridge::poisoned)
             .connections
             .insert(agent.into(), connection.clone());
         connection
@@ -432,7 +436,11 @@ impl Hub {
                 })
             }
         };
-        if let Some((owner, sender, _)) = self.devices.lock().expect("not poisoned").get(device)
+        if let Some((owner, sender, _)) = self
+            .devices
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned)
+            .get(device)
             && owner == person
         {
             let _ = sender.send(response);
@@ -451,14 +459,14 @@ impl Hub {
         // without the lock, so a retry of it waits instead of reaching the
         // runtime a second time.
         let person = {
-            let requests = self.routines.lock().expect("not poisoned");
+            let requests = self.routines.lock().unwrap_or_else(crate::bridge::poisoned);
             match requests.pending.get(reply.of.as_str()) {
                 Some(p) if is_ours(p) => p.person.clone(),
                 _ => return,
             }
         };
         let canonical = self.routine_deliveries(store, &person, agent);
-        let mut requests = self.routines.lock().expect("not poisoned");
+        let mut requests = self.routines.lock().unwrap_or_else(crate::bridge::poisoned);
         // Timed out or disconnected meanwhile: already answered.
         if !requests.pending.get(reply.of.as_str()).is_some_and(is_ours) {
             return;
@@ -534,7 +542,7 @@ impl Hub {
         let Some(id) = error.of.as_ref() else {
             return;
         };
-        let mut requests = self.routines.lock().expect("not poisoned");
+        let mut requests = self.routines.lock().unwrap_or_else(crate::bridge::poisoned);
         let Some(pending) = requests.pending.get(id.as_str()) else {
             return;
         };
@@ -555,7 +563,7 @@ impl Hub {
     }
 
     pub(super) fn routine_disconnected(&self, store: &Store, agent: &str, connection: &str) {
-        let mut requests = self.routines.lock().expect("not poisoned");
+        let mut requests = self.routines.lock().unwrap_or_else(crate::bridge::poisoned);
         if requests
             .connections
             .get(agent)
@@ -605,7 +613,7 @@ impl Hub {
     }
 
     pub(super) fn expire_routines(&self, store: &Store) {
-        let mut requests = self.routines.lock().expect("not poisoned");
+        let mut requests = self.routines.lock().unwrap_or_else(crate::bridge::poisoned);
         let keys: Vec<_> = requests
             .pending
             .iter()
@@ -1333,6 +1341,7 @@ mod tests {
     #[test]
     fn only_the_hosts_person_is_told_they_may_manage_routines() {
         let (_dir, hub, store, _device, _rx) = fixture();
+        hub.show_to("guest@example.com", [AGENT]);
         let host = hub.agent_infos(&store, OWNER).unwrap();
         let guest = hub.agent_infos(&store, "guest@example.com").unwrap();
         assert!(host.iter().all(|a| a.can_manage_routines));

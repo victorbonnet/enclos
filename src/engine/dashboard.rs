@@ -1,13 +1,14 @@
 //! `enclos dashboard` (ADR 0040; design §6): a runtime's dashboard, opened
 //! to the user running the command. Linux uses its namespace relay;
-//! macOS inherits a host-bound private Unix listener (ADR 0063, proposed).
+//! macOS inherits a host-bound private Unix listener (ADR 0063).
 //! The runtime's dashboard runs as a recorded session under the sandbox's
 //! policy, its port read from the host as the runtime's service's is
-//! (`listener`), and the host's 127.0.0.1 at the sandbox's reserved port is
-//! opened to this user alone (`host_listener`), each connection passed to
-//! that port through the namespace holder's way in. It lives as long as the
-//! command: told to end, it ends the session and the listener and records
-//! the end. One runs per sandbox at a time (`lock`).
+//! (`listener`), and the host's 127.0.0.1 is opened to this user alone
+//! (`host_listener`), gating each connection on a random 256-bit URL
+//! capability, loopback `Host`, and matching loopback `Origin` (`http`) and
+//! adding `Referrer-Policy: no-referrer` to responses before relaying. It
+//! lives as long as the command: told to end, it ends the session and the
+//! listener and records the end. One runs per sandbox at a time (`lock`).
 
 mod host_listener;
 mod http;
@@ -30,7 +31,6 @@ use crate::backend::NamespaceHolder;
 use crate::error::{Error, Result};
 use crate::model::audit::Actor;
 use crate::model::now;
-use crate::model::runtime::RuntimeKind;
 use crate::model::sandbox::{SandboxName, SandboxRecord};
 use crate::model::session::SessionId;
 use crate::relay::inward::WayIn;
@@ -50,7 +50,7 @@ pub struct DashboardOpen {
     /// A host loopback port: the sandbox's reserved proxy-range port on
     /// Linux, a kernel-chosen port outside that range on macOS.
     pub port: u16,
-    /// The host-verified URL. On macOS its random path is a credential.
+    /// The host-verified URL. Its random path is a credential.
     pub url: String,
     /// The uid it serves alone: the user running it.
     pub user: u32,
@@ -174,7 +174,11 @@ impl Engine {
             OpenFor::TaskBoard { session_life, .. } => Some(session_life.as_secs().div_ceil(60)),
         };
         let task_board = task_board_session_minutes.is_some();
-        if task_board && runtime.kind() != RuntimeKind::Hermes {
+        if task_board
+            && runtime
+                .dashboard()
+                .is_none_or(|dashboard| dashboard.task_board.is_none())
+        {
             return Err(Error::Dashboard {
                 what: format!("the runtime of sandbox {name} has no supported task board"),
             });
@@ -184,7 +188,7 @@ impl Engine {
             runtime.as_ref(),
             &super::listener::HostServices::default(),
         )?;
-        let mut url = format!("http://127.0.0.1:{}{}", record.proxy_port, dashboard.page);
+        let mut url = String::new();
         self.layout
             .create_sandbox_run_dir(name.as_str())
             .map_err(|source| crate::layout::LayoutError::Io {
@@ -218,6 +222,20 @@ impl Engine {
         } else {
             None
         };
+        let namespace_prefix = if local.is_none() {
+            let prefix = http::random_prefix().map_err(|error| Error::Dashboard {
+                what: format!("cannot prepare the dashboard capability of sandbox {name}: {error}"),
+            })?;
+            url = format!(
+                "http://127.0.0.1:{}{}{}",
+                record.proxy_port,
+                prefix,
+                dashboard.page.trim_start_matches('/')
+            );
+            Some(prefix)
+        } else {
+            None
+        };
         if let Some(local) = &local
             && !task_board
         {
@@ -229,6 +247,10 @@ impl Engine {
             );
         }
         self.wait_service_proxy(name)?;
+        // Until the session is recorded, which records the sandbox running,
+        // from before its namespace holder is made sure of: a lifecycle
+        // command that looked at the sandbox acts on what it read.
+        let turn = self.session_turn(name)?;
         let namespace = if let Some(holder) = holder
             && local.is_none()
         {
@@ -276,6 +298,7 @@ impl Engine {
                 self.failed_on_error(state, name, "dashboard", started)
             },
         )?;
+        drop(turn);
         running.session = Some(session.id.0);
         // What a second run names; without it, it names this process alone.
         let _ = lock.say(&running);
@@ -349,6 +372,9 @@ impl Engine {
                             host_listener::owner_on_host,
                             way_in,
                             port,
+                            namespace_prefix
+                                .clone()
+                                .expect("prepared namespace capability"),
                         )
                         .map_err(|e| {
                             format!(

@@ -33,7 +33,9 @@ pub enum Os {
 }
 
 impl Os {
-    pub fn current() -> Os {
+    /// The system enclos was built for. Any other does not compile
+    /// (`lib.rs`), so "not macOS" is Linux and nothing else.
+    pub const fn current() -> Os {
         if cfg!(target_os = "macos") {
             Os::MacOs
         } else {
@@ -221,6 +223,14 @@ impl Layout {
         self.sandboxes_dir().join(name)
     }
 
+    /// Where `enclos runtime update` keeps the last 64 KiB of the updater's
+    /// output (ADR 0074), which `enclos logs` tails with the rest of the
+    /// folder. The layout owns the path, so a caller can name it without
+    /// reading it off the engine, which holds the policy's secrets.
+    pub fn update_log(&self, name: &str) -> PathBuf {
+        self.sandbox_dir(name).join("logs").join("update.log")
+    }
+
     /// Where a runtime that reads its secrets from a file finds them (ADR
     /// 0034): written as a service starts, removed by `sandbox stop` and
     /// `sandbox rm`; in the sandbox's folder, which the sandbox reads but
@@ -237,7 +247,7 @@ impl Layout {
     }
 
     /// The socket an agent's app channel plugin listens on, in the sandbox
-    /// home, and enclos's bridge connects to (ADR 0042, proposed).
+    /// home, and enclos's bridge connects to (ADR 0042).
     pub fn agent_app_socket(&self, name: &str, agent: &str) -> PathBuf {
         self.sandbox_home(name)
             .join(".enclos-app")
@@ -290,7 +300,7 @@ impl Layout {
     }
 
     /// The bridge's database: its conversations, their messages, and the
-    /// paired devices (ADR 0042, proposed). For the host alone.
+    /// paired devices (ADR 0042). For the host alone.
     pub fn app_store(&self) -> PathBuf {
         self.data.join("app.db")
     }
@@ -301,14 +311,14 @@ impl Layout {
         self.data.join("app-bridge.key")
     }
 
-    /// The key the bridge signs runtime-approval decisions with (ADR 0060,
-    /// proposed): no sandbox may read it, or an agent could sign its own.
+    /// The key the bridge signs runtime-approval decisions with (ADR 0060):
+    /// no sandbox may read it, or an agent could sign its own.
     pub fn app_approval_key(&self) -> PathBuf {
         self.data.join("app-approvals.key")
     }
 
     /// The service-account key the bridge pushes through FCM with (ADR
-    /// 0065, proposed), which `enclos app push key` gives it: no sandbox may
+    /// 0065), which `enclos app push key` gives it: no sandbox may
     /// read it, or an agent could send to every device of the app.
     pub fn app_push_key(&self) -> PathBuf {
         self.data.join("app-push-key.json")

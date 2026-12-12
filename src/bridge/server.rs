@@ -1,4 +1,4 @@
-//! The bridge's device leg (ADR 0042, proposed; `docs/protocol.md`, The
+//! The bridge's device leg (ADR 0042; `docs/protocol.md`, The
 //! device leg): a WebSocket listener on the host's loopback, which its
 //! transport puts on the person's network (`tailscale serve`, the only one
 //! for now). Each connection is a Noise session with a paired device, or
@@ -27,6 +27,8 @@ mod task_event_tests;
 mod agent_names;
 #[path = "approvals.rs"]
 mod approvals;
+#[path = "artefacts.rs"]
+mod artefacts;
 #[path = "audit.rs"]
 mod audit;
 #[path = "authority.rs"]
@@ -100,7 +102,6 @@ use tungstenite::{Message, WebSocket};
 use super::groups::{
     Discussion, Ended, MAX_MEMBERS, MAX_ROUNDS, MIN_MEMBERS, Said, TURN_TIMEOUT, prompt, turn_id,
 };
-use super::ids::{new_id, random_bytes};
 use super::pace::Pace;
 use super::pausing::Pausing;
 use super::plugin::{self, PluginCloser, PluginError, PluginWriter, connect_within};
@@ -113,7 +114,8 @@ use super::store::{
     is_home, now,
 };
 use super::text::plain;
-use super::transport::{Caller, Transport, caller_address};
+use super::transport::{Caller, Exposure, Transport, caller_address};
+use crate::ids::{new_id, random_bytes};
 use crate::runtime::home::{open_folder, open_home};
 
 /// How long a pairing waits for the terminal's answer.
@@ -135,7 +137,17 @@ const WRITE_WAIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 30 }
 
 /// Connections not yet authenticated at once: any login of the tailnet
 /// gets that far, so they are few, and a caller past them is closed.
-const MAX_WAITING: usize = 16;
+const MAX_WAITING: usize = 64;
+
+/// How many of them one caller's address may hold, so that one node of the
+/// tailnet cannot take every place and keep the person's devices out. A
+/// device holds one while it authenticates, and two when it reconnects
+/// before its last connection ended.
+const MAX_WAITING_PER_CALLER: usize = 4;
+
+/// How often the bridge reads again who its transport lets reach its port
+/// ([`Exposure`]): a funnel turned on while it runs closes it within this.
+const EXPOSURE_EVERY: Duration = Duration::from_secs(30);
 
 /// How long a device's session goes on with nothing from it, not even a
 /// ping (the enclos app pings every 30 s): a phone that changed network
@@ -231,6 +243,7 @@ pub struct AgentEndpoint {
 
 /// An open plugin connection.
 struct Plugin {
+    endpoint: Option<AgentEndpoint>,
     capabilities: Vec<Capability>,
     /// Tells this connection from a later one to the same agent.
     generation: u64,
@@ -259,6 +272,11 @@ fn known(capabilities: Vec<Capability>) -> Vec<Capability> {
         .filter(|c| *c != Capability::Unknown && (*c != Capability::IncomingImages || files))
         .collect()
 }
+
+/// Test-only: what a test runs on each message a session reads, before it
+/// is handled ([`Hub`]'s `received`).
+#[cfg(test)]
+type ReceivedHook = Box<dyn Fn(&FromDevice) + Send>;
 
 /// What every connection shares.
 struct Hub {
@@ -324,13 +342,13 @@ struct Hub {
     /// connects again without the `commands` capability.
     commands: Mutex<HashMap<String, Vec<Command>>>,
     /// What each agent not idle is doing, as its plugin last said (ADR
-    /// 0068, proposed): kept while its plugin is connected.
+    /// 0068): kept while its plugin is connected.
     activity: Mutex<HashMap<String, (u64, enclos_protocol::task::Activity)>>,
     /// The lock that tells `enclos status` a bridge runs, held while the
     /// hub lives (`store::live_path`).
     _live: Option<std::fs::File>,
     /// Each group's discussion, while one runs or since the last ended
-    /// (ADR 0045, proposed); its turns are also in the database.
+    /// (ADR 0045); its turns are also in the database.
     groups: Mutex<HashMap<String, Discussion>>,
     /// The `/stop` messages the bridge sent members: the runtime's answer
     /// to one (Hermes: "Stopped") is not the member speaking in the group.
@@ -350,14 +368,36 @@ struct Hub {
     presentation_revisions: Mutex<HashMap<String, (u64, i64)>>,
     /// Connections not yet authenticated.
     waiting: AtomicUsize,
+    /// Those of them whose caller's address is known, by address.
+    waiting_callers: Mutex<HashMap<String, usize>>,
+    /// Why the bridge takes no caller now, when its transport opens its
+    /// port to more than the network's named nodes (ADR 0083).
+    closed: Mutex<Option<String>>,
+    /// Whether the bridge said that the transport's settings cannot be
+    /// read, since they last could.
+    exposure_unread: AtomicBool,
     /// Refusals logged per caller address in the current minute.
     refusals: Mutex<HashMap<String, (i64, u32)>>,
+    /// Artefact walk refusals already written to stderr during this bridge
+    /// run, keyed by `(sandbox, file, reason)` with the file's name as the
+    /// folder holds it, so repeated walks stay quiet.
+    artefact_refusals: artefacts::Refusals,
+    /// Test-only stand-in for the sharing rule ADR 0043 (proposed) will
+    /// bring: a person here is shown exactly the agents recorded for them,
+    /// whatever the bridge serves. `None` in a run.
+    #[cfg(test)]
+    audience: Mutex<Option<HashMap<String, HashSet<String>>>>,
+    /// Test-only: called with each message a device's session reads, after
+    /// `receive` and before the message is handled, so a test can change
+    /// what the bridge holds in exactly that window. `None` in a run.
+    #[cfg(test)]
+    received: Mutex<Option<ReceivedHook>>,
     silence: Duration,
     /// The key the bridge signs each runtime-approval decision with (ADR
-    /// 0060, proposed), which the plugin checks; without it the bridge
+    /// 0060), which the plugin checks; without it the bridge
     /// passes on no runtime-approval decision.
     approval_key: Option<enclos_protocol::decision::DecisionKey>,
-    /// Where pushes go (ADR 0065, proposed), and the host's name in each;
+    /// Where pushes go (ADR 0065), and the host's name in each;
     /// none in tests that do not ask for it.
     push: Option<(super::push::Pusher, String)>,
 }
@@ -365,6 +405,26 @@ struct Hub {
 /// Where a connected device's messages go: the person it speaks for, its
 /// session's outbox, and that connection's number.
 type Route = (String, Sender<ToDevice>, u64);
+
+/// One caller's place among its own waiting connections
+/// ([`MAX_WAITING_PER_CALLER`]), given back when dropped.
+struct CallerPlace(Arc<Hub>, String);
+
+impl Drop for CallerPlace {
+    fn drop(&mut self) {
+        let mut callers = self
+            .0
+            .waiting_callers
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned);
+        if let Some(held) = callers.get_mut(&self.1) {
+            *held = held.saturating_sub(1);
+            if *held == 0 {
+                callers.remove(&self.1);
+            }
+        }
+    }
+}
 
 /// A place among the connections not yet authenticated, given back when
 /// dropped.
@@ -377,6 +437,14 @@ impl Drop for Waiting {
 }
 
 impl Hub {
+    /// The engine over this install, opened for one request. What has the
+    /// hub asks here, the one place to change how it is built; a thread or
+    /// a type that owns only the layout (the served list, a task board's
+    /// dashboard, pausing, provisioning) still opens its own.
+    pub(super) fn engine(&self, wait: crate::state::Wait) -> crate::engine::Engine {
+        crate::engine::Engine::open(self.layout.clone(), wait)
+    }
+
     /// Looks the runtimes' latest releases up on a thread of its own, as a
     /// lookup may wait on the network, then sends `person`'s devices the
     /// sandboxes again with them (ADR 0074, proposed). Nothing when another
@@ -436,7 +504,10 @@ impl Hub {
             })?;
         let sandbox = operation.sandbox().to_owned();
         let verb = operation.verb().to_owned();
-        let mut busy = self.provisioning_busy.lock().expect("not poisoned");
+        let mut busy = self
+            .provisioning_busy
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned);
         if !busy.insert(sandbox.clone()) {
             return Err(ErrorBody {
                 of: Some(of),
@@ -478,18 +549,23 @@ impl Hub {
                     of,
                     sandbox: sandbox.clone(),
                 },
-                Ok(Completed::Installed { runtime, login }) => ToDevice::RuntimeInstalled {
+                Ok(Completed::Installed {
+                    runtime,
+                    login,
+                    note,
+                }) => ToDevice::RuntimeInstalled {
                     of,
                     sandbox: sandbox.clone(),
                     runtime,
                     login,
+                    note,
                 },
                 Err(message) => operation_failed(of, &message),
             };
             // Release before completing: a next request may follow at once.
             hub.provisioning_busy
                 .lock()
-                .expect("not poisoned")
+                .unwrap_or_else(crate::bridge::poisoned)
                 .remove(&sandbox);
             hub.deliver(&person, response);
             if let Ok(listed) = hub
@@ -748,10 +824,16 @@ impl Hub {
         self.pace_as(format!("usage {agent}"), Pace::usage)
     }
 
+    /// [`Hub::pace`] for what `agent`'s plugin sends besides messages and
+    /// usage reports ([`Pace::signals`]): unstored, but queued to devices.
+    fn pace_signals(&self, agent: &str) {
+        self.pace_as(format!("signals {agent}"), Pace::signals)
+    }
+
     fn pace_as(&self, key: String, make: fn(std::time::Instant) -> Pace) {
         loop {
             let wait = {
-                let mut paces = self.paces.lock().expect("not poisoned");
+                let mut paces = self.paces.lock().unwrap_or_else(crate::bridge::poisoned);
                 let now = std::time::Instant::now();
                 match paces
                     .entry(key.clone())
@@ -839,7 +921,15 @@ impl Hub {
             devices: Mutex::new(HashMap::new()),
             presentation_revisions: Mutex::new(HashMap::new()),
             waiting: AtomicUsize::new(0),
+            waiting_callers: Mutex::new(HashMap::new()),
+            closed: Mutex::new(None),
+            exposure_unread: AtomicBool::new(false),
             refusals: Mutex::new(HashMap::new()),
+            artefact_refusals: Mutex::new(HashSet::new()),
+            #[cfg(test)]
+            audience: Mutex::new(None),
+            #[cfg(test)]
+            received: Mutex::new(None),
             silence,
             approval_key: None,
             push: None,
@@ -862,10 +952,20 @@ impl Hub {
         self
     }
 
+    /// The runtime of `agent` (`sandbox/agent`) as its sandbox records it;
+    /// empty for an agent the bridge does not serve now.
+    pub(super) fn runtime_of(&self, agent: &str) -> String {
+        self.agents()
+            .iter()
+            .find(|endpoint| endpoint.name == agent)
+            .map(|endpoint| endpoint.runtime.clone())
+            .unwrap_or_default()
+    }
+
     /// The agents served now: a snapshot, which a change of enclos's
     /// state replaces rather than alters.
     fn agents(&self) -> Arc<Vec<AgentEndpoint>> {
-        Arc::clone(&self.agents.read().expect("not poisoned"))
+        Arc::clone(&self.agents.read().unwrap_or_else(crate::bridge::poisoned))
     }
 
     /// Whether `agent` (`<sandbox>/<agent>`) is served now.
@@ -877,10 +977,23 @@ impl Hub {
     /// agents ([`Hub::serve_agents`]): a test's fixture.
     #[cfg(test)]
     fn add_served(&self, more: impl IntoIterator<Item = AgentEndpoint>) {
-        let mut agents = self.agents.write().expect("not poisoned");
+        let mut agents = self.agents.write().unwrap_or_else(crate::bridge::poisoned);
         let mut list = agents.as_ref().clone();
         list.extend(more);
         *agents = Arc::new(served::sorted(list));
+    }
+
+    /// Shows `person` exactly `agents` and nothing else: a test's stand-in
+    /// for a sharing rule (ADR 0043, proposed). A person with no entry
+    /// keeps today's audience: every served agent for the host's person,
+    /// none for anyone else.
+    #[cfg(test)]
+    fn show_to(&self, person: &str, agents: impl IntoIterator<Item = &'static str>) {
+        let mut audience = self.audience.lock().unwrap_or_else(crate::bridge::poisoned);
+        audience.get_or_insert_with(HashMap::new).insert(
+            person.to_owned(),
+            agents.into_iter().map(str::to_owned).collect(),
+        );
     }
 
     /// The hub, pushing through `pusher` as host `host`.
@@ -923,7 +1036,7 @@ impl Hub {
         if self
             .devices
             .lock()
-            .expect("not poisoned")
+            .unwrap_or_else(crate::bridge::poisoned)
             .values()
             .any(|(owner, _, _)| owner == person)
         {
@@ -970,12 +1083,19 @@ impl Hub {
         Store::open(&self.store_path).map_err(|e| format!("cannot open the bridge's database: {e}"))
     }
 
+    /// Bounded busy timeout for read-only host-identity checks, so an
+    /// authorization check never waits for `Store::open`'s 5-second DDL/write
+    /// timeout. Callers that rely on `known_host()` (such as broadcasts and
+    /// group updates) fail closed rather than retrying if write contention
+    /// lasts longer than this bound.
+    const HOST_READ_BUSY_TIMEOUT: Duration = Duration::from_millis(200);
+
     /// The host's person (ADR 0044): named by the first device paired at
     /// the host's terminal, or by `enclos app host` since, and kept in the
-    /// bridge's database, never taken from the transport. `None` until a
-    /// device is paired.
-    fn known_host(&self) -> Option<String> {
-        self.store().ok()?.host_person().ok().flatten()
+    /// bridge's database, never taken from the transport. `Ok(None)` until a
+    /// device is paired; `Err` when the database cannot be read.
+    pub(super) fn known_host(&self) -> rusqlite::Result<Option<String>> {
+        Store::read_host_person_timeout(&self.store_path, Self::HOST_READ_BUSY_TIMEOUT)
     }
 
     /// Gives each agent's Home to the host's person, made if need be and
@@ -1003,7 +1123,7 @@ impl Hub {
 
     /// Sends `message` to one connected device by id, if still connected.
     fn deliver_device(&self, device_id: &str, message: ToDevice) {
-        let devices = self.devices.lock().expect("not poisoned");
+        let devices = self.devices.lock().unwrap_or_else(crate::bridge::poisoned);
         if let Some((_, sender, _)) = devices.get(device_id) {
             let _ = sender.send(message);
         }
@@ -1027,7 +1147,15 @@ impl Hub {
                 return;
             }
         };
-        let host_person = self.known_host();
+        let host_person = match self.known_host() {
+            Ok(host) => host,
+            Err(err) => {
+                eprintln!(
+                    "enclos app: pause state broadcast skipped: cannot read host person: {err}"
+                );
+                return;
+            }
+        };
         let host_msg = view.to_device_message(true);
         let other_msg = view.to_device_message(false);
         let host_fits = fits_device(&host_msg);
@@ -1042,8 +1170,11 @@ impl Hub {
                 "enclos app: pause.state for shared person does not fit one device message; skipped"
             );
         }
-        let devices = self.devices.lock().expect("not poisoned");
-        let pause_devices = self.pause_devices.lock().expect("not poisoned");
+        let devices = self.devices.lock().unwrap_or_else(crate::bridge::poisoned);
+        let pause_devices = self
+            .pause_devices
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned);
         for (device_id, (owner, sender, generation)) in devices.iter() {
             if pause_devices.get(device_id) != Some(generation) {
                 continue;
@@ -1061,7 +1192,7 @@ impl Hub {
 
     /// Sends `message` to every connected device of `person`.
     fn deliver(&self, person: &str, message: ToDevice) {
-        let devices = self.devices.lock().expect("not poisoned");
+        let devices = self.devices.lock().unwrap_or_else(crate::bridge::poisoned);
         for (owner, sender, _) in devices.values() {
             if owner == person {
                 let _ = sender.send(message.clone());
@@ -1069,17 +1200,36 @@ impl Hub {
         }
     }
 
-    /// Sends `message` to every connected device: what any person who may
-    /// reach every agent needs, such as an agent's commands.
-    ///
-    /// Every paired person may reach every agent today. Once who sees
-    /// which agent is limited (ADR 0043), this needs the same filter as
-    /// `agents.list`, or an agent's commands reach people it is not shared
-    /// with.
-    fn deliver_all(&self, message: ToDevice) {
-        let devices = self.devices.lock().expect("not poisoned");
-        for (_, sender, _) in devices.values() {
-            let _ = sender.send(message.clone());
+    /// Sends `message`, which is about `agent`, to the connected devices of
+    /// each person who may talk to it (`Hub::may_talk_to`, the rule of
+    /// `agents.list` whether the agent is served now or not): an agent's
+    /// commands, and their end when it is gone.
+    fn deliver_about(&self, agent: &str, message: ToDevice) {
+        let devices: Vec<(String, Sender<ToDevice>)> = self
+            .devices
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned)
+            .values()
+            .map(|(person, sender, _)| (person.clone(), sender.clone()))
+            .collect();
+        if devices.is_empty() {
+            return;
+        }
+        let host = match self.known_host() {
+            Ok(host) => Some(host),
+            Err(err) => {
+                eprintln!("enclos app: cannot read host person for {agent} broadcast: {err}");
+                None
+            }
+        };
+        for (person, sender) in devices {
+            let allowed = match &host {
+                Some(host) => self.may_talk_to_with_host(host.as_deref(), &person, agent),
+                None => self.audience_allows(&person, agent),
+            };
+            if allowed {
+                let _ = sender.send(message.clone());
+            }
         }
     }
 
@@ -1100,10 +1250,11 @@ impl Hub {
             Ok(answer) => answer,
             Err(why) => return Ok(Err(why)),
         };
-        let commands = self.commands.lock().expect("not poisoned");
+        let host = store.host_person().map_err(|e| e.to_string())?;
+        let commands = self.commands.lock().unwrap_or_else(crate::bridge::poisoned);
         for (agent, commands) in commands.iter() {
             // Only for agents this person is shown
-            if self.sees_agent(person, agent) {
+            if self.sees_agent_with_host(host.as_deref(), person, agent) {
                 answer.push(ToDevice::Commands {
                     agent: agent.clone(),
                     commands: commands.clone(),
@@ -1111,7 +1262,7 @@ impl Hub {
             }
         }
         drop(commands);
-        answer.extend(self.activities_for(store, person));
+        answer.extend(self.activities_for(store, person)?);
         Ok(Ok(answer))
     }
 
@@ -1188,7 +1339,7 @@ impl Hub {
         let open = |hub: &Hub| {
             hub.plugins
                 .lock()
-                .expect("not poisoned")
+                .unwrap_or_else(crate::bridge::poisoned)
                 .contains_key(agent)
         };
         if open(self) {
@@ -1207,16 +1358,16 @@ impl Hub {
         let opening = Arc::clone(
             self.opening
                 .lock()
-                .expect("not poisoned")
+                .unwrap_or_else(crate::bridge::poisoned)
                 .entry(agent.to_owned())
                 .or_default(),
         );
-        let _opening = opening.lock().expect("not poisoned");
+        let _opening = opening.lock().unwrap_or_else(crate::bridge::poisoned);
         if open(self) {
             return Ok(());
         }
         // The Home the bridge chose for it, which the runtime takes from
-        // the `hello` (ADR 0067, proposed): none once it was forgotten.
+        // the `hello` (ADR 0067): none once it was forgotten.
         let home = self
             .store()
             .and_then(|store| store.home_of(agent).map_err(|e| e.to_string()))?
@@ -1236,9 +1387,9 @@ impl Hub {
         if hello.capabilities.contains(&Capability::Approval)
             && let Some((sandbox, _)) = agent.split_once('/')
             && let Ok(name) = sandbox.parse()
-            && let Ok(text) =
-                crate::engine::Engine::open(self.layout.clone(), crate::state::Wait::Background)
-                    .access_context(&name)
+            && let Ok(text) = self
+                .engine(crate::state::Wait::Background)
+                .access_context(&name)
         {
             let _ = writer.send(FromBridge::PolicyContext { text });
         }
@@ -1275,7 +1426,7 @@ impl Hub {
         let reports_activity = hello.capabilities.contains(&Capability::Activity);
         let reports_tasks = hello.capabilities.contains(&Capability::Tasks);
         {
-            let mut plugins = self.plugins.lock().expect("not poisoned");
+            let mut plugins = self.plugins.lock().unwrap_or_else(crate::bridge::poisoned);
             if plugins.contains_key(agent) {
                 // Opened meanwhile: the plugin takes one bridge connection
                 // at a time, and that one is it
@@ -1294,6 +1445,7 @@ impl Hub {
             plugins.insert(
                 agent.to_owned(),
                 Plugin {
+                    endpoint: Some(endpoint.clone()),
                     capabilities: known(hello.capabilities),
                     generation,
                     out: Arc::new(Mutex::new(PluginOut {
@@ -1309,7 +1461,7 @@ impl Hub {
             // be undone by this insert.
             self.answered
                 .lock()
-                .expect("not poisoned")
+                .unwrap_or_else(crate::bridge::poisoned)
                 .insert(agent.to_owned());
         }
         // A plugin that no longer lists its commands: the ones it listed
@@ -1318,14 +1470,17 @@ impl Hub {
             && self
                 .commands
                 .lock()
-                .expect("not poisoned")
+                .unwrap_or_else(crate::bridge::poisoned)
                 .remove(agent)
                 .is_some();
         if dropped {
-            self.deliver_all(ToDevice::Commands {
-                agent: agent.to_owned(),
-                commands: Vec::new(),
-            });
+            self.deliver_about(
+                agent,
+                ToDevice::Commands {
+                    agent: agent.to_owned(),
+                    commands: Vec::new(),
+                },
+            );
         }
         // A plugin that no longer reports activity: idle, as far as the
         // bridge can tell.
@@ -1364,6 +1519,19 @@ impl Hub {
                         break;
                     }
                 };
+                // Messages and usage reports have their own pace below.
+                // The rest is not stored, but most of it is queued to the
+                // person's devices, whose queues have no bound of their
+                // own: past a burst no turn reaches, a plugin in a loop is
+                // read at a pace.
+                if !matches!(
+                    message.body,
+                    FromPlugin::MessageOut { .. }
+                        | FromPlugin::Usage(_)
+                        | FromPlugin::AgentUsage(_)
+                ) {
+                    hub.pace_signals(&agent);
+                }
                 match message.body {
                     FromPlugin::RoutineResponse(reply) => {
                         hub.routine_response(&store, &agent, &routine_connection, reply);
@@ -1411,7 +1579,21 @@ impl Hub {
                                         );
                                     }
                                 }
-                                _ => {}
+                                // A text message the plugin did not take
+                                // is settled too: left pending, it would go
+                                // again on every connection and the person
+                                // would never learn of it.
+                                Ok(_) => {
+                                    let (label, reason) = text_refusal(error.code);
+                                    if let Err(e) =
+                                        hub.refuse_text(&store, &agent, of.as_str(), label, reason)
+                                    {
+                                        eprintln!(
+                                            "enclos app: text refusal could not be stored: {e}"
+                                        );
+                                    }
+                                }
+                                Err(_) => {}
                             }
                         }
                         hub.question_error(&store, origin(), error.clone());
@@ -1425,7 +1607,7 @@ impl Hub {
                         hub.routine_error(&store, &agent, &routine_connection, error);
                     }
                     // Every task the runtime holds now, whole: the cards in
-                    // the agent's Home follow it (ADR 0066, proposed).
+                    // the agent's Home follow it (ADR 0066).
                     FromPlugin::HeldTasks { tasks } => {
                         let result = hub.held_tasks_report(&store, &agent, tasks);
                         if let Err((_, why)) = &result {
@@ -1516,7 +1698,7 @@ impl Hub {
                         hub.pace(&agent);
                         // A runtime's task event keeps its task, cleaned
                         // here; one without a usable task is its text alone,
-                        // as a `notify` (ADR 0071, proposed).
+                        // as a `notify` (ADR 0071).
                         let task_event = match (kind, task_event) {
                             (OutKind::TaskEvent, Some(event)) => {
                                 let sandbox = agent.split_once('/').map_or("", |(s, _)| s);
@@ -1585,7 +1767,13 @@ impl Hub {
                         let conversation = if group.is_some() {
                             Some(conversation)
                         } else {
-                            let host = hub.known_host();
+                            let host = match store.host_person() {
+                                Ok(host) => host,
+                                Err(e) => {
+                                    hub.kept_by_plugin(&agent, &acks, &e.to_string());
+                                    break;
+                                }
+                            };
                             match destination(&store, host.as_deref(), &agent, conversation) {
                                 Ok(conversation) => conversation,
                                 Err(e) => {
@@ -1742,12 +1930,15 @@ impl Hub {
                         let commands = commands_for_devices(commands);
                         hub.commands
                             .lock()
-                            .expect("not poisoned")
+                            .unwrap_or_else(crate::bridge::poisoned)
                             .insert(agent.clone(), commands.clone());
-                        hub.deliver_all(ToDevice::Commands {
-                            agent: agent.clone(),
-                            commands,
-                        });
+                        hub.deliver_about(
+                            &agent,
+                            ToDevice::Commands {
+                                agent: agent.clone(),
+                                commands,
+                            },
+                        );
                     }
                     // A tool the agent runs, for one of its own agent's
                     // conversations: passed on live, not kept.
@@ -1793,7 +1984,7 @@ impl Hub {
                         }
                     }
                     // What the agent is doing: kept while it is connected,
-                    // passed on live (ADR 0068, proposed).
+                    // passed on live (ADR 0068).
                     FromPlugin::Activity(activity) if reports_activity => {
                         let activity = activity
                             .cleaned(now(), |c| approvals::speaks_in(&store, &agent, c.as_str()));
@@ -1865,7 +2056,7 @@ impl Hub {
             hub.task_details_disconnected(&store, &agent, &routine_connection);
             // Closed: the next message to this agent opens it again. A group
             // turn it was running gets no reply on this connection.
-            let mut plugins = hub.plugins.lock().expect("not poisoned");
+            let mut plugins = hub.plugins.lock().unwrap_or_else(crate::bridge::poisoned);
             let current = plugins.get(&agent).map(|p| p.generation) == Some(generation);
             if current {
                 plugins.remove(&agent);
@@ -2005,12 +2196,46 @@ impl Hub {
             .refuse_incoming(id, agent, reason)
             .map_err(|e| e.to_string())?
         {
-            let devices = self.devices.lock().expect("not poisoned");
+            let devices = self.devices.lock().unwrap_or_else(crate::bridge::poisoned);
             if let Some((_, sender, _)) = devices.get(&device) {
                 let of = MessageId::new(operation).map_err(|e| e.to_string())?;
                 let _ = sender.send(operation_failed(of, reason));
             }
         }
+        Ok(())
+    }
+
+    /// Settles a person's text message the agent's plugin answered with an
+    /// error, and tells the device that sent it if it is connected; the
+    /// notice reaches devices with the conversation's history. The reason is
+    /// the bridge's own words, as for files.
+    fn refuse_text(
+        self: &Arc<Hub>,
+        store: &Store,
+        agent: &str,
+        id: &str,
+        label: &str,
+        reason: &str,
+    ) -> Result<(), String> {
+        let Some((device, operation)) = store
+            .refuse_text(id, agent, label, reason)
+            .map_err(|e| e.to_string())?
+        else {
+            return Ok(());
+        };
+        {
+            let devices = self.devices.lock().unwrap_or_else(crate::bridge::poisoned);
+            if let Some((_, sender, _)) = devices.get(&device) {
+                let of = MessageId::new(operation).map_err(|e| e.to_string())?;
+                let _ = sender.send(operation_failed(of, &format!("{label}. {reason}")));
+            }
+        }
+        let _ = store.log(
+            None,
+            None,
+            "message refused by the agent's channel",
+            Some(agent),
+        );
         Ok(())
     }
 
@@ -2039,7 +2264,7 @@ impl Hub {
         // The plugins lock is let go before writing: a write waits for the
         // plugin to read, up to the plugin leg's write timeout
         let (out, generation, takes_files, takes_images) = {
-            let plugins = self.plugins.lock().expect("not poisoned");
+            let plugins = self.plugins.lock().unwrap_or_else(crate::bridge::poisoned);
             let Some(plugin) = plugins.get(agent) else {
                 return Err(format!("{agent}'s app channel closed").into());
             };
@@ -2050,8 +2275,8 @@ impl Hub {
                 plugin.capabilities.contains(&Capability::IncomingImages),
             )
         };
-        let host = self.known_host();
-        let mut plugin = out.lock().expect("not poisoned");
+        let host = store.host_person().map_err(|e| e.to_string())?;
+        let mut plugin = out.lock().unwrap_or_else(crate::bridge::poisoned);
         let mut blocked = HashSet::new();
         for message in pending {
             if blocked.contains(&message.conversation) {
@@ -2108,7 +2333,7 @@ impl Hub {
             let from_host = host.as_deref() == Some(message.person.as_str());
             // A message with files is never signed: the signature covers its
             // text, not its files, so it would vouch for bytes it never saw
-            // (ADR 0077, proposed).
+            // (ADR 0077).
             let signed = if files.is_empty() {
                 self.host_signature(store, agent, &message, from_host)
             } else {
@@ -2131,7 +2356,7 @@ impl Hub {
                 // Ended: the next try opens a new one
                 plugin.writer.shutdown();
                 drop(plugin);
-                let mut plugins = self.plugins.lock().expect("not poisoned");
+                let mut plugins = self.plugins.lock().unwrap_or_else(crate::bridge::poisoned);
                 if plugins.get(agent).map(|p| p.generation) == Some(generation) {
                     plugins.remove(agent);
                 }
@@ -2178,20 +2403,24 @@ impl Hub {
         // said so whether or not its channel ever answered (A3, A4), and only
         // this read tells. A channel that never answered pays the read and
         // then answers without waiting (A5).
-        let state =
-            match crate::engine::Engine::open(self.layout.clone(), crate::state::Wait::Command)
-                .sandbox_state(&name)
-            {
-                Ok(state) => state,
-                Err(_) => return Hold::Fallback(failure.why.clone()),
-            };
+        let state = match self
+            .engine(crate::state::Wait::Command)
+            .sandbox_state(&name)
+        {
+            Ok(state) => state,
+            Err(_) => return Hold::Fallback(failure.why.clone()),
+        };
         match state {
             SandboxState::Stopped | SandboxState::Created => Hold::Stopped,
             SandboxState::Running => {
                 // The guard is released here, before a retry takes the plugin
                 // locks: `open_plugin` inserts into this set while it holds
                 // `plugins`, so the two are never taken the other way round.
-                let answered = self.answered.lock().expect("not poisoned").contains(agent);
+                let answered = self
+                    .answered
+                    .lock()
+                    .unwrap_or_else(crate::bridge::poisoned)
+                    .contains(agent);
                 if !answered {
                     return Hold::Fallback(failure.why.clone());
                 }
@@ -2223,9 +2452,11 @@ impl Hub {
     }
 
     /// The bridge's signature of `message` as it now goes to `agent`'s
-    /// plugin (ADR 0077, proposed): only for the host's person's message in
-    /// a direct conversation, which a device sent, and only when the bridge
-    /// holds its signing key. Signed as it is sent, so that a message
+    /// plugin (ADR 0077): only for the host's person's message in
+    /// a direct conversation, which a device sent and the person wrote
+    /// (not a held task's answer, whose text the bridge composes around
+    /// the agent's own words), and only when the bridge holds its signing
+    /// key. Signed as it is sent, so that a message
     /// waiting for its plugin is fresh when it arrives. A conversation whose
     /// members cannot be read is not known to be direct: its message goes
     /// unsigned, as any other person's, rather than not at all.
@@ -2240,7 +2471,10 @@ impl Hub {
         let direct = store
             .members(&message.conversation)
             .is_ok_and(|members| members.is_empty());
-        if !from_host || !direct {
+        // A text the bridge composed quotes what the agent wrote (a held
+        // task's title and question): signing it would give the agent's
+        // words the person's authority.
+        if !from_host || !direct || message.composed {
             return None;
         }
         let statement = enclos_protocol::decision::HostMessage {
@@ -2585,11 +2819,23 @@ pub fn serve(
         .with_pausing(pausing)
         .with_push(pusher, push.host),
     );
+    // Before the first caller, then while the bridge runs: the transport's
+    // settings change without the bridge being told.
+    hub.note_exposure(transport.exposure(port));
+    {
+        let hub = Arc::clone(&hub);
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(EXPOSURE_EVERY);
+                hub.note_exposure(transport.exposure(port));
+            }
+        });
+    }
     serve_on(listener, hub, RETRY);
     Ok(())
 }
 
-/// How the bridge pushes (ADR 0065, proposed): the file of the key it
+/// How the bridge pushes (ADR 0065): the file of the key it
 /// sends with, read whenever it changes, and the host's name, which each
 /// push carries and its preview is bound to.
 pub struct Push {
@@ -2694,6 +2940,16 @@ fn serve_on(listener: TcpListener, hub: Arc<Hub>, retry: Duration) {
     }
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
+        if hub
+            .closed
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned)
+            .is_some()
+        {
+            // Open to callers the transport does not name: closed, as the
+            // stream drops, the pairing page and the boards included
+            continue;
+        }
         if hub.waiting.fetch_add(1, Ordering::Relaxed) >= MAX_WAITING {
             // Too many callers mid-handshake: closed, as the stream drops
             hub.waiting.fetch_sub(1, Ordering::Relaxed);
@@ -2754,6 +3010,23 @@ const STALLED: &str = "took nothing the bridge sent for too long";
 /// The caller sent no first message within [`HANDSHAKE`].
 const TOO_SLOW: &str = "no first message in time";
 
+/// What a person reads when the agent's plugin answered their text message
+/// with an error: the notice's label and its reason. A refusal says the
+/// message was not delivered. Any other code says only that it was not
+/// confirmed, since the runtime may have it: OpenClaw's plugin answers so
+/// when a turn it started failed. Never the plugin's own text.
+fn text_refusal(code: ErrorCode) -> (&'static str, &'static str) {
+    match code {
+        ErrorCode::NotAllowed | ErrorCode::Unsupported | ErrorCode::Conflict => {
+            ("Not delivered", "The agent's runtime refused it.")
+        }
+        _ => (
+            "Not confirmed",
+            "The agent's runtime did not confirm it took this message. If no answer comes, send it again.",
+        ),
+    }
+}
+
 /// The answer to provisioning operation `of` that failed, in the engine's
 /// or the installer's words, cut so it fits one device-leg message: an
 /// installer's message is read from up to 64 KiB of its output, and one
@@ -2808,7 +3081,7 @@ enum Unread {
 
 /// `body` as a device gets it: a task event, to a device that does not
 /// draw them (`task_events`) or kept without its task, is the runtime's text
-/// as a `notify`, as before task events (ADR 0071, proposed).
+/// as a `notify`, as before task events (ADR 0071).
 pub(super) fn for_device(body: ToDevice, task_events: bool) -> ToDevice {
     match body {
         ToDevice::Message(mut m) => {
@@ -3015,7 +3288,7 @@ impl Hub {
     /// without a line in the log or a question to the transport.
     fn may_refuse_aloud(&self, address: &str) -> bool {
         let minute = now() / 60;
-        let mut refusals = self.refusals.lock().expect("not poisoned");
+        let mut refusals = self.refusals.lock().unwrap_or_else(crate::bridge::poisoned);
         if refusals.len() > 1024 {
             refusals.retain(|_, (m, _)| *m == minute);
         }
@@ -3028,11 +3301,56 @@ impl Hub {
         *count <= REFUSALS_PER_MINUTE
     }
 
+    /// Takes in what the transport's settings say of the bridge's port, and
+    /// says so when it changes what the bridge does. Settings that cannot
+    /// be read change nothing: a bridge closed stays closed, and one open
+    /// stays behind the transport's own answer about each caller.
+    fn note_exposure(&self, exposure: Exposure) {
+        if let Exposure::Unknown(why) = &exposure {
+            if !self.exposure_unread.swap(true, Ordering::Relaxed) {
+                eprintln!(
+                    "enclos app: cannot check how {} serves the bridge's port: {why}",
+                    self.transport
+                );
+            }
+            return;
+        }
+        self.exposure_unread.store(false, Ordering::Relaxed);
+        let why = exposure.closes();
+        let mut closed = self.closed.lock().unwrap_or_else(crate::bridge::poisoned);
+        if *closed == why {
+            return;
+        }
+        match &why {
+            Some(why) => eprintln!(
+                "enclos app: closed to every caller until this changes: {why}. The bridge looks again every {} s.",
+                EXPOSURE_EVERY.as_secs()
+            ),
+            None => eprintln!("enclos app: open to devices again"),
+        }
+        *closed = why;
+    }
+
+    /// A place among the waiting callers at `address`, unless it holds
+    /// [`MAX_WAITING_PER_CALLER`] already.
+    fn caller_place(self: &Arc<Hub>, address: &str) -> Option<CallerPlace> {
+        let mut callers = self
+            .waiting_callers
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned);
+        let held = callers.entry(address.to_owned()).or_insert(0);
+        if *held >= MAX_WAITING_PER_CALLER {
+            return None;
+        }
+        *held += 1;
+        Some(CallerPlace(Arc::clone(self), address.to_owned()))
+    }
+
     fn over_refusals(&self, address: &str) -> bool {
         let minute = now() / 60;
         self.refusals
             .lock()
-            .expect("not poisoned")
+            .unwrap_or_else(crate::bridge::poisoned)
             .get(address)
             .is_some_and(|(m, count)| *m == minute && *count >= REFUSALS_PER_MINUTE)
     }
@@ -3094,6 +3412,14 @@ fn connection(
     };
     let (Some(person), Some(address)) = (login, address) else {
         return Err(refuse(None, None, hub.transport.no_login()));
+    };
+    // Before the transport is asked who calls, which costs a command
+    let Some(caller_place) = hub.caller_place(&address) else {
+        return Err(refuse(
+            None,
+            Some(&person),
+            "too many of its connections are waiting to authenticate",
+        ));
     };
     let caller = (hub.whois)(&address)
         .map_err(|e| refuse(None, Some(&person), &format!("cannot tell who calls: {e}")))?;
@@ -3227,8 +3553,22 @@ fn connection(
                 .and_then(|key| Ok((key, decode("proof", &proof)?, decode("sig", &sig)?)));
             let (device_key, proof, sig) =
                 decoded.map_err(|e| unusable_first(&mut link, None, bad_field(&first.id, e)))?;
+            // A refused pairing counts against its address as any other
+            // refusal does: a loop of bad proofs is neither logged past the
+            // minute's few nor answered (`over_refusals`).
             let device = pair(
-                &store, &mut link, &caller, &noise_key, name, device_key, proof, sig, push,
+                &store,
+                &mut link,
+                &caller,
+                &noise_key,
+                name,
+                device_key,
+                proof,
+                sig,
+                push,
+                &|why| {
+                    refuse(None, Some(&person), why);
+                },
             )?;
             let _ = store.log(Some(&device.id), Some(&person), "paired", None);
             device
@@ -3243,7 +3583,7 @@ fn connection(
     };
     hub.open_item_devices
         .lock()
-        .expect("not poisoned")
+        .unwrap_or_else(crate::bridge::poisoned)
         .remove(&device.id);
     store
         .set_quiet_decisions(
@@ -3253,10 +3593,13 @@ fn connection(
         .map_err(|error| error.to_string())?;
     link.send(ToDevice::Authenticated {
         person: person.clone(),
-        capabilities: hub.capabilities(&person),
+        capabilities: hub
+            .capabilities_in(&store, &person)
+            .map_err(|e| e.to_string())?,
     })?;
     // Authenticated: no longer among the callers that are few at once
     drop(waiting);
+    drop(caller_place);
     let _ = store.device_seen(&device.id);
     let _ = store.log(Some(&device.id), Some(&person), "connected", None);
     hub.ensure_homes(&store);
@@ -3267,10 +3610,13 @@ fn connection(
     link.pause_subset = device_capabilities.contains(&Capability::PauseSubset);
     let this = hub.generations.fetch_add(1, Ordering::Relaxed);
     {
-        let mut devices = hub.devices.lock().expect("not poisoned");
+        let mut devices = hub.devices.lock().unwrap_or_else(crate::bridge::poisoned);
         hub.question_device_capabilities(&device.id, &device_capabilities);
         devices.insert(device.id.clone(), (person.clone(), sender, this));
-        let mut pause_devices = hub.pause_devices.lock().expect("not poisoned");
+        let mut pause_devices = hub
+            .pause_devices
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned);
         if link.pause_state {
             pause_devices.insert(device.id.clone(), this);
         } else {
@@ -3284,11 +3630,14 @@ fn connection(
     let ended = run_session(hub, &store, &mut link, &device, &person, &outbox);
     {
         // Only this connection's route: the device may have connected again
-        let mut devices = hub.devices.lock().expect("not poisoned");
+        let mut devices = hub.devices.lock().unwrap_or_else(crate::bridge::poisoned);
         if devices.get(&device.id).map(|d| d.2) == Some(this) {
             devices.remove(&device.id);
             hub.question_device_capabilities(&device.id, &[]);
-            let mut pause_devices = hub.pause_devices.lock().expect("not poisoned");
+            let mut pause_devices = hub
+                .pause_devices
+                .lock()
+                .unwrap_or_else(crate::bridge::poisoned);
             if pause_devices.get(&device.id) == Some(&this) {
                 pause_devices.remove(&device.id);
             }
@@ -3315,6 +3664,7 @@ fn pair(
     proof: Vec<u8>,
     sig: Vec<u8>,
     push: Option<enclos_protocol::device::PushToken>,
+    log_refusal: &dyn Fn(&str),
 ) -> Result<Device, String> {
     let person = caller.login.as_str();
     // Shown at the terminal that decides, and in `app devices`
@@ -3323,7 +3673,7 @@ fn pair(
         let _ = link.send(ToDevice::PairRefused {
             reason: why.to_owned(),
         });
-        let _ = store.log(None, Some(person), "refused", Some(why));
+        log_refusal(why);
         why.to_owned()
     };
     let codes = store.open_pairings().map_err(|e| e.to_string())?;
@@ -3388,12 +3738,7 @@ fn pair(
         // The pong a ping asked for goes out now, not with the next message.
         if left || link.socket.flush().is_err() {
             let _ = store.decide_pairing(&code, "gone");
-            let _ = store.log(
-                None,
-                Some(person),
-                "refused",
-                Some("the device left before the answer"),
-            );
+            log_refusal("the device left before the answer");
             return Err("the device left before the answer".to_owned());
         }
     };
@@ -3462,6 +3807,23 @@ pub(super) fn kept_token(
     None
 }
 
+/// Whether `device` is still paired with the key it connected with: false
+/// once it was unpaired, or paired again with another key.
+fn still_paired(store: &Store, device: &Device) -> Result<bool, String> {
+    Ok(store
+        .device(&device.id)
+        .map_err(|e| e.to_string())?
+        .is_some_and(|d| d.noise_key == device.noise_key))
+}
+
+/// Closes the connection of a device unpaired while it was connected, and
+/// says why it ended.
+fn cut_off(link: &mut Link) -> String {
+    let _ = link.socket.close(None);
+    let _ = link.socket.flush();
+    UNPAIRED.to_owned()
+}
+
 fn run_session(
     hub: &Arc<Hub>,
     store: &Store,
@@ -3481,14 +3843,8 @@ fn run_session(
             return Err(SILENT.to_owned());
         }
         // Unpaired since the last message: it gets nothing more
-        if store
-            .device(&device.id)
-            .map_err(|e| e.to_string())?
-            .is_none_or(|d| d.noise_key != device.noise_key)
-        {
-            let _ = link.socket.close(None);
-            let _ = link.socket.flush();
-            return Err(UNPAIRED.to_owned());
+        if !still_paired(store, device)? {
+            return Err(cut_off(link));
         }
         drain(hub, store, link, &device.id, person, outbox, &mut sent)?;
         let message = match link.receive() {
@@ -3504,6 +3860,15 @@ fn run_session(
             }
             Err(Unread::Ended(why)) => return Err(why),
         };
+        #[cfg(test)]
+        if let Some(hook) = hub
+            .received
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned)
+            .as_ref()
+        {
+            hook(&message.body);
+        }
         match message.body {
             FromDevice::UsageGet {
                 since,
@@ -3512,188 +3877,22 @@ fn run_session(
                 sandbox,
                 agent,
                 cost,
-            } => {
-                let since = i64::try_from(since).unwrap_or(i64::MAX);
-                let max = enclos_protocol::usage::MAX_OFFSET;
-                let offset = offset.unwrap_or(0);
-                // A series of more buckets than it holds would leave the
-                // window's start blank: refused, as a wrong bucket is.
-                let now = crate::bridge::store::now();
-                let refused = match bucket {
-                    Some(b) if !enclos_protocol::usage::BUCKETS.contains(&b) => {
-                        Some("A usage bucket is an hour (3600) or a day (86400).".to_owned())
-                    }
-                    Some(b)
-                        if (now - since.min(now)) / i64::from(b) + 1
-                            > i64::try_from(enclos_protocol::usage::MAX_POINTS)
-                                .unwrap_or(i64::MAX) =>
-                    {
-                        Some(format!(
-                            "A usage series holds at most {} buckets: ask for days over a longer window.",
-                            enclos_protocol::usage::MAX_POINTS
-                        ))
-                    }
-                    _ if offset.abs() > max => {
-                        Some("A device's offset from UTC is at most 14 hours.".to_owned())
-                    }
-                    _ if agent.is_some() && sandbox.is_none() => {
-                        Some("A usage window of one agent names its sandbox too.".to_owned())
-                    }
-                    _ if [&sandbox, &agent].iter().any(|name| {
-                        name.as_deref()
-                            .is_some_and(|n| n.is_empty() || n.chars().count() > MAX_SCOPE_CHARS)
-                    }) =>
-                    {
-                        Some(
-                            "A usage window names a sandbox or an agent of at most 128 characters."
-                                .to_owned(),
-                        )
-                    }
-                    _ => None,
-                };
-                let scope = match (sandbox.as_deref(), agent.as_deref()) {
-                    (Some(sandbox), Some(agent)) => {
-                        crate::bridge::store::Scope::Agent { sandbox, agent }
-                    }
-                    (Some(sandbox), None) => crate::bridge::store::Scope::Sandbox(sandbox),
-                    _ => crate::bridge::store::Scope::Host,
-                };
-                // The agents' calls outside app conversations are the
-                // host's person's to see, as the host is.
-                let outside = hub.known_host().as_deref() == Some(person);
-                let read = match refused {
-                    Some(_) => Ok((Default::default(), Vec::new())),
-                    None => {
-                        // Read each time, so a price the user corrects
-                        // applies without a restart; the bundled list is
-                        // read once.
-                        let prices = crate::pricing::PriceList::load(&hub.layout.prices_file());
-                        if let Some(line) = prices_refusal_to_log(&prices.override_read) {
-                            eprintln!(
-                                "enclos app: {} was not read ({line}): the bundled prices alone are used",
-                                prices.override_file.display()
-                            );
-                        }
-                        // For the host's person, every call the agents'
-                        // runtimes recorded, as `enclos usage` shows them
-                        // (issue #366): board work too, which no plugin
-                        // reports.
-                        let runtime = match outside {
-                            true => hub.runtime_hours(&authority::device_actor(
-                                person,
-                                &device.id,
-                                Some(&message.id.to_string()),
-                            )),
-                            false => None,
-                        };
-                        store
-                            .usage_report_with(
-                                &crate::bridge::store::WindowAsk {
-                                    owner: Some(person),
-                                    since,
-                                    outside,
-                                    series: bucket.map(|b| (b, offset)),
-                                    scope,
-                                    sum: scope != crate::bridge::store::Scope::Host,
-                                },
-                                &prices.list,
-                                runtime.as_deref(),
-                            )
-                            .and_then(|window| {
-                                let mut reporters = match outside {
-                                    true => store.outside_reporters()?,
-                                    false => Vec::new(),
-                                };
-                                // Read from its records: every call counted.
-                                if let Some(runtime) = &runtime {
-                                    reporters.extend(runtime.agents.iter().cloned());
-                                }
-                                Ok((window, reporters))
-                            })
-                    }
-                };
-                match (refused, read) {
-                    (Some(why), _) => link.send(ToDevice::Error(ErrorBody {
-                        of: Some(message.id),
-                        code: ErrorCode::BadMessage,
-                        message: why,
-                    }))?,
-                    (None, Ok((window, reporters))) => {
-                        let crate::bridge::store::Window {
-                            mut agents,
-                            mut sandboxes,
-                            series,
-                            mut sum,
-                        } = window;
-                        // Costs, and the sandboxes' totals, to a device that
-                        // asks for them: its rows are the fewer for it. A
-                        // window of one sandbox or agent always has them.
-                        let costed = cost || scope != crate::bridge::store::Scope::Host;
-                        let cap = match (bucket, costed) {
-                            (Some(_), false) => {
-                                enclos_protocol::usage::MAX_REPORT_AGENTS_WITH_SERIES
-                            }
-                            (None, false) => enclos_protocol::usage::MAX_REPORT_AGENTS,
-                            (Some(_), true) => {
-                                enclos_protocol::usage::MAX_COSTED_AGENTS_WITH_SERIES
-                            }
-                            (None, true) => enclos_protocol::usage::MAX_COSTED_AGENTS,
-                        };
-                        if !costed {
-                            sandboxes.clear();
-                        }
-                        if agents.len() > cap {
-                            // The heaviest, then back in name order; a stable
-                            // sort keeps names in order among equals.
-                            agents.sort_by_key(|(_, total, _)| {
-                                std::cmp::Reverse(total.tokens.total())
-                            });
-                            agents.truncate(cap);
-                            agents.sort_by(|a, b| a.0.cmp(&b.0));
-                        }
-                        let most = enclos_protocol::usage::MAX_REPORT_SANDBOXES;
-                        if sandboxes.len() > most {
-                            sandboxes.sort_by_key(|s| std::cmp::Reverse(s.total.tokens.total()));
-                            sandboxes.truncate(most);
-                            sandboxes.sort_by(|a, b| a.sandbox.cmp(&b.sandbox));
-                        }
-                        // The window holds at most this many buckets
-                        // (refused past them): the latest, should a clock
-                        // have moved.
-                        let cut = sum.len().saturating_sub(enclos_protocol::usage::MAX_POINTS);
-                        sum.drain(..cut);
-                        link.send(ToDevice::UsageReport {
-                            of: message.id,
-                            // The hour that holds `since`, where the sums start.
-                            since: u64::try_from(since.max(0) / 3600 * 3600).unwrap_or(0),
-                            agents: agents
-                                .into_iter()
-                                .map(|(agent, total, cost)| enclos_protocol::usage::AgentUsage {
-                                    // Its calls outside the app counted, as
-                                    // its plugin said it reports them.
-                                    outside: reporters.contains(&agent),
-                                    agent,
-                                    total,
-                                    cost: costed.then_some(cost),
-                                })
-                                .collect(),
-                            outside,
-                            bucket,
-                            series,
-                            sandboxes,
-                            sum,
-                        })?;
-                    }
-                    (None, Err(e)) => {
-                        eprintln!("enclos app: usage could not be read: {e}");
-                        link.send(ToDevice::Error(ErrorBody {
-                            of: Some(message.id),
-                            code: ErrorCode::Internal,
-                            message: "The bridge could not read usage.".into(),
-                        }))?;
-                    }
-                }
-            }
+            } => runtime_usage::usage_get(
+                hub,
+                store,
+                link,
+                device,
+                person,
+                message.id,
+                runtime_usage::Asked {
+                    since,
+                    bucket,
+                    offset,
+                    sandbox,
+                    agent,
+                    cost,
+                },
+            )?,
             FromDevice::Audit { before } => {
                 let response = hub
                     .host_audit(store, device, person, message.id, before)
@@ -3762,6 +3961,9 @@ fn run_session(
                 revision,
                 answer,
             } => {
+                if !still_paired(store, device)? {
+                    return Err(cut_off(link));
+                }
                 let request = questions::AnswerRequest {
                     question,
                     revision,
@@ -3817,7 +4019,7 @@ fn run_session(
                         // kept for an agent that cannot be reached yet. The
                         // answer is not held, and the reply is not errored, as
                         // before #376.
-                        let given = send(
+                        let given = send_written(
                             hub,
                             store,
                             device,
@@ -3825,6 +4027,7 @@ fn run_session(
                             message.id.clone(),
                             said.text,
                             SendWait::Never,
+                            Wrote::Bridge,
                         );
                         let refused = match &given {
                             Ok(Some(ToDevice::Error(error)))
@@ -3934,12 +4137,9 @@ fn run_session(
                 let result = hub
                     .policy_authority(store, device, person, &sandbox)
                     .and_then(|name| {
-                        crate::engine::Engine::open(
-                            hub.layout.clone(),
-                            crate::state::Wait::Background,
-                        )
-                        .mobile_policy_preview(&name, &base, &change)
-                        .map_err(|e| e.to_string())
+                        hub.engine(crate::state::Wait::Background)
+                            .mobile_policy_preview(&name, &base, &change)
+                            .map_err(|e| e.to_string())
                     });
                 match result {
                     Ok(mut preview) => {
@@ -4135,7 +4335,11 @@ fn run_session(
                     continue;
                 };
                 // A Home is the bridge's to make, for the host's person.
-                if !hub.serves(&agent) || is_home(conversation.as_str()) {
+                if is_home(conversation.as_str())
+                    || !hub
+                        .sees_agent_in(store, person, &agent)
+                        .map_err(|e| e.to_string())?
+                {
                     continue;
                 }
                 let (_, _, owner) = store
@@ -4250,7 +4454,7 @@ fn run_session(
                 if open_items {
                     hub.open_item_devices
                         .lock()
-                        .expect("not poisoned")
+                        .unwrap_or_else(crate::bridge::poisoned)
                         .insert(device.id.clone());
                 }
                 for id in store.deletions(person).map_err(|e| e.to_string())? {
@@ -4258,7 +4462,7 @@ fn run_session(
                         link.send(ToDevice::ConversationDeleted { conversation })?;
                     }
                 }
-                if hub.known_host().as_deref() == Some(person) {
+                if store.host_person().map_err(|e| e.to_string())?.as_deref() == Some(person) {
                     // A log that cannot be read must not end the device's session.
                     if let Err(e) = hub.dismiss_probe_requests(store) {
                         eprintln!("enclos app approvals: {e}");
@@ -4272,7 +4476,7 @@ fn run_session(
                             log_too_large(store, &device.id, person, &what, &body);
                         }
                     }
-                    // Every kept task, whatever `since` (ADR 0068, proposed)
+                    // Every kept task, whatever `since` (ADR 0068)
                     for task in hub.tasks_for_sync(store, person)? {
                         let what = format!("task {}", task.id);
                         let body = ToDevice::Task { task };
@@ -4303,9 +4507,10 @@ fn run_session(
                     store.pending_questions_for(person)
                 }
                 .map_err(|e| e.to_string())?;
+                let host = store.host_person().map_err(|e| e.to_string())?;
                 for question in questions {
                     if link.supports_question(&question.info.definition)
-                        && hub.shows_question(person, &question.info.definition)
+                        && hub.shows_question_with_host(host.as_deref(), person, &question.info)
                     {
                         link.send(ToDevice::Question {
                             question: question.info,
@@ -4335,7 +4540,7 @@ fn run_session(
                 // Read before the history: a message stored after it has a
                 // higher `seq`
                 let newest = store.newest_seq().map_err(|e| e.to_string())?;
-                let last = send_history(hub, store, link, &device.id, person, since)?;
+                let cursor = send_history(hub, store, link, &device.id, person, since)?;
                 if open_items {
                     for frame in hub.open_item_frames(store, person)? {
                         link.send(frame)?;
@@ -4346,7 +4551,9 @@ fn run_session(
                 {
                     match pausing.state() {
                         Ok(view) => {
-                            let is_host = hub.known_host().as_deref() == Some(person);
+                            let is_host =
+                                store.host_person().map_err(|e| e.to_string())?.as_deref()
+                                    == Some(person);
                             let body = view.to_device_message(is_host);
                             if fits_device(&body) {
                                 link.send(body)?;
@@ -4362,13 +4569,13 @@ fn run_session(
                         }
                     }
                 }
-                link.send(ToDevice::Synced { seq: last })?;
+                link.send(ToDevice::Synced { seq: cursor.synced })?;
                 // What was stored meanwhile is in the history above, or
                 // comes after it. A `since` past every stored message (an
                 // `app.db` restored from an older copy) is not taken as sent,
                 // or the messages up to it would never reach the device.
-                let shown = if last > since {
-                    last
+                let shown = if cursor.sent > since {
+                    cursor.sent
                 } else {
                     since.min(newest)
                 };
@@ -4376,6 +4583,30 @@ fn run_session(
             }
             FromDevice::AttachmentGet { attachment, offset } => {
                 send_attachment(hub, store, link, person, &attachment, offset, message.id)?;
+            }
+            FromDevice::Artefacts { sandbox } => {
+                // As for a fetch below: pairing is read again now the
+                // request is in, so an unpaired device's list request gets
+                // no answer, neither the list nor its refusal.
+                if !still_paired(store, device)? {
+                    return Err(cut_off(link));
+                }
+                artefacts::list(hub, store, link, person, &sandbox, message.id)?;
+            }
+            // No bridge fetches artefacts yet: the offset is never read.
+            FromDevice::ArtefactGet {
+                sandbox,
+                artefact,
+                offset: _,
+            } => {
+                // Pairing is read again now the request is in: the check at
+                // the top of the loop ran before `receive`, which may have
+                // waited while the device was unpaired. An unpaired device's
+                // fetch gets no answer, not even its refusal.
+                if !still_paired(store, device)? {
+                    return Err(cut_off(link));
+                }
+                artefacts::get(hub, store, link, person, &sandbox, &artefact, message.id)?;
             }
             FromDevice::PushTokenUpdate(push) => {
                 if let Some(token) = kept_token(store, &device.id, person, push) {
@@ -4434,7 +4665,7 @@ fn drain(
                 if let Some(after) = *sent
                     && m.seq > after
                 {
-                    *sent = Some(send_history(hub, store, link, device, person, after)?);
+                    *sent = Some(send_history(hub, store, link, device, person, after)?.sent);
                 }
             }
             other => link.send(other)?,
@@ -4443,12 +4674,29 @@ fn drain(
     Ok(())
 }
 
+/// Cursors produced by `send_history`.
+///
+/// `synced` is the held contiguous watermark reported in `ToDevice::Synced`
+/// (never advancing past a withheld pending ordinary question), while `sent`
+/// tracks the newest `seq` already examined/delivered on this connection so
+/// subsequent live outbox events do not replay already-sent later messages.
+struct HistoryCursor {
+    synced: i64,
+    sent: i64,
+}
+
 /// Sends the messages of `person`'s conversations after `since`, in `seq`
-/// order, each after its question's current metadata; the newest `seq`
-/// passed, or `since` when none. A message whose frame is too large for a
-/// device is passed over, said on stderr and in `enclos app log`, and
-/// counted as passed, so neither this connection nor the device's next
-/// sync stops at it.
+/// order, each after its question's current metadata, plus any previously
+/// withheld question ask messages for `device` whose `seq <= since` once they
+/// are no longer withheld (permission returned while pending, or settled).
+/// Active pending ordinary questions for agents `person` may not currently
+/// talk to are withheld completely (card and message text, without a
+/// placeholder) and recorded per device without advancing `synced`, so normal
+/// delivery resumes if permission returns while pending or after settlement
+/// even if the client reconnects with a `since` past the withheld question. A
+/// message whose frame is too large for a device is passed over, said on
+/// stderr and in `enclos app log`, and counted as passed, so neither this
+/// connection nor the device's next sync stops at it.
 fn send_history(
     hub: &Hub,
     store: &Store,
@@ -4456,19 +4704,86 @@ fn send_history(
     device: &str,
     person: &str,
     since: i64,
-) -> Result<i64, String> {
-    let mut last = since;
-    for m in store.since(person, since).map_err(|e| e.to_string())? {
-        last = m.seq;
-        if let Some(question) = &m.question
-            && let Some(current) = store.question(question).map_err(|e| e.to_string())?
-            && current.owner == person
-            && link.supports_question(&current.info.definition)
-            && hub.shows_question(person, &current.info.definition)
+) -> Result<HistoryCursor, String> {
+    let host = store.host_person().map_err(|e| e.to_string())?;
+    let mut synced = since;
+    let mut sent = since;
+    let mut withheld = false;
+
+    for m in store
+        .withheld_question_messages(device, person)
+        .map_err(|e| e.to_string())?
+    {
+        if m.seq > since {
+            // Covered in `seq` order by `store.since(person, since)` below.
+            continue;
+        }
+        let Some(question) = m.question.clone() else {
+            continue;
+        };
+        let Some(current) = store.question(&question).map_err(|e| e.to_string())? else {
+            store
+                .clear_withheld_question(device, &question)
+                .map_err(|e| e.to_string())?;
+            continue;
+        };
+        if current.owner != person {
+            store
+                .clear_withheld_question(device, &question)
+                .map_err(|e| e.to_string())?;
+            continue;
+        }
+        if hub.withholds_question_event_with_host(host.as_deref(), person, &current.info) {
+            withheld = true;
+            continue;
+        }
+        if link.supports_question(&current.info.definition)
+            && hub.shows_question_with_host(host.as_deref(), person, &current.info)
         {
             link.send(ToDevice::Question {
                 question: current.info,
             })?;
+        }
+        let what = format!("message {} of conversation {}", m.id, m.conversation);
+        let body = message_frame(store, m)?;
+        if !fits_device(&body) {
+            log_too_large(store, device, person, &what, &body);
+        } else {
+            link.send(body)?;
+        }
+        store
+            .clear_withheld_question(device, &question)
+            .map_err(|e| e.to_string())?;
+    }
+
+    for m in store.since(person, since).map_err(|e| e.to_string())? {
+        sent = m.seq;
+        let clear_question = if m.kind == "question" {
+            m.question.clone()
+        } else {
+            None
+        };
+        if let Some(question) = &m.question
+            && let Some(current) = store.question(question).map_err(|e| e.to_string())?
+            && current.owner == person
+        {
+            if hub.withholds_question_event_with_host(host.as_deref(), person, &current.info) {
+                store
+                    .record_withheld_question(device, question)
+                    .map_err(|e| e.to_string())?;
+                withheld = true;
+                continue;
+            }
+            if link.supports_question(&current.info.definition)
+                && hub.shows_question_with_host(host.as_deref(), person, &current.info)
+            {
+                link.send(ToDevice::Question {
+                    question: current.info,
+                })?;
+            }
+        }
+        if !withheld {
+            synced = m.seq;
         }
         if let Some(task) = &m.held_task
             && let Some(card) = store
@@ -4487,11 +4802,16 @@ fn send_history(
         let body = message_frame(store, m)?;
         if !fits_device(&body) {
             log_too_large(store, device, person, &what, &body);
-            continue;
+        } else {
+            link.send(body)?;
         }
-        link.send(body)?;
+        if let Some(question) = &clear_question {
+            store
+                .clear_withheld_question(device, question)
+                .map_err(|e| e.to_string())?;
+        }
     }
-    Ok(last)
+    Ok(HistoryCursor { synced, sent })
 }
 
 /// The person forgot this host on `device`: its row goes, so its keys
@@ -4499,7 +4819,7 @@ fn send_history(
 /// Audited as `enclos app unpair` is: when the audit log cannot be
 /// written, the device stays paired and the request fails.
 fn forget(hub: &Hub, store: &Store, device: &Device, person: &str) -> Result<(), String> {
-    let engine = crate::engine::Engine::open(hub.layout.clone(), crate::state::Wait::Background);
+    let engine = hub.engine(crate::state::Wait::Background);
     let by = authority::device_actor(person, &device.id, None);
     engine
         .app_access(
@@ -4544,6 +4864,11 @@ const INCOMING: &str = ".incoming";
 /// home: `.enclos-app/media`, beside its socket
 /// (`Layout::agent_app_socket`).
 const INBOX: [&str; 2] = [".enclos-app", "media"];
+
+/// Where any process of a sandbox may drop files for the bridge to list to
+/// paired devices (ADR 0078): `.enclos-app/artefacts`, beside the
+/// plugin's `media` folder.
+const ARTEFACTS: [&str; 2] = [".enclos-app", "artefacts"];
 
 /// The sandbox home of an agent's app socket, which is
 /// `<sandbox home>/.enclos-app/<agent>.sock`.
@@ -4966,7 +5291,7 @@ impl Hub {
     /// bridge could not store.
     fn ended_unstored(&self, agent: &str) {
         let now = std::time::Instant::now();
-        let mut unstored = self.unstored.lock().expect("not poisoned");
+        let mut unstored = self.unstored.lock().unwrap_or_else(crate::bridge::poisoned);
         let failures = match unstored.get(agent) {
             // In a row: within the longest wait, and the pass after it
             Some((n, at)) if now.duration_since(*at) <= Duration::from_secs(120) => n + 1,
@@ -4980,7 +5305,7 @@ impl Hub {
     fn may_reopen(&self, agent: &str) -> bool {
         self.unstored
             .lock()
-            .expect("not poisoned")
+            .unwrap_or_else(crate::bridge::poisoned)
             .get(agent)
             .is_none_or(|(n, at)| at.elapsed() >= reopen_after(*n))
     }
@@ -5193,13 +5518,13 @@ fn rename(
     if hub.plugin(&name).is_ok() {
         // Written outside the plugins lock, as in forward
         let out = {
-            let plugins = hub.plugins.lock().expect("not poisoned");
+            let plugins = hub.plugins.lock().unwrap_or_else(crate::bridge::poisoned);
             plugins.get(&name).map(|plugin| Arc::clone(&plugin.out))
         };
         if let Some(out) = out {
             let _ = out
                 .lock()
-                .expect("not poisoned")
+                .unwrap_or_else(crate::bridge::poisoned)
                 .writer
                 .send(FromBridge::Rename {
                     conversation: conversation.clone(),
@@ -5240,6 +5565,41 @@ fn send(
     text: String,
     waits: SendWait,
 ) -> Result<Option<ToDevice>, String> {
+    send_written(
+        hub,
+        store,
+        device,
+        conversation,
+        id,
+        text,
+        waits,
+        Wrote::Person,
+    )
+}
+
+/// Who wrote the text of a message a device sends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Wrote {
+    /// The person, in the app.
+    Person,
+    /// The bridge, for the person: a held task's answer, composed around
+    /// the task's title and question, which the agent wrote. Sent as the
+    /// person's message, and never signed as their own words.
+    Bridge,
+}
+
+/// [`send`], saying who wrote `text`.
+#[allow(clippy::too_many_arguments)]
+fn send_written(
+    hub: &Arc<Hub>,
+    store: &Store,
+    device: &Device,
+    conversation: &ConversationId,
+    id: MessageId,
+    text: String,
+    waits: SendWait,
+    wrote: Wrote,
+) -> Result<Option<ToDevice>, String> {
     let person = device.person.as_str();
     if store
         .deletion_started(conversation.as_str())
@@ -5268,12 +5628,39 @@ fn send(
     if owner != person {
         return Ok(None);
     }
-    // A runtime reads `/approve`, `/deny`, `/yolo` and `/approvals` as its
-    // own approval commands, from whoever it is told speaks; and a message
-    // carries no proof of who sent it that the plugin could check. So no
-    // one's is passed on: a runtime approval is decided with the app's
-    // buttons, whose decision the bridge signs (ADR 0060).
-    if questions::typed_approval(&text) {
+    // Only a person shown the agent talks to it (`Hub::sees_agent`); in a
+    // group, each of its members. A conversation started before the rule
+    // stays its owner's to read, and takes no more messages.
+    let mut to: Vec<String> = store
+        .members(conversation.as_str())
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|(member, _)| format!("{sandbox}/{member}"))
+        .collect();
+    if to.is_empty() {
+        to.push(format!("{sandbox}/{agent}"));
+    }
+    let host = store.host_person().map_err(|e| e.to_string())?;
+    if !to
+        .iter()
+        .all(|agent| hub.may_talk_to_with_host(host.as_deref(), person, agent))
+    {
+        return Ok(Some(ToDevice::Error(ErrorBody {
+            of: Some(id),
+            code: ErrorCode::NotAllowed,
+            message: "This agent is not shared with you.".into(),
+        })));
+    }
+    // A runtime reads some commands as deciding or skipping its approvals,
+    // from whoever it is told speaks; and a message carries no proof of who
+    // sent it that the plugin could check. So no one's is passed on: a
+    // runtime approval is decided with the app's buttons, whose decision
+    // the bridge signs (ADR 0060). Which commands is each runtime's adapter
+    // to say; in a group, any member's.
+    if to
+        .iter()
+        .any(|agent| crate::runtime::commands::typed_approval(&hub.runtime_of(agent), &text))
+    {
         return Ok(Some(ToDevice::Error(ErrorBody {
             of: Some(id),
             code: ErrorCode::NotAllowed,
@@ -5338,16 +5725,23 @@ fn send(
     }
     // Sent again (the device did not hear back): stored the first time,
     // and given to the agent once, by its first id
-    if let Added::New(seq) = store
-        .add_from_device(
+    let added = match wrote {
+        Wrote::Person => store.add_from_device(
             &origin,
             &stored_as,
             conversation.as_str(),
             person,
             &echo.text,
-        )
-        .map_err(|e| e.to_string())?
-    {
+        ),
+        Wrote::Bridge => store.add_composed_from_device(
+            &origin,
+            &stored_as,
+            conversation.as_str(),
+            person,
+            &echo.text,
+        ),
+    };
+    if let Added::New(seq) = added.map_err(|e| e.to_string())? {
         hub.deliver(
             person,
             ToDevice::Message(ConversationMessage {
@@ -5395,6 +5789,8 @@ mod connection_end_tests {
     pub(super) const PERSON: &str = "victor@example.com";
     const TOKEN: &str = "t0ken";
 
+    #[path = "../../artefacts_tests.rs"]
+    mod artefacts_tests;
     mod incoming_tests;
     mod restart_tests;
 
@@ -6332,7 +6728,7 @@ printf '%s\n' '{"sandbox":"lab","runtime":"hermes","installed":true,"login":"enc
         );
         std::fs::write(layout.data().join("release"), "").unwrap();
         assert!(
-            matches!(device.receive(), Some(ToDevice::RuntimeInstalled { of, sandbox, runtime, login }) if of.as_str() == "install-one" && sandbox == "lab" && runtime == "hermes" && login.contains("hermes setup"))
+            matches!(device.receive(), Some(ToDevice::RuntimeInstalled { of, sandbox, runtime, login, note: None }) if of.as_str() == "install-one" && sandbox == "lab" && runtime == "hermes" && login.contains("hermes setup"))
         );
         // The install's audit entry names the person and device that asked
         assert_eq!(
@@ -7066,6 +7462,35 @@ printf '%s\n' '{"sandbox":"lab","runtime":"hermes","installed":true,"login":"enc
         );
     }
 
+    #[test]
+    fn pairing_refusals_past_the_limit_are_closed_unlogged() {
+        // A loop of bad proofs must not push what the log is kept for
+        // (board writes, held-task answers) out of its bounded lines.
+        let folder = tempfile::tempdir().unwrap();
+        let bridge = bridge(folder.path());
+        let store = Store::open(&bridge.store).unwrap();
+        store.add_pairing(b"open", now() + 300).unwrap();
+        // A code the bridge never gave out
+        let wrong = crate::ids::random_bytes(16).unwrap();
+        let mut answered = 0;
+        for _ in 0..REFUSALS_PER_MINUTE + 5 {
+            if ask_to_pair(&bridge, &wrong, "Pixel").1.is_some() {
+                answered += 1;
+            }
+        }
+        let refused = store
+            .log_lines(100)
+            .unwrap()
+            .iter()
+            .filter(|l| l.event == "refused")
+            .count();
+        // Unless the minute turned while it ran
+        let few = REFUSALS_PER_MINUTE as usize..=REFUSALS_PER_MINUTE as usize * 2;
+        assert!(few.contains(&refused), "{refused}");
+        assert!(few.contains(&answered), "{answered}");
+        assert_eq!(store.open_pairings().unwrap(), [b"open".to_vec()]);
+    }
+
     /// A caller that sends its first frame a byte at a time, each within a
     /// read's wait, is still closed at the deadline: tungstenite reads a
     /// frame to its end, so the deadline was once never looked at and one
@@ -7156,9 +7581,9 @@ printf '%s\n' '{"sandbox":"lab","runtime":"hermes","installed":true,"login":"enc
         let folder = tempfile::tempdir().unwrap();
         let bridge = bridge(folder.path());
         let phone = paired(&bridge, "n-pixel");
-        // Callers that connect and say nothing
+        // Callers that connect and say nothing, not even who they are
         let quiet: Vec<_> = (0..MAX_WAITING)
-            .map(|_| websocket(&bridge, PERSON))
+            .map(|_| TcpStream::connect(("127.0.0.1", bridge.port)).unwrap())
             .collect();
         std::thread::sleep(Duration::from_millis(200));
         // One more is closed at once
@@ -7183,6 +7608,94 @@ printf '%s\n' '{"sandbox":"lab","runtime":"hermes","installed":true,"login":"enc
             .socket
             .send(Message::Binary(vec![0; MAX_NOISE_MESSAGE + 1].into()));
         assert_eq!(device.receive(), None);
+    }
+
+    #[test]
+    fn one_callers_address_holds_few_of_the_waiting_places() {
+        let folder = tempfile::tempdir().unwrap();
+        let bridge = bridge(folder.path());
+        let phone = paired(&bridge, "n-pixel");
+        // One node's connections, upgraded and then silent
+        let quiet: Vec<_> = (0..MAX_WAITING_PER_CALLER)
+            .map(|_| websocket(&bridge, PERSON))
+            .collect();
+        std::thread::sleep(Duration::from_millis(200));
+        // Its next one is refused before the handshake, and the others'
+        // places are still free
+        assert!(handshake(&bridge, &phone.noise_private, PERSON).is_none());
+        assert!(bridge.hub.waiting.load(Ordering::Relaxed) < MAX_WAITING);
+        let store = Store::open(&bridge.store).unwrap();
+        assert!(eventually(|| store.log_lines(20).unwrap().iter().any(
+            |l| {
+                l.event == "refused"
+                    && l.reason
+                        .as_deref()
+                        .is_some_and(|why| why.contains("too many of its connections are waiting"))
+            }
+        )));
+        // Once they leave, the device gets in
+        drop(quiet);
+        assert!(eventually(|| bridge
+            .hub
+            .waiting_callers
+            .lock()
+            .unwrap()
+            .is_empty()));
+        assert!(matches!(
+            connect(&bridge, &phone).1,
+            Some(ToDevice::Authenticated { .. })
+        ));
+        // The bridge gives the place back on its own thread, which may be
+        // after the device read its answer.
+        assert!(eventually(|| bridge
+            .hub
+            .waiting_callers
+            .lock()
+            .unwrap()
+            .is_empty()));
+        assert!(bridge.hub.waiting_callers.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_bridge_whose_port_is_open_to_the_internet_takes_no_caller() {
+        let folder = tempfile::tempdir().unwrap();
+        let bridge = bridge(folder.path());
+        let phone = paired(&bridge, "n-pixel");
+        let refused = || {
+            let stream = TcpStream::connect(("127.0.0.1", bridge.port)).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let request = format!("ws://127.0.0.1:{}/", bridge.port)
+                .into_client_request()
+                .unwrap();
+            tungstenite::client(request, stream).is_err()
+        };
+        for exposure in [
+            Exposure::Internet("mac.tail1234.ts.net:443".into()),
+            Exposure::Unnamed("9000".into()),
+        ] {
+            bridge.hub.note_exposure(exposure);
+            assert!(refused());
+            // Settings that cannot be read leave it closed
+            bridge
+                .hub
+                .note_exposure(Exposure::Unknown("no daemon".into()));
+            assert!(refused());
+            bridge.hub.note_exposure(Exposure::Network);
+            assert!(matches!(
+                connect(&bridge, &phone).1,
+                Some(ToDevice::Authenticated { .. })
+            ));
+        }
+        // And settings that cannot be read leave an open bridge open
+        bridge
+            .hub
+            .note_exposure(Exposure::Unknown("no daemon".into()));
+        assert!(matches!(
+            connect(&bridge, &phone).1,
+            Some(ToDevice::Authenticated { .. })
+        ));
     }
 
     /// An agent given an app channel, or losing it, while the bridge runs
@@ -8078,6 +8591,460 @@ printf '%s\n' '{"sandbox":"lab","runtime":"hermes","installed":true,"login":"enc
         assert_eq!(agents.len(), enclos_protocol::usage::MAX_REPORT_AGENTS);
         assert_eq!(agents[0].agent, "lab/a000");
         assert!(agents.windows(2).all(|w| w[0].agent < w[1].agent));
+    }
+
+    #[test]
+    fn usage_at_the_report_byte_limit_reaches_the_bridge() {
+        use crate::engine::{Fact, PricesRead, SandboxUsage, UsageView};
+
+        const LIMIT: usize = 1 << 20;
+        const HOURS: u64 = 240;
+        const AGENTS: u64 = 12;
+        let folder = tempfile::tempdir().unwrap();
+        let home = folder.path();
+        let latest = u64::try_from(crate::bridge::store::now()).unwrap() / 3600 * 3600 - 7200;
+        let first = latest - (HOURS - 1) * 3600;
+        let names: Vec<_> = (1..=AGENTS).map(|i| format!("agent-{i:02}")).collect();
+        let long_model = "🦉\"\\".repeat(60);
+        let long_provider = "🦉".repeat(200);
+        for (index, name) in (1..=AGENTS).zip(&names) {
+            let profile = home.join(".hermes/profiles").join(name);
+            std::fs::create_dir_all(&profile).unwrap();
+            let db = rusqlite::Connection::open(profile.join("state.db")).unwrap();
+            db.execute_batch(
+                "CREATE TABLE sessions(id TEXT, started_at INTEGER, model TEXT,
+                    billing_provider TEXT, api_call_count INTEGER, input_tokens INTEGER);",
+            )
+            .unwrap();
+            db.execute(
+                "WITH RECURSIVE hours(n) AS (
+                    VALUES (0) UNION ALL SELECT n + 1 FROM hours WHERE n + 1 < ?1
+                 )
+                 INSERT INTO sessions
+                 SELECT 's' || n, ?2 + n * 3600, ?3, ?4, ?5, (n + 1) * ?5
+                 FROM hours",
+                rusqlite::params![
+                    HOURS as i64,
+                    first as i64,
+                    long_model,
+                    long_provider,
+                    index as i64
+                ],
+            )
+            .unwrap();
+            // A priced model in each of the final two hours. The last hour
+            // has two models, even though the cross-hour folds start much earlier.
+            db.execute(
+                "UPDATE sessions SET model = 'claude-opus-5-5', billing_provider = 'anthropic'
+                 WHERE started_at = ?1",
+                [latest as i64 - 3600],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO sessions VALUES ('extra', ?1, 'claude-opus-5-5', 'anthropic', 2, 100)",
+                [latest as i64],
+            )
+            .unwrap();
+        }
+
+        let report = home.join("report.json");
+        let child = std::process::Command::new("python3")
+            .args(["-I", "-c", include_str!("../runtime/hermes/usage.py")])
+            .arg(&report)
+            .arg(first.to_string())
+            .args(&names)
+            .env("HOME", home)
+            .output()
+            .unwrap();
+        assert!(child.status.success(), "{child:?}");
+        let mut data = std::fs::read(&report).unwrap();
+        assert!(data.len() <= LIMIT, "producer wrote {} bytes", data.len());
+        eprintln!("usage producer wrote {} bytes (limit {LIMIT})", data.len());
+        let asked: Vec<_> = names.iter().map(String::as_str).collect();
+
+        // JSON whitespace preserves the producer's records and gives two
+        // valid documents exactly one byte apart across the reader's cap.
+        data.resize(LIMIT, b' ');
+        std::fs::write(&report, &data).unwrap();
+        let agents = crate::engine::read_usage_fixture(&report, home, &asked).unwrap();
+        data.push(b' ');
+        std::fs::write(&report, &data).unwrap();
+        assert_eq!(
+            crate::engine::read_usage_fixture(&report, home, &asked).unwrap_err(),
+            format!("is larger than {LIMIT} bytes")
+        );
+        assert_eq!(agents.len() as u64, AGENTS);
+        let totals = |index| (HOURS * index + 2, HOURS * (HOURS + 1) / 2 * index + 100);
+        for (index, (agent, name)) in (1..=AGENTS).zip(agents.iter().zip(&names)) {
+            assert_eq!(&agent.agent, name);
+            let Fact::Known(records) = &agent.usage else {
+                panic!("missing records for {name}");
+            };
+            let hours = records.hours.as_ref().unwrap();
+            let oldest = hours.first().unwrap();
+            let last = hours.last().unwrap();
+            assert_eq!(oldest.folded_from, Some(first as i64));
+            let span = (oldest.at as u64 - first) / 3600 + 1;
+            assert!(span > 1 && span < HOURS - 2);
+            assert_eq!(oldest.calls, Some(span * index));
+            assert_eq!(oldest.tokens.input, Some(span * (span + 1) / 2 * index));
+            assert!(oldest.model.is_none() && oldest.model_provider.is_none());
+            assert_eq!(hours.len() as u64, HOURS - span + 1);
+            assert!(hours.windows(2).all(|w| w[1].at - w[0].at == 3600));
+            for h in &hours[1..hours.len() - 1] {
+                assert!(h.folded_from.is_none() && h.model.is_some() && h.model_provider.is_some());
+                assert_eq!(h.calls, Some(index));
+                assert_eq!(
+                    h.tokens.input,
+                    Some(((h.at as u64 - first) / 3600 + 1) * index)
+                );
+            }
+            assert_eq!(last.at, latest as i64);
+            assert_eq!(last.folded_from, Some(last.at));
+            assert!(last.model.is_none() && last.model_provider.is_none());
+            assert_eq!(last.calls, Some(index + 2));
+            assert_eq!(last.tokens.input, Some(HOURS * index + 100));
+            let (calls, input) = totals(index);
+            assert_eq!(hours.iter().map(|h| h.calls.unwrap()).sum::<u64>(), calls);
+            assert_eq!(
+                hours.iter().map(|h| h.tokens.input.unwrap()).sum::<u64>(),
+                input
+            );
+            assert_eq!(
+                records.models.iter().map(|m| m.calls.unwrap()).sum::<u64>(),
+                calls
+            );
+            assert_eq!(
+                records
+                    .models
+                    .iter()
+                    .map(|m| m.tokens.input.unwrap())
+                    .sum::<u64>(),
+                input
+            );
+            assert_eq!(records.models.len(), 2);
+            let priced = records
+                .models
+                .iter()
+                .find(|m| {
+                    m.model.as_deref() == Some("claude-opus-5-5")
+                        && m.model_provider.as_deref() == Some("anthropic")
+                })
+                .unwrap();
+            assert_eq!(priced.calls, Some(index + 2));
+            assert_eq!(priced.tokens.input, Some((HOURS - 1) * index + 100));
+        }
+
+        let bridge = bridge(home);
+        let phone = paired(&bridge, "n-pixel");
+        let store = Store::open(&bridge.store).unwrap();
+        store.set_host(PERSON).unwrap();
+        let guest = "another@example.com";
+        for (conversation, owner, input) in [("c-host", PERSON, 99), ("c-guest", guest, 21)] {
+            store
+                .conversation(conversation, "lab", &names[0], owner)
+                .unwrap();
+            call_usage(
+                &store,
+                "lab/agent-01",
+                call(conversation, None, 1, input),
+                latest as i64,
+            )
+            .unwrap()
+            .unwrap();
+        }
+        bridge.hub.runtime_usage.seed(&UsageView {
+            since: crate::model::Timestamp::from_second(first as i64).unwrap(),
+            sandboxes: vec![SandboxUsage {
+                name: "lab".parse().unwrap(),
+                runtime: None,
+                agents: Fact::Known(agents),
+                total: Default::default(),
+            }],
+            total: Default::default(),
+            prices: PricesRead {
+                override_file: "prices.toml".into(),
+                override_read: crate::pricing::OverrideRead::Absent,
+            },
+        });
+        let request = |device: &mut PhoneLink, id, since, bucket, agent: Option<String>| {
+            device.send(
+                id,
+                FromDevice::UsageGet {
+                    since,
+                    bucket,
+                    offset: None,
+                    sandbox: Some("lab".into()),
+                    agent,
+                    cost: true,
+                },
+            );
+            device.receive()
+        };
+        let (mut device, _) = connect(&bridge, &phone);
+        let Some(ToDevice::UsageReport { of, agents, .. }) =
+            request(&mut device, "whole", first, None, None)
+        else {
+            panic!("expected the whole report");
+        };
+        assert_eq!(of.as_str(), "whole");
+        assert_eq!(agents.len() as u64, AGENTS);
+        for (index, (agent, name)) in (1..=AGENTS).zip(agents.iter().zip(&names)) {
+            assert_eq!(agent.agent, format!("lab/{name}"));
+            assert!(agent.outside);
+            let (calls, input) = totals(index);
+            assert_eq!(agent.total.calls, calls);
+            assert_eq!(agent.total.tokens.input, Some(input));
+        }
+        let cut = first + 3600;
+        assert!(matches!(request(&mut device, "cut", cut, None, None),
+            Some(ToDevice::Error(e)) if e.code == ErrorCode::OperationFailed
+                && e.of.as_ref().is_some_and(|of| of.as_str() == "cut")
+                && e.message.contains("window starts")));
+        let Some(ToDevice::UsageReport { series, sum, .. }) = request(
+            &mut device,
+            "recent",
+            latest - 3600,
+            Some(3600),
+            Some(names[0].clone()),
+        ) else {
+            panic!("expected the recent hours' series");
+        };
+        assert_eq!(series.len(), 1);
+        assert_eq!(series[0].points.len(), 2);
+        let [priced, combined] = sum.as_slice() else {
+            panic!("expected two hourly points");
+        };
+        assert_eq!(priced.at, latest - 3600);
+        assert!(priced.cost.unwrap().usd_micros > 0);
+        assert_eq!(combined.at, latest);
+        assert_eq!((combined.calls, combined.tokens), (3, Some(HOURS + 100)));
+        let cost = combined.cost.unwrap();
+        assert_eq!(cost.usd_micros, 0);
+        assert_eq!(cost.unpriced, HOURS + 100);
+
+        *bridge.whois_login.lock().unwrap() = guest.into();
+        *bridge.node.lock().unwrap() = "n-guest".into();
+        let guest_phone = paired_as(&bridge, "n-guest", guest);
+        let (mut device, _) = connect_as(&bridge, &guest_phone, guest);
+        let Some(ToDevice::UsageReport {
+            agents, outside, ..
+        }) = request(&mut device, "guest", cut, None, None)
+        else {
+            panic!("expected the guest's own window across the fold");
+        };
+        assert!(!outside);
+        let [agent] = agents.as_slice() else {
+            panic!("expected only the guest's agent");
+        };
+        assert_eq!(agent.agent, "lab/agent-01");
+        assert_eq!(agent.total.calls, 1);
+        assert_eq!(agent.total.tokens.input, Some(21));
+    }
+
+    #[test]
+    fn usage_windows_refuse_to_split_folded_runtime_hours() {
+        let folder = tempfile::tempdir().unwrap();
+        let bridge = bridge(folder.path());
+        let phone = paired(&bridge, "n-pixel");
+        let store = Store::open(&bridge.store).unwrap();
+        store.set_host(PERSON).unwrap();
+        let at = crate::bridge::store::now().div_euclid(3600) * 3600 - 3600;
+        let from = at - 7200;
+        store.conversation("c-app", "lab", "main", PERSON).unwrap();
+        call_usage(&store, "lab/main", call("c-app", None, 1, 99), at)
+            .unwrap()
+            .unwrap();
+        let fixture = format!(
+            r#"{{"format":1,"agents":[{{"agent":"main","found":true,"hours":[
+                {{"at":{at},"folded":true,"folded_from":{from},"calls":7,"tokens":{{"input":42}}}}
+            ]}},{{"agent":"scout","error":"folded hour count exceeds unsigned 64-bit range"}}]}}"#
+        );
+        let agents = crate::engine::parse_usage_fixture(&fixture, &["main", "scout"]);
+        store
+            .conversation("c-scout", "lab", "scout", PERSON)
+            .unwrap();
+        call_usage(&store, "lab/scout", call("c-scout", None, 1, 13), at)
+            .unwrap()
+            .unwrap();
+        bridge.hub.runtime_usage.seed(&crate::engine::UsageView {
+            since: crate::model::Timestamp::from_second(from).unwrap(),
+            sandboxes: vec![crate::engine::SandboxUsage {
+                name: "lab".parse().unwrap(),
+                runtime: None,
+                agents: crate::engine::Fact::Known(agents),
+                total: None,
+            }],
+            total: Default::default(),
+            prices: crate::engine::PricesRead {
+                override_file: "prices.toml".into(),
+                override_read: crate::pricing::OverrideRead::Absent,
+            },
+        });
+
+        let (mut device, _) = connect(&bridge, &phone);
+        let mut ask = |id, since, bucket, agent: Option<&str>, offset| {
+            device.send(
+                id,
+                FromDevice::UsageGet {
+                    since: u64::try_from(since).unwrap(),
+                    bucket,
+                    offset,
+                    sandbox: Some("lab".into()),
+                    agent: agent.map(str::to_owned),
+                    cost: false,
+                },
+            );
+            device.receive()
+        };
+
+        for (id, since, bucket, reason) in [
+            ("straddle", from + 3600, None, "window starts"),
+            ("series", from, Some(3600), "multiple series buckets"),
+        ] {
+            let response = ask(id, since, bucket, None, None);
+            assert!(
+                matches!(&response, Some(ToDevice::Error(e))
+                    if e.of.as_ref().is_some_and(|of| of.as_str() == id)
+                        && e.code == ErrorCode::OperationFailed && e.message.contains(reason)),
+                "{response:?}"
+            );
+        }
+        let Some(ToDevice::UsageReport { agents, .. }) = ask("whole", from, None, None, None)
+        else {
+            panic!("expected a report for the entire folded span");
+        };
+        assert_eq!(agents.len(), 2);
+        assert!(agents[0].outside);
+        assert_eq!(agents[0].total.calls, 7);
+        assert_eq!(agents[0].total.tokens.input, Some(42));
+        assert_eq!(agents[1].total.tokens.input, Some(13));
+        assert!(!agents[1].outside);
+
+        // Put the entire span in one local day, even when it crosses UTC midnight.
+        let offset =
+            i32::try_from((12 - from.div_euclid(3600)).rem_euclid(24) - 12).unwrap() * 3600;
+        let Some(ToDevice::UsageReport { series, sum, .. }) =
+            ask("day", from, Some(86400), Some("main"), Some(offset))
+        else {
+            panic!("expected a series with the whole folded span in one bucket");
+        };
+        assert_eq!(series.len(), 1);
+        assert_eq!(series[0].points.len(), 1);
+        assert_eq!(series[0].points[0].calls, 7);
+        assert_eq!(sum.len(), 1);
+        assert_eq!(sum[0].at, u64::try_from(from).unwrap());
+        assert_eq!(sum[0].tokens, Some(42));
+        assert_eq!(sum[0].cost.unwrap().unpriced, 42);
+
+        let Some(ToDevice::UsageReport { agents, .. }) =
+            ask("scoped", from + 3600, Some(3600), Some("scout"), None)
+        else {
+            panic!("expected a report for the unaffected scope");
+        };
+        assert_eq!(agents.len(), 1);
+        assert_eq!(agents[0].total.tokens.input, Some(13));
+
+        let Some(ToDevice::UsageReport { agents, .. }) = ask("after", at + 3600, None, None, None)
+        else {
+            panic!("expected a report for a window after the folded span");
+        };
+        assert!(agents.is_empty());
+
+        let guest = "another@example.com";
+        *bridge.whois_login.lock().unwrap() = guest.to_owned();
+        *bridge.node.lock().unwrap() = "n-guest".to_owned();
+        let guest_phone = paired_as(&bridge, "n-guest", guest);
+        store.conversation("c-guest", "lab", "main", guest).unwrap();
+        call_usage(&store, "lab/main", call("c-guest", None, 1, 21), at)
+            .unwrap()
+            .unwrap();
+        let (mut guest_device, _) = connect_as(&bridge, &guest_phone, guest);
+        guest_device.send(
+            "guest",
+            FromDevice::UsageGet {
+                since: u64::try_from(from + 3600).unwrap(),
+                bucket: Some(3600),
+                offset: None,
+                sandbox: Some("lab".into()),
+                agent: None,
+                cost: false,
+            },
+        );
+        let Some(ToDevice::UsageReport {
+            agents, outside, ..
+        }) = guest_device.receive()
+        else {
+            panic!("expected the guest's own conversation usage");
+        };
+        assert!(!outside);
+        assert_eq!(agents.len(), 1);
+        assert_eq!(agents[0].total.calls, 1);
+        assert_eq!(agents[0].total.tokens.input, Some(21));
+    }
+
+    #[test]
+    fn usage_with_models_combined_in_one_hour_keeps_the_series_and_unpriced_tokens() {
+        let folder = tempfile::tempdir().unwrap();
+        let bridge = bridge(folder.path());
+        let phone = paired(&bridge, "n-pixel");
+        let store = Store::open(&bridge.store).unwrap();
+        store.set_host(PERSON).unwrap();
+        let at = crate::bridge::store::now().div_euclid(3600) * 3600 - 3600;
+        let fixture = format!(
+            r#"{{"format":1,"agents":[{{"agent":"main","found":true,"hours":[
+                {{"at":{at},"model":null,"model_provider":null,"folded":true,"folded_from":{at},"calls":2,"tokens":{{"input":30}}}}
+            ]}}]}}"#
+        );
+        bridge.hub.runtime_usage.seed(&crate::engine::UsageView {
+            since: crate::model::Timestamp::from_second(at).unwrap(),
+            sandboxes: vec![crate::engine::SandboxUsage {
+                name: "lab".parse().unwrap(),
+                runtime: None,
+                agents: crate::engine::Fact::Known(crate::engine::parse_usage_fixture(
+                    &fixture,
+                    &["main"],
+                )),
+                total: None,
+            }],
+            total: Default::default(),
+            prices: crate::engine::PricesRead {
+                override_file: "prices.toml".into(),
+                override_read: crate::pricing::OverrideRead::Absent,
+            },
+        });
+        let (mut device, _) = connect(&bridge, &phone);
+        let since = u64::try_from(at).unwrap();
+        device.send(
+            "combined",
+            FromDevice::UsageGet {
+                since,
+                bucket: Some(3600),
+                offset: None,
+                sandbox: Some("lab".into()),
+                agent: None,
+                cost: true,
+            },
+        );
+        let Some(ToDevice::UsageReport {
+            agents,
+            series,
+            sum,
+            ..
+        }) = device.receive()
+        else {
+            panic!("expected an hourly series for combined models");
+        };
+        assert_eq!(agents.len(), 1);
+        assert!(agents[0].outside);
+        assert_eq!(agents[0].total.calls, 2);
+        assert_eq!(agents[0].total.tokens.input, Some(30));
+        assert_eq!(series.len(), 1);
+        assert_eq!(series[0].points.len(), 1);
+        assert_eq!(sum.len(), 1);
+        assert_eq!(sum[0].at, since);
+        assert_eq!(sum[0].tokens, Some(30));
+        assert_eq!(sum[0].cost.unwrap().unpriced, 30);
     }
 
     #[test]
@@ -9408,7 +10375,7 @@ printf '%s\n' '{"sandbox":"lab","runtime":"hermes","installed":true,"login":"enc
     }
 
     /// The `conversation.deleted` of a forget reach the device that asked
-    /// before its `ack` (ADR 0067, proposed), and again at its next sync.
+    /// before its `ack` (ADR 0067), and again at its next sync.
     #[test]
     fn a_forget_tells_the_asking_device_of_each_deletion_before_its_ack() {
         let folder = tempfile::tempdir().unwrap();

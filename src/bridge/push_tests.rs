@@ -295,14 +295,7 @@ fn a_push_carries_strings_alone_and_a_preview_only_its_device_opens() {
         open(&test_push_key(), &fields, &sealed).unwrap(),
         job("d-1", 42).preview
     );
-    assert!(
-        open(
-            &crate::bridge::ids::random_bytes(32).unwrap(),
-            &fields,
-            &sealed
-        )
-        .is_err()
-    );
+    assert!(open(&crate::ids::random_bytes(32).unwrap(), &fields, &sealed).is_err());
     assert!(
         open(
             &test_push_key(),
@@ -334,6 +327,59 @@ impl PushService for Fake {
         } else {
             answers.remove(0)
         }
+    }
+}
+
+#[test]
+fn batched_chat_preserves_each_decisions_pre_transport_check() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("app.db");
+    let store = Store::open(&path).unwrap();
+    store.add_device(&device("d-1")).unwrap();
+    store.add_device(&device("d-2")).unwrap();
+    for chat_first in [false, true] {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let checks = Arc::new(Mutex::new(Vec::new()));
+        let decision = |seq, current| {
+            let checks = Arc::clone(&checks);
+            Job {
+                decision_is_current: Some(Box::new(move || {
+                    checks.lock().unwrap().push(seq);
+                    current
+                })),
+                ..job("d-1", seq)
+            }
+        };
+        let (sender, receiver) = channel();
+        let mut jobs = vec![decision(1, false), job("d-1", 2), decision(3, true)];
+        if chat_first {
+            jobs.swap(0, 1);
+        }
+        jobs.extend([job("d-1", 4), job("d-2", 5)]);
+        for job in jobs {
+            sender.send(job).unwrap();
+        }
+        drop(sender);
+        work(
+            receiver,
+            Box::new(Fake {
+                answers: Arc::new(Mutex::new(Vec::new())),
+                sent: Arc::clone(&sent),
+            }),
+            "mac",
+            &path,
+        );
+        assert_eq!(*checks.lock().unwrap(), [1, 3]);
+        let mut sent = sent.lock().unwrap().clone();
+        sent.sort_unstable();
+        assert_eq!(
+            sent,
+            [
+                ("token-d-1".into(), 3),
+                ("token-d-1".into(), 4),
+                ("token-d-2".into(), 5)
+            ]
+        );
     }
 }
 

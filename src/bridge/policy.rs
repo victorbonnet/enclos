@@ -1,6 +1,5 @@
 //! Policy management is available only to the host's person on a still-paired device.
 use super::*;
-use crate::engine::Engine;
 use crate::model::sandbox::SandboxName;
 use enclos_protocol::policy::{PolicyApply, PolicyChange, PolicyField, PolicyState, PolicyValue};
 
@@ -125,7 +124,8 @@ impl Hub {
         store: &Store,
         name: &SandboxName,
     ) -> Result<PolicyState, String> {
-        let mut state = Engine::open(self.layout.clone(), crate::state::Wait::Background)
+        let mut state = self
+            .engine(crate::state::Wait::Background)
             .mobile_policy(name)
             .map_err(|e| e.to_string())?;
         let accepted = store.accepted_access().map_err(|e| e.to_string())?;
@@ -178,7 +178,8 @@ impl Hub {
             ));
         }
         let actor = super::authority::device_actor(person, &device.id, None);
-        let result = Engine::open(self.layout.clone(), crate::state::Wait::Background)
+        let result = self
+            .engine(crate::state::Wait::Background)
             .mobile_policy_apply(&actor, name, &edit.base, &edit.revision, &edit.change);
         self.refresh_access_context(name.as_str());
         if let Ok(state) = self.managed_policy(store, name) {

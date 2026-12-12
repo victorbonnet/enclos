@@ -20,7 +20,7 @@ use std::path::Path;
 
 use super::super::{CompileError, Compiled, SandboxContext};
 use crate::model::policy::Policy;
-use crate::model::sandbox::{BackendKind, PORT_FIRST, PORT_LAST};
+use crate::model::sandbox::{BRIDGE_PORT, BackendKind, PORT_FIRST, PORT_LAST};
 use crate::policy::paths::{FsPaths, Kept, PathContext, is_whole_filesystem, is_within, real_path};
 
 const HOST_SERVICES: &str = include_str!("host-services.sb");
@@ -372,7 +372,9 @@ pub fn compile(
         // before the port is found in use. It has no port ranges, hence one
         // rule a port.
         line("(if (not (param \"ENCLOS_DASHBOARD\"))\n  (allow network-bind network-inbound (local tcp \"localhost:*\")))".into());
-        for port in PORT_FIRST..=PORT_LAST {
+        // The bridge's own port is closed the same way: a sandbox must not
+        // take it while the bridge is down (`BRIDGE_PORT`).
+        for port in (PORT_FIRST..=PORT_LAST).chain([BRIDGE_PORT]) {
             line(format!(
                 "(deny network-bind (local tcp \"*:{port}\") (with message \"{tag}\"))"
             ));
@@ -606,9 +608,10 @@ mod tests {
         let allow = at("(allow network-bind network-inbound (local tcp \"localhost:*\"))");
         // Later rules win: each deny comes after the allow, on every address,
         // for the whole range, not only the ports reserved now.
-        // The dashboard's all-TCP deny plus the 1,000 reserved ports.
-        assert_eq!(text.matches("(deny network-bind (local tcp").count(), 1001);
-        for port in [PORT_FIRST, 41001, 41500, PORT_LAST] {
+        // The dashboard's all-TCP deny, the 1,000 reserved ports and the
+        // bridge's.
+        assert_eq!(text.matches("(deny network-bind (local tcp").count(), 1002);
+        for port in [PORT_FIRST, 41001, 41500, PORT_LAST, BRIDGE_PORT] {
             let deny = at(&format!(
                 "(deny network-bind (local tcp \"*:{port}\") (with message \"enclos:home\"))"
             ));

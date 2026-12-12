@@ -20,7 +20,7 @@
       redirect: "error"
     });
     const destination = response.ok ? await response.text() : "";
-    if (!/^\/task-board\/view\/[A-Za-z0-9_-]{43}\/kanban$/.test(destination)) throw new Error();
+    if (!/^\/task-board\/view\/[A-Za-z0-9_-]{43}\/[A-Za-z0-9_.@-]{1,64}$/.test(destination)) throw new Error();
     location.replace(destination);
   }
   openBoard().catch(() => {

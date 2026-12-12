@@ -454,7 +454,17 @@ fn missing_files_settle_before_later_text_across_forwards() {
     for _ in 0..2 {
         bridge.hub.forward(&store, "lab/main").unwrap();
     }
-    assert!(eventually(|| !got.lock().unwrap().is_empty()));
+    assert!(eventually(|| {
+        let messages = got.lock().unwrap();
+        let texts: Vec<_> = messages
+            .iter()
+            .filter_map(|body| match body {
+                FromBridge::MessageIn { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        texts == ["later", "other"]
+    }));
     let messages = got.lock().unwrap();
     let texts: Vec<_> = messages
         .iter()
@@ -1062,4 +1072,92 @@ fn successive_file_uploads(refuse: bool) {
     assert_eq!(texts.iter().filter(|t| **t == "first").count(), 1);
     assert_eq!(texts.iter().filter(|t| **t == "second").count(), 1);
     assert!(texts.iter().position(|t| *t == "first") < texts.iter().position(|t| *t == "second"));
+}
+
+/// A plugin that answers a person's text message with an error, as
+/// OpenClaw's does for a busy agent: the bridge settles the message, so it
+/// is not sent again, says so in the conversation in its own words, and
+/// tells the device that sent it.
+#[test]
+fn a_plugin_error_for_a_text_message_settles_it_and_tells_the_person() {
+    let folder = tempfile::tempdir().unwrap();
+    let socket = folder.path().join("main.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut out = stream.try_clone().unwrap();
+        let mut lines = BufReader::new(stream);
+        let mut line = Vec::new();
+        while lines.read_until(b'\n', &mut line).unwrap_or(0) > 0 {
+            let message = decode_from_bridge(&line).unwrap();
+            line.clear();
+            let body = match message.body {
+                FromBridge::Hello { .. } => FromPlugin::Hello {
+                    runtime: "openclaw".into(),
+                    agent: "main".into(),
+                    capabilities: vec![],
+                },
+                FromBridge::MessageIn { .. } => {
+                    FromPlugin::Error(enclos_protocol::plugin::ErrorBody {
+                        of: Some(message.id),
+                        code: enclos_protocol::plugin::ErrorCode::AgentUnavailable,
+                        message: "PRIVATE PATH MUST NOT BE SHOWN".into(),
+                    })
+                }
+                _ => continue,
+            };
+            out.write_all(&encode_line(&Envelope::new(
+                MessageId::new(new_id().unwrap()).unwrap(),
+                body,
+            )))
+            .unwrap();
+        }
+    });
+    let (bridge, mut device) = ready(folder.path(), socket);
+    device.send(
+        "said",
+        FromDevice::MessageSend {
+            conversation: ConversationId::new("c-1").unwrap(),
+            text: "are you there".into(),
+        },
+    );
+    assert_eq!(
+        answer_to(&mut device, "said"),
+        Some(ErrorCode::OperationFailed)
+    );
+    let store = Store::open(&bridge.store).unwrap();
+    assert!(eventually(|| store
+        .pending("lab", "main")
+        .unwrap()
+        .is_empty()));
+    let history = store.messages_after("c-1", 0).unwrap();
+    let notices: Vec<_> = history.iter().filter(|m| m.kind == "status").collect();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(
+        notices[0].text,
+        "Not confirmed: \"are you there\". The agent's runtime did not confirm it took this message. If no answer comes, send it again."
+    );
+    assert!(history.iter().all(|m| !m.text.contains("PRIVATE")));
+}
+
+/// Only a code that says the runtime refused the message reads as not
+/// delivered; any other leaves open that the runtime has it.
+#[test]
+fn only_a_refusal_reads_as_not_delivered() {
+    use enclos_protocol::plugin::ErrorCode as Code;
+    for code in [Code::NotAllowed, Code::Unsupported, Code::Conflict] {
+        assert_eq!(
+            text_refusal(code),
+            ("Not delivered", "The agent's runtime refused it.")
+        );
+    }
+    for code in [
+        Code::AgentUnavailable,
+        Code::Internal,
+        Code::BadMessage,
+        Code::Version,
+        Code::Unknown,
+    ] {
+        assert_eq!(text_refusal(code).0, "Not confirmed");
+    }
 }

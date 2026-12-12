@@ -38,7 +38,7 @@ export function decode(line) {
     } else if (value.type === 'message.in') {
       checkedId(value.conversation, 'conversation'); checkedId(value.person, 'person');
       if (typeof value.text !== 'string') throw new Error('text must be text');
-      if (value.attachments != null && !Array.isArray(value.attachments)) throw new Error('attachments must be an array');
+      for (const field of ['files', 'attachments']) if (value[field] != null && !Array.isArray(value[field])) throw new Error(`${field} must be an array`);
     } else if (value.type === 'conversation.delete') {
       checkedId(value.conversation, 'conversation');
     } else if (value.type === 'held_task.resume') {

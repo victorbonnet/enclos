@@ -5,7 +5,7 @@ description: enclos creates sandboxes on this host, installs agent runtimes such
 
 # enclos
 
-enclos (French for an enclosure, said "ahn-KLOH") creates **sandboxes** on this host, installs an agent **runtime** in each (Hermes for now), and runs the runtime's **agents** there under a **policy**, with a network log and a hash-chained audit log. It manages only the sandboxes it creates. There is no daemon: every operation is an `enclos` command, and the sandbox's background services are launchd agents (macOS) or systemd user units (Linux).
+enclos (French for an enclosure, said "ahn-KLOH") creates **sandboxes** on this host, installs an agent **runtime** in each (Hermes; OpenClaw is on `main` and in no release yet), and runs the runtime's **agents** there under a **policy**, with a network log and a hash-chained audit log. It manages only the sandboxes it creates. There is no daemon: every operation is an `enclos` command, and the sandbox's background services are launchd agents (macOS) or systemd user units (Linux).
 
 You are a **host assistant**: you run on the host, outside every sandbox, and you operate enclos through its CLI exactly as the user would. You may run any enclos command, within the rules below.
 

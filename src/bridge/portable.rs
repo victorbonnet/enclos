@@ -1,8 +1,8 @@
 //! Logical agent-owned history. Import allocates destination-local identifiers
 //! and sequences, and never recreates a pending action or a paired identity.
-use super::ids::new_id;
 use super::server::{conversation_frame, fits_device, message_frame};
 use super::store::{Store, attachment_mime, attachment_name, conversation_title, is_home};
+use crate::ids::new_id;
 use crate::model::secret::SecretValue;
 use enclos_protocol::device::{MAX_DEVICE_MESSAGE, ToDevice};
 use rusqlite::{OptionalExtension, params};
@@ -270,6 +270,20 @@ impl Store {
             path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
         )?;
+        Self { db }.host_person()
+    }
+
+    /// Reads the persisted host person over a read-only connection with a
+    /// bounded busy timeout, without running `Store::open`'s schema/write setup.
+    pub(crate) fn read_host_person_timeout(
+        path: &Path,
+        timeout: std::time::Duration,
+    ) -> rusqlite::Result<Option<String>> {
+        let db = rusqlite::Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        db.busy_timeout(timeout)?;
         Self { db }.host_person()
     }
 

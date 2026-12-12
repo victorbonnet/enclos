@@ -119,6 +119,46 @@ impl BackendKind {
         matches!(self, BackendKind::Seatbelt)
     }
 
+    /// Whether a session of this kind has a PID namespace of its own (ADR
+    /// 0039), so that it and the sandbox's service do not see each other as
+    /// processes of one namespace. A Seatbelt session shares the host's.
+    pub fn own_pid_namespace(self) -> bool {
+        match self {
+            BackendKind::Seatbelt => false,
+            BackendKind::Bubblewrap | BackendKind::OpenShell | BackendKind::Libkrun => true,
+        }
+    }
+
+    /// The limits of `[resources]` a backend of this kind holds. `validate`
+    /// refuses each one it does not. A limit held here may still run
+    /// unapplied on one host, once its user accepts that: `memory` on a
+    /// Linux host without the memory controller (ADR 0038).
+    pub const fn limits(self) -> Limits {
+        match self {
+            BackendKind::Seatbelt => Limits {
+                open_files: true,
+                file_size: false,
+                cpu_seconds: false,
+                memory: false,
+                cpu: false,
+            },
+            BackendKind::Bubblewrap => Limits {
+                open_files: true,
+                file_size: false,
+                cpu_seconds: false,
+                memory: true,
+                cpu: true,
+            },
+            BackendKind::OpenShell | BackendKind::Libkrun => Limits {
+                open_files: false,
+                file_size: false,
+                cpu_seconds: false,
+                memory: false,
+                cpu: false,
+            },
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             BackendKind::Seatbelt => "seatbelt",
@@ -163,6 +203,17 @@ impl BackendKind {
     }
 }
 
+/// Which limits of `[resources]` a kind of backend holds, one field for
+/// each field of the policy's section.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    pub open_files: bool,
+    pub file_size: bool,
+    pub cpu_seconds: bool,
+    pub memory: bool,
+    pub cpu: bool,
+}
+
 /// A backend name enclos does not know.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("unknown backend `{0}`: use one of seatbelt, bubblewrap, openshell, libkrun")]
@@ -199,6 +250,10 @@ pub enum SandboxState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SandboxRecord {
     pub name: SandboxName,
+    /// Durable unique identity for this sandbox instance, so removing and
+    /// recreating a sandbox with the same name never shares instance-scoped
+    /// state such as runtime install provenance.
+    pub instance_id: String,
     pub backend: BackendKind,
     /// The template it was created from. Its `policy.toml` may name
     /// another since; the active policy's inputs say which it is built on.
@@ -218,6 +273,13 @@ pub struct SandboxRecord {
 /// (macOS 26.5.2, ADR 0028).
 pub const PORT_FIRST: u16 = 41000;
 pub const PORT_LAST: u16 = 41999;
+
+/// The loopback port the bridge listens on unless told another
+/// (`enclos app serve --port`). A sandbox that may listen does not bind it
+/// either: one that shares the host's network could otherwise take it while
+/// the bridge is down, and answer what the transport passes on from
+/// devices. A bridge started on another port has no such rule.
+pub const BRIDGE_PORT: u16 = 47100;
 
 #[cfg(test)]
 mod tests {

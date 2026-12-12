@@ -35,7 +35,10 @@ pub fn all_tcp_listeners() -> Result<Vec<(u32, SocketAddr)>, ListenersError> {
 /// The uid of the connected client socket. The reverse (accepted) socket
 /// belongs to enclos and must never be mistaken for the caller. Missing,
 /// unreadable, malformed or conflicting ownership fails closed.
-pub fn tcp_client_owner(client: SocketAddr, server: SocketAddr) -> std::io::Result<Option<u32>> {
+pub fn tcp_client_owner(
+    client: SocketAddr,
+    server: SocketAddr,
+) -> Result<Option<u32>, ListenersError> {
     let output = super::bounded::output_within(
         Command::new("/usr/sbin/lsof").env("LC_ALL", "C").args([
             "-nP",
@@ -45,10 +48,11 @@ pub fn tcp_client_owner(client: SocketAddr, server: SocketAddr) -> std::io::Resu
             "-Fpun",
         ]),
         super::bounded::LIMIT,
-    )?;
+    )
+    .map_err(|e| ListenersError::Lsof(e.to_string()))?;
     if !output.status.success() && !(output.status.code() == Some(1) && output.stdout.is_empty()) {
-        return Err(std::io::Error::other(
-            "lsof could not identify the dashboard client",
+        return Err(ListenersError::Lsof(
+            "lsof could not identify the dashboard client".into(),
         ));
     }
     Ok(client_owner(
@@ -124,9 +128,14 @@ pub fn ephemeral_ports() -> Result<(u16, u16), String> {
     ))
 }
 
-/// The processes holding each named marker in `dir`. `lsof +d` reads the
-/// folder itself, so what `marker::holders` read of it is not used here.
-pub fn marker_holders(dir: &Path, _entries: std::fs::ReadDir) -> Result<Held, MarkerError> {
+/// The processes holding each marker in `dir` whose file name `keep`
+/// picks. `lsof +d` reads the folder itself, so what `marker::holders` read
+/// of it is not used here.
+pub fn marker_holders(
+    dir: &Path,
+    _entries: std::fs::ReadDir,
+    keep: fn(&str) -> bool,
+) -> Result<Held, MarkerError> {
     // `-w`: a warning about another file system (an unreachable network
     // mount) is not a failure to look at this folder.
     let out = super::bounded::output_within(
@@ -137,7 +146,22 @@ pub fn marker_holders(dir: &Path, _entries: std::fs::ReadDir) -> Result<Held, Ma
         super::bounded::LIMIT,
     )
     .map_err(|e| MarkerError::Lsof(e.to_string()))?;
-    parse_markers(&out)
+    parse_markers_where(&out, keep)
+}
+
+/// The processes that may hold the pipe whose inode is `inode`: `lsof` on
+/// macOS names a pipe by a kernel address, not by that inode, so this
+/// cannot be looked at here, and says so.
+pub fn pipe_holders(inode: u64, _after: Option<u64>) -> Result<super::proc::PipeHolders, String> {
+    Err(format!(
+        "which processes hold pipe {inode} cannot be looked at on this host"
+    ))
+}
+
+/// When this process started, as [`pipe_holders`] would compare it: not
+/// read on this host, where that look cannot happen.
+pub fn started_ticks() -> Result<u64, String> {
+    Err("a start in clock ticks is not read on this host".to_owned())
 }
 
 /// The command that names the program listening at `port`.
@@ -235,8 +259,14 @@ fn sysctl_port(name: &str) -> Result<u16, String> {
 /// What `lsof -Fpn +d` answered: a `p<pid>` line for each process, then an
 /// `n<path>` line for each file of the folder it holds, the folder itself
 /// for a process working in it. With nothing held it prints nothing and
-/// exits 1, as for listeners.
+/// exits 1, as for listeners. Only named markers are kept.
+#[cfg(test)]
 fn parse_markers(out: &Output) -> Result<Held, MarkerError> {
+    parse_markers_where(out, super::marker::is_named)
+}
+
+/// [`parse_markers`], keeping the markers whose file name `keep` picks.
+fn parse_markers_where(out: &Output, keep: fn(&str) -> bool) -> Result<Held, MarkerError> {
     let text = String::from_utf8_lossy(&out.stdout);
     let why = String::from_utf8_lossy(&out.stderr).trim().to_owned();
     match (out.status.code(), text.trim().is_empty(), why.is_empty()) {
@@ -256,7 +286,7 @@ fn parse_markers(out: &Output) -> Result<Held, MarkerError> {
             let file = Path::new(name)
                 .file_name()
                 .and_then(|n| n.to_str())
-                .filter(|n| n.starts_with("root-"));
+                .filter(|n| keep(n));
             if let (Some(file), Some(pid)) = (file, pid) {
                 held.entry(file.to_owned()).or_default().insert(pid);
             }

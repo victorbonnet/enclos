@@ -261,7 +261,16 @@ impl Engine {
         // another agent's secrets, or a helper of the host's (ADR 0036).
         for then in runtime.after_create_agent(&agent) {
             let shown_then = then.shown();
-            let ended = self.run_in_sandbox(by, name, then, "agent import session")?;
+            let ended = match self.run_in_sandbox(by, name, then, "agent import session") {
+                Ok(ended) => ended,
+                Err(error) => {
+                    let error = Error::FailedAfter {
+                        error: Box::new(error),
+                        done: format!("importing agent {agent} into sandbox {name}"),
+                    };
+                    return Err(with_copy_left(error, copy_left));
+                }
+            };
             if ended.exit != 0 {
                 let error = Error::FailedAfter {
                     error: Box::new(failed(format!(

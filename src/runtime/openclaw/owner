@@ -1,6 +1,6 @@
 #!/bin/sh
 # Names the sender the enclos channel gives the host's person's signed
-# messages one of OpenClaw's owners (ADR 0077, proposed). Every other entry,
+# messages one of OpenClaw's owners (ADR 0077). Every other entry,
 # such as a Telegram owner, is kept; the list is only written if nobody
 # changed it meanwhile. OpenClaw's `config get --json` exits 1 for an unset
 # path; any other failure makes the compare-and-set below fail too.

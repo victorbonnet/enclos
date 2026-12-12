@@ -30,7 +30,9 @@ pub enum Operation {
     },
 }
 
-const MOBILE_RUNTIMES: [RuntimeKind; 2] = [RuntimeKind::Hermes, RuntimeKind::OpenClaw];
+/// The runtimes a device may ask to install: every one this enclos knows,
+/// so a new runtime is not added here by hand.
+const MOBILE_RUNTIMES: [RuntimeKind; RuntimeKind::ALL.len()] = RuntimeKind::ALL;
 
 impl Operation {
     pub fn create(sandbox: &str, template: &str) -> Result<Self, String> {
@@ -87,7 +89,11 @@ impl Operation {
 #[derive(Debug)]
 pub enum Completed {
     Created,
-    Installed { runtime: String, login: String },
+    Installed {
+        runtime: String,
+        login: String,
+        note: Option<String>,
+    },
 }
 
 /// The sandboxes for the host's person.
@@ -248,7 +254,7 @@ impl Host {
         )?
         else {
             return Err(format!(
-                "the installer did not finish within {} minutes, and enclos, which was to stop it, had not exited 5 minutes later, so it was killed: what the installer started may still run, with the runtime's destinations still in the sandbox's policy; check the sandbox on the host (`enclos sandbox show`, `enclos audit`)",
+                "the installer did not finish within {} minutes, and enclos, which was to stop it, had not exited 5 minutes later, so it was killed: what the installer started may still run; check the sandbox on the host (`enclos sandbox show`, `enclos audit`)",
                 INSTALL_TIMEOUT.as_secs() / 60
             ));
         };
@@ -269,11 +275,37 @@ impl Host {
         {
             return Err("the installer returned an incomplete or mismatched result; check the sandbox on the host".to_owned());
         }
+        let note = fresh_default_note(&result);
         Ok(Completed::Installed {
             runtime: runtime.to_string(),
             login: result["login"].as_str().unwrap_or_default().to_owned(),
+            note,
         })
     }
+}
+
+/// The sentence a phone is given when the settings a first install created
+/// no longer hold the default enclos set: fixed text, as the host's audit
+/// entry carries the detail and the installer's output may hold secrets.
+const FRESH_DEFAULT_LOST: &str = "Installed, but the settings this first install created no longer hold what enclos set: check `enclos audit` on the host.";
+
+/// The sentence a phone is given when enclos could not read those settings:
+/// it does not say the default was lost, only that it cannot tell.
+const FRESH_DEFAULT_UNREAD: &str = "Installed, but enclos could not read the settings this first install created, so it cannot say they still hold what it set: check `enclos audit` on the host.";
+
+/// What `enclos runtime install --json` says when the default its fresh
+/// settings set is no longer in force (`fresh_default_kept`) or could not be
+/// read (`fresh_default_unreadable`), as the phone's sentence. The values
+/// themselves name a setting and what it holds, and are not forwarded: the
+/// host's audit entry carries them.
+fn fresh_default_note(result: &Value) -> Option<String> {
+    if result["fresh_default_kept"].is_string() {
+        return Some(FRESH_DEFAULT_LOST.to_owned());
+    }
+    if result["fresh_default_unreadable"].is_string() {
+        return Some(FRESH_DEFAULT_UNREAD.to_owned());
+    }
+    None
 }
 
 /// How long a runtime install asked from the phone may run. Nobody watches
@@ -829,8 +861,23 @@ printf '%s\n' '{"sandbox":"lab","runtime":"hermes","installed":true,"login":"enc
             )
             .unwrap();
         assert!(
-            matches!(done, Completed::Installed { runtime, login } if runtime == "hermes" && login == "enclos connect lab -- hermes setup")
+            matches!(done, Completed::Installed { runtime, login, note: None } if runtime == "hermes" && login == "enclos connect lab -- hermes setup")
         );
+    }
+
+    #[test]
+    fn fresh_default_note_returns_fixed_text_without_forwarding_setting_details() {
+        assert_eq!(fresh_default_note(&serde_json::json!({})), None);
+        let kept = fresh_default_note(&serde_json::json!({
+            "fresh_default_kept": "browser.extensionRelay.allowLegacyAuth is true"
+        }));
+        assert_eq!(kept.as_deref(), Some(FRESH_DEFAULT_LOST));
+        assert!(!kept.unwrap().contains("allowLegacyAuth"));
+        let unread = fresh_default_note(&serde_json::json!({
+            "fresh_default_unreadable": "browser.extensionRelay.allowLegacyAuth: invalid json"
+        }));
+        assert_eq!(unread.as_deref(), Some(FRESH_DEFAULT_UNREAD));
+        assert!(!unread.unwrap().contains("allowLegacyAuth"));
     }
 
     #[test]
