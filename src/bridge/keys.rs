@@ -38,7 +38,7 @@ pub fn approval_key(path: &Path) -> std::io::Result<DecisionKey> {
         // A scalar of 0 or past the curve's order is not a key: draw again
         // (each draw fails once in about 2^32).
         loop {
-            let bytes = Zeroizing::new(super::ids::random_bytes(32)?);
+            let bytes = Zeroizing::new(crate::ids::random_bytes(32)?);
             if DecisionKey::from_bytes(&bytes).is_ok() {
                 return Ok(bytes);
             }
@@ -91,7 +91,7 @@ fn kept(
     // Written whole beside it, then linked into place: a crash, or another
     // `enclos app` command at the same time, never leaves a short key
     let mut temporary = path.as_os_str().to_owned();
-    temporary.push(format!(".{}.new", super::ids::new_id()?));
+    temporary.push(format!(".{}.new", crate::ids::new_id()?));
     let temporary = std::path::PathBuf::from(temporary);
     let mut file = std::fs::OpenOptions::new()
         .write(true)

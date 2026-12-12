@@ -285,7 +285,7 @@ fn add_message(
 
 /// A new message id: a UUID, as the bridge's own messages have.
 fn new_message_id() -> rusqlite::Result<String> {
-    crate::bridge::ids::new_id().map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
+    crate::ids::new_id().map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
 }
 
 /// Moves a card to `state`, one a card leaves `held` for, with its quiet

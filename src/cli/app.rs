@@ -10,7 +10,6 @@ use serde_json::{Value, json};
 
 use super::output;
 use super::runtime::ChannelTarget;
-use enclos::bridge::ids::{new_id, random_bytes};
 use enclos::bridge::keys::{approval_key, bridge_keypair};
 use enclos::bridge::pausing::HostPausing;
 use enclos::bridge::plugin::{PluginError, PluginReader, PluginWriter, connect};
@@ -21,6 +20,7 @@ use enclos::bridge::store::{From, LogLine, Store};
 use enclos::bridge::transport::{Exposure, Transport};
 use enclos::engine::{Engine, printable_line};
 use enclos::error::{Error, Result, exit};
+use enclos::ids::{new_id, random_bytes};
 use enclos::model::audit::Actor;
 use enclos_protocol::device::ConversationMessage;
 use enclos_protocol::pairing::PairLink;

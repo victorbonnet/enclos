@@ -7,8 +7,9 @@ use std::path::{Path, PathBuf};
 use super::import::{ImportArchive, Source, opened_path};
 use super::{Added, AgentAdded, Archive, Engine};
 use crate::agent_export::{self, Manifest, Presentation};
-use crate::bridge::{ids::new_id, store::Store};
+use crate::bridge::store::Store;
 use crate::error::{Error, Result};
+use crate::ids::new_id;
 use crate::model::{
     agent::AgentName,
     audit::Actor,

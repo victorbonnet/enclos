@@ -12,6 +12,7 @@ pub mod error;
 pub mod host;
 #[cfg(test)]
 mod host_ports;
+pub mod ids;
 pub mod layout;
 pub mod lifecycle;
 pub mod model;

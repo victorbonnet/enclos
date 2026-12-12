@@ -25,8 +25,8 @@ use super::service::{
 use super::session::{END_WAIT, SessionEnd, UpdateLog, spoken};
 use super::status::{Fact, bridge_activity};
 use super::usage::{Removed, read_report};
-use crate::bridge::ids::new_id;
 use crate::error::{Error, Result};
+use crate::ids::new_id;
 use crate::model::audit::{Actor, Outcome};
 use crate::model::count;
 use crate::model::now;

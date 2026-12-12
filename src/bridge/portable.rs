@@ -1,8 +1,8 @@
 //! Logical agent-owned history. Import allocates destination-local identifiers
 //! and sequences, and never recreates a pending action or a paired identity.
-use super::ids::new_id;
 use super::server::{conversation_frame, fits_device, message_frame};
 use super::store::{Store, attachment_mime, attachment_name, conversation_title, is_home};
+use crate::ids::new_id;
 use crate::model::secret::SecretValue;
 use enclos_protocol::device::{MAX_DEVICE_MESSAGE, ToDevice};
 use rusqlite::{OptionalExtension, params};

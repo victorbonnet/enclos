@@ -138,9 +138,7 @@ impl Engine {
         let before = self.layout.read_policy(name.as_str())?;
         let mut document = before.parse::<DocumentMut>().map_err(failed)?;
         let mut grants = Table::new();
-        let nonce = crate::bridge::ids::new_id()
-            .map_err(failed)?
-            .replace('-', "");
+        let nonce = crate::ids::new_id().map_err(failed)?.replace('-', "");
         let mut imported = Vec::new();
         for (i, credential) in state.credentials.iter().enumerate() {
             let secret: SecretRef = format!("{name}/import-{}-{i}", &nonce[..16])
