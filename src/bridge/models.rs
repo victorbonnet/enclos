@@ -159,7 +159,7 @@ impl Hub {
             .map_err(|e| failure(original.clone(), ErrorCode::BadMessage, e.to_string()))?;
         let rpc = rpc_id(&device.id, person, agent, &original);
         {
-            let requests = self.models.lock().expect("not poisoned");
+            let requests = self.models.lock().unwrap_or_else(crate::bridge::poisoned);
             match replay(&requests, &rpc, &request, &original)? {
                 Replay::Completed(response) => {
                     drop(requests);
@@ -175,7 +175,7 @@ impl Hub {
         // The connection the request goes out on, and its generation, read
         // together: an answer is taken only from that connection.
         let found = {
-            let plugins = self.plugins.lock().expect("not poisoned");
+            let plugins = self.plugins.lock().unwrap_or_else(crate::bridge::poisoned);
             plugins.get(agent).map(|plugin| {
                 (
                     Arc::clone(&plugin.out),
@@ -198,7 +198,7 @@ impl Hub {
                 "This agent's runtime does not let the app choose its model.",
             ));
         }
-        let mut requests = self.models.lock().expect("not poisoned");
+        let mut requests = self.models.lock().unwrap_or_else(crate::bridge::poisoned);
         // Another device thread may have claimed the same id meanwhile.
         match replay(&requests, &rpc, &request, &original)? {
             Replay::Completed(response) => {
@@ -235,19 +235,23 @@ impl Hub {
         }
         requests.pending.insert(rpc.to_string(), pending);
         drop(requests);
-        let sent = out.lock().expect("not poisoned").writer.send_with_id(
-            rpc.clone(),
-            FromBridge::ModelRequest {
-                person: requester,
-                device: device.id.clone(),
-                request,
-            },
-        );
+        let sent = out
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned)
+            .writer
+            .send_with_id(
+                rpc.clone(),
+                FromBridge::ModelRequest {
+                    person: requester,
+                    device: device.id.clone(),
+                    request,
+                },
+            );
         if let Err(e) = sent {
             let pending = self
                 .models
                 .lock()
-                .expect("not poisoned")
+                .unwrap_or_else(crate::bridge::poisoned)
                 .pending
                 .remove(rpc.as_str());
             if let Some(pending) = pending {
@@ -265,7 +269,7 @@ impl Hub {
     /// Takes the pending request `of` names off the pending ones, if it went
     /// out on this connection of `agent`.
     fn take_model_request(&self, agent: &str, generation: u64, of: &str) -> Option<Pending> {
-        let mut requests = self.models.lock().expect("not poisoned");
+        let mut requests = self.models.lock().unwrap_or_else(crate::bridge::poisoned);
         let ours = requests
             .pending
             .get(of)
@@ -276,7 +280,7 @@ impl Hub {
     /// A change of `agent` that ended unknown and that `of` answers, on
     /// whichever connection the answer came.
     fn take_ended_model_request(&self, agent: &str, of: &str) -> Option<Pending> {
-        let mut requests = self.models.lock().expect("not poisoned");
+        let mut requests = self.models.lock().unwrap_or_else(crate::bridge::poisoned);
         let at = requests
             .ended
             .iter()
@@ -366,7 +370,7 @@ impl Hub {
                 )
             }
         };
-        let mut requests = self.models.lock().expect("not poisoned");
+        let mut requests = self.models.lock().unwrap_or_else(crate::bridge::poisoned);
         requests
             .completed
             .push_back((key, pending.request.clone(), response.clone()));
@@ -424,7 +428,7 @@ impl Hub {
     }
 
     fn end_model_requests(&self, store: &Store, ended: impl Fn(&Pending) -> bool, why: &str) {
-        let mut requests = self.models.lock().expect("not poisoned");
+        let mut requests = self.models.lock().unwrap_or_else(crate::bridge::poisoned);
         let keys: Vec<_> = requests
             .pending
             .iter()
@@ -445,7 +449,7 @@ impl Hub {
             );
             self.deliver_live_reply(store, &p.device, &p.person, ToDevice::Error(error));
             if matches!(p.request, ModelRequest::Set { .. }) {
-                let mut requests = self.models.lock().expect("not poisoned");
+                let mut requests = self.models.lock().unwrap_or_else(crate::bridge::poisoned);
                 requests.ended.push_back((key, p));
                 while requests.ended.len() > MAX_COMPLETED {
                     requests.ended.pop_front();

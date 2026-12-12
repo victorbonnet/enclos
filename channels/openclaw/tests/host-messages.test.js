@@ -32,7 +32,8 @@ test('an altered, forged, stale or misplaced signature leaves the message its pe
     conversation: signedMessage({ conversation: 'another' }),
     id: signedMessage({ id: 'another-message' }),
     'not the host': signedMessage({ host: false }),
-    'with files': signedMessage({ attachments: [{ file: 'a.png' }] }),
+    'with files': signedMessage({ files: [{ name: 'a.png', mime: 'image/png', size: 1 }] }),
+    'with an agent\'s attachments': signedMessage({ attachments: [{ file: 'a.png' }] }),
     garbled: signedMessage({ signed: { at: fixture.at, sig: 'not a signature' } }),
     'moved in time': signedMessage({ signed: { at: fixture.at + 1, sig: fixture.sig } }),
   };

@@ -137,7 +137,13 @@ impl Hub {
                 ),
                 e => (ErrorCode::NotAllowed, e.message().to_owned()),
             })?;
-        if !self.sees_agent(person, agent) {
+        if !self.sees_agent_in(store, person, agent).map_err(|e| {
+            eprintln!("enclos app: an agent name request failed: {e}");
+            (
+                ErrorCode::Internal,
+                "The agent name could not be read or saved. Try again later.".to_owned(),
+            )
+        })? {
             return Err((
                 ErrorCode::NotAllowed,
                 "This agent is not shared with you.".into(),
@@ -205,9 +211,15 @@ impl Hub {
         if saved.revision != edit.revision {
             // Never send shared metadata to a device that was unpaired while connected.
             let paired = store.devices().map_err(|e| storage_error(&of, e))?;
+            let host = store.host_person().map_err(|e| storage_error(&of, e))?;
             let broadcast = name_message(&edit.agent, saved.clone(), String::new());
-            for (id, (person, sender, _)) in self.devices.lock().expect("not poisoned").iter() {
-                if self.sees_agent(person, &edit.agent)
+            for (id, (person, sender, _)) in self
+                .devices
+                .lock()
+                .unwrap_or_else(crate::bridge::poisoned)
+                .iter()
+            {
+                if self.sees_agent_with_host(host.as_deref(), person, &edit.agent)
                     && paired
                         .iter()
                         .any(|device| &device.id == id && &device.person == person)
@@ -227,7 +239,10 @@ impl Hub {
         let names = store.agent_name_metadata().map_err(|e| e.to_string())?;
         let photos = store.avatar_metadata().map_err(|e| e.to_string())?;
         let paired = store.devices().map_err(|e| e.to_string())?;
-        let mut known = self.presentation_revisions.lock().expect("not poisoned");
+        let mut known = self
+            .presentation_revisions
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned);
         for agent in self.agents().iter() {
             let name = names.get(&agent.name).cloned().unwrap_or_default();
             let photo = photos.get(&agent.name).cloned().unwrap_or_default();
@@ -247,8 +262,14 @@ impl Hub {
                     String::new(),
                 ));
             }
-            for (id, (person, sender, _)) in self.devices.lock().expect("not poisoned").iter() {
-                if self.sees_agent(person, &agent.name)
+            let host = store.host_person().map_err(|e| e.to_string())?;
+            for (id, (person, sender, _)) in self
+                .devices
+                .lock()
+                .unwrap_or_else(crate::bridge::poisoned)
+                .iter()
+            {
+                if self.sees_agent_with_host(host.as_deref(), person, &agent.name)
                     && paired.iter().any(|d| &d.id == id && &d.person == person)
                 {
                     for update in &updates {

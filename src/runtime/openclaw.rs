@@ -2,6 +2,8 @@
 //! Source observations cited for 2026.11.5 remain unverified for later releases.
 //! All native mutations remain SandboxCommands executed by the engine.
 
+mod commands;
+
 use std::ffi::OsString;
 use std::path::Path;
 
@@ -35,6 +37,9 @@ const CHECKED_RELEASES: &[&str] = &[
     "2026.12.1",
     "2026.12.2",
     "2026.12.3",
+    "2026.12.6",
+    "2026.12.7",
+    "2026.12.8",
 ];
 const CONFIG: &str = ".openclaw/openclaw.json";
 /// The sandbox-wide setting a fresh install turns off: OpenClaw's legacy
@@ -251,6 +256,10 @@ fn credential_file_field(path: &str, value: &Value) -> bool {
 }
 
 impl RuntimeAdapter for OpenClaw {
+    fn typed_approval(&self, text: &str) -> bool {
+        commands::typed_approval(text)
+    }
+
     fn kind(&self) -> RuntimeKind {
         RuntimeKind::OpenClaw
     }
@@ -353,9 +362,9 @@ impl RuntimeAdapter for OpenClaw {
         // (#337), config and plugin writes forward to a running gateway
         // only from its own PID namespace. Writes from another namespace
         // are refused regardless of heartbeat age. A clean stop releases
-        // the lock immediately. A session of any backend but Seatbelt has a
-        // PID namespace of its own (ADR 0039), so the adapter pauses the gateway there.
-        backend != BackendKind::Seatbelt
+        // the lock immediately. So the adapter pauses the gateway where a
+        // session has a PID namespace of its own.
+        backend.own_pid_namespace()
     }
     fn delete_agent(&self, name: &AgentName) -> Option<SandboxCommand> {
         Some(SandboxCommand::from_words(&[

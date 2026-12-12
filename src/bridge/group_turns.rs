@@ -1,4 +1,4 @@
-//! The bridge's side of group conversations (ADR 0045, proposed;
+//! The bridge's side of group conversations (ADR 0045;
 //! `docs/protocol.md`, Groups): the discussions it runs, what a member's
 //! messages do to them, and the person's `group.new` and `group.stop`. The
 //! rules themselves, without I/O, are in `bridge::groups`.
@@ -21,7 +21,7 @@ impl Hub {
             return;
         };
         {
-            let mut groups = self.groups.lock().expect("not poisoned");
+            let mut groups = self.groups.lock().unwrap_or_else(crate::bridge::poisoned);
             match groups.get_mut(id) {
                 Some(d) if d.running.is_some() => d.wait_for(seq, text),
                 _ => {
@@ -69,7 +69,7 @@ impl Hub {
                 Ok(sent) => sent,
                 Err(e) => return eprintln!("enclos app: group {id}: {e}"),
             };
-            let mut groups = self.groups.lock().expect("not poisoned");
+            let mut groups = self.groups.lock().unwrap_or_else(crate::bridge::poisoned);
             let Some(d) = groups.get_mut(id) else { return };
             // A newer message of the person's waited for the turn that ran.
             if d.running.is_none()
@@ -138,13 +138,20 @@ impl Hub {
             if !self.runs(id, &turn) {
                 return; // stopped meanwhile
             }
-            match self.send_to(&format!("{sandbox}/{member}"), id, &owner, &sent, &text) {
+            match self.send_to(
+                store,
+                &format!("{sandbox}/{member}"),
+                id,
+                &owner,
+                &sent,
+                &text,
+            ) {
                 Ok(()) => {
                     let _ = store.saw(id, &member, given);
                     return;
                 }
                 Err(e) => {
-                    let mut groups = self.groups.lock().expect("not poisoned");
+                    let mut groups = self.groups.lock().unwrap_or_else(crate::bridge::poisoned);
                     match groups.get_mut(id) {
                         Some(d) if d.running.as_ref().is_some_and(|r| r.turn == turn) => {
                             d.failed();
@@ -181,7 +188,11 @@ impl Hub {
         }
         let _ = store.turn_status(&turn, "failed", Some("its reply could not be stored"));
         // group.state says so when the next turn starts (`advance`)
-        if let Some(d) = self.groups.lock().expect("not poisoned").get_mut(id)
+        if let Some(d) = self
+            .groups
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned)
+            .get_mut(id)
             && d.turns.get(member).is_some_and(|t| t == "replied")
         {
             d.turns.insert(member.to_owned(), "failed".to_owned());
@@ -192,7 +203,7 @@ impl Hub {
     fn runs(&self, id: &str, turn: &str) -> bool {
         self.groups
             .lock()
-            .expect("not poisoned")
+            .unwrap_or_else(crate::bridge::poisoned)
             .get(id)
             .and_then(|d| d.running.as_ref())
             .is_some_and(|r| r.turn == turn)
@@ -215,7 +226,7 @@ impl Hub {
         files: bool,
         kind: &str,
     ) -> Option<bool> {
-        // Its runtime about one of its tasks (ADR 0071, proposed): kept, and
+        // Its runtime about one of its tasks (ADR 0071): kept, and
         // neither its reply nor something it says, whose mentions would ask
         // the members it names for a turn.
         if kind == "task_event" {
@@ -224,7 +235,7 @@ impl Hub {
         // The group's members, as the caller read them: not read again,
         // where a failing store would read as no group
         let handles = members.to_vec();
-        let mut groups = self.groups.lock().expect("not poisoned");
+        let mut groups = self.groups.lock().unwrap_or_else(crate::bridge::poisoned);
         if let Some(d) = groups.get_mut(id)
             && let Some(run) = &d.running
             && run.member == member
@@ -250,7 +261,12 @@ impl Hub {
         }
         drop(groups);
         // The runtime's answer to the bridge's /stop: the "Stopped" line says it.
-        if reply_to.is_some_and(|r| self.stops.lock().expect("not poisoned").remove(r)) {
+        if reply_to.is_some_and(|r| {
+            self.stops
+                .lock()
+                .unwrap_or_else(crate::bridge::poisoned)
+                .remove(r)
+        }) {
             return None;
         }
         // A reply to no running turn of its own: what the member said, kept,
@@ -282,7 +298,7 @@ impl Hub {
         let running = self
             .groups
             .lock()
-            .expect("not poisoned")
+            .unwrap_or_else(crate::bridge::poisoned)
             .get(id)
             .and_then(|d| d.running.as_ref())
             .filter(|r| r.member == member)
@@ -309,7 +325,7 @@ impl Hub {
         let changed = self
             .groups
             .lock()
-            .expect("not poisoned")
+            .unwrap_or_else(crate::bridge::poisoned)
             .get_mut(id)
             .is_some_and(|d| d.also_said(member, turn, text, handles));
         if changed {
@@ -326,7 +342,7 @@ impl Hub {
         let running = self
             .groups
             .lock()
-            .expect("not poisoned")
+            .unwrap_or_else(crate::bridge::poisoned)
             .get_mut(id)
             .filter(|discussion| discussion.state != "stopped")
             .and_then(Discussion::stop);
@@ -339,7 +355,7 @@ impl Hub {
             let out = if self.plugin(&name).is_ok() {
                 self.plugins
                     .lock()
-                    .expect("not poisoned")
+                    .unwrap_or_else(crate::bridge::poisoned)
                     .get(&name)
                     .filter(|plugin| plugin.capabilities.contains(&Capability::Abort))
                     .map(|plugin| Arc::clone(&plugin.out))
@@ -353,13 +369,17 @@ impl Hub {
                     return false;
                 };
                 out.lock()
-                    .expect("not poisoned")
+                    .unwrap_or_else(crate::bridge::poisoned)
                     .writer
                     .send(FromBridge::TurnAbort { conversation, of })
                     .is_ok()
             });
             if !sent
-                && let Some(discussion) = self.groups.lock().expect("not poisoned").get_mut(id)
+                && let Some(discussion) = self
+                    .groups
+                    .lock()
+                    .unwrap_or_else(crate::bridge::poisoned)
+                    .get_mut(id)
                 && discussion.state == "stopped"
             {
                 discussion.reason =
@@ -374,7 +394,7 @@ impl Hub {
         let late: Vec<(String, String)> = self
             .groups
             .lock()
-            .expect("not poisoned")
+            .unwrap_or_else(crate::bridge::poisoned)
             .iter_mut()
             .filter_map(|(id, d)| {
                 let run = d
@@ -410,7 +430,7 @@ impl Hub {
         let failed: Vec<(String, String)> = self
             .groups
             .lock()
-            .expect("not poisoned")
+            .unwrap_or_else(crate::bridge::poisoned)
             .iter_mut()
             .filter_map(|(id, d)| {
                 let run = d.running.as_ref()?;
@@ -435,7 +455,7 @@ impl Hub {
     /// discussions ended, which `group.state` says; the person's next
     /// message starts a new one (ADR 0045).
     pub(super) fn restarted(&self, store: &Store) {
-        let mut groups = self.groups.lock().expect("not poisoned");
+        let mut groups = self.groups.lock().unwrap_or_else(crate::bridge::poisoned);
         for (turn, conversation, member) in store.running_turns().unwrap_or_default() {
             let _ = store.turn_status(&turn, "failed", Some("the bridge restarted"));
             groups.insert(conversation, Discussion::interrupted(&member, &turn));
@@ -445,7 +465,7 @@ impl Hub {
     /// Where group `id`'s discussion is; settled, with no turns, before the first.
     pub(super) fn group_state(&self, store: &Store, id: &str) -> Option<GroupState> {
         let (sandbox, handles) = group_of(store, id).ok()??;
-        let groups = self.groups.lock().expect("not poisoned");
+        let groups = self.groups.lock().unwrap_or_else(crate::bridge::poisoned);
         let d = groups.get(id);
         Some(GroupState {
             conversation: ConversationId::new(id).ok()?,
@@ -475,6 +495,7 @@ impl Hub {
     /// connection if it is not.
     fn send_to(
         self: &Arc<Hub>,
+        store: &Store,
         agent: &str,
         conversation: &str,
         person: &str,
@@ -486,17 +507,17 @@ impl Hub {
         let person = Person::new(person).map_err(|e| e.to_string())?;
         // Written outside the plugins lock, through the plugin's own
         let out = {
-            let plugins = self.plugins.lock().expect("not poisoned");
+            let plugins = self.plugins.lock().unwrap_or_else(crate::bridge::poisoned);
             let plugin = plugins
                 .get(agent)
                 .ok_or_else(|| format!("{agent}'s app channel closed"))?;
             Arc::clone(&plugin.out)
         };
-        let host = self.known_host().as_deref() == Some(person.as_str());
-        let mut out = out.lock().expect("not poisoned");
+        let host =
+            store.host_person().map_err(|e| e.to_string())?.as_deref() == Some(person.as_str());
+        let mut out = out.lock().unwrap_or_else(crate::bridge::poisoned);
         if text != "/stop"
-            && self
-                .store()?
+            && store
                 .deletion_started(conversation.as_str())
                 .map_err(|e| e.to_string())?
         {
@@ -551,13 +572,14 @@ pub(super) fn new_group(
     members: &[String],
     title: Option<String>,
 ) -> Result<Result<(), String>, String> {
+    let host = store.host_person().map_err(|e| e.to_string())?;
     let mut sandbox = None;
     let mut names: Vec<String> = Vec::new();
     for m in members {
         let Some((s, n)) = m.split_once('/') else {
             continue;
         };
-        if hub.serves(m)
+        if hub.sees_agent_with_host(host.as_deref(), person, m)
             && sandbox.get_or_insert(s.to_owned()) == s
             && !names.iter().any(|x| x == n)
         {

@@ -91,11 +91,15 @@ fn agents_need_a_runtime_first() {
     let (_dir, engine, name) = with_sandbox_on(FakeBackend::available(BackendKind::Seatbelt));
     let err = engine.agents(&name).unwrap_err();
     assert!(err.to_string().contains("no runtime yet"), "{err}");
+    // The hint names the command and every runtime this enclos knows.
     assert!(
         err.to_string()
-            .contains("enclos runtime install hermes --sandbox home"),
+            .contains("enclos runtime install <runtime> --sandbox home"),
         "{err}"
     );
+    for kind in RuntimeKind::ALL {
+        assert!(err.to_string().contains(kind.as_str()), "{err}");
+    }
 }
 
 /// Hermes's adapter with an installer of the test's own: `url` is a
@@ -3821,7 +3825,7 @@ fn grant_app_token(lab: &Lab, confirm: Confirm) {
         .unwrap();
 }
 
-/// The app channel (ADR 0042, proposed): refused, with nothing run or
+/// The app channel (ADR 0042): refused, with nothing run or
 /// staged, while its token is not the agent's own or when asked for
 /// people or a token variable the bridge decides instead; a dry run
 /// stages nothing; set up, the plugin is in the agent's home, turned on,
@@ -3971,7 +3975,7 @@ fn the_app_channel_is_set_up_once_the_agent_alone_holds_its_token() {
 }
 
 /// An agent forgotten in the app and set up again gets a Home id never
-/// used (ADR 0067, proposed): `runtime configure` claims it in the
+/// used (ADR 0067): `runtime configure` claims it in the
 /// bridge's database and gives it to the runtime; a dry run claims none.
 #[test]
 fn an_agent_forgotten_in_the_app_is_set_up_with_a_new_home() {
@@ -5075,7 +5079,7 @@ fn portable_agent_moves_between_sandboxes_on_one_host_with_name_and_image() {
         .unwrap();
     let policy_before = lab.engine.policy(&other).unwrap().snapshot.policy;
     // An agent of the destination's name was forgotten in the app: the
-    // import claims a new Home for it (ADR 0067, proposed).
+    // import claims a new Home for it (ADR 0067).
     let host = store.host_person().unwrap().unwrap();
     store
         .forget_agent("other/comptoir-dev", &host, "phone")
@@ -5476,7 +5480,14 @@ fn usage_reads_each_agents_records_inside_the_sandbox_and_removes_its_report() {
          insert into sessions values
              ('s1', 'enclos', 'gpt', 'Weather', 4102444800, 4102444800, 26, 83087, 6084,
               762752, 'included', 0.0),
-             ('old', 'cli', 'gpt', 'Old', 1, 1, 1, 9, 9, 9, 'included', 0.0);",
+             ('old', 'cli', 'gpt', 'Old', 1, 1, 1, 9, 9, 9, 'included', 0.0);
+         with recursive hours(n) as (
+             values (1) union all select n + 1 from hours where n < 1001
+         ), models(name) as (values ('aux-a'), ('aux-b'))
+         insert into sessions
+         select name || n, 'cli', name, null, 4102444800 + n * 3600,
+                4102444800 + n * 3600, 1, 10, 0, 0, 'included', 0.0
+         from hours cross join models;",
     )
     .unwrap();
     drop(db);
@@ -5494,9 +5505,12 @@ fn usage_reads_each_agents_records_inside_the_sandbox_and_removes_its_report() {
     let Fact::Known(records) = by_name("default") else {
         panic!("{agents:?}")
     };
-    let [model] = records.models.as_slice() else {
-        panic!("{records:?}")
-    };
+    assert_eq!(records.models.len(), 3);
+    let model = records
+        .models
+        .iter()
+        .find(|model| model.model.as_deref() == Some("gpt"))
+        .unwrap();
     // The old chat is outside the window, and a count the table does not
     // keep is not provided, never 0.
     assert_eq!(model.chats, 1);
@@ -5506,6 +5520,23 @@ fn usage_reads_each_agents_records_inside_the_sandbox_and_removes_its_report() {
     assert_eq!(model.tokens.cache_write, None);
     assert_eq!(model.cost.kind, crate::engine::CostKind::Included);
     assert_eq!(records.top[0].title.as_deref(), Some("Weather"));
+    let hours = records.hours.as_ref().unwrap();
+    assert_eq!(hours.len(), 2000);
+    let combined = &hours[1];
+    assert_eq!(combined.at, 4_102_444_800 + 3600);
+    assert_eq!(combined.folded_from, Some(combined.at));
+    assert_eq!(combined.model, None);
+    assert_eq!(combined.calls, Some(2));
+    assert_eq!(combined.tokens.input, Some(20));
+    assert_eq!(
+        hours.iter().filter(|row| row.folded_from.is_some()).count(),
+        3
+    );
+    assert_eq!(hours.iter().filter_map(|row| row.calls).sum::<u64>(), 2028);
+    assert_eq!(
+        hours.iter().filter_map(|row| row.tokens.input).sum::<u64>(),
+        103_107
+    );
     assert_eq!(by_name("scout"), &Fact::Absent);
     let left = std::fs::read_dir(&lab.home)
         .unwrap()

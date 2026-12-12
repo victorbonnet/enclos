@@ -8,8 +8,8 @@ use std::str::FromStr;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Channel {
     Telegram,
-    /// The enclos mobile app, through the host's bridge (ADR 0042,
-    /// proposed): no bot of a messaging service, and no host to reach.
+    /// The enclos mobile app, through the host's bridge (ADR 0042):
+    /// no bot of a messaging service, and no host to reach.
     App,
 }
 

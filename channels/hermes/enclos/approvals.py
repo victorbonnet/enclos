@@ -2,15 +2,32 @@
 
 Request messages use the existing durable outbox. No command, file contents or
 full tool output is sent to the host or the phone.
+
+A request made outside an app conversation (the agent works on a task or runs
+a routine) is the calling agent's, filed under its Home conversation and naming
+the task it works on. Hermes runs a kanban task's turn in a worker process of
+its own (`gateway/session_managed_worker.py`), where the plugin is loaded but
+has no connection to the bridge: there the request is written to the agent's
+drop folder (`folder`, beside its socket; `drops`), which the agent's
+connection in the gateway reads (`send_kept`) and sends through its outbox.
 """
 import asyncio
 import json
+import logging
 import os
 from pathlib import Path
-from . import protocol
+from typing import Any, Callable, Optional
+from . import drops, protocol
+
+logger = logging.getLogger(__name__)
 
 # How long the tool waits for the bridge to keep or refuse a request.
 ANSWER_SECONDS = 10
+# The bridge keeps at most 50 pending requests per sandbox: a drop folder
+# holding as many takes no more.
+MAX_DROPS = 50
+# How much of a task's title a request names.
+MAX_TASK_CHARS = 80
 
 
 def save_context(socket: str, text: str) -> None:
@@ -22,12 +39,102 @@ def save_context(socket: str, text: str) -> None:
     os.replace(temp, path)
 
 
-def request(conversation: str, kind: str, target: str, action: str = "", private: bool = False) -> dict:
-    if kind not in ("network", "write", "read") or not target or len(target) > 4096 or any(ord(c) < 32 for c in target):
+def _checked(kind: Any, target: Any, private: Any = False) -> None:
+    if (kind not in ("network", "write", "read") or not isinstance(target, str) or not target
+            or len(target) > 4096 or any(ord(c) < 32 for c in target) or not isinstance(private, bool)):
         raise ValueError("Name one destination or absolute path, with kind network, write or read.")
+
+
+def request(conversation: str, kind: str, target: str, action: str = "", private: bool = False) -> dict:
+    _checked(kind, target, private)
     return protocol._message("approval.request", conversation=conversation,
         access={"kind": kind, "target": target, "private": private},
-        action=(action or f"{kind.capitalize()} {target}")[:240])
+        action=(str(action or "") or f"{kind.capitalize()} {target}")[:240])
+
+
+def for_task(action: str, kind: str, target: str, title: Optional[str]) -> str:
+    """The request's action, naming the task it was made for: the person decides
+    from it, so the task's name is kept whole and the action cut instead."""
+    action = " ".join(str(action or "").split()) or f"{kind.capitalize()} {target}"
+    if not title:
+        return action[:240]
+    suffix = f" (for the task \u201c{title}\u201d)"
+    return action[:240 - len(suffix)].rstrip() + suffix
+
+
+def current_task() -> Optional[str]:
+    """The title of the task this run works on, read from the runtime's own
+    state, or None outside a task. Hermes names a kanban run's task and board in
+    the run's environment (`gateway/session_kanban.py`, `bind_worker_context`)."""
+    task, board = os.environ.get("HERMES_KANBAN_TASK", "").strip(), os.environ.get("HERMES_KANBAN_DB", "")
+    if not task:
+        return None
+    if board:
+        try:
+            from . import tasks
+            with tasks.read_only(board) as conn:
+                row = conn.execute("SELECT title FROM tasks WHERE id = ?", (task,)).fetchone()
+            title = " ".join(str(row[0] or "").split())[:MAX_TASK_CHARS].rstrip() if row else ""
+            if title:
+                return title
+        except Exception:
+            logger.debug("[enclos] Cannot read the title of task %s", task, exc_info=True)
+    return task[:MAX_TASK_CHARS]
+
+
+agent_socket = drops.agent_socket
+
+
+def folder(socket: str) -> str:
+    """The folder of requests made where the agent's connection is not."""
+    return drops.folder(socket, "requests")
+
+
+def drop(socket: str, kind: str, target: str, action: str, private: bool = False) -> None:
+    """Keeps a request for the agent's connection to send (`drops.put`).
+    Raises when the folder holds `MAX_DROPS`."""
+    _checked(kind, target, private)
+    try:
+        drops.put(folder(socket), {"kind": kind, "target": target, "action": action[:240], "private": private},
+                  MAX_DROPS)
+    except drops.Full:
+        raise RuntimeError(f"{MAX_DROPS} requests already wait to reach the person; wait for them to decide.") from None
+
+
+def take_drops(socket: str, home: str, room: Callable[[dict], bool]) -> list[dict]:
+    """The requests the drop folder holds, oldest first, each as a message
+    filed under `home`, for which `room` (the outbox's `put`) found room. A
+    file this plugin did not write, or cannot read as a request, is removed
+    and logged; one with no room yet is kept for the next pass."""
+    taken = []
+
+    def handle(kept: dict) -> bool:
+        if not isinstance(kept.get("action", ""), str):
+            raise ValueError("not a request")
+        message = request(home, kept.get("kind"), kept.get("target"), kept.get("action", ""),
+                          kept.get("private", False))
+        if not room(message):
+            return False
+        taken.append(message)
+        return True
+
+    drops.take(folder(socket), handle, MAX_DROPS, "policy request")
+    return taken
+
+
+def home_of(adapter) -> Optional[str]:
+    """The agent's Home conversation, as its bridge named it (ADR 0044)."""
+    return getattr(getattr(adapter, "_routines", None), "home_channel", None) or None
+
+
+async def send_kept(adapter) -> None:
+    """A pass of the agent's connection (`drops.watch`): sends what its drop
+    folder holds, filed under its Home. Without a Home the requests wait."""
+    home = home_of(adapter)
+    if home:
+        for message in await asyncio.to_thread(take_drops, adapter._path, home, adapter._outbox.put):
+            logger.info("[%s] A policy request made outside the app was sent", adapter.name)
+            await adapter._write(message)
 
 
 def answered(answers: dict, message: dict) -> None:
@@ -98,11 +205,20 @@ def session(platform):
     return get_session_env("HERMES_SESSION_CHAT_ID") or None
 
 
-def register(ctx, adapters, socket_path, platform="enclos"):
+def register(ctx, adapters, socket_path, platform="enclos", current_agent: Optional[Callable[[], Optional[str]]] = None):
+    def agent():
+        """The agent this run is for, or None when Hermes cannot say."""
+        try:
+            return current_agent() if current_agent else None
+        except Exception:
+            logger.debug("[enclos] Cannot tell which agent a run is for", exc_info=True)
+            return None
+
     def context(**_):
         conversation = session(platform)
         through = routes(adapters, conversation) if conversation else []
-        path = through[0]._path if through else socket_path()
+        name = None if through else agent()
+        path = through[0]._path if through else agent_socket(socket_path(), name) if name else socket_path()
         try:
             text = Path(path + ".policy-context").read_text()[:48000]
         except OSError:
@@ -126,14 +242,45 @@ def register(ctx, adapters, socket_path, platform="enclos"):
         finally:
             adapter._answers.pop(message["id"], None)
 
+    def outside(kind, target, action="", private=False):
+        """Where a request made outside an app conversation goes: the calling
+        agent's connection with its Home, when it runs in this process, or
+        else the agent's drop folder (None)."""
+        _checked(kind, target, private)
+        name = agent()
+        if not name:
+            raise RuntimeError("Hermes did not say which agent this run is for, so the request has no one to come from.")
+        action = for_task(action, kind, target, current_task())
+        for adapter in list(adapters):
+            if getattr(adapter, "_agent", None) == name and home_of(adapter):
+                return adapter, request(home_of(adapter), kind, target, action, private)
+        socket = socket_path()
+        if not socket:
+            raise RuntimeError("This agent has no enclos socket set, so the request cannot reach the person.")
+        own = agent_socket(socket, name)
+        # The agent's connection listens there: without it, nothing would ever send the request.
+        if not os.path.exists(own):
+            raise RuntimeError("This agent's enclos channel is not running, so the request cannot reach the person.")
+        drop(own, kind, target, action, private)
+        return None
+
     def ask(args, **_):
         kind, target, action, private = args.get("kind"), args.get("target"), args.get("action", ""), args.get("private", False)
         try:
             conversation = session(platform)
-            through = routes(adapters, conversation) if conversation else []
-            if not through:
-                return json.dumps({"error": "No enclos conversation is active."})
-            message = request(conversation, kind, target, action, private)
+            if conversation:
+                through = routes(adapters, conversation)
+                if not through:
+                    return json.dumps({"error": "This agent is not connected to the enclos app."})
+                message = request(conversation, kind, target, action, private)
+            else:
+                filed = outside(kind, target, action, private)
+                if filed is None:
+                    return json.dumps({"status": "queued", "message": (
+                        "The request is saved and reaches the person's inbox within seconds, from your Home "
+                        "conversation. Access has not been granted. Do not retry until the active policy context "
+                        "grants it; go on with other work, or say in your result that the work waits on this access.")})
+                through, message = [filed[0]], filed[1]
             # The bridge may refuse it (a scope already decided or closed
             # under this policy, too many pending): the agent is told, not left waiting.
             waits = [asyncio.run_coroutine_threadsafe(submit(adapter, message), adapter._loop) for adapter in through]
@@ -145,11 +292,18 @@ def register(ctx, adapters, socket_path, platform="enclos"):
         scope = blocked_file(tool_name, args, result, error_message)
         if scope:
             # Observer hooks return promptly; no network or wait on their worker.
-            conversation = session(platform)
-            if conversation:
-                message = request(conversation, *scope)
-                for adapter in routes(adapters, conversation):
-                    asyncio.run_coroutine_threadsafe(enqueue(adapter, message), adapter._loop)
+            try:
+                conversation = session(platform)
+                if conversation:
+                    message = request(conversation, *scope)
+                    for adapter in routes(adapters, conversation):
+                        asyncio.run_coroutine_threadsafe(enqueue(adapter, message), adapter._loop)
+                    return
+                filed = outside(*scope)
+                if filed is not None:
+                    asyncio.run_coroutine_threadsafe(enqueue(*filed), filed[0]._loop)
+            except Exception:
+                logger.info("[enclos] A refused file operation was not reported", exc_info=True)
 
     ctx.register_hook("pre_llm_call", context)
     ctx.register_hook("post_tool_call", after)

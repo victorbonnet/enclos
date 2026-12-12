@@ -4,10 +4,10 @@ One channel package runs inside a sandbox's OpenClaw gateway. Each configured
 account belongs to an agent and listens on that agent's Unix socket. The host's
 bridge dials in and presents the agent's token; the sandbox gains no outbound
 route to the host. Text and unsolicited output are baseline. Typing, native
-command discovery, files, exact tool events and sandbox policy requests are negotiated
+command discovery, exact tool events and sandbox policy requests are negotiated
 only when their native adapters/hooks have been registered.
 
-CI runs the native SDK tests on Linux and macOS with **OpenClaw 2026.12.3**
+CI runs the native SDK tests on Linux and macOS with **OpenClaw 2026.12.8**
 (tested) and **OpenClaw 2026.11.5** (minimum). The channel requires the minimum
 release or newer and checks the native interfaces at account startup.
 Source observations cited for 2026.11.5 remain unverified for later releases.
@@ -109,8 +109,10 @@ The native scoped media loader reads permitted local files, preserving native
 local-root/reader policy. Remote output URLs are not fetched automatically. Files
 are copied into the existing media folder with opaque names before a reply is
 queued; HTML is an ordinary `text/html` attachment whose bytes are preserved.
-Inbound metadata names only a bounded regular file of that same media folder,
-never a path or symlink. There are at most ten files and 25 MiB total per message.
+A person's files are not taken yet: the channel names no `incoming_files`, so
+the bridge keeps such a message waiting, and a `message.in` that carries files
+is refused as `unsupported`. An agent sends at most ten files and 25 MiB total
+per message.
 The prompt explains markdown, files and the app's static HTML behavior. The app
 continues to own rendering and blocking scripts/network assets in artefacts.
 
@@ -254,7 +256,7 @@ canonical resolver transport: it verifies native action sets, exact reviewer
 parameters and receipts without starting a gateway client or executing a command.
 The SDK tests exercise selected interfaces directly. A separate historical
 loader fixture registered the channel built with 2026.12.1 metadata on
-OpenClaw 2026.11.5 and 2026.12.1. The current 2026.12.3 metadata is outside
+OpenClaw 2026.11.5 and 2026.12.1. The current 2026.12.8 metadata is outside
 that fixture's coverage. Live Gateway loading, Seatbelt socket reachability,
 and real model or scheduled output require separate verification. See
 `prototype/m5/` for historical live observations.

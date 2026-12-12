@@ -186,6 +186,7 @@ class UsageTests(unittest.TestCase):
             (0, None, 2), (3600, None, 2), (7200, None, 2), (10800, None, 2),
             (14400, 'a', 1), (14400, 'b', 1), (18000, 'a', 1), (18000, 'b', 1),
         ])
+        self.assertEqual([h.get('folded', False) for h in hours], [True] * 4 + [False] * 4)
 
     def test_more_hours_than_the_most_rows_sum_the_oldest_in_one_and_keep_the_totals(self):
         db = self.db('default')
@@ -198,10 +199,195 @@ class UsageTests(unittest.TestCase):
         self.assertEqual([(h['at'], h['model'], h['calls']) for h in hours],
                          [(7200, None, 3), (10800, 'a', 1), (14400, 'a', 1), (18000, 'a', 1)])
         self.assertEqual(sum(h['calls'] for h in hours), 6)
+        self.assertTrue(hours[0]['folded'])
+        self.assertEqual(hours[0]['folded_from'], 0)
+        self.assertEqual(hours[0]['tokens']['input'], 30)
 
     def run_reader_again(self, since, *agents):
         self.out.unlink()
         return self.run_reader(since, *(agents or ('default',)))
+
+    def test_busy_month_fits_by_combining_models_without_combining_hours(self):
+        agents = ['agent-%d' % index for index in range(8)]
+        for agent in agents:
+            (self.home / '.hermes/profiles' / agent).mkdir()
+            with self.db(agent) as db:
+                db.executemany('insert into sessions values (' + ','.join('?' * 16) + ')', [
+                    ('s%d%s' % (hour, model), 'cli', model, None, 0, None, hour * 3600,
+                     1, 10 if model == 'a' else 20, 0, 0, 0, None, None, 1.0, 'actual')
+                    for hour in range(720) for model in ('a', 'b')
+                ])
+                db.commit()
+        report = self.run_reader(0, *agents)
+        self.assertLessEqual(self.out.stat().st_size, 1 << 20)
+        self.assertEqual(list(report), agents)
+        folded = 0
+        for agent in report.values():
+            hours, models = agent['hours'], agent['models']
+            self.assertEqual({row['at'] for row in hours}, set(range(0, 720 * 3600, 3600)))
+            for row in hours:
+                if row.get('folded'):
+                    folded += 1
+                    self.assertEqual(row['folded_from'], row['at'])
+                    self.assertIsNone(row['model'])
+                    self.assertIsNone(row['model_provider'])
+                    self.assertEqual(row['calls'], 2)
+                    self.assertEqual(row['tokens']['input'], 30)
+                else:
+                    self.assertIn(row['model'], ('a', 'b'))
+                    self.assertNotIn('folded_from', row)
+            for rows in (hours, models):
+                self.assertEqual(sum(row['calls'] for row in rows), 1440)
+                self.assertEqual(sum(row['tokens']['input'] for row in rows), 21600)
+            self.assertEqual(sum(row['cost']['usd'] for row in models), 1440)
+        self.assertGreater(folded, 0)
+
+    def test_whole_report_folds_old_hours_and_preserves_every_agents_totals(self):
+        agents = ['scout'] + ['agent-%d' % index for index in range(11)]
+        models = ['m%d' % index + ('🦉"\\' * 100) for index in range(12)]
+        for index, agent in enumerate(agents, 1):
+            (self.home / '.hermes/profiles' / agent).mkdir(exist_ok=True)
+            db = self.db(agent, FULL + ', billing_provider text')
+            db.executemany('insert into sessions values (' + ','.join('?' * 17) + ')', [
+                ('s%d' % hour, 'cli', models[hour % len(models)], '🦉' * 300,
+                 0, None, hour * 3600 + 1, index, (hour + 1) * index,
+                 1, 0, 0, None, None, None, None, '🦉' * 300)
+                for hour in range(840)
+            ])
+            db.commit()
+        report = self.run_reader(0, *agents)
+        self.assertLessEqual(self.out.stat().st_size, 1 << 20)
+        self.assertEqual(list(report), agents)
+        for index, agent in enumerate(agents, 1):
+            hours, models = report[agent]['hours'], report[agent]['models']
+            self.assertTrue(hours[0]['folded'])
+            self.assertEqual(hours[0]['folded_from'], 0)
+            self.assertIsNone(hours[0]['model'])
+            self.assertIsNone(hours[0]['model_provider'])
+            self.assertIsNone(hours[0]['tokens']['reasoning'])
+            self.assertEqual(hours[0]['calls'], (hours[0]['at'] // 3600 + 1) * index)
+            self.assertEqual(hours[-1]['at'], 839 * 3600)
+            self.assertFalse(hours[-1].get('folded', False))
+            self.assertEqual(len(models), 12)
+            for rows in (hours, models):
+                self.assertEqual(sum(row['calls'] for row in rows), 840 * index)
+                self.assertEqual(sum(row['tokens']['input'] for row in rows), sum(range(1, 841)) * index)
+
+    def test_exact_byte_limit_includes_utf8_and_json_escaping(self):
+        agent = '🦉"\\' * 100
+        with mock.patch.object(usage, 'read_agent', return_value={'found': False, 'models': [], 'top': []}):
+            report = self.run_reader(0, agent)
+            data = self.out.read_bytes()
+            self.assertIn('🦉'.encode(), data)
+            with mock.patch.object(usage, 'MAX_REPORT_BYTES', len(data)):
+                self.assertEqual(self.run_reader_again(0, agent), report)
+                self.assertEqual(self.out.read_bytes(), data)
+            with mock.patch.object(usage, 'MAX_REPORT_BYTES', len(data) - 1):
+                self.assertEqual(self.run_reader_again(0, agent), {})
+                self.assertLess(self.out.stat().st_size, len(data))
+                self.assertIn('exceeds 1 MiB', json.loads(self.out.read_bytes())['error'])
+
+    def test_insufficient_space_even_for_folded_hours_is_an_explicit_error(self):
+        db = self.db('default')
+        db.executemany('insert into sessions values (' + ','.join('?' * 16) + ')', [
+            ('s%d%s' % (hour, model), 'cli', model, None, 0, None, hour * 3600,
+             1, 10, 0, None, None, None, None, None, None)
+            for hour in range(6) for model in ('a', 'b')
+        ])
+        db.commit()
+        agent = self.run_reader(0, 'default')['default']
+        wrapped = {'format': 1, 'agents': [dict(agent, hours=[usage.fold_hours(agent['hours'])])]}
+        limit = len(usage.encode(wrapped))
+        with mock.patch.object(usage, 'MAX_REPORT_BYTES', limit):
+            self.assertEqual(self.run_reader_again(0)['default']['hours'], wrapped['agents'][0]['hours'])
+            self.assertEqual(self.out.stat().st_size, limit)
+        with mock.patch.object(usage, 'MAX_REPORT_BYTES', limit + 450):
+            hours = self.run_reader_again(0)['default']['hours']
+            self.assertLessEqual(self.out.stat().st_size, limit + 450)
+            self.assertGreater(hours[0]['at'], hours[0]['folded_from'])
+            self.assertGreater(len(hours), 1)
+            self.assertTrue(all(row.get('folded') for row in hours))
+            self.assertTrue(all(row['folded_from'] == row['at'] for row in hours[1:]))
+            self.assertEqual(sum(row['calls'] for row in hours), 12)
+            self.assertEqual(sum(row['tokens']['input'] for row in hours), 120)
+        with mock.patch.object(usage, 'MAX_REPORT_BYTES', limit - 1):
+            self.assertEqual(self.run_reader_again(0), {})
+            self.assertIn('exceeds 1 MiB', json.loads(self.out.read_bytes())['error'])
+            self.assertLess(self.out.stat().st_size, limit)
+
+    def test_row_limit_fold_overflow_is_an_error_for_only_that_agent(self):
+        db = self.db('default')
+        db.executemany('insert into sessions values (' + ','.join('?' * 16) + ')', [
+            ('s%d' % index, 'cli', 'model-%d' % index, None, 0, None, 3600,
+             1, 2**63 - 1, 0, None, None, None, None, None, None)
+            for index in range(3)
+        ])
+        db.commit()
+        scout = self.db('scout')
+        scout.execute("insert into sessions (id, model, started_at, input_tokens) values ('s', 'm', 3600, 17)")
+        scout.commit()
+        with mock.patch.object(usage, 'MAX_HOURS', 2):
+            report = self.run_reader(0, 'default', 'scout')
+        self.assertIn('folded hour count exceeds unsigned 64-bit range', report.get('default', {}).get('error', ''))
+        self.assertEqual(report['scout']['hours'][0]['tokens']['input'], 17)
+
+    def test_byte_limit_fold_overflow_only_replaces_the_affected_agent(self):
+        for spacing in (0, 3600):
+            with self.subTest(spacing=spacing):
+                def record(at, model, count):
+                    return {'at': at, 'model': model, 'model_provider': 'provider',
+                            'calls': 1, 'tokens': dict.fromkeys(usage.TOKENS, count)}
+
+                scout = {'agent': 'scout', 'hours': [record(0, 'm', 17)]}
+                agent = {'agent': 'default', 'hours': [
+                    record(0, 'one', usage.MAX_COUNT), record(spacing, 'two', 1),
+                ]}
+                report = {'format': 1, 'agents': [agent, scout]}
+                data = usage.encode(report)
+                with mock.patch.object(usage, 'MAX_REPORT_BYTES', len(data)):
+                    self.assertEqual(usage.bounded_report(report), data)
+                with mock.patch.object(usage, 'MAX_REPORT_BYTES', len(data) - 1):
+                    compact = usage.bounded_report(report)
+                    self.assertLess(len(compact), len(data))
+                    self.assertEqual(json.loads(compact)['agents'], [
+                        {'agent': 'default', 'error': usage.FOLD_OVERFLOW}, scout,
+                    ])
+
+                # A different agent can save enough space without losing any records.
+                scout['hours'].append(record(0, 'another-model', 1))
+                data = usage.encode(report)
+                with mock.patch.object(usage, 'MAX_REPORT_BYTES', len(data) - 1):
+                    compact = json.loads(usage.bounded_report(report))['agents']
+                    self.assertEqual(compact[0], agent)
+                    self.assertEqual(compact[1]['hours'], [usage.fold_hours(scout['hours'])])
+
+    def test_unrepresentable_agent_counts_or_time_do_not_report_partial_totals(self):
+        db = self.db('default')
+        db.executemany('insert into sessions (id, model, started_at, input_tokens) values (?, ?, ?, ?)', [
+            ('s%d' % index, 'm', index * 3600, 2**63 - 1) for index in range(3)
+        ])
+        db.commit()
+        scout = self.db('scout')
+        scout.execute("insert into sessions (id, model, started_at) values ('s', 'm', ?)", (usage.MAX_TIME,))
+        scout.commit()
+        report = self.run_reader(0, 'default', 'scout')
+        self.assertIn('count exceeds unsigned 64-bit range', report['default']['error'])
+        self.assertIn('no reportable activity hour', report['scout']['error'])
+        for agent in report.values():
+            self.assertNotIn('models', agent)
+            self.assertNotIn('hours', agent)
+
+    def test_fold_hours_keeps_known_zero_and_rejects_overflow(self):
+        rows = [
+            {'at': 0, 'calls': None, 'tokens': dict.fromkeys(usage.TOKENS)},
+            {'at': 0, 'calls': 0, 'tokens': dict(dict.fromkeys(usage.TOKENS), input=usage.MAX_COUNT)},
+        ]
+        folded = usage.fold_hours(rows)
+        self.assertEqual(folded['calls'], 0)
+        self.assertEqual(folded['tokens']['input'], usage.MAX_COUNT)
+        self.assertIsNone(folded['tokens']['output'])
+        with self.assertRaises(OverflowError):
+            usage.fold_hours([folded, folded])
 
     def test_counters_beyond_the_rows_are_counted_under_the_chats_model(self):
         db = self.db('default'); self.per_model(db)
@@ -227,7 +413,10 @@ class UsageTests(unittest.TestCase):
     def test_a_state_db_without_sessions_or_that_is_not_one_says_why_for_that_agent_alone(self):
         (self.home / '.hermes/state.db').write_bytes(b'not a database' * 100)
         scout = usage.agent_db(str(self.home), 'scout')
-        sqlite3.connect(scout).execute('create table other(x)').connection.commit()
+        db = sqlite3.connect(scout)
+        self.addCleanup(db.close)
+        db.execute('create table other(x)')
+        db.commit()
         report = self.run_reader(0, 'default', 'scout')
         self.assertTrue(report['default']['error'].startswith('state.db: '))
         self.assertIn('no sessions table', report['scout']['error'])

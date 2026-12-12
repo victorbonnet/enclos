@@ -2,7 +2,7 @@
 
 Push lets a host reach your phone while the enclos app is closed: when an agent answers, asks a question or asks for a runtime approval and none of your devices is connected, the host's bridge sends a push through Firebase Cloud Messaging (FCM), and the phone shows a notification. Without it, the app shows what came the next time you open it.
 
-Push needs two things from one Firebase project ([ADR 0065](adr/0065-each-host-sends-push-through-fcm-with-a-key-its-user-gives-it.md), proposed; enclos-app ADR 0010, proposed):
+Push needs two things from one Firebase project ([ADR 0065](adr/0065-each-host-sends-push-through-fcm-with-a-key-its-user-gives-it.md); enclos-app ADR 0010, proposed):
 
 - **The app** is built with that project's settings, so the phone gets a token for that project.
 - **Each host** holds a service-account key of that project, which can send through FCM and nothing else.

@@ -1,12 +1,12 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # Group conversations are the bridge's, among one sandbox's agents
 
 A person wants to talk to several agents at once, in one conversation: ask them all, or one by `@` name, and let them answer each other. Hermes has this ("hosted rooms": profiles of one install share a room, one turn at a time, `@handle` and `@all`, an agent may pass, rounds bounded at 3 and replies at 10), but it runs in Hermes's own desktop server, which enclos does not run, on Hermes internals that change between releases, and only for Hermes.
 
-Decision (proposed): **the bridge keeps group conversations and runs their turns**, with Hermes's rooms as the reference semantics:
+Decision: **the bridge keeps group conversations and runs their turns**, with Hermes's rooms as the reference semantics:
 
 - **Members are agents of one sandbox**, two to six. A sandbox is enclos's boundary: a group across sandboxes would carry one sandbox's conversation into another's, which nothing else in enclos does. One sandbox is also one runtime install, as Hermes's rooms require.
 - **One log**: a group is a conversation of the bridge with several members, its messages in the same ordered store as any other, each agent message with its speaker. Each member keeps its own session for the group in its runtime, apart from its one-to-one conversations: the plugin is given the group's id, which Hermes keys its sessions by, per profile.

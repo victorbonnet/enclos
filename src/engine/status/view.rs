@@ -254,7 +254,7 @@ pub struct AgentStatus {
     /// What the agent is doing, as the running app bridge last heard from
     /// its plugin (`answering`, `routine`, `task`): empty when idle, when no
     /// bridge runs, or when that cannot be read (see
-    /// [`AgentList::activity_unreadable`]) (ADR 0068, proposed).
+    /// [`AgentList::activity_unreadable`]) (ADR 0068).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub working: Vec<&'static str>,
 }

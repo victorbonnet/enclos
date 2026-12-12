@@ -1,4 +1,4 @@
-"""Runtime-approval decisions the bridge signs (ADR 0060, proposed; docs/protocol.md).
+"""Runtime-approval decisions the bridge signs (ADR 0060; docs/protocol.md).
 
 The bridge signs each person's runtime-approval decision with a key kept
 outside every sandbox; this channel acts on a decision only once it has

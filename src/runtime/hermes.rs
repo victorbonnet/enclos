@@ -4,7 +4,9 @@
 //! profile under `~/.hermes/profiles`, all sharing the sandbox's one Hermes
 //! login (`~/.hermes/auth.json`) (design §14: to verify in this build).
 
+mod commands;
 mod facts;
+mod task_board;
 
 use std::ffi::OsString;
 use std::path::Path;
@@ -69,6 +71,7 @@ const APP_PLUGIN_RUNTIME_APPROVALS: &str =
 const APP_PLUGIN_SLASH_CONFIRMS: &str =
     include_str!("../../channels/hermes/enclos/slash_confirms.py");
 const APP_PLUGIN_DECISIONS: &str = include_str!("../../channels/hermes/enclos/decisions.py");
+const APP_PLUGIN_DROPS: &str = include_str!("../../channels/hermes/enclos/drops.py");
 const APP_PLUGIN_HELD_TASKS: &str = include_str!("../../channels/hermes/enclos/held_tasks.py");
 const APP_PLUGIN_ASKS: &str = include_str!("../../channels/hermes/enclos/asks.py");
 const APP_PLUGIN_VISIBLE: &str = include_str!("../../channels/hermes/enclos/visible.py");
@@ -378,6 +381,7 @@ impl RuntimeAdapter for Hermes {
                 file("runtime_approvals.py", APP_PLUGIN_RUNTIME_APPROVALS)?,
                 file("slash_confirms.py", APP_PLUGIN_SLASH_CONFIRMS)?,
                 file("decisions.py", APP_PLUGIN_DECISIONS)?,
+                file("drops.py", APP_PLUGIN_DROPS)?,
                 file("held_tasks.py", APP_PLUGIN_HELD_TASKS)?,
                 file("asks.py", APP_PLUGIN_ASKS)?,
                 file("visible.py", APP_PLUGIN_VISIBLE)?,
@@ -650,7 +654,7 @@ impl RuntimeAdapter for Hermes {
     fn restart_relevant(&self, file: &HomePath, text: &str) -> String {
         // By Hermes's source, its gateway loads `config.yaml` for each turn
         // (`_load_gateway_config`; to verify on a host, design §14): a change
-        // of the `model` block alone restarts nothing (ADR 0069, proposed).
+        // of the `model` block alone restarts nothing (ADR 0069).
         // YAML this reader does not follow is compared whole, as before; the
         // channel's `model.py` follows the same rules for its `applies`.
         let config = file.as_path().file_name() == Some(std::ffi::OsStr::new("config.yaml"));
@@ -723,6 +727,15 @@ impl RuntimeAdapter for Hermes {
         })
     }
 
+    fn typed_approval(&self, text: &str) -> bool {
+        commands::typed_approval(text)
+    }
+
+    fn plugin_answers(&self, text: &str) -> bool {
+        // `/sethome`: enclos keeps the home channel (ADR 0044).
+        commands::home_command(text)
+    }
+
     fn dashboard(&self) -> Option<RuntimeDashboard> {
         // `hermes dashboard` puts its session token in its page, which the
         // gateway's own port withholds, so the page works there alone.
@@ -753,6 +766,7 @@ impl RuntimeAdapter for Hermes {
                     "enclos-dashboard",
                 ]),
             }),
+            task_board: Some(&task_board::TASK_BOARD),
         })
     }
 
@@ -1437,6 +1451,7 @@ mod tests {
                 ".hermes/profiles/main/plugins/enclos/runtime_approvals.py",
                 ".hermes/profiles/main/plugins/enclos/slash_confirms.py",
                 ".hermes/profiles/main/plugins/enclos/decisions.py",
+                ".hermes/profiles/main/plugins/enclos/drops.py",
                 ".hermes/profiles/main/plugins/enclos/held_tasks.py",
                 ".hermes/profiles/main/plugins/enclos/asks.py",
                 ".hermes/profiles/main/plugins/enclos/visible.py",

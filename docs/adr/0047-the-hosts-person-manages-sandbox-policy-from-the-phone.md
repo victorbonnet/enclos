@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # The host's person manages sandbox policy from the phone

@@ -4,11 +4,11 @@ status: accepted
 
 # A runtime may listen in its sandbox, and the sandbox's sessions reach its service's port
 
-Proposed amendment: [0063](0063-a-dashboard-on-macos-uses-a-private-inherited-socket.md) corrects the consequence that Hermes's gateway serves a usable browser dashboard on macOS and replaces that route with a protected dedicated dashboard. The rest of this accepted decision remains in force.
+Amendment: [0063](0063-a-dashboard-on-macos-uses-a-private-inherited-socket.md) corrects the consequence that Hermes's gateway serves a usable browser dashboard on macOS and replaces that route with a protected dedicated dashboard. The rest of this accepted decision remains in force.
 
 Amended for the bubblewrap backend by [0039](0039-a-bubblewrap-sandbox-has-one-network-namespace-its-sessions-join.md): a sandbox's sessions share one network namespace, so a session reaches what another listens on; and by [0040](0040-on-linux-enclos-dashboard-opens-a-sandboxs-service-to-its-user.md): on Linux the host reaches the dashboard through `enclos dashboard` alone.
 
-Proposed amendment [0055](0055-a-runtime-declares-its-service-listener-selection.md) adds adapter-declared selection of a single configured-port loopback listener. Hermes retains the ephemeral selection described below; the amendment preserves recorded root-process identity, exclusive ownership, proxy-port exclusion and the single-port policy grant.
+Amendment: [0055](0055-a-runtime-declares-its-service-listener-selection.md) adds adapter-declared selection of a single configured-port loopback listener. Hermes retains the ephemeral selection described below; the amendment preserves recorded root-process identity, exclusive ownership, proxy-port exclusion and the single-port policy grant.
 
 Proposed amendment [0084](0084-the-proxy-ends-what-listens-beyond-loopback.md): the sandbox's proxy ends a member that listens beyond loopback, within a few seconds. Seatbelt still allows the bind, as described below.
 

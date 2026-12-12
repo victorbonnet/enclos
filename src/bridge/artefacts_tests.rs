@@ -1,4 +1,4 @@
-//! Tests for the per-sandbox artefacts folder (ADR 0078, proposed).
+//! Tests for the per-sandbox artefacts folder (ADR 0078).
 
 use super::*;
 use crate::bridge::server::artefacts::{
@@ -1133,10 +1133,10 @@ fn the_folder_a_person_is_shown_follows_the_audience_rule_not_what_the_bridge_se
     assert!(b.hub.serves("beta/main"));
     b.hub.show_to("victor@example.com", ["lab/main"]);
     b.hub.show_to("guest@example.com", ["beta/main"]);
-    assert!(b.hub.sees_agent("victor@example.com", "lab/main"));
-    assert!(!b.hub.sees_agent("victor@example.com", "beta/main"));
-    assert!(!b.hub.sees_agent("guest@example.com", "lab/main"));
-    assert!(b.hub.sees_agent("guest@example.com", "beta/main"));
+    assert!(b.hub.sees_agent("victor@example.com", "lab/main").unwrap());
+    assert!(!b.hub.sees_agent("victor@example.com", "beta/main").unwrap());
+    assert!(!b.hub.sees_agent("guest@example.com", "lab/main").unwrap());
+    assert!(b.hub.sees_agent("guest@example.com", "beta/main").unwrap());
 
     // Host's person (victor@example.com) sees lab, not beta.
     let phone = paired(&b, "n-pixel");
@@ -1333,7 +1333,7 @@ fn a_device_unpaired_while_its_fetch_arrives_gets_no_answer() {
     assert_eq!(device.receive(), None);
     assert!(unpaired.load(SeqCst), "the hook did not unpair the device");
     // The person was still shown the sandbox: only pairing stopped it.
-    assert!(b.hub.sees_agent(PERSON, "lab/main"));
+    assert!(b.hub.sees_agent(PERSON, "lab/main").unwrap());
 
     let store = Store::open(&b.store).unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -1410,7 +1410,7 @@ fn a_device_unpaired_while_its_list_request_arrives_gets_no_answer() {
     assert_eq!(device.receive(), None);
     assert!(unpaired.load(SeqCst), "the hook did not unpair the device");
     // The person was still shown the sandbox: only pairing stopped it.
-    assert!(b.hub.sees_agent(PERSON, "lab/main"));
+    assert!(b.hub.sees_agent(PERSON, "lab/main").unwrap());
 
     let store = Store::open(&b.store).unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(5);

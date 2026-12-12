@@ -521,3 +521,128 @@ fn every_deny_entry_named_from_memory_is_listed_to_verify() {
 fn the_tree_lists_each_sandboxs_connect_lock() {
     assert!(design().contains("run/<sandbox>.connect.lock"));
 }
+
+fn protocol() -> String {
+    fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/protocol.md")).unwrap()
+}
+
+/// The words in backticks in the first cell of each row of the table that
+/// follows the first line of `protocol` starting with `after`, up to the
+/// first line that is not a table row.
+fn first_cells(protocol: &str, after: &str) -> Vec<String> {
+    let rows: Vec<&str> = protocol
+        .lines()
+        .skip_while(|line| !line.starts_with(after))
+        .skip_while(|line| !line.starts_with("| "))
+        .take_while(|line| line.starts_with("| "))
+        .skip(2)
+        .collect();
+    assert!(!rows.is_empty(), "no table after {after:?}");
+    rows.iter()
+        .flat_map(|row| {
+            let cell = row.split('|').nth(1).unwrap_or_default();
+            cell.split('`')
+                .skip(1)
+                .step_by(2)
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+fn sorted(mut words: Vec<String>) -> Vec<String> {
+    words.sort();
+    words
+}
+
+/// docs/protocol.md's table of host capabilities is the list the bridge
+/// builds `authenticated`'s `capabilities` from: a word added to one and not
+/// the other fails here.
+#[test]
+fn the_table_of_host_capabilities_is_the_protocols_list() {
+    let table = sorted(first_cells(&protocol(), "### Host capabilities"));
+    let list = sorted(
+        enclos_protocol::device::HOST_CAPABILITIES
+            .iter()
+            .map(|word| (*word).to_owned())
+            .collect(),
+    );
+    assert_eq!(table, list);
+}
+
+fn wire_name(capability: &enclos_protocol::plugin::Capability) -> String {
+    serde_json::to_value(capability)
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+/// The table of device capabilities is the list of those a bridge acts on.
+#[test]
+fn the_table_of_device_capabilities_is_the_protocols_list() {
+    let table = sorted(first_cells(&protocol(), "### Device capabilities"));
+    let list = sorted(
+        enclos_protocol::device::DEVICE_CAPABILITIES
+            .iter()
+            .map(wire_name)
+            .collect(),
+    );
+    assert_eq!(table, list);
+}
+
+/// Every capability the protocol crate names has a row in the table of
+/// plugin capabilities or of device capabilities, and the plugin table names
+/// no other word.
+#[test]
+fn every_capability_of_the_crate_is_in_a_table_of_the_protocol() {
+    let protocol = protocol();
+    let plugin = first_cells(&protocol, "## Capabilities");
+    let device = first_cells(&protocol, "### Device capabilities");
+    let known: Vec<String> = enclos_protocol::plugin::Capability::ALL
+        .iter()
+        .map(wire_name)
+        .collect();
+    let undocumented: Vec<&String> = known
+        .iter()
+        .filter(|name| !plugin.contains(name) && !device.contains(name))
+        .collect();
+    assert!(undocumented.is_empty(), "{undocumented:#?}");
+    let unknown: Vec<&String> = plugin.iter().filter(|name| !known.contains(name)).collect();
+    assert!(unknown.is_empty(), "{unknown:#?}");
+}
+
+/// The types in backticks of the line of `protocol`'s "Message types"
+/// section that starts with `label`.
+fn listed_types(protocol: &str, label: &str) -> Vec<String> {
+    let line = section(protocol, "## Message types", "## Capabilities")
+        .into_iter()
+        .find(|line| line.starts_with(label))
+        .unwrap_or_else(|| panic!("no line {label:?}"));
+    sorted(
+        line[label.len()..]
+            .split('`')
+            .skip(1)
+            .step_by(2)
+            .map(str::to_owned)
+            .collect(),
+    )
+}
+
+/// docs/protocol.md's list of message types is the protocol crate's: a type
+/// added to the code and not the spec, or the other way, fails here.
+#[test]
+fn the_protocols_list_of_message_types_is_the_crates() {
+    use enclos_protocol::device::{FROM_DEVICE_TYPES, TO_DEVICE_TYPES};
+    use enclos_protocol::plugin::{FROM_BRIDGE_TYPES, FROM_PLUGIN_TYPES};
+    let protocol = protocol();
+    for (label, list) in [
+        ("**Plugin to bridge.**", FROM_PLUGIN_TYPES),
+        ("**Bridge to plugin.**", FROM_BRIDGE_TYPES),
+        ("**Device to bridge.**", FROM_DEVICE_TYPES),
+        ("**Bridge to device.**", TO_DEVICE_TYPES),
+    ] {
+        let code = sorted(list.iter().map(|kind| (*kind).to_owned()).collect());
+        assert_eq!(listed_types(&protocol, label), code, "{label}");
+    }
+}

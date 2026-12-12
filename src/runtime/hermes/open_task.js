@@ -1,5 +1,5 @@
 // Opens a held task's details on Hermes's Kanban page, which opens a task only
-// when its card is tapped (task_board_proxy.rs writes the task's id in place
+// when its card is tapped (the bridge's task_board_proxy.rs writes the task's id in place
 // of the placeholder below, and only an id that cannot leave a string).
 (function () {
   var id = TASK, done = false, seen;

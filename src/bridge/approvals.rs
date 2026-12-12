@@ -310,6 +310,18 @@ impl Hub {
     ) -> Result<(), String> {
         let sandbox = agent.split('/').next().unwrap_or(agent);
         let access = normalized.as_access();
+        // An agent asking to write or read where its sandbox already may is
+        // told so at once: the person could not approve it, and would only
+        // see a request to close (#456).
+        if agent.contains('/')
+            && matches!(access.kind, AccessKind::Write | AccessKind::Read)
+            && let Ok(name) = sandbox.parse::<SandboxName>()
+            && let Ok(Some(told)) =
+                Engine::open(self.layout.clone(), crate::state::Wait::Background)
+                    .already_allowed(&name, access)
+        {
+            return Err(told);
+        }
         let open = store.approvals().map_err(|e| e.to_string())?;
         // A request for a scope already open adds nothing: no cap. A proxy's
         // becomes the agent's explicit one, as #209 does.
@@ -326,9 +338,8 @@ impl Hub {
             if existing.state == "pending" && existing.agent.is_empty() && agent.contains('/') {
                 existing.agent = agent.into();
                 existing.conversation = conversation.map(str::to_owned);
-                existing.action = action
+                existing.action = enclos_protocol::visible::stripped(action, false)
                     .chars()
-                    .filter(|c| !c.is_control())
                     .take(240)
                     .collect();
                 if !store
@@ -343,10 +354,7 @@ impl Hub {
                         action,
                     );
                 }
-                if let Some(person) = self.known_host() {
-                    self.deliver(&person, ToDevice::Approval(existing));
-                    self.publish_open_items(store, &person);
-                }
+                self.notify_approval(store, existing);
             }
             return Ok(());
         }
@@ -365,7 +373,7 @@ impl Hub {
                 Ok(())
             };
         }
-        let engine = Engine::open(self.layout.clone(), crate::state::Wait::Background);
+        let engine = self.engine(crate::state::Wait::Background);
         let mut key = scope_key(&engine, sandbox, access)?;
         // Decided or closed under this policy: not asked again until it
         // changes. An agent is told so, not left waiting for a request
@@ -449,11 +457,23 @@ impl Hub {
         if !stored.map_err(|e| e.to_string())? {
             return Ok(());
         }
-        if let Some(person) = self.known_host() {
-            self.deliver(&person, ToDevice::Approval(a));
-            self.publish_open_items(store, &person);
-        }
+        self.notify_approval(store, a);
         Ok(())
+    }
+
+    fn notify_approval(&self, store: &Store, approval: Approval) {
+        match store.host_person() {
+            Ok(Some(person)) => {
+                self.deliver(&person, ToDevice::Approval(approval));
+                self.publish_open_items(store, &person);
+            }
+            Ok(None) => {}
+            Err(err) => {
+                eprintln!(
+                    "enclos app approvals: broadcast skipped: cannot read host person: {err}"
+                );
+            }
+        }
     }
 
     /// Whether `a` is a pending request for a diagnostic probe's refusal.
@@ -466,10 +486,7 @@ impl Hub {
                     && read
                         .entry(a.sandbox.clone())
                         .or_insert_with(|| {
-                            refusals(
-                                &Engine::open(self.layout.clone(), crate::state::Wait::Background),
-                                &a.sandbox,
-                            )
+                            refusals(&self.engine(crate::state::Wait::Background), &a.sandbox)
                         })
                         .as_ref()
                         .is_some_and(|r| only_probe_events(a, r))))
@@ -480,10 +497,8 @@ impl Hub {
         for a in store.approvals().map_err(|e| e.to_string())? {
             if self.is_probe(&a, &mut read)
                 && let Some(closed) = store.dismiss_probe(&a).map_err(|e| e.to_string())?
-                && let Some(person) = self.known_host()
             {
-                self.deliver(&person, ToDevice::Approval(closed));
-                self.publish_open_items(store, &person);
+                self.notify_approval(store, closed);
             }
         }
         Ok(())
@@ -499,7 +514,7 @@ impl Hub {
             .refusals_since()
             .map_err(|e| e.to_string())?
             .saturating_mul(1000);
-        let engine = Engine::open(self.layout.clone(), crate::state::Wait::Background);
+        let engine = self.engine(crate::state::Wait::Background);
         let agents = self.agents();
         let sandboxes: std::collections::HashSet<_> = agents
             .iter()
@@ -596,7 +611,7 @@ impl Hub {
             }
             return Err(PROBE_NOT_CLOSED.into());
         }
-        let engine = Engine::open(self.layout.clone(), crate::state::Wait::Background);
+        let engine = self.engine(crate::state::Wait::Background);
         // Closed under the policy active now too, which the request's id,
         // made under the policy of its time, may not name.
         let scope = scope_key(&engine, &a.sandbox, &a.access)?;
@@ -693,7 +708,7 @@ impl Hub {
             self.publish_open_items(store, person);
             return Ok(());
         }
-        let engine = Engine::open(self.layout.clone(), crate::state::Wait::Background);
+        let engine = self.engine(crate::state::Wait::Background);
         if approve {
             preview(&engine, &mut a);
             if !a.available || a.revision != revision {
@@ -747,12 +762,13 @@ impl Hub {
         let Ok(name) = sandbox.parse::<SandboxName>() else {
             return;
         };
-        if let Ok(text) =
-            Engine::open(self.layout.clone(), crate::state::Wait::Background).access_context(&name)
+        if let Ok(text) = self
+            .engine(crate::state::Wait::Background)
+            .access_context(&name)
         {
             // Written outside the plugins lock, each through its plugin's own
             let outs: Vec<_> = {
-                let plugins = self.plugins.lock().expect("not poisoned");
+                let plugins = self.plugins.lock().unwrap_or_else(crate::bridge::poisoned);
                 plugins
                     .iter()
                     .filter(|(agent, plugin)| {
@@ -765,7 +781,7 @@ impl Hub {
             for out in outs {
                 let _ = out
                     .lock()
-                    .expect("not poisoned")
+                    .unwrap_or_else(crate::bridge::poisoned)
                     .writer
                     .send(FromBridge::PolicyContext { text: text.clone() });
             }
