@@ -255,7 +255,7 @@ main() {
   fi
   if [ -n "$systemd" ]; then warn "$systemd"; fi
   if [ "$existing" -eq 1 ]; then
-    printf '\nUpgrade steps: %s/blob/main/docs/release-notes/0.6.0.md#upgrading\n' "$repository"
+    printf '\nFollow the upgrade steps before starting sandboxes or the app bridge:\n  %s/blob/main/docs/release-notes/0.6.0.md#upgrading\n' "$repository"
   elif [ "$system" = Linux ]; then
     printf '\nNext, with the bubblewrap package installed:\n  enclos init\n  enclos doctor\n  enclos sandbox create lab --backend bubblewrap --template assistant\n'
     printf 'What Linux needs: %s/blob/main/docs/getting-started.md#linux-requirements\n' "$repository"

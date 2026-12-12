@@ -233,7 +233,12 @@ class InstallerTests(unittest.TestCase):
 
     def assert_upgrade_guidance(self, result):
         self.assertIn("Existing enclos installation detected.", result.stdout)
-        self.assertIn(UPGRADE_GUIDE, result.stdout)
+        self.assertIn(
+            "Follow the upgrade steps before starting sandboxes or the app bridge:\n"
+            f"  {UPGRADE_GUIDE}\n",
+            result.stdout,
+        )
+        self.assertNotIn("\nNext", result.stdout)
         self.assertNotIn("enclos init", result.stdout + result.stderr)
 
     def test_installs_the_latest_release_from_a_file_or_a_pipe(self):
