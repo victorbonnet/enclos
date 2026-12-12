@@ -130,8 +130,9 @@ impl BackendKind {
     }
 
     /// The limits of `[resources]` a backend of this kind holds. `validate`
-    /// refuses each one it does not, and the backend's declared resources
-    /// say the same in words.
+    /// refuses each one it does not. A limit held here may still run
+    /// unapplied on one host, once its user accepts that: `memory` on a
+    /// Linux host without the memory controller (ADR 0038).
     pub const fn limits(self) -> Limits {
         match self {
             BackendKind::Seatbelt => Limits {

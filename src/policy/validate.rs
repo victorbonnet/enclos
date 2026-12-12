@@ -708,8 +708,32 @@ mod tests {
             }
             r
         };
+        // The table, written out: a cell that changes there without a
+        // decision fails here, whichever way it changes.
+        use crate::model::sandbox::Limits;
+        let none = Limits {
+            open_files: false,
+            file_size: false,
+            cpu_seconds: false,
+            memory: false,
+            cpu: false,
+        };
+        let expected = |backend| match backend {
+            BackendKind::Seatbelt => Limits {
+                open_files: true,
+                ..none
+            },
+            BackendKind::Bubblewrap => Limits {
+                open_files: true,
+                memory: true,
+                cpu: true,
+                ..none
+            },
+            BackendKind::OpenShell | BackendKind::Libkrun => none,
+        };
         for backend in BackendKind::ALL {
             let holds = backend.limits();
+            assert_eq!(holds, expected(backend), "{backend}");
             for (field, held) in [
                 ("open_files", holds.open_files),
                 ("file_size", holds.file_size),
