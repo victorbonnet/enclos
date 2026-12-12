@@ -310,15 +310,15 @@ impl Hub {
     ) -> Result<(), String> {
         let sandbox = agent.split('/').next().unwrap_or(agent);
         let access = normalized.as_access();
-        // An agent asking to write where its sandbox already may is told
-        // so at once: the person could not approve it, and would only see a
-        // request to close (#456).
+        // An agent asking to write or read where its sandbox already may is
+        // told so at once: the person could not approve it, and would only
+        // see a request to close (#456).
         if agent.contains('/')
-            && access.kind == AccessKind::Write
+            && matches!(access.kind, AccessKind::Write | AccessKind::Read)
             && let Ok(name) = sandbox.parse::<SandboxName>()
             && let Ok(Some(told)) =
                 Engine::open(self.layout.clone(), crate::state::Wait::Background)
-                    .already_writable(&name, access)
+                    .already_allowed(&name, access)
         {
             return Err(told);
         }

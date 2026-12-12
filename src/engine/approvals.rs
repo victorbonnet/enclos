@@ -147,17 +147,24 @@ impl Engine {
         )
     }
 
-    /// What to tell an agent that asks to write where sandbox `name` already
-    /// may, if `access` is such a request (#456). No approval can add to it:
-    /// a folder inside one the sandbox writes is never a grant of its own, so
-    /// the person would get a request they cannot approve, and the agent
-    /// would wait for a grant that cannot come. A path the policy keeps
-    /// unreadable or read-only gets no such answer: the sandbox cannot write
-    /// it, and the request is planned, and refused, as before.
-    pub fn already_writable(&self, name: &SandboxName, access: &Access) -> Result<Option<String>> {
+    /// What to tell an agent that asks for access sandbox `name` already
+    /// has, if `access` is such a request. No approval can add to it, so the
+    /// person would get a request they cannot approve, and the agent would
+    /// wait for a grant that cannot come.
+    ///
+    /// - A write inside the sandbox home or a folder the policy grants
+    ///   (#456): a folder inside one the sandbox writes is never a grant of
+    ///   its own. A path the policy keeps unreadable or read-only gets no
+    ///   such answer: the sandbox cannot write it, and the request is
+    ///   planned, and refused, as before.
+    /// - A read of a path no read denial and no enclos folder covers: the
+    ///   sandbox reads everything else. A path a denial covers gets no such
+    ///   answer: the person still sees what the agent asked for, and only
+    ///   the host can lift a denial.
+    pub fn already_allowed(&self, name: &SandboxName, access: &Access) -> Result<Option<String>> {
         use crate::policy::paths::{FsPaths, Kept, PathContext, is_within, real_path};
         let path = std::path::Path::new(&access.target);
-        if access.kind != AccessKind::Write || !path.is_absolute() {
+        if !matches!(access.kind, AccessKind::Write | AccessKind::Read) || !path.is_absolute() {
             return Ok(None);
         }
         let policy = self.policy(name)?.snapshot.policy;
@@ -175,13 +182,17 @@ impl Engine {
         let held = |list: &[std::path::PathBuf]| list.iter().any(|p| is_within(&real, p));
         let in_home = is_within(&real, &paths.home);
         // enclos's own folders hold the sandbox home, the one part of them
-        // a sandbox writes.
-        if held(&paths.read_deny)
-            || held(&paths.read_only)
-            || (!in_home && held(&paths.protected))
-            || held(&paths.program)
-            || held(&paths.links)
-        {
+        // a sandbox reads and writes.
+        if held(&paths.read_deny) || (!in_home && held(&paths.protected)) {
+            return Ok(None);
+        }
+        if access.kind == AccessKind::Read {
+            return Ok(Some(format!(
+                "{} is not covered by any read denial in {name}'s policy, so the sandbox can already read it: there is nothing for the person to approve and no request was sent. If reading it failed, the failure did not come from the enclos policy: check that the path exists (a typo, or a file saved somewhere else), the file's permissions, or the runtime's own tool rules.",
+                real.display()
+            )));
+        }
+        if held(&paths.read_only) || held(&paths.program) || held(&paths.links) {
             return Ok(None);
         }
         let outer = if in_home {

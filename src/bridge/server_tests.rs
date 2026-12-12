@@ -958,6 +958,26 @@ fn a_write_request_inside_the_sandbox_home_is_answered_to_the_agent_not_sent() {
 }
 
 #[test]
+fn a_read_request_for_a_readable_path_is_answered_to_the_agent_not_sent() {
+    use enclos_protocol::approval::{Access, AccessKind};
+    let (_dir, engine, name, hub, store, _device) = sandbox_approval_hub();
+    let agent = format!("{name}/main");
+    let read = |path: std::path::PathBuf| Access {
+        kind: AccessKind::Read,
+        target: path.display().to_string(),
+        private: false,
+    };
+    let report = engine
+        .sandbox_home(&name)
+        .join("org/reports/security/t_5e1dadca/assessment.md");
+    let told = hub
+        .request_access(&store, &agent, None, read(report), "Read the assessment")
+        .unwrap_err();
+    assert!(told.contains("can already read it"), "{told}");
+    assert!(store.approvals().unwrap().is_empty());
+}
+
+#[test]
 fn approval_close_marks_a_diagnostic_probe_as_one_instead() {
     let (_dir, hub, store) = diagnostic_approval_hub();
     let owner = "owner@example.com";
