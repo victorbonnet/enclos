@@ -26,6 +26,7 @@ LINUX_ASSETS = {
     "aarch64": "enclos-aarch64-unknown-linux-musl.tar.gz",
 }
 RELEASES = "https://github.com/victorbonnet/enclos/releases"
+UPGRADE_GUIDE = "https://github.com/victorbonnet/enclos/blob/main/docs/release-notes/0.6.0.md#upgrading"
 # A Linux host the installer supports: Ubuntu 24.04's systemd.
 SYSTEMD_255 = "systemd 255 (255.4-1ubuntu8)\n+PAM +AUDIT +SELINUX\n"
 LINUX = {"OS": "Linux", "ARCH": "x86_64", "SYSTEMD": SYSTEMD_255}
@@ -227,6 +228,11 @@ class InstallerTests(unittest.TestCase):
         self.assertIn(message, result.stderr)
         self.assertNotIn("Installed enclos", result.stdout)
 
+    def assert_upgrade_guidance(self, result):
+        self.assertIn("Existing enclos installation detected.", result.stdout)
+        self.assertIn(UPGRADE_GUIDE, result.stdout)
+        self.assertNotIn("enclos init", result.stdout + result.stderr)
+
     def test_installs_the_latest_release_from_a_file_or_a_pipe(self):
         for piped in (False, True):
             with self.subTest(piped=piped):
@@ -248,6 +254,13 @@ class InstallerTests(unittest.TestCase):
                 self.assertIn("Installed enclos in " + str(self.home / ".local") + "/bin.", result.stdout)
                 self.assertIn("export PATH=", result.stdout)
                 self.assertNotIn("Another enclos", result.stdout)
+                self.assertIn(
+                    "\nNext:\n  enclos init\n  enclos sandbox create lab --template assistant\n"
+                    "  enclos runtime install hermes --sandbox lab\n",
+                    result.stdout,
+                )
+                self.assertNotIn("Existing enclos", result.stdout)
+                self.assertNotIn(UPGRADE_GUIDE, result.stdout)
 
     def test_every_download_is_https_only_and_bounded(self):
         self.run_installer()
@@ -272,6 +285,7 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(old.read_bytes(), b"existing installation\n")
         self.assertNotEqual(binary.read_bytes(), b"existing installation\n")
         self.assertEqual(sorted(p.name for p in binary.parent.iterdir()), ["enclos", "old"])
+        self.assert_upgrade_guidance(result)
 
     def test_no_release_yet_is_said_and_nothing_is_downloaded(self):
         for url in (RELEASES, RELEASES + "/"):
@@ -371,12 +385,19 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("Another enclos comes first on your PATH: " + str(shadow / "enclos"), result.stdout)
         self.assertIn("cargo uninstall enclos", result.stdout)
+        self.assert_upgrade_guidance(result)
+
+        result = self.run_installer(settings=LINUX, path_first=[shadow])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Another enclos comes first on your PATH: " + str(shadow / "enclos"), result.stdout)
+        self.assert_upgrade_guidance(result)
 
         prefix_bin = self.home / ".local" / "bin"
         result = self.run_installer(path_first=[prefix_bin, shadow])
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertNotIn("Another enclos", result.stdout)
         self.assertNotIn("export PATH=", result.stdout)
+        self.assert_upgrade_guidance(result)
 
     def test_a_rosetta_shell_on_apple_silicon_installs_and_an_intel_mac_does_not(self):
         result = self.run_installer(settings={"ARCH": "x86_64", "ARM64_CAPABLE": "1"})
@@ -425,6 +446,9 @@ class InstallerTests(unittest.TestCase):
                 self.assertIn("Downloading enclos v0.2.0 for Linux on " + name, result.stdout)
                 self.assertIn("Installed enclos in " + str(self.home / ".local") + "/bin.", result.stdout)
                 self.assertIn("enclos sandbox create lab --backend bubblewrap", result.stdout)
+                self.assertIn("\n  enclos init\n  enclos doctor\n", result.stdout)
+                self.assertNotIn("Existing enclos", result.stdout)
+                self.assertNotIn(UPGRADE_GUIDE, result.stdout)
                 self.assertIn("docs/getting-started.md#linux-requirements", result.stdout)
                 self.assertNotIn("Warning", result.stderr)
                 # Linux's own tools: no macOS command is asked anything.

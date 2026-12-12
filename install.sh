@@ -155,7 +155,7 @@ install_latest() {
 }
 
 main() {
-  local prefix="${HOME:?HOME must be set}/.local" system macos machine systemd="" found
+  local prefix="${HOME:?HOME must be set}/.local" system macos machine systemd="" found existing=0
 
   while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -213,8 +213,15 @@ main() {
   trap 'exit 130' INT
   trap 'exit 143' TERM
 
+  # Capture what was present before the installer puts enclos on disk.
+  if [ -e "$prefix/bin/enclos" ] || [ -L "$prefix/bin/enclos" ] || command -v enclos >/dev/null 2>&1; then
+    existing=1
+  fi
   install_latest "$prefix"
 
+  if [ "$existing" -eq 1 ]; then
+    printf '\nExisting enclos installation detected.\n'
+  fi
   printf '\nInstalled enclos in %s/bin.\n' "$prefix"
   case ":$PATH:" in
     *":$prefix/bin:"*) ;;
@@ -225,8 +232,10 @@ main() {
     printf '\nAnother enclos comes first on your PATH: %s\n' "$found"
     printf 'Remove it (for one built with cargo: cargo uninstall enclos), or put %s first.\n' "$prefix/bin"
   fi
-  if [ "$system" = Linux ]; then
-    if [ -n "$systemd" ]; then warn "$systemd"; fi
+  if [ -n "$systemd" ]; then warn "$systemd"; fi
+  if [ "$existing" -eq 1 ]; then
+    printf '\nUpgrade steps: %s/blob/main/docs/release-notes/0.6.0.md#upgrading\n' "$repository"
+  elif [ "$system" = Linux ]; then
     printf '\nNext, with the bubblewrap package installed:\n  enclos init\n  enclos doctor\n  enclos sandbox create lab --backend bubblewrap --template assistant\n'
     printf 'What Linux needs: %s/blob/main/docs/getting-started.md#linux-requirements\n' "$repository"
   else
