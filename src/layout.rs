@@ -33,7 +33,9 @@ pub enum Os {
 }
 
 impl Os {
-    pub fn current() -> Os {
+    /// The system enclos was built for. Any other does not compile
+    /// (`lib.rs`), so "not macOS" is Linux and nothing else.
+    pub const fn current() -> Os {
         if cfg!(target_os = "macos") {
             Os::MacOs
         } else {

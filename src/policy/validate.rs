@@ -249,6 +249,9 @@ fn refusals(
     most_open_files: Option<u64>,
 ) -> Vec<(&'static str, String)> {
     let mut refused = Vec::new();
+    // Which limits the backend holds comes from its table; the words for
+    // each one it does not are below.
+    let holds = backend.limits();
     match backend {
         BackendKind::Seatbelt => {
             if let (Some(files), Some(most)) = (r.open_files, most_open_files)
@@ -261,22 +264,30 @@ fn refusals(
                     ),
                 ));
             }
-            if let Some(size) = r.file_size {
+            if !holds.file_size
+                && let Some(size) = r.file_size
+            {
                 refused.push(("file_size", format!(
                     "resources.file_size = {size}: the Seatbelt backend cannot hold a file to a size, since macOS checks the limit against the start of a file opened to append, so each new process may append past it; leave it out"
                 )));
             }
-            if let Some(memory) = &r.memory {
+            if !holds.memory
+                && let Some(memory) = &r.memory
+            {
                 refused.push(("memory", format!(
                     "resources.memory = {memory}: the Seatbelt backend cannot enforce a memory limit, since macOS refuses to set one on a process; leave it out. The bubblewrap backend, on Linux, holds one"
                 )));
             }
-            if let Some(seconds) = r.cpu_seconds {
+            if !holds.cpu_seconds
+                && let Some(seconds) = r.cpu_seconds
+            {
                 refused.push(("cpu_seconds", format!(
                     "resources.cpu_seconds = {seconds}: the Seatbelt backend cannot hold a process to its CPU time, since macOS sends SIGXCPU, which a process may ignore and then run on; leave it out"
                 )));
             }
-            if let Some(cpu) = &r.cpu {
+            if !holds.cpu
+                && let Some(cpu) = &r.cpu
+            {
                 refused.push(("cpu", format!(
                     "resources.cpu = {cpu}: the Seatbelt backend cannot hold a sandbox to a share of the CPU, for which enclos has no means on macOS; leave it out"
                 )));
@@ -285,12 +296,16 @@ fn refusals(
         // `open_files` as on Seatbelt, and `memory` and `cpu` on each
         // sandbox's slice; the per-process limits it does not set yet.
         BackendKind::Bubblewrap => {
-            if let Some(size) = r.file_size {
+            if !holds.file_size
+                && let Some(size) = r.file_size
+            {
                 refused.push(("file_size", format!(
                     "resources.file_size = {size}: the bubblewrap backend does not set a file size limit yet; leave it out"
                 )));
             }
-            if let Some(seconds) = r.cpu_seconds {
+            if !holds.cpu_seconds
+                && let Some(seconds) = r.cpu_seconds
+            {
                 refused.push(("cpu_seconds", format!(
                     "resources.cpu_seconds = {seconds}: the bubblewrap backend does not set a CPU time limit yet; leave it out, or hold the sandbox to a share of the CPU with `cpu`"
                 )));
@@ -677,6 +692,45 @@ fn check_network(policy: &Policy, problems: &mut Vec<Problem>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_limit_is_refused_exactly_when_the_backends_table_does_not_hold_it() {
+        use crate::model::policy::Resources;
+        let one = |field: &str| {
+            let mut r = Resources::default();
+            match field {
+                "open_files" => r.open_files = Some(256),
+                "file_size" => r.file_size = Some("1M".parse().unwrap()),
+                "cpu_seconds" => r.cpu_seconds = Some(60),
+                "memory" => r.memory = Some("512M".into()),
+                "cpu" => r.cpu = Some("1".into()),
+                other => panic!("{other}"),
+            }
+            r
+        };
+        for backend in BackendKind::ALL {
+            let holds = backend.limits();
+            for (field, held) in [
+                ("open_files", holds.open_files),
+                ("file_size", holds.file_size),
+                ("cpu_seconds", holds.cpu_seconds),
+                ("memory", holds.memory),
+                ("cpu", holds.cpu),
+            ] {
+                let refused = refusals(&one(field), backend, None);
+                assert_eq!(
+                    refused.is_empty(),
+                    held,
+                    "{backend}: {field} is refused unless the table holds it: {refused:?}"
+                );
+                // A backend with a table of its own names the field; one
+                // that holds nothing refuses the whole section.
+                if let Some((about, _)) = refused.first() {
+                    assert!(*about == field || *about == "resources", "{about}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn a_limit_seatbelt_cannot_enforce_is_refused() {
