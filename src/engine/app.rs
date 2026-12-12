@@ -178,7 +178,6 @@ impl Engine {
     }
 
     /// The file of the key the bridge pushes through FCM with (ADR 0065).
-    ///
     pub fn app_push_key_path(&self) -> PathBuf {
         self.layout.app_push_key()
     }

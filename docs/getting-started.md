@@ -161,7 +161,7 @@ enclos policy allow lab api.example.com:8443
 
 The agent cannot allow anything itself.
 
-Open Hermes's dashboard with `enclos dashboard lab`: enclos prints the protected address and serves it to you alone until Ctrl-C. On macOS the runtime must be installed and its sandbox and gateway running; the private inherited-socket transport is implemented under [ADR 0063 ](adr/0063-a-dashboard-on-macos-uses-a-private-inherited-socket.md). Keep the full URL private: its random path is a credential. On Linux the namespace relay keeps the runtime's listener off the host's network. On a host you reach over ssh, forward the printed port with `ssh -L <port>:127.0.0.1:<port> <host>` and open the full address locally; the host's sshd must allow TCP forwarding (`AllowTcpForwarding`).
+Open Hermes's dashboard with `enclos dashboard lab`: enclos prints the protected address and serves it to you alone until Ctrl-C. On macOS the runtime must be installed and its sandbox and gateway running; the private inherited-socket transport is implemented under [ADR 0063](adr/0063-a-dashboard-on-macos-uses-a-private-inherited-socket.md). Keep the full URL private: its random path is a credential. On Linux the namespace relay keeps the runtime's listener off the host's network. On a host you reach over ssh, forward the printed port with `ssh -L <port>:127.0.0.1:<port> <host>` and open the full address locally; the host's sshd must allow TCP forwarding (`AllowTcpForwarding`).
 
 ## Look around
 

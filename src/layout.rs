@@ -316,7 +316,7 @@ impl Layout {
     }
 
     /// The service-account key the bridge pushes through FCM with (ADR
-    /// 0065, proposed), which `enclos app push key` gives it: no sandbox may
+    /// 0065), which `enclos app push key` gives it: no sandbox may
     /// read it, or an agent could send to every device of the app.
     pub fn app_push_key(&self) -> PathBuf {
         self.data.join("app-push-key.json")

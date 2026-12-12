@@ -342,7 +342,7 @@ struct Hub {
     /// connects again without the `commands` capability.
     commands: Mutex<HashMap<String, Vec<Command>>>,
     /// What each agent not idle is doing, as its plugin last said (ADR
-    /// 0068, proposed): kept while its plugin is connected.
+    /// 0068): kept while its plugin is connected.
     activity: Mutex<HashMap<String, (u64, enclos_protocol::task::Activity)>>,
     /// The lock that tells `enclos status` a bridge runs, held while the
     /// hub lives (`store::live_path`).
@@ -394,7 +394,7 @@ struct Hub {
     received: Mutex<Option<ReceivedHook>>,
     silence: Duration,
     /// The key the bridge signs each runtime-approval decision with (ADR
-    /// 0060, proposed), which the plugin checks; without it the bridge
+    /// 0060), which the plugin checks; without it the bridge
     /// passes on no runtime-approval decision.
     approval_key: Option<enclos_protocol::decision::DecisionKey>,
     /// Where pushes go (ADR 0065), and the host's name in each;

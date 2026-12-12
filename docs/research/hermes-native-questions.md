@@ -1,6 +1,6 @@
 # Hermes native questions
 
-Source inspection of Hermes's default branch on 2026-11-11, at commit [`b1a6350`](https://github.com/NousResearch/hermes-agent/tree/b1a6350602383fdbed9b0bd0eb15d86eaa335da8); the first inspection, on 2026-11-09, read [`e5ea5fd`](https://github.com/NousResearch/hermes-agent/tree/e5ea5fd9ccdf2913c0b21b24eb3d22b321d2e2a6). These findings inform [ADR 0052](../adr/0052-questions-keep-their-runtime-waiter-and-structured-app-controls.md). enclos follows Hermes's latest release rather than pinning one: CI's `hermes-latest` job runs the plugin's real-Hermes tests against the default branch, so a change to anything below fails there.
+Source inspection of Hermes's default branch on 2026-11-11, at commit [`b1a6350`](https://github.com/NousResearch/hermes-agent/tree/b1a6350602383fdbed9b0bd0eb15d86eaa335da8); the first inspection, on 2026-11-09, read [`e5ea5fd`](https://github.com/NousResearch/hermes-agent/tree/e5ea5fd9ccdf2913c0b21b24eb3d22b321d2e2a6). These findings inform [ADR 0052](../adr/0052-questions-keep-their-runtime-waiter-and-structured-app-controls.md), proposed. enclos follows Hermes's latest release rather than pinning one: CI's `hermes-latest` job runs the plugin's real-Hermes tests against the default branch, so a change to anything below fails there.
 
 ## Messaging adapter
 
