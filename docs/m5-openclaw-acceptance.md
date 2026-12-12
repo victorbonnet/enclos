@@ -105,26 +105,119 @@ ENCLOS_OPENCLAW_PACKAGE=/path/to/openclaw \
 
 Without this variable, native-package tests explicitly skip. Standard transport,
 protocol, routing, files and authority tests still run. CI runs the native SDK
-suite against both the tested release (2026.12.8) and retained minimum
+suite against both the tested release (2026.12.10) and retained minimum
 (2026.11.5) in separate matrix legs on Linux and macOS. SDK tests exercise
 selected interfaces. Source contracts cited for 2026.11.5 remain unverified for
 later releases. See the loader fixture results below. Live Gateway loading
 requires separate evidence.
 
-To check OpenClaw 2026.12.8 with an explicit exact-version expectation:
+To check OpenClaw 2026.12.10 with an explicit exact-version expectation:
 
 ```sh
 ENCLOS_OPENCLAW_PACKAGE=/path/to/openclaw \
-ENCLOS_OPENCLAW_EXPECTED_VERSION=2026.12.8 \
+ENCLOS_OPENCLAW_EXPECTED_VERSION=2026.12.10 \
   node --test channels/openclaw/tests/*.test.js
 ```
 
 The override must be a nonempty release version and must exactly match the
-installed package. Without it, the expectation is `TESTED_OPENCLAW` (2026.12.8).
+installed package. Without it, the expectation is `TESTED_OPENCLAW` (2026.12.10).
 The exact match catches cases where the package under test differs from the
 requested release. For a manual SDK run against the retained minimum, set
 `ENCLOS_OPENCLAW_EXPECTED_VERSION=2026.11.5` and point
 `ENCLOS_OPENCLAW_PACKAGE` at that release. The override applies only to tests.
+
+### Current OpenClaw 2026.12.10 checked-release record
+
+On 2026-12-12, `org-runtime-check openclaw latest --enclos <worktree>` passed
+against OpenClaw 2026.12.10 on Linux with enclos `f70f8b304d2f` plus the
+tested-version changes. That checked candidate was
+`b0be11b314234296501bfe62fd4a81ef7a05bcb3`. The source-comparison documentation
+was added later in the delta at `b258dd94cd70a55ef43966d84ac740b9a91c1881`;
+it was not present in the earlier candidate. Of 198 tests counted, 197 passed
+and one Darwin-only launcher test was skipped. The channel suite passed 149/149
+with the installed SDK, including native approval probes. The launcher suite
+passed 30 tests and the transfer suite passed all 18.
+
+The upstream comparison uses exact release tags: 2026.12.8
+`8929f82b5bc613f89dfc9caf6cb853eb5671e18c`, 2026.12.9
+`a7cfd28082cf62cee3c065ad3d3fc8059c92bae4`, and 2026.12.10
+`8b0a634486928a2d88520cac13863a00286a8ef0` (from
+`https://github.com/openclaw/openclaw.git`). I read the 2026.12.9 and
+2026.12.10 release notes and reviewed the scoped implementation diff for
+`src/infra/approval-native-runtime.ts`,
+`src/infra/approval-native-route-coordinator.ts`,
+`src/infra/approval-native-runtime-types.ts`,
+`src/infra/approval-handler-runtime-types.ts`,
+`src/config/command-owner-selectors.ts`,
+`src/plugin-sdk/channel-config-helpers.ts`, Slack native approval delivery,
+channel approver selectors, `scripts/install.sh`, daemon install/start lifecycle,
+service documentation, and updater documentation. The overall tag range is
+2,755 commits; this is a targeted contract review, not a claim to have audited
+all intervening changes.
+
+The Enclos plugin entry is `channels/openclaw/index.js`: it imports
+`defineChannelPluginEntry` from `openclaw/plugin-sdk/channel-core`, and registers
+the channel plugin. Discovery metadata is in
+`channels/openclaw/openclaw.plugin.json` (plugin id, activation, schema and
+channel configuration); packaging and extension entry-point metadata are in
+`channels/openclaw/package.json`. Enclos ships these as an external plugin rather
+than an OpenClaw bundled plugin.
+
+Between the exact 12.8 commit `d62c5728597f6dd708ac856b25befb3f62b1fca1`
+and 12.9 commit `1ffc7c24dd1d7def70742d88cb6137c91f8f2d39`, upstream changed
+`src/plugins/loader-module-runtime.ts` and
+`src/plugins/plugin-shared-module-loader.ts`. The loader diff adds asynchronous
+preparation of bundled-plugin identity and generation artifacts; the shared
+module loader consumes that prepared identity. This is specifically the
+`origin === "bundled"` path. Enclos's package is installed as an external
+extension, so this change is not evidence that Enclos executes that bundled
+identity branch; it remains relevant context for the general discovery/loading
+contract, but no external-plugin behavior change is established by this diff.
+The same 12.8→12.9 range changes `src/plugins/manifest.ts` to normalize manifest
+`providerNames`; Enclos's manifest declares a channel and no `providerNames`, so
+that addition does not affect its present manifest. The entry-point SDK export
+`defineChannelPluginEntry` remains available from `src/plugin-sdk/channel-core.ts`
+at all three compared tags. No changes were found in the selected loader, shared
+loader, manifest, channel-core entry helper or channel config helper paths in the
+12.9→12.10 comparison. This scoped check does not exhaustively compare every
+plugin discovery or SDK module.
+
+The 12.9 approval change records a target as uncertain when Slack dispatch may
+have reached the platform but its response is lost. The route coordinator then
+avoids replaying the approval via a fallback, and treats a possibly delivered
+origin as such; definitive pre-connect/rejection errors remain distinguishable.
+The 12.9 selector helper adds account-qualified `commands.ownerAllowFrom`
+resolution for channel approval handlers and exports it through
+`plugin-sdk/channel-config-helpers`. The current channel SDK checks establish
+that Enclos's imported symbols are available in 12.10; source inspection shows
+these additions do not remove or rename the approval exports used by Enclos.
+The 12.9 release notes also describe broad migration/setup/reliability changes,
+including removed legacy compaction plugin exports; Enclos does not use those
+surfaces in the checked approval contract.
+
+For installation/service/lifecycle, 12.9 introduces staged macOS npm package
+publication, additional `--verify`/readiness behavior, service-start repair after
+replacement, and managed-service selection/runtime changes. The examined docs
+and implementation describe installer readiness checking without activating a
+stopped Linux service, and service start can repair a specific stopped macOS
+LaunchAgent condition after confirming the old listener is gone. 12.10's release
+notes describe a patch centered on Astra/provider behavior and persistent
+reasoning; the compared `scripts/install.sh`, daemon install and service lifecycle
+paths show no further change to the Enclos-used plugin SDK or approval contracts.
+Minimum OpenClaw 2026.11.5 remains unchanged; no evidence in this scoped review
+requires raising it.
+
+Live VM installation, Gateway startup and plugin loading, service behavior,
+live approvals and paired-app delivery remain unverified for 2026.12.10. Hosted
+CI and macOS results are separate from this Linux run.
+
+### Historical OpenClaw 2026.12.8 checked-release record
+
+On 2026-12-11, the Linux runtime checker against OpenClaw 2026.12.8 and
+enclos candidate `92efb8160bd6` recorded 150 channel tests passed with no
+skips, 30 launcher tests passed with one Darwin-only skip, and 18 transfer
+tests passed. Live VM installation, Gateway loading and service behavior
+remained unverified for 2026.12.8.
 
 ### Historical OpenClaw 2026.12.7 compatibility check
 
@@ -154,14 +247,6 @@ only; macOS/hosted CI and live Gateway loading remain separate verification.
 The live VM runtime install stopped before OpenClaw was installed because the
 Node 24.22.1 download returned HTTP 403, so Gateway/plugin loading and service
 behavior remain unverified.
-
-### Current OpenClaw 2026.12.8 checked-release record
-
-The checked-release invariant now includes 2026.12.8, matching
-`TESTED_OPENCLAW` and the CI SDK install. The existing source and SDK evidence
-for 2026.12.7 above remains historical evidence and is not represented as a
-2026.12.8 live-install result. Live VM installation remains unverified: the
-previous Node 24.22.1 download returned HTTP 403; it was not retried or bypassed.
 
 ### Historical OpenClaw 2026.12.6 compatibility check
 
