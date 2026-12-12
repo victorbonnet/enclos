@@ -344,7 +344,7 @@ pub(super) fn dropped(upload: &mut Option<Upload>) -> Option<ToDevice> {
 
 /// Whether `agent`'s plugin, connected now, names `incoming_files`.
 fn takes_files(hub: &Hub, agent: &str, images: bool) -> bool {
-    let plugins = hub.plugins.lock().expect("not poisoned");
+    let plugins = hub.plugins.lock().unwrap_or_else(crate::bridge::poisoned);
     plugins.get(agent).is_some_and(|p| {
         p.capabilities.contains(&Capability::IncomingFiles)
             && (!images || p.capabilities.contains(&Capability::IncomingImages))

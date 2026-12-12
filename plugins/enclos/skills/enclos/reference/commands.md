@@ -422,7 +422,7 @@ enclos app log [OPTIONS]
 
 #### `enclos app push`
 
-Push to paired devices through FCM (ADR 0065, proposed): give the bridge a key to send with, or take it away
+Push to paired devices through FCM (ADR 0065): give the bridge a key to send with, or take it away
 
 ##### `enclos app push key`
 

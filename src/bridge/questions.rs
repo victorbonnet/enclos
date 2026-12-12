@@ -227,7 +227,10 @@ pub(super) fn acknowledge_ask(
 
 impl Hub {
     pub(super) fn question_device_capabilities(&self, device: &str, capabilities: &[Capability]) {
-        let mut requests = self.questions.lock().expect("not poisoned");
+        let mut requests = self
+            .questions
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned);
         if capabilities.contains(&Capability::RuntimeApprovalScopes) {
             requests.scope_devices.insert(device.into());
         } else {
@@ -247,7 +250,7 @@ impl Hub {
             || self
                 .questions
                 .lock()
-                .expect("not poisoned")
+                .unwrap_or_else(crate::bridge::poisoned)
                 .scope_devices
                 .contains(device)
     }
@@ -308,7 +311,7 @@ impl Hub {
     ) {
         self.questions
             .lock()
-            .expect("not poisoned")
+            .unwrap_or_else(crate::bridge::poisoned)
             .connections
             .insert(origin.agent.into(), origin.connection.into());
         let Some(store) = store else { return };
@@ -377,7 +380,7 @@ impl Hub {
             && !self
                 .plugins
                 .lock()
-                .expect("not poisoned")
+                .unwrap_or_else(crate::bridge::poisoned)
                 .get(origin.agent)
                 .is_some_and(|plugin| {
                     plugin.capabilities.contains(&Capability::RuntimeApprovals)
@@ -420,7 +423,10 @@ impl Hub {
                 "The readable question history exceeds the device frame limit.".into(),
             ));
         }
-        let requests = self.questions.lock().expect("not poisoned");
+        let requests = self
+            .questions
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned);
         Self::current_connection(&requests, origin)?;
         let host = store.host_person()?;
         let change = store.ask_question(
@@ -462,7 +468,10 @@ impl Hub {
             of,
         } = update;
         let answer = answer.map(canonical_answer);
-        let mut requests = self.questions.lock().expect("not poisoned");
+        let mut requests = self
+            .questions
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned);
         Self::current_connection(&requests, origin)?;
         let correlated = of.as_ref().and_then(|id| requests.pending.get(id.as_str()));
         if let Some(pending) = correlated
@@ -521,7 +530,10 @@ impl Hub {
     /// The bridge closes a question itself: its channel cannot answer it.
     fn expire_question(&self, store: &Store, agent: &str, id: &QuestionId) {
         let Ok(message) = new_id() else { return };
-        let mut requests = self.questions.lock().expect("not poisoned");
+        let mut requests = self
+            .questions
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned);
         let settlement = Settlement::reported(QuestionState::Expired, None);
         let change = match store.settle_question(agent, id, settlement, &message) {
             Ok(change) => change,
@@ -638,7 +650,7 @@ impl Hub {
         let scopes = self
             .questions
             .lock()
-            .expect("not poisoned")
+            .unwrap_or_else(crate::bridge::poisoned)
             .scope_devices
             .contains(&device.id);
         self.question_answer_on_connection(store, device, person, original, request, scopes)
@@ -691,12 +703,15 @@ impl Hub {
             ));
         }
         let found = {
-            let plugins = self.plugins.lock().expect("not poisoned");
+            let plugins = self.plugins.lock().unwrap_or_else(crate::bridge::poisoned);
             plugins
                 .get(&current.info.agent)
                 .map(|plugin| (Arc::clone(&plugin.out), plugin.capabilities.clone()))
         };
-        let mut requests = self.questions.lock().expect("not poisoned");
+        let mut requests = self
+            .questions
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned);
         request
             .answer
             .validate(&current.info.definition)
@@ -842,7 +857,7 @@ impl Hub {
             }
             _ => None,
         };
-        let mut out = out.lock().expect("not poisoned");
+        let mut out = out.lock().unwrap_or_else(crate::bridge::poisoned);
         // Pre-dispatch recheck of still-paired status, ownership, host
         // identity, and current audience rule immediately before writing to
         // the plugin socket.
@@ -853,7 +868,7 @@ impl Hub {
             drop(out);
             self.questions
                 .lock()
-                .expect("not poisoned")
+                .unwrap_or_else(crate::bridge::poisoned)
                 .pending
                 .remove(rpc.as_str());
             return Err(error);
@@ -869,7 +884,10 @@ impl Hub {
         );
         drop(out);
         if let Err(error) = sent {
-            let mut requests = self.questions.lock().expect("not poisoned");
+            let mut requests = self
+                .questions
+                .lock()
+                .unwrap_or_else(crate::bridge::poisoned);
             let pending = requests.pending.remove(rpc.as_str());
             let error = failure(
                 original,
@@ -911,7 +929,11 @@ impl Hub {
             .iter()
             .any(|d| d.id == device && d.person == person);
         if paired
-            && let Some((owner, sender, _)) = self.devices.lock().expect("not poisoned").get(device)
+            && let Some((owner, sender, _)) = self
+                .devices
+                .lock()
+                .unwrap_or_else(crate::bridge::poisoned)
+                .get(device)
             && owner == person
             && self.question_supported_by_device(device, &current.info.definition)
         {
@@ -1000,11 +1022,11 @@ impl Hub {
             .as_ref()
             .is_some_and(|a| a.scopes.is_some());
         // Registration and cleanup use the same devices -> questions order.
-        let devices = self.devices.lock().expect("not poisoned");
+        let devices = self.devices.lock().unwrap_or_else(crate::bridge::poisoned);
         let scope_devices = self
             .questions
             .lock()
-            .expect("not poisoned")
+            .unwrap_or_else(crate::bridge::poisoned)
             .scope_devices
             .clone();
         for (device, (person, sender, _)) in devices.iter() {
@@ -1032,7 +1054,10 @@ impl Hub {
         let Some(key) = error.of.as_ref().map(ToString::to_string) else {
             return;
         };
-        let mut requests = self.questions.lock().expect("not poisoned");
+        let mut requests = self
+            .questions
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned);
         let Some(pending) = requests.pending.get(&key) else {
             return;
         };
@@ -1049,7 +1074,10 @@ impl Hub {
     }
 
     fn fail_questions(&self, store: &Store, origin: Option<Origin>) {
-        let mut requests = self.questions.lock().expect("not poisoned");
+        let mut requests = self
+            .questions
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned);
         if let Some(origin) = origin
             && requests
                 .connections
@@ -1093,7 +1121,10 @@ impl Hub {
     pub(super) fn expire_questions(&self, store: &Store) {
         self.fail_questions(store, None);
         let connected: HashSet<String> = {
-            let mut requests = self.questions.lock().expect("not poisoned");
+            let mut requests = self
+                .questions
+                .lock()
+                .unwrap_or_else(crate::bridge::poisoned);
             if requests.swept.is_some_and(|at| at.elapsed() < SWEEP) {
                 return;
             }

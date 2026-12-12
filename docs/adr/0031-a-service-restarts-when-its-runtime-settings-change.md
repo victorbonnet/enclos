@@ -4,7 +4,7 @@ status: accepted
 
 # A service restarts when its runtime's settings change
 
-Amended by [0069](0069-an-agents-model-is-changed-through-its-runtimes-channel.md) (proposed): a runtime may leave out of the comparison what it applies on its own.
+Amended by [0069](0069-an-agents-model-is-changed-through-its-runtimes-channel.md): a runtime may leave out of the comparison what it applies on its own.
 
 Some of a runtime's settings take effect only when its service starts. Hermes's gateway connects to Telegram with the token in `~/.hermes/.env` once, as it starts, so a token added later does nothing until the gateway restarts. Hermes then asks for a restart, but none of its own ways reach a gateway enclos runs. The agent may not restart the gateway it runs in: Hermes refuses `hermes gateway restart` from inside it, to avoid restart loops. From a `connect` session, `hermes gateway restart` and the setup wizard signal the gateway, and Seatbelt refuses a signal from one `sandbox-exec` to another (`deny(1) signal others`, shown in a VM with macOS 26.6.2 and Hermes 0.22.4). Only `/restart` in chat works, and only when the user knows to send it.
 

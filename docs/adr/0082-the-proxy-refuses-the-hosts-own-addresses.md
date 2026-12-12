@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # The proxy refuses the host's own addresses, and takes an attached network as private

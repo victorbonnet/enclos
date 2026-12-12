@@ -1,5 +1,5 @@
 //! How devices reach the bridge, which listens on the host's loopback only
-//! (ADR 0042, proposed). The transport puts the bridge on a network the
+//! (ADR 0042). The transport puts the bridge on a network the
 //! person's devices are on, and says who each caller is. Tailscale is the
 //! only one for now: `tailscale serve` forwards to the loopback and adds the
 //! caller's tailnet login and address, and `tailscale whois` names the

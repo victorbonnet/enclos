@@ -1,4 +1,4 @@
-// The host's person's signed messages (ADR 0077, proposed). OpenClaw keeps
+// The host's person's signed messages (ADR 0077). OpenClaw keeps
 // some tools for its owner, named in `commands.ownerAllowFrom` as
 // `enclos:host`, which `enclos runtime configure --channel app` writes. A
 // message the bridge signed as the host's person's, in a direct conversation,

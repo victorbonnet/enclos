@@ -46,8 +46,8 @@ pub struct Message {
     pub question: Option<enclos_protocol::QuestionId>,
     /// The held task this message is about: a card of its conversation's agent.
     pub held_task: Option<enclos_protocol::HeldTaskId>,
-    /// For `kind: task_event`, the task and what happened to it (ADR 0071,
-    /// proposed); none when it was not kept or can no longer be read, and
+    /// For `kind: task_event`, the task and what happened to it (ADR 0071);
+    /// none when it was not kept or can no longer be read, and
     /// the message then reaches devices as a `notify`.
     pub task_event: Option<enclos_protocol::task_event::TaskEvent>,
     pub seq: i64,
@@ -190,7 +190,7 @@ pub const BY_PERSON: &str = "person";
 /// bridge and the runtime, which `runtime configure` tells, agree on it
 /// without asking; without `:` or `/`, which runtimes put in their own
 /// keys. An agent made again after it was forgotten gets another
-/// ([`Store::home_of`], ADR 0067, proposed).
+/// ([`Store::home_of`], ADR 0067).
 pub fn home_id(agent: &str) -> String {
     format!("home.{}", agent.replace('/', "."))
 }
@@ -592,13 +592,13 @@ fn upgrade(db: &Connection) -> rusqlite::Result<()> {
     ] {
         add_column(db, "conversations", column, kind)?;
     }
-    // A group's agent messages say which member spoke (ADR 0045, proposed).
+    // A group's agent messages say which member spoke (ADR 0045).
     add_column(db, "messages", "speaker", "TEXT")?;
     add_column(db, "messages", "question", "TEXT")?;
-    // A history line about a held task names it (ADR 0066, proposed).
+    // A history line about a held task names it (ADR 0066).
     add_column(db, "messages", "held_task", "TEXT")?;
     add_column(db, "messages", "suggested_replies", "TEXT")?;
-    // A runtime's task event keeps its task with the line (ADR 0071, proposed).
+    // A runtime's task event keeps its task with the line (ADR 0071).
     add_column(db, "messages", "task_event", "TEXT")?;
     // A question's owner is its conversation's, read from there: the copy
     // an earlier build kept went stale when a Home was claimed.
@@ -615,7 +615,7 @@ fn upgrade(db: &Connection) -> rusqlite::Result<()> {
         }
     }
     add_column(db, "questions", "confirmed", "INTEGER NOT NULL DEFAULT 0")?;
-    // What the person answered a held card with (ADR 0073, proposed).
+    // What the person answered a held card with (ADR 0073).
     add_column(db, "held_tasks", "answer", "TEXT")?;
     add_column(db, "held_tasks", "alert_fence", "TEXT")?;
     // Preserve unresolved answer records from earlier development builds.
@@ -692,7 +692,7 @@ CREATE TABLE IF NOT EXISTS questions (
     confirmed INTEGER NOT NULL DEFAULT 0,
     ask_message TEXT NOT NULL UNIQUE
 );
--- A held task's card (ADR 0066, proposed): `body` is the task as its
+-- A held task's card (ADR 0066): `body` is the task as its
 -- plugin last reported it, normalized, with the runtime's revision.
 CREATE TABLE IF NOT EXISTS held_tasks (
     agent TEXT NOT NULL,
@@ -907,14 +907,14 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("pairings", "request_node_id", "TEXT"),
     // The device a pairing made, for the terminal's audit entry.
     ("pairings", "device", "TEXT"),
-    // Why the last push to the device failed (ADR 0065, proposed); none
+    // Why the last push to the device failed (ADR 0065); none
     // once one goes through.
     ("devices", "push_failure", "TEXT"),
 ];
 
 /// Adds `messages.composed`: 1 for a person's message whose text the bridge
 /// composed, as a held task's answer, which quotes what the agent wrote:
-/// never signed as the host's person's own (ADR 0077, proposed). Defaults
+/// never signed as the host's person's own (ADR 0077). Defaults
 /// to 1 so a message already pending from an older bridge, or inserted
 /// without the column by an older bridge running against the migrated
 /// database, is taken as composed and goes unsigned; current writes set
@@ -2324,7 +2324,7 @@ impl Store {
     }
 
     /// As [`Store::add_pieces_with_replies`], with a runtime's task event
-    /// kept on each piece (ADR 0071, proposed).
+    /// kept on each piece (ADR 0071).
     #[allow(clippy::too_many_arguments)]
     pub fn add_agent_pieces(
         &self,

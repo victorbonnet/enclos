@@ -1,5 +1,5 @@
 //! A runtime's task board, as the bridge relays it to the browser of the
-//! host's person (ADR 0070, proposed): which of the runtime dashboard's
+//! host's person (ADR 0070): which of the runtime dashboard's
 //! requests belong to the board, and what the bridge changes in them so the
 //! browser stays on the board of one held task.
 //!

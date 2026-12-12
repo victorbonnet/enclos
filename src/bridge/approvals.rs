@@ -361,7 +361,7 @@ impl Hub {
                 Ok(())
             };
         }
-        let engine = Engine::open(self.layout.clone(), crate::state::Wait::Background);
+        let engine = self.engine(crate::state::Wait::Background);
         let mut key = scope_key(&engine, sandbox, access)?;
         // Decided or closed under this policy: not asked again until it
         // changes. An agent is told so, not left waiting for a request
@@ -474,10 +474,7 @@ impl Hub {
                     && read
                         .entry(a.sandbox.clone())
                         .or_insert_with(|| {
-                            refusals(
-                                &Engine::open(self.layout.clone(), crate::state::Wait::Background),
-                                &a.sandbox,
-                            )
+                            refusals(&self.engine(crate::state::Wait::Background), &a.sandbox)
                         })
                         .as_ref()
                         .is_some_and(|r| only_probe_events(a, r))))
@@ -505,7 +502,7 @@ impl Hub {
             .refusals_since()
             .map_err(|e| e.to_string())?
             .saturating_mul(1000);
-        let engine = Engine::open(self.layout.clone(), crate::state::Wait::Background);
+        let engine = self.engine(crate::state::Wait::Background);
         let agents = self.agents();
         let sandboxes: std::collections::HashSet<_> = agents
             .iter()
@@ -602,7 +599,7 @@ impl Hub {
             }
             return Err(PROBE_NOT_CLOSED.into());
         }
-        let engine = Engine::open(self.layout.clone(), crate::state::Wait::Background);
+        let engine = self.engine(crate::state::Wait::Background);
         // Closed under the policy active now too, which the request's id,
         // made under the policy of its time, may not name.
         let scope = scope_key(&engine, &a.sandbox, &a.access)?;
@@ -699,7 +696,7 @@ impl Hub {
             self.publish_open_items(store, person);
             return Ok(());
         }
-        let engine = Engine::open(self.layout.clone(), crate::state::Wait::Background);
+        let engine = self.engine(crate::state::Wait::Background);
         if approve {
             preview(&engine, &mut a);
             if !a.available || a.revision != revision {
@@ -753,12 +750,13 @@ impl Hub {
         let Ok(name) = sandbox.parse::<SandboxName>() else {
             return;
         };
-        if let Ok(text) =
-            Engine::open(self.layout.clone(), crate::state::Wait::Background).access_context(&name)
+        if let Ok(text) = self
+            .engine(crate::state::Wait::Background)
+            .access_context(&name)
         {
             // Written outside the plugins lock, each through its plugin's own
             let outs: Vec<_> = {
-                let plugins = self.plugins.lock().expect("not poisoned");
+                let plugins = self.plugins.lock().unwrap_or_else(crate::bridge::poisoned);
                 plugins
                     .iter()
                     .filter(|(agent, plugin)| {
@@ -771,7 +769,7 @@ impl Hub {
             for out in outs {
                 let _ = out
                     .lock()
-                    .expect("not poisoned")
+                    .unwrap_or_else(crate::bridge::poisoned)
                     .writer
                     .send(FromBridge::PolicyContext { text: text.clone() });
             }

@@ -194,10 +194,9 @@ type UpdateSpawn = Box<
 >;
 
 /// This system's own backend.
-const SYSTEM_BACKEND: BackendKind = if cfg!(target_os = "macos") {
-    BackendKind::Seatbelt
-} else {
-    BackendKind::Bubblewrap
+const SYSTEM_BACKEND: BackendKind = match crate::layout::Os::current() {
+    crate::layout::Os::MacOs => BackendKind::Seatbelt,
+    crate::layout::Os::Linux => BackendKind::Bubblewrap,
 };
 
 /// How often [`Engine::write_in_background`] tries the state lock again.
