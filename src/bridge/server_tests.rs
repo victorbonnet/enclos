@@ -930,6 +930,34 @@ fn approval_closed_after_a_policy_change_stays_closed_under_that_policy() {
 }
 
 #[test]
+fn a_write_request_inside_the_sandbox_home_is_answered_to_the_agent_not_sent() {
+    use enclos_protocol::approval::{Access, AccessKind};
+    let (dir, engine, name, hub, store, _device) = sandbox_approval_hub();
+    let agent = format!("{name}/main");
+    let write = |path: std::path::PathBuf| Access {
+        kind: AccessKind::Write,
+        target: path.display().to_string(),
+        private: false,
+    };
+    let inside = engine
+        .sandbox_home(&name)
+        .join("repo/.git/refs/heads/topic");
+    let told = hub
+        .request_access(&store, &agent, None, write(inside), "Delete a branch")
+        .unwrap_err();
+    assert!(told.contains("already lets the sandbox write"), "{told}");
+    assert!(store.approvals().unwrap().is_empty());
+    // A folder outside is still asked of the person.
+    let project = dir.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    hub.request_access(&store, &agent, None, write(project), "Build")
+        .unwrap();
+    let requests = store.approvals().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].available, "{:?}", requests[0].reason);
+}
+
+#[test]
 fn approval_close_marks_a_diagnostic_probe_as_one_instead() {
     let (_dir, hub, store) = diagnostic_approval_hub();
     let owner = "owner@example.com";

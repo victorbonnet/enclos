@@ -447,3 +447,38 @@ fn access_approval_a_retargeted_symlink_invalidates_the_preview() {
             .contains(&granted)
     );
 }
+
+#[test]
+fn a_write_request_inside_what_the_sandbox_writes_has_nothing_to_approve() {
+    let (dir, e, name) = with_sandbox();
+    let home = e.sandbox_home(&name);
+    let inside = home.join("repo/.git/refs/heads/topic");
+    let told = e.already_writable(&name, &write(&inside)).unwrap().unwrap();
+    assert!(told.contains("the sandbox home"), "{told}");
+    assert!(told.contains("nothing for the person to approve"), "{told}");
+    // The plan still refuses it, which is why it could never be approved.
+    assert!(e.access_plan(&name, &write(&inside)).is_err());
+
+    // A folder of its own, outside: a real request.
+    let project = dir.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    assert_eq!(e.already_writable(&name, &write(&project)).unwrap(), None);
+    let plan = e.access_plan(&name, &write(&project)).unwrap();
+    e.approve_access(&alice(), &name, &write(&project), &plan.revision)
+        .unwrap();
+    // Once granted, a path beneath it is the same case as the home.
+    let told = e
+        .already_writable(&name, &write(project.join("src/main.rs")))
+        .unwrap()
+        .unwrap();
+    assert!(told.contains("project"), "{told}");
+
+    assert_eq!(
+        e.already_writable(&name, &network("example.com")).unwrap(),
+        None
+    );
+    assert_eq!(
+        e.already_writable(&name, &write("relative/path")).unwrap(),
+        None
+    );
+}

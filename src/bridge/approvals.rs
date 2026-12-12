@@ -310,6 +310,18 @@ impl Hub {
     ) -> Result<(), String> {
         let sandbox = agent.split('/').next().unwrap_or(agent);
         let access = normalized.as_access();
+        // An agent asking to write where its sandbox already may is told
+        // so at once: the person could not approve it, and would only see a
+        // request to close (#456).
+        if agent.contains('/')
+            && access.kind == AccessKind::Write
+            && let Ok(name) = sandbox.parse::<SandboxName>()
+            && let Ok(Some(told)) =
+                Engine::open(self.layout.clone(), crate::state::Wait::Background)
+                    .already_writable(&name, access)
+        {
+            return Err(told);
+        }
         let open = store.approvals().map_err(|e| e.to_string())?;
         // A request for a scope already open adds nothing: no cap. A proxy's
         // becomes the agent's explicit one, as #209 does.
