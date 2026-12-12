@@ -98,6 +98,28 @@ latest_tag() {
   printf '%s\n' "$tag"
 }
 
+# Capture installation evidence before creating any files. See src/layout.rs
+# for the state paths. Defaults also count when an earlier shell used them
+# without the current overrides.
+existing_install() {
+  local bin="$1/bin" system="$2" path
+  local -a paths=("$bin/enclos" "$bin/enclos.previous" "$bin"/.enclos-install.??????)
+
+  if command -v enclos >/dev/null 2>&1; then return 0; fi
+  case "${ENCLOS_HOME:-}" in /*) paths+=("$ENCLOS_HOME") ;; esac
+  if [ "$system" = Darwin ]; then
+    paths+=("$HOME/.enclos")
+  else
+    paths+=("$HOME/.config/enclos" "$HOME/.local/share/enclos")
+    case "${XDG_CONFIG_HOME:-}" in /*) paths+=("$XDG_CONFIG_HOME/enclos") ;; esac
+    case "${XDG_DATA_HOME:-}" in /*) paths+=("$XDG_DATA_HOME/enclos") ;; esac
+  fi
+  for path in "${paths[@]}"; do
+    if [ -e "$path" ] || [ -L "$path" ]; then return 0; fi
+  done
+  return 1
+}
+
 install_latest() {
   local prefix="$1"
   local tag digest named extra actual listing binary version
@@ -213,8 +235,7 @@ main() {
   trap 'exit 130' INT
   trap 'exit 143' TERM
 
-  # Capture what was present before the installer puts enclos on disk.
-  if [ -e "$prefix/bin/enclos" ] || [ -L "$prefix/bin/enclos" ] || command -v enclos >/dev/null 2>&1; then
+  if existing_install "$prefix" "$system"; then
     existing=1
   fi
   install_latest "$prefix"
