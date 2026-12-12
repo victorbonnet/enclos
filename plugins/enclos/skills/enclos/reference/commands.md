@@ -343,7 +343,7 @@ The enclos mobile app's side of this host: serve the bridge, pair, list devices,
 
 #### `enclos app chat`
 
-Talk to an agent through its app channel, from this terminal: each line typed is a message, and what the agent says is printed, including what it sends on its own, such as a cron job's output
+Talk to an agent through its app channel, from this terminal: each line typed is a message, and what the agent says is printed, including what it sends on its own, such as a routine's result
 
 ```text
 enclos app chat [OPTIONS] <TARGET>

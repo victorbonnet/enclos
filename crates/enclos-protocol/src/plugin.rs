@@ -411,7 +411,7 @@ pub enum ToolPhase {
 #[serde(rename_all = "snake_case")]
 pub enum OutKind {
     Reply,
-    /// Sent with nobody asking now: a cron job, background work.
+    /// Sent with nobody asking now: a routine, background work.
     Notify,
     /// Not the agent speaking but its runtime, about itself: Hermes's
     /// gateway going online or shutting down. Shown as a quiet line.

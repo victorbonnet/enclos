@@ -144,7 +144,7 @@ codex plugin marketplace add victorbonnet/enclos && codex plugin add enclos@encl
 - [Manual end-to-end test](docs/manual-e2e.md): every command, by hand, before a release.
 - [Architecture](docs/architecture.md): what runs where, and the code's components.
 - [The enclos plugin](plugins/enclos/README.md): enclos from Claude Code or Codex, and the allow rule each needs.
-- [Policy compilation](docs/policy-compilation.md): how a `policy.toml` becomes what a session runs under, a Seatbelt profile on macOS or bubblewrap's arguments on Linux, and [every setting](docs/policy-compilation.md#every-setting) it can hold.
+- [Policy compilation](docs/policy-compilation.md): how a `policy.toml` becomes what a session runs under, a Seatbelt `.sb` file on macOS or bubblewrap's arguments on Linux, and [every setting](docs/policy-compilation.md#every-setting) it can hold.
 - [Design](docs/design.md): what enclos is meant to be, the threat model, milestones and open questions.
 - [Decisions](docs/adr/): one short record per architecture decision.
 - [Glossary](GLOSSARY.md): the words enclos uses.

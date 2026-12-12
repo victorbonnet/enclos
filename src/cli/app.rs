@@ -47,7 +47,7 @@ impl AppArgs {
 enum AppVerb {
     /// Talk to an agent through its app channel, from this terminal: each
     /// line typed is a message, and what the agent says is printed,
-    /// including what it sends on its own, such as a cron job's output.
+    /// including what it sends on its own, such as a routine's result.
     Chat {
         /// The agent: `home` for the sandbox's built-in agent, or
         /// `home/main`.
