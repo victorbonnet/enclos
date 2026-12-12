@@ -3,12 +3,11 @@
 Use this checklist on a build of main that supports pause. Check the installed
 version's help before relying on a control. Start with one disposable project.
 
-## Runtimes
+## Sandbox boundaries
 
 The policy boundary is the sandbox. Agents sharing one also share its files
 and network policy. Put unrelated work in separate sandboxes. Give an agent a
-dedicated sandbox when you need to pause it independently. Long-running work
-does not require the broad permissions of the autonomous template.
+dedicated sandbox when you need to pause it independently.
 
 Start with `enclos sandbox create lab --template minimal`. Install the runtime
 following [Getting started](getting-started.md). Check `enclos policy show lab`
@@ -17,6 +16,9 @@ hosts you need. Minimal narrows network access. The [file read
 rules](../README.md#files-and-network-together) still matter. Do not place
 unrelated sensitive data on a shared worker machine.
 
+## Runtimes
+
+See the [capability matrix](https://github.com/victorbonnet/enclos/pull/487).
 Use a separate test assignment per runtime.
 
 | Check | Hermes | OpenClaw |

@@ -128,18 +128,26 @@ To replace it, make a new key for the same account (step 4, the last command or 
 
 ## Sleeping phone exercise
 
+**To verify on a physical phone.** A charging USB connection can prevent natural
+deep idle. Wireless adb can disconnect during idle. This read-only procedure
+may therefore be inconclusive. Record the power and connection setup. No
+successful physical Doze run has been established.
+
 Use a test host, a paired Android phone with notifications enabled and a
 non-sensitive test conversation. Disconnect other devices for the same person.
 Check the phone reports push ready at the host. Arrange a delayed test message
 or explicit person decision before leaving the app. Do not force-stop the app.
 
 Run `python3 scripts/check_phone_delivery.py` from the checkout with Android
-platform tools on PATH and one authorized test phone. The check reads the
+platform tools on PATH and one authorized test phone. With multiple devices,
+select the phone with `-s SERIAL`. Clear existing Enclos notifications first. The check reads the
 device's idle state and waits for a new app notification key. It changes no
 phone settings, reads no message bodies and prints no notification keys.
-For Doze, wait for the test phone to enter deep idle before the event.
+The last state sampled before detection is printed. Exit 0 means that sample
+was IDLE, 1 means another state (including IDLE_MAINTENANCE), and 2 means
+inconclusive. Sampling cannot establish the exact state at delivery.
 A timeout or unsupported device command is inconclusive. An already active
-notification can be updated in place. Clear old test alerts before starting.
+notification can be updated in place. The observer refuses an existing Enclos key.
 
 1. With the phone asleep, record the app and host versions and whether the tool observed idle. A new notification alone cannot identify its cause.
 2. Check the preview yourself. An eligible quiet decision should show a generic Needs you alert. Unlock and tap. Verify the correct host opens, refresh completes and only the current decision is actionable.
