@@ -193,7 +193,7 @@ work  stopped   Hermes 0.23.2, logged in              1.7 GB
         <div class="policy-intro">
           <h2 id="policy-heading">One policy, compiled for each backend.</h2>
           <p class="policy-lead">The phone reaches an agent you left running; the policy on its machine decides what that agent can do.</p>
-          <p>You write one small file. enclos compiles it for your sandbox’s backend. Changes limited to the network mode, lists or logging can go live without a restart; the <code>network.listen</code> setting is fixed at launch. On Linux with bubblewrap, some limits may be listed but unapplied: a memory limit you accepted, <code>listen = false</code>, and Landlock rules when the kernel lacks Landlock. In particular, <code>listen = false</code> is unenforced, and other sessions in the same sandbox can still reach a listener. The network stays with the sandbox’s proxy, so a change there needs no restart.</p>
+          <p>You write one small file. enclos compiles it for your sandbox’s backend. Changes limited to the network mode, lists or logging can go live without a restart; the <code>network.listen</code> setting is fixed at launch. On Linux with bubblewrap, some limits may be listed but unapplied: a memory limit you accepted, <code>listen = false</code>, and Landlock rules when the kernel lacks Landlock. In particular, <code>listen = false</code> is unenforced, and other sessions in the same sandbox can still reach a listener.</p>
         </div>
         <div class="policy-compile">
           <figure class="terminal">
