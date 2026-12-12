@@ -40,7 +40,7 @@ impl Hub {
         let route = self
             .devices
             .lock()
-            .expect("not poisoned")
+            .unwrap_or_else(crate::bridge::poisoned)
             .get(&device.id)
             .cloned();
         let Some((person, sender, generation)) = route.filter(|r| r.0 == device.person) else {
@@ -48,7 +48,10 @@ impl Hub {
         };
         let key = (device.id.clone(), request.to_string());
         {
-            let mut jobs = self.deletion_jobs.lock().expect("not poisoned");
+            let mut jobs = self
+                .deletion_jobs
+                .lock()
+                .unwrap_or_else(crate::bridge::poisoned);
             if jobs.contains(&key) {
                 return;
             }
@@ -103,7 +106,8 @@ impl Hub {
                                         ToDevice::Error(error)
                                     }
                                 };
-                                let routes = hub.devices.lock().expect("not poisoned");
+                                let routes =
+                                    hub.devices.lock().unwrap_or_else(crate::bridge::poisoned);
                                 if let Some((owner, out, current)) = routes.get(&device.id)
                                     && owner == &person
                                     && *current == generation
@@ -119,16 +123,16 @@ impl Hub {
                 }
                 hub.deletion_jobs
                     .lock()
-                    .expect("not poisoned")
+                    .unwrap_or_else(crate::bridge::poisoned)
                     .remove(&job_key);
             });
         if started.is_err() {
             self.deletion_jobs
                 .lock()
-                .expect("not poisoned")
+                .unwrap_or_else(crate::bridge::poisoned)
                 .remove(&key);
             // The original session's sender is obtained again only if its generation survived.
-            let routes = self.devices.lock().expect("not poisoned");
+            let routes = self.devices.lock().unwrap_or_else(crate::bridge::poisoned);
             if let Some((_, out, current)) = routes.get(&key.0)
                 && *current == generation
             {
@@ -171,7 +175,10 @@ impl Hub {
         let Some(of) = of else {
             return false;
         };
-        let mut pending = self.deletions.lock().expect("not poisoned");
+        let mut pending = self
+            .deletions
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned);
         if !pending
             .get(of.as_str())
             .is_some_and(|p| p.agent == agent && p.generation == generation)
@@ -186,7 +193,7 @@ impl Hub {
     pub(super) fn delete_disconnected(&self, agent: &str, generation: u64) {
         self.deletions
             .lock()
-            .expect("not poisoned")
+            .unwrap_or_else(crate::bridge::poisoned)
             .retain(|_, p| p.agent != agent || p.generation != generation);
     }
 
@@ -200,7 +207,7 @@ impl Hub {
                 format!("Connect {agent}'s app channel, then retry Delete."),
             )
         })?;
-        let plugins = self.plugins.lock().expect("not poisoned");
+        let plugins = self.plugins.lock().unwrap_or_else(crate::bridge::poisoned);
         let p = plugins.get(agent).ok_or_else(|| {
             failure(
                 ErrorCode::AgentUnavailable,
@@ -237,7 +244,10 @@ impl Hub {
         }
         // One device's first refusal cannot release a reservation another is using.
         let serial = {
-            let mut locks = self.deletion_locks.lock().expect("not poisoned");
+            let mut locks = self
+                .deletion_locks
+                .lock()
+                .unwrap_or_else(crate::bridge::poisoned);
             locks.retain(|_, weak| weak.strong_count() > 0);
             let serial = locks
                 .get(id)
@@ -246,7 +256,7 @@ impl Hub {
             locks.insert(id.to_owned(), Arc::downgrade(&serial));
             serial
         };
-        let _serial = serial.lock().expect("not poisoned");
+        let _serial = serial.lock().unwrap_or_else(crate::bridge::poisoned);
         let fresh = !store.deletion_started(id).map_err(storage)?;
         let targets = store
             .begin_deletion(id, person)
@@ -288,7 +298,10 @@ impl Hub {
             })?;
             let (answer, receiver) = channel();
             {
-                let mut pending = self.deletions.lock().expect("not poisoned");
+                let mut pending = self
+                    .deletions
+                    .lock()
+                    .unwrap_or_else(crate::bridge::poisoned);
                 if pending.len() >= MAX_PENDING {
                     return Err(failure(
                         ErrorCode::AgentUnavailable,
@@ -304,12 +317,16 @@ impl Hub {
                     },
                 );
             }
-            let sent = out.lock().expect("not poisoned").writer.send_as(
-                &request,
-                FromBridge::Delete {
-                    conversation: conversation.clone(),
-                },
-            );
+            let sent = out
+                .lock()
+                .unwrap_or_else(crate::bridge::poisoned)
+                .writer
+                .send_as(
+                    &request,
+                    FromBridge::Delete {
+                        conversation: conversation.clone(),
+                    },
+                );
             let result = if sent.is_ok() {
                 receiver.recv_timeout(WAIT).ok()
             } else {
@@ -317,7 +334,7 @@ impl Hub {
             };
             self.deletions
                 .lock()
-                .expect("not poisoned")
+                .unwrap_or_else(crate::bridge::poisoned)
                 .remove(request.as_str());
             result.ok_or_else(|| failure(ErrorCode::Unconfirmed, "The runtime has not confirmed deletion. Retry Delete to finish removing this conversation."))??;
             store.deletion_target_done(id, &agent).map_err(storage)?;
@@ -344,7 +361,10 @@ impl Hub {
         }
         store.finish_deletion(id, person, device).map_err(storage)?;
         self.publish_open_items(store, person);
-        self.groups.lock().expect("not poisoned").remove(id);
+        self.groups
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned)
+            .remove(id);
         self.deliver(
             person,
             ToDevice::ConversationDeleted {

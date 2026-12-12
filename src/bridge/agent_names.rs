@@ -213,7 +213,12 @@ impl Hub {
             let paired = store.devices().map_err(|e| storage_error(&of, e))?;
             let host = store.host_person().map_err(|e| storage_error(&of, e))?;
             let broadcast = name_message(&edit.agent, saved.clone(), String::new());
-            for (id, (person, sender, _)) in self.devices.lock().expect("not poisoned").iter() {
+            for (id, (person, sender, _)) in self
+                .devices
+                .lock()
+                .unwrap_or_else(crate::bridge::poisoned)
+                .iter()
+            {
                 if self.sees_agent_with_host(host.as_deref(), person, &edit.agent)
                     && paired
                         .iter()
@@ -234,7 +239,10 @@ impl Hub {
         let names = store.agent_name_metadata().map_err(|e| e.to_string())?;
         let photos = store.avatar_metadata().map_err(|e| e.to_string())?;
         let paired = store.devices().map_err(|e| e.to_string())?;
-        let mut known = self.presentation_revisions.lock().expect("not poisoned");
+        let mut known = self
+            .presentation_revisions
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned);
         for agent in self.agents().iter() {
             let name = names.get(&agent.name).cloned().unwrap_or_default();
             let photo = photos.get(&agent.name).cloned().unwrap_or_default();
@@ -255,7 +263,12 @@ impl Hub {
                 ));
             }
             let host = store.host_person().map_err(|e| e.to_string())?;
-            for (id, (person, sender, _)) in self.devices.lock().expect("not poisoned").iter() {
+            for (id, (person, sender, _)) in self
+                .devices
+                .lock()
+                .unwrap_or_else(crate::bridge::poisoned)
+                .iter()
+            {
                 if self.sees_agent_with_host(host.as_deref(), person, &agent.name)
                     && paired.iter().any(|d| &d.id == id && &d.person == person)
                 {

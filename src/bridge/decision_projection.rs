@@ -43,7 +43,7 @@ impl Hub {
         if !self.allows_projection(store, device, person, &agent) {
             return unavailable_agent(of);
         }
-        let plugins = self.plugins.lock().expect("not poisoned");
+        let plugins = self.plugins.lock().unwrap_or_else(crate::bridge::poisoned);
         let plugin = plugins.get(&agent);
         let has =
             |capability| plugin.is_some_and(|plugin| plugin.capabilities.contains(&capability));
@@ -97,7 +97,7 @@ impl Hub {
             ))?;
         // Hold the connection registry through insertion so an old reader
         // cannot replace a report after its successor has connected.
-        let plugins = self.plugins.lock().expect("not poisoned");
+        let plugins = self.plugins.lock().unwrap_or_else(crate::bridge::poisoned);
         if !self.serves(agent)
             || !plugins.get(agent).is_some_and(|plugin| {
                 plugin.generation == generation
@@ -122,7 +122,10 @@ impl Hub {
             ));
         }
         let agents = self.agents();
-        let mut projection = self.decision_projection.lock().expect("not poisoned");
+        let mut projection = self
+            .decision_projection
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned);
         projection
             .progress
             .retain(|name, _| agents.iter().any(|entry| &entry.name == name));
@@ -157,8 +160,11 @@ impl Hub {
         if !self.allows_projection(store, device, person, &agent) {
             return unavailable_agent(of);
         }
-        let plugins = self.plugins.lock().expect("not poisoned");
-        let projection = self.decision_projection.lock().expect("not poisoned");
+        let plugins = self.plugins.lock().unwrap_or_else(crate::bridge::poisoned);
+        let projection = self
+            .decision_projection
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned);
         let report = projection
             .progress
             .get(&agent)

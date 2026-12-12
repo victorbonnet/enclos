@@ -332,8 +332,11 @@ impl Hub {
         let reports = capabilities.contains(&Capability::HeldTasks);
         {
             let admission = self.held_task_admission(agent);
-            let _fence = admission.lock().expect("not poisoned");
-            let mut requests = self.held_tasks.lock().expect("not poisoned");
+            let _fence = admission.lock().unwrap_or_else(crate::bridge::poisoned);
+            let mut requests = self
+                .held_tasks
+                .lock()
+                .unwrap_or_else(crate::bridge::poisoned);
             requests.connections.insert(agent.into(), connection.into());
             self.stale_hold_snapshot(&mut requests, agent);
             if reports {
@@ -359,7 +362,7 @@ impl Hub {
             Ok(changes) => {
                 self.held_tasks
                     .lock()
-                    .expect("not poisoned")
+                    .unwrap_or_else(crate::bridge::poisoned)
                     .expiring
                     .remove(agent);
                 self.publish_held(store, changes);
@@ -371,7 +374,10 @@ impl Hub {
     /// Look up the fence under the shared lock, then let that lock go.
     /// Callers may take the shared lock inside the fence, in that order.
     fn held_task_admission(&self, agent: &str) -> Arc<Mutex<()>> {
-        let mut requests = self.held_tasks.lock().expect("not poisoned");
+        let mut requests = self
+            .held_tasks
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned);
         requests
             .admissions
             .retain(|_, lock| lock.strong_count() > 0);
@@ -448,7 +454,7 @@ impl Hub {
         let announced = self
             .plugins
             .lock()
-            .expect("not poisoned")
+            .unwrap_or_else(crate::bridge::poisoned)
             .get(agent)
             .is_some_and(|plugin| {
                 plugin.capabilities.contains(&Capability::HeldTasks)
@@ -502,14 +508,17 @@ impl Hub {
         {
             let _ = waiting.send(());
         }
-        let fence = admission.lock().expect("not poisoned");
+        let fence = admission.lock().unwrap_or_else(crate::bridge::poisoned);
         self.record_unrecorded(store, Some(agent));
         // Recheck after waiting for dispatch. Keep projection and reminder
         // state ordered with the card write and connection changes.
-        let mut requests = self.held_tasks.lock().expect("not poisoned");
+        let mut requests = self
+            .held_tasks
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned);
         // Keep the authenticated generation pinned until the projection
         // commits. Publication uses this admission, even after a new hello.
-        let plugins = source.map(|_| self.plugins.lock().expect("not poisoned"));
+        let plugins = source.map(|_| self.plugins.lock().unwrap_or_else(crate::bridge::poisoned));
         if let Some(SnapshotReport {
             connection,
             generation,
@@ -535,7 +544,7 @@ impl Hub {
                 "Decision snapshot was superseded.".into(),
             ));
         }
-        let agents = source.map(|_| self.agents.read().expect("not poisoned"));
+        let agents = source.map(|_| self.agents.read().unwrap_or_else(crate::bridge::poisoned));
         let mut invalid_episodes = HashSet::new();
         let mut alert_observation = None;
         let source_key;
@@ -689,7 +698,7 @@ impl Hub {
             if let Some(person) = &host {
                 self.decision_projection
                     .lock()
-                    .expect("not poisoned")
+                    .unwrap_or_else(crate::bridge::poisoned)
                     .hold_observations
                     .insert(agent.to_owned(), (person.clone(), observation));
             }
@@ -719,7 +728,7 @@ impl Hub {
         match self
             .decision_projection
             .lock()
-            .expect("not poisoned")
+            .unwrap_or_else(crate::bridge::poisoned)
             .hold_observations
             .get(agent)
             .filter(|(owner, _)| owner == person)
@@ -746,7 +755,7 @@ impl Hub {
         if let Some((_, observation)) = self
             .decision_projection
             .lock()
-            .expect("not poisoned")
+            .unwrap_or_else(crate::bridge::poisoned)
             .hold_observations
             .get_mut(agent)
         {
@@ -785,9 +794,12 @@ impl Hub {
         if devices.is_empty() {
             return Ok(());
         }
-        let requests = self.held_tasks.lock().expect("not poisoned");
-        let plugins = self.plugins.lock().expect("not poisoned");
-        let agents = self.agents.read().expect("not poisoned");
+        let requests = self
+            .held_tasks
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned);
+        let plugins = self.plugins.lock().unwrap_or_else(crate::bridge::poisoned);
+        let agents = self.agents.read().unwrap_or_else(crate::bridge::poisoned);
         if !plugins
             .get(agent)
             .and_then(|plugin| plugin.endpoint.as_ref())
@@ -933,9 +945,12 @@ impl Hub {
             return false;
         };
         let current = {
-            let requests = self.held_tasks.lock().expect("not poisoned");
-            let plugins = self.plugins.lock().expect("not poisoned");
-            let agents = self.agents.read().expect("not poisoned");
+            let requests = self
+                .held_tasks
+                .lock()
+                .unwrap_or_else(crate::bridge::poisoned);
+            let plugins = self.plugins.lock().unwrap_or_else(crate::bridge::poisoned);
+            let agents = self.agents.read().unwrap_or_else(crate::bridge::poisoned);
             #[cfg(test)]
             if let Some(checkpoint) = &requests.holding_fallback_sources {
                 checkpoint();
@@ -985,7 +1000,7 @@ impl Hub {
                     .values()
                     .any(|(owner, _, _)| *owner == device.person),
                 Err(std::sync::TryLockError::WouldBlock) => true,
-                Err(std::sync::TryLockError::Poisoned(_)) => panic!("not poisoned"),
+                Err(std::sync::TryLockError::Poisoned(_)) => crate::bridge::stop_on_poison(),
             }
     }
 
@@ -1008,7 +1023,7 @@ impl Hub {
     fn person_connected(&self, person: &str) -> bool {
         self.devices
             .lock()
-            .expect("not poisoned")
+            .unwrap_or_else(crate::bridge::poisoned)
             .values()
             .any(|(owner, _, _)| owner == person)
     }
@@ -1028,9 +1043,12 @@ impl Hub {
         let Ok(store) = self.store() else {
             return false;
         };
-        let requests = self.held_tasks.lock().expect("not poisoned");
-        let plugins = self.plugins.lock().expect("not poisoned");
-        let agents = self.agents.read().expect("not poisoned");
+        let requests = self
+            .held_tasks
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned);
+        let plugins = self.plugins.lock().unwrap_or_else(crate::bridge::poisoned);
+        let agents = self.agents.read().unwrap_or_else(crate::bridge::poisoned);
         if !plugins
             .get(agent)
             .and_then(|plugin| plugin.endpoint.as_ref())
@@ -1077,7 +1095,7 @@ impl Hub {
         let waiting: Vec<_> = self
             .held_tasks
             .lock()
-            .expect("not poisoned")
+            .unwrap_or_else(crate::bridge::poisoned)
             .unrecorded
             .iter()
             .filter(|(a, _, _)| agent.is_none_or(|agent| a == agent))
@@ -1089,7 +1107,7 @@ impl Hub {
                 Ok(change) => {
                     self.held_tasks
                         .lock()
-                        .expect("not poisoned")
+                        .unwrap_or_else(crate::bridge::poisoned)
                         .unrecorded
                         .remove(&key);
                     self.publish_held(store, change.into_iter().collect());
@@ -1184,7 +1202,7 @@ impl Hub {
                 }
                 fits
             });
-            let devices = self.devices.lock().expect("not poisoned");
+            let devices = self.devices.lock().unwrap_or_else(crate::bridge::poisoned);
             for (device, (person, sender, _)) in devices.iter() {
                 if *person == owner && paired.iter().any(|d| d.id == *device && d.person == owner) {
                     for frame in &frames {
@@ -1233,7 +1251,10 @@ impl Hub {
         answer: &HeldTaskAnswer,
     ) -> Result<(ConversationId, AnswerMessage, HeldTaskInfo), ErrorBody> {
         let refuse = |code, why: &str| failure(original.clone(), code, why);
-        let admission = self.held_tasks.lock().expect("not poisoned");
+        let admission = self
+            .held_tasks
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned);
         let card = self
             .held_task_authority(store, device, person, request)
             .and_then(waiting)
@@ -1349,7 +1370,10 @@ impl Hub {
     ) -> Result<(), ErrorBody> {
         let rpc = rpc_id(&device.id, person, &original);
         let card = {
-            let requests = self.held_tasks.lock().expect("not poisoned");
+            let requests = self
+                .held_tasks
+                .lock()
+                .unwrap_or_else(crate::bridge::poisoned);
             if let Some(answer) = self.replayed(&requests, &rpc, &request, &original)? {
                 drop(requests);
                 let asker = Asker::of(device, person);
@@ -1386,7 +1410,7 @@ impl Hub {
             let checkpoint = self
                 .held_tasks
                 .lock()
-                .expect("not poisoned")
+                .unwrap_or_else(crate::bridge::poisoned)
                 .before_open
                 .take();
             if let Some(checkpoint) = checkpoint {
@@ -1403,9 +1427,9 @@ impl Hub {
         // fence only after opening, and sample the writer and connection
         // while a replacement cannot publish a new connection id.
         let admission = self.held_task_admission(&request.agent);
-        let fence = admission.lock().expect("not poisoned");
+        let fence = admission.lock().unwrap_or_else(crate::bridge::poisoned);
         let found = {
-            let plugins = self.plugins.lock().expect("not poisoned");
+            let plugins = self.plugins.lock().unwrap_or_else(crate::bridge::poisoned);
             plugins.get(&request.agent).map(|plugin| {
                 (
                     Arc::clone(&plugin.out),
@@ -1431,7 +1455,10 @@ impl Hub {
                 ));
             }
         };
-        let mut requests = self.held_tasks.lock().expect("not poisoned");
+        let mut requests = self
+            .held_tasks
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned);
         // Another device thread may have claimed the same id meanwhile.
         if let Some(answer) = self.replayed(&requests, &rpc, &request, &original)? {
             drop(requests);
@@ -1504,20 +1531,24 @@ impl Hub {
         }
         requests.pending.insert(rpc.to_string(), pending);
         drop(requests);
-        let sent = out.lock().expect("not poisoned").writer.send_with_id(
-            rpc.clone(),
-            FromBridge::HeldTaskResume {
-                task: request.task.clone(),
-                revision: card.runtime_revision,
-                person: requester,
-                device: device.id.clone(),
-            },
-        );
+        let sent = out
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned)
+            .writer
+            .send_with_id(
+                rpc.clone(),
+                FromBridge::HeldTaskResume {
+                    task: request.task.clone(),
+                    revision: card.runtime_revision,
+                    person: requester,
+                    device: device.id.clone(),
+                },
+            );
         if sent.is_ok()
             && let Some(pending) = self
                 .held_tasks
                 .lock()
-                .expect("not poisoned")
+                .unwrap_or_else(crate::bridge::poisoned)
                 .pending
                 .get_mut(rpc.as_str())
                 .filter(|pending| pending.request.agent == request.agent)
@@ -1541,7 +1572,7 @@ impl Hub {
                 let checkpoint = self
                     .held_tasks
                     .lock()
-                    .expect("not poisoned")
+                    .unwrap_or_else(crate::bridge::poisoned)
                     .before_send_failure_finish
                     .take();
                 if let Some(checkpoint) = checkpoint {
@@ -1658,7 +1689,11 @@ impl Hub {
     }
 
     fn send_held_device(&self, device: &str, person: &str, answer: ToDevice) {
-        if let Some((owner, sender, _)) = self.devices.lock().expect("not poisoned").get(device)
+        if let Some((owner, sender, _)) = self
+            .devices
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned)
+            .get(device)
             && owner == person
         {
             let _ = sender.send(answer);
@@ -1690,7 +1725,10 @@ impl Hub {
         connection: Option<&str>,
         of: &MessageId,
     ) -> Option<(String, Pending)> {
-        let mut requests = self.held_tasks.lock().expect("not poisoned");
+        let mut requests = self
+            .held_tasks
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned);
         let ours = requests.pending.get(of.as_str()).is_some_and(|p| {
             p.request.agent == agent && connection.is_none_or(|c| p.connection == c)
         });
@@ -1702,7 +1740,10 @@ impl Hub {
     }
 
     fn complete(&self, key: String, pending: &Pending, answer: &ToDevice) {
-        let mut requests = self.held_tasks.lock().expect("not poisoned");
+        let mut requests = self
+            .held_tasks
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned);
         requests
             .completed
             .push_back((key, pending.request.clone(), answer.clone()));
@@ -1740,7 +1781,7 @@ impl Hub {
                 );
                 self.held_tasks
                     .lock()
-                    .expect("not poisoned")
+                    .unwrap_or_else(crate::bridge::poisoned)
                     .unrecorded
                     .insert((agent.into(), task.into(), pending.sent.clone()));
                 store
@@ -1768,7 +1809,7 @@ impl Hub {
     ) {
         let taken = {
             let admission = self.held_task_admission(agent);
-            let _fence = admission.lock().expect("not poisoned");
+            let _fence = admission.lock().unwrap_or_else(crate::bridge::poisoned);
             self.take_pending(agent, Some(connection), of)
         };
         let Some((key, pending)) = taken else {
@@ -1790,7 +1831,10 @@ impl Hub {
     /// told `unconfirmed`; the card and the log still say what happened.
     fn late_resumed(&self, store: &Store, agent: &str, connection: &str, of: &MessageId) {
         let late = {
-            let mut requests = self.held_tasks.lock().expect("not poisoned");
+            let mut requests = self
+                .held_tasks
+                .lock()
+                .unwrap_or_else(crate::bridge::poisoned);
             let found = requests.late.iter().position(|(key, p)| {
                 key == of.as_str() && p.request.agent == agent && p.connection == connection
             });
@@ -1817,7 +1861,7 @@ impl Hub {
         let Some(of) = &error.of else { return false };
         let taken = {
             let admission = self.held_task_admission(agent);
-            let _fence = admission.lock().expect("not poisoned");
+            let _fence = admission.lock().unwrap_or_else(crate::bridge::poisoned);
             self.take_pending(agent, Some(connection), of)
         };
         let Some((key, pending)) = taken else {
@@ -1864,8 +1908,11 @@ impl Hub {
         {
             let _ = checkpoint.send(DisconnectProgress::WaitingForDispatch);
         }
-        let _fence = admission.lock().expect("not poisoned");
-        let mut requests = self.held_tasks.lock().expect("not poisoned");
+        let _fence = admission.lock().unwrap_or_else(crate::bridge::poisoned);
+        let mut requests = self
+            .held_tasks
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned);
         let disconnected = requests
             .connections
             .get(agent)
@@ -1908,7 +1955,10 @@ impl Hub {
     /// tries again what could not be done when it should have been
     /// (expiring an agent's cards, recording a confirmed resume).
     pub(super) fn expire_held_resumes(&self, store: &Store) {
-        let mut requests = self.held_tasks.lock().expect("not poisoned");
+        let mut requests = self
+            .held_tasks
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned);
         let keys: Vec<_> = requests
             .pending
             .iter()
@@ -1930,7 +1980,10 @@ impl Hub {
                 "unknown: timed out",
                 "The agent did not answer in time.",
             );
-            let mut requests = self.held_tasks.lock().expect("not poisoned");
+            let mut requests = self
+                .held_tasks
+                .lock()
+                .unwrap_or_else(crate::bridge::poisoned);
             requests.late.push_back((key, p));
             while requests.late.len() > MAX_COMPLETED {
                 requests.late.pop_front();
