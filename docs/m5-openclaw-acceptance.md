@@ -130,14 +130,13 @@ requested release. For a manual SDK run against the retained minimum, set
 
 On 2026-12-12, `org-runtime-check openclaw latest --enclos <worktree>` passed
 against OpenClaw 2026.12.10 on Linux with enclos `f70f8b304d2f` plus the
-tested-version changes. The implementation and upstream-source evidence in this
-section was committed at base `f70f8b304d2faa41b650e5e834c3924281e9667e` and
-candidate `b0be11b314234296501bfe62fd4a81ef7a05bcb3`; the note below records a
-focused contract comparison between OpenClaw tags, not a full audit of the
-2,755-commit range. Of 198 tests counted, 197 passed and one Darwin-only
-launcher test was skipped. The channel suite passed 149/149 with the installed
-SDK, including native approval probes. The launcher suite passed 30 tests and
-the transfer suite passed all 18.
+tested-version changes. That checked candidate was
+`b0be11b314234296501bfe62fd4a81ef7a05bcb3`. The source-comparison documentation
+was added later in the delta at `b258dd94cd70a55ef43966d84ac740b9a91c1881`;
+it was not present in the earlier candidate. Of 198 tests counted, 197 passed
+and one Darwin-only launcher test was skipped. The channel suite passed 149/149
+with the installed SDK, including native approval probes. The launcher suite
+passed 30 tests and the transfer suite passed all 18.
 
 The upstream comparison uses exact release tags: 2026.12.8
 `8929f82b5bc613f89dfc9caf6cb853eb5671e18c`, 2026.12.9
@@ -155,6 +154,33 @@ channel approver selectors, `scripts/install.sh`, daemon install/start lifecycle
 service documentation, and updater documentation. The overall tag range is
 2,755 commits; this is a targeted contract review, not a claim to have audited
 all intervening changes.
+
+The Enclos plugin entry is `channels/openclaw/index.js`: it imports
+`defineChannelPluginEntry` from `openclaw/plugin-sdk/channel-core`, and registers
+the channel plugin. Discovery metadata is in
+`channels/openclaw/openclaw.plugin.json` (plugin id, activation, schema and
+channel configuration); packaging and extension entry-point metadata are in
+`channels/openclaw/package.json`. Enclos ships these as an external plugin rather
+than an OpenClaw bundled plugin.
+
+Between the exact 12.8 commit `d62c5728597f6dd708ac856b25befb3f62b1fca1`
+and 12.9 commit `1ffc7c24dd1d7def70742d88cb6137c91f8f2d39`, upstream changed
+`src/plugins/loader-module-runtime.ts` and
+`src/plugins/plugin-shared-module-loader.ts`. The loader diff adds asynchronous
+preparation of bundled-plugin identity and generation artifacts; the shared
+module loader consumes that prepared identity. This is specifically the
+`origin === "bundled"` path. Enclos's package is installed as an external
+extension, so this change is not evidence that Enclos executes that bundled
+identity branch; it remains relevant context for the general discovery/loading
+contract, but no external-plugin behavior change is established by this diff.
+The same 12.8→12.9 range changes `src/plugins/manifest.ts` to normalize manifest
+`providerNames`; Enclos's manifest declares a channel and no `providerNames`, so
+that addition does not affect its present manifest. The entry-point SDK export
+`defineChannelPluginEntry` remains available from `src/plugin-sdk/channel-core.ts`
+at all three compared tags. No changes were found in the selected loader, shared
+loader, manifest, channel-core entry helper or channel config helper paths in the
+12.9→12.10 comparison. This scoped check does not exhaustively compare every
+plugin discovery or SDK module.
 
 The 12.9 approval change records a target as uncertain when Slack dispatch may
 have reached the platform but its response is lost. The route coordinator then
