@@ -1,6 +1,6 @@
 # Releases
 
-See the [0.6.0 draft notes](release-notes/0.6.0.md) for highlights, known gaps and upgrade steps.
+See the [0.6.0 draft notes](release-notes/0.6.0.md) for highlights, known gaps and upgrade guidance.
 
 This build uses CLI JSON schema 2. Status no longer has the `dashboard` URL fact; readers use `dashboard_command`, which is null when the runtime is not ready. Consumers that require schema 1 must explicitly handle version 2 before upgrading. State, audit-file and mobile protocol versions are separate and unchanged by this CLI change.
 
