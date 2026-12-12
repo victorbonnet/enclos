@@ -2,6 +2,12 @@
 //! there, with policy and an audit log. The `enclos` binary is a thin CLI
 //! over this library; every client calls the [`engine::Engine`].
 
+// enclos runs on macOS and Linux. Code that picks between them asks
+// [`layout::Os::current`], whose two arms are the whole list, so another
+// system is refused here rather than taken for Linux.
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+compile_error!("enclos builds for macOS and Linux only");
+
 pub mod agent_export;
 pub mod audit;
 pub mod backend;
