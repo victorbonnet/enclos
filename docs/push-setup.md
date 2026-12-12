@@ -125,3 +125,24 @@ On the phone: no notification while the app is open is expected (the host does n
 ## Replace or revoke the key
 
 To replace it, make a new key for the same account (step 4, the last command or **Add key**), give it to each host with `enclos app push key`, then delete the old key in the console (**Keys**, the old one, delete). A key that leaks is revoked the same way: deleting it in the console stops it at once.
+
+## Sleeping phone exercise
+
+Use a test host, a paired Android phone with notifications enabled and a
+non-sensitive test conversation. Disconnect other devices for the same person.
+Check the phone reports push ready at the host. Arrange a delayed test message
+or explicit person decision before leaving the app. Do not force-stop the app.
+
+Run `python3 scripts/check_phone_delivery.py` from the checkout with Android
+platform tools on PATH and one authorized test phone. The check reads the
+device's idle state and waits for a new app notification key. It changes no
+phone settings, reads no message bodies and prints no notification keys.
+For Doze, wait for the test phone to enter deep idle before the event.
+A timeout or unsupported device command is inconclusive. An already active
+notification can be updated in place. Clear old test alerts before starting.
+
+1. With the phone asleep, record the app and host versions and whether the tool observed idle. A new notification alone cannot identify its cause.
+2. Check the preview yourself. An eligible quiet decision should show a generic Needs you alert. Unlock and tap. Verify the correct host opens, refresh completes and only the current decision is actionable.
+3. Answer once. Disconnect and reconnect. Verify the answer occurs once in Home and separately check whether work continued. A task may still be blocked.
+4. Repeat with the phone offline through the event. Confirm that the open decision is recovered on sync even if no notification arrives. Repeat with the decision released before opening the alert. No action should apply to the old card.
+5. Record each outcome separately, including missing pushes, duplicate answers and stale actions. Keep project identifiers, device keys, tokens and conversation text out of reports.
