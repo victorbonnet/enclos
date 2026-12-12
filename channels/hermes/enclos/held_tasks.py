@@ -367,6 +367,8 @@ class Reading(list):
     same time by another thread (a tool's) cannot answer for this one."""
 
     current = True
+    # Cached entries cannot authorize a worker ask on an incomplete reading.
+    cached: frozenset[str] = frozenset()
 
 
 class Board:
@@ -410,12 +412,14 @@ class Board:
         list without a board's tasks would release their cards."""
         held: list[dict[str, Any]] = []
         current = True
+        cached = set()
         for slug, path in self._databases():
             try:
                 entries = self._read_board(slug, path, profile)
             except Exception as error:
                 current = False
                 entries = self._last.get(slug, [])
+                cached.update(entry["task"] for entry in entries)
                 self._cannot_read(slug, error, len(entries))
             else:
                 self._last[slug] = entries
@@ -426,6 +430,7 @@ class Board:
         seen: set[str] = set()
         unique = Reading()
         unique.current = self.current = current
+        unique.cached = frozenset(cached)
         for entry in held:
             if entry["task"] not in seen:
                 seen.add(entry["task"])
