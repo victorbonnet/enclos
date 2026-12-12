@@ -63,7 +63,7 @@ fn runs_a_proxy_when_asked() {
     let audit = JsonlAuditLog::new(layout.audit_log());
     let engine = Engine::new(layout, Box::new(state), Box::new(audit), Vec::new());
     let err = engine
-        .run_proxy(&name, port, records.then_some(&alice()))
+        .run_proxy(&name, port, &alice(), records)
         .unwrap_err();
     panic!("the proxy stopped: {err}");
 }
@@ -190,6 +190,53 @@ impl Drop for ProxyChild {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+/// The proxy looks every few seconds (ADR 0084): the member is ended by it,
+/// not by this test.
+#[test]
+fn a_running_proxy_ends_a_member_listening_beyond_loopback() {
+    use std::os::unix::process::ExitStatusExt;
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let (_dir, engine, name) = with_sandbox();
+    let (mut member, port) = super::listening::listens_at("INADDR_ANY");
+    super::listening::open_session(&engine, &name, &member);
+    let proxy = ProxyChild::start(&engine, &name, false);
+
+    let waited = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = member.try_wait().unwrap() {
+            break status;
+        }
+        if waited.elapsed() > std::time::Duration::from_secs(25) {
+            let _ = member.kill();
+            let _ = member.wait();
+            panic!("the member still listens: {}", proxy.said());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+    assert_eq!(status.signal(), Some(9), "{status:?}");
+
+    // The member can exit before the proxy finishes writing its audit entry.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let message = loop {
+        let mut entries = engine.audit(None).unwrap();
+        if let Some(entry) = entries.pop()
+            && entry.intent.command == "listener end"
+            && let Some(finished) = entry.finished
+        {
+            break finished.outcome.message;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for the latest audit entry to be a completed listener end for *:{port}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+    assert!(
+        message.ends_with(&format!("listening on *:{port}")),
+        "{message}"
+    );
 }
 
 #[test]
@@ -328,7 +375,7 @@ fn run_proxy_of(
         );
         let audit = JsonlAuditLog::new(layout.audit_log());
         let engine = Engine::new(layout, Box::new(state), Box::new(audit), Vec::new());
-        engine.run_proxy(&name, port, Some(&alice()))
+        engine.run_proxy(&name, port, &alice(), true)
     })
 }
 

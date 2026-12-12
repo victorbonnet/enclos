@@ -7,8 +7,11 @@ use std::net::TcpListener;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixListener;
 use std::sync::Arc;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread;
 
 use super::Engine;
+use super::listening::{LOOK_EVERY, Told};
 use crate::error::{Error, Result};
 use crate::layout::LayoutError;
 use crate::model::Timestamp;
@@ -45,7 +48,11 @@ impl Engine {
     /// socket is open or given up on, as `proxy_socket` says. It reads the
     /// active policy for each new connection, so policy changes apply
     /// without a restart.
-    pub fn run_proxy(&self, name: &SandboxName, port: u16, record: Option<&Actor>) -> Result<()> {
+    ///
+    /// Where the sandbox's sessions share the host's network, it also looks
+    /// every few seconds for members listening beyond loopback and ends
+    /// them, as `by` (ADR 0084, `listening`).
+    pub fn run_proxy(&self, name: &SandboxName, port: u16, by: &Actor, record: bool) -> Result<()> {
         let sandbox = self.record(name)?;
         self.policy(name)?;
         let store =
@@ -69,21 +76,59 @@ impl Engine {
         // After the port or the lock, which only one proxy holds: so a socket
         // found here is not the running proxy's.
         let socket = self.proxy_socket(name, sandbox.backend)?;
-        if let Some(by) = record {
+        if record {
             self.record_proxy(by, name)?;
         }
+        let listeners: Vec<Listener> = listeners
+            .into_iter()
+            .map(Listener::from)
+            .chain(socket.map(Listener::from))
+            .collect();
+        let proxy = Arc::new(proxy);
         // Serving ends only if an accept thread ended or could not start:
         // an error, so the service manager starts the proxy again.
-        Err(Error::ProxyStopped {
+        let stopped = |source| Error::ProxyStopped {
             sandbox: name.to_string(),
-            source: Arc::new(proxy).serve_all(
-                listeners
-                    .into_iter()
-                    .map(Listener::from)
-                    .chain(socket.map(Listener::from))
-                    .collect(),
-            ),
-        })
+            source,
+        };
+        if !self.shares_the_hosts_network(sandbox.backend) {
+            return Err(stopped(proxy.serve_all(listeners)));
+        }
+        // The proxy serves on a thread of its own, and this one looks for
+        // listeners until serving ends.
+        let (ended, serving) = mpsc::channel();
+        thread::Builder::new()
+            .spawn(move || {
+                let _ = ended.send(proxy.serve_all(listeners));
+            })
+            .map_err(stopped)?;
+        let mut told = Told::default();
+        // A look that failed is said once, until one works again.
+        let mut failed = false;
+        loop {
+            match self.end_network_listeners(by, name, &mut told) {
+                Ok(ended) => {
+                    failed = false;
+                    for one in ended {
+                        eprintln!("enclos proxy: sandbox {name}: {}", one.describe());
+                    }
+                }
+                Err(e) if !failed => {
+                    failed = true;
+                    eprintln!(
+                        "enclos proxy: sandbox {name}: cannot look for listeners beyond loopback: {e}"
+                    );
+                }
+                Err(_) => {}
+            }
+            match serving.recv_timeout(LOOK_EVERY) {
+                Ok(source) => return Err(stopped(source)),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(stopped(std::io::Error::other("its serving thread ended")));
+                }
+            }
+        }
     }
 
     /// The proxy's listeners at `port` on both loopbacks, or on 127.0.0.1
