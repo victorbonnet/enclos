@@ -8,6 +8,13 @@ fn network(target: &str) -> Access {
         private: false,
     }
 }
+fn read(target: impl AsRef<std::path::Path>) -> Access {
+    Access {
+        kind: AccessKind::Read,
+        target: target.as_ref().display().to_string(),
+        private: false,
+    }
+}
 fn write(target: impl AsRef<std::path::Path>) -> Access {
     Access {
         kind: AccessKind::Write,
@@ -453,7 +460,7 @@ fn a_write_request_inside_what_the_sandbox_writes_has_nothing_to_approve() {
     let (dir, e, name) = with_sandbox();
     let home = e.sandbox_home(&name);
     let inside = home.join("repo/.git/refs/heads/topic");
-    let told = e.already_writable(&name, &write(&inside)).unwrap().unwrap();
+    let told = e.already_allowed(&name, &write(&inside)).unwrap().unwrap();
     assert!(told.contains("the sandbox home"), "{told}");
     assert!(told.contains("nothing for the person to approve"), "{told}");
     // The plan still refuses it, which is why it could never be approved.
@@ -462,23 +469,61 @@ fn a_write_request_inside_what_the_sandbox_writes_has_nothing_to_approve() {
     // A folder of its own, outside: a real request.
     let project = dir.path().join("project");
     std::fs::create_dir(&project).unwrap();
-    assert_eq!(e.already_writable(&name, &write(&project)).unwrap(), None);
+    assert_eq!(e.already_allowed(&name, &write(&project)).unwrap(), None);
     let plan = e.access_plan(&name, &write(&project)).unwrap();
     e.approve_access(&alice(), &name, &write(&project), &plan.revision)
         .unwrap();
     // Once granted, a path beneath it is the same case as the home.
     let told = e
-        .already_writable(&name, &write(project.join("src/main.rs")))
+        .already_allowed(&name, &write(project.join("src/main.rs")))
         .unwrap()
         .unwrap();
     assert!(told.contains("project"), "{told}");
 
     assert_eq!(
-        e.already_writable(&name, &network("example.com")).unwrap(),
+        e.already_allowed(&name, &network("example.com")).unwrap(),
         None
     );
     assert_eq!(
-        e.already_writable(&name, &write("relative/path")).unwrap(),
+        e.already_allowed(&name, &write("relative/path")).unwrap(),
+        None
+    );
+}
+
+#[test]
+fn a_read_request_for_a_path_no_denial_covers_has_nothing_to_approve() {
+    let (dir, e, name) = with_sandbox();
+    // A report in the sandbox home, and a file outside it, both readable.
+    for path in [
+        e.sandbox_home(&name)
+            .join("org/reports/security/assessment.md"),
+        dir.path().join("notes.txt"),
+    ] {
+        let told = e.already_allowed(&name, &read(&path)).unwrap().unwrap();
+        assert!(told.contains("can already read it"), "{told}");
+        assert!(told.contains("check that the path exists"), "{told}");
+        // The plan refuses every read request, which is why it could never
+        // be approved.
+        assert!(e.access_plan(&name, &read(&path)).is_err());
+    }
+
+    // A path a read denial covers is still the person's to see.
+    let user_home = e.layout.user_home().to_owned();
+    assert_eq!(
+        e.already_allowed(&name, &read(user_home.join(".ssh/id_ed25519")))
+            .unwrap(),
+        None
+    );
+    // So is enclos's own state, outside the sandbox home.
+    let state = e.layout.protected();
+    let own = state.first().expect("enclos protects its folders");
+    assert_eq!(
+        e.already_allowed(&name, &read(own.join("state.db")))
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        e.already_allowed(&name, &read("relative/path")).unwrap(),
         None
     );
 }
