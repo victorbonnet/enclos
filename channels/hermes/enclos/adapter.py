@@ -560,6 +560,11 @@ class EnclosAdapter(BasePlatformAdapter):
             # The agent's held tasks, the whole list now when the bridge takes
             # them, then on changes.
             self._held.start()
+            # Policy requests the agent made where this connection is not (a
+            # task's worker process), at once and then every few seconds.
+            drops = asyncio.create_task(approvals.watch(self, writer))
+            self._routine_tasks.add(drops)
+            drops.add_done_callback(self._routine_tasks.discard)
             while True:
                 try:
                     line = await lines.read_line(reader)
@@ -1696,7 +1701,8 @@ def register(ctx) -> None:
     questions.register_skill(ctx)
     suggested_replies.register(ctx, _ADAPTERS, PLATFORM)
     asks.register(ctx, _ADAPTERS, _current_agent)
-    approvals.register(ctx, _ADAPTERS, lambda: _setting(None, "socket", "MOBILE_APP_SOCKET"), PLATFORM)
+    approvals.register(ctx, _ADAPTERS, lambda: _setting(None, "socket", "MOBILE_APP_SOCKET"), PLATFORM,
+                       _current_agent)
     ctx.register_platform(
         name=PLATFORM, label="enclos app", adapter_factory=lambda cfg: EnclosAdapter(cfg),
         check_fn=check_requirements, validate_config=validate_config,
