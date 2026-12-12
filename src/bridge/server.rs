@@ -433,9 +433,10 @@ impl Drop for Waiting {
 }
 
 impl Hub {
-    /// The engine over this install, opened for one request. Every part of
-    /// the bridge that asks the engine something goes through here: the one
-    /// place to change how it is built.
+    /// The engine over this install, opened for one request. What has the
+    /// hub asks here, the one place to change how it is built; a thread or
+    /// a type that owns only the layout (the served list, a task board's
+    /// dashboard, pausing, provisioning) still opens its own.
     pub(super) fn engine(&self, wait: crate::state::Wait) -> crate::engine::Engine {
         crate::engine::Engine::open(self.layout.clone(), wait)
     }
@@ -4103,10 +4104,7 @@ fn run_session(
                 let result = hub
                     .policy_authority(store, device, person, &sandbox)
                     .and_then(|name| {
-                        crate::engine::Engine::open(
-                            hub.layout.clone(),
-                            crate::state::Wait::Background,
-                        )
+                        hub.engine(crate::state::Wait::Background)
                         .mobile_policy_preview(&name, &base, &change)
                         .map_err(|e| e.to_string())
                     });
@@ -4788,7 +4786,7 @@ fn send_history(
 /// Audited as `enclos app unpair` is: when the audit log cannot be
 /// written, the device stays paired and the request fails.
 fn forget(hub: &Hub, store: &Store, device: &Device, person: &str) -> Result<(), String> {
-    let engine = crate::engine::Engine::open(hub.layout.clone(), crate::state::Wait::Background);
+    let engine = hub.engine(crate::state::Wait::Background);
     let by = authority::device_actor(person, &device.id, None);
     engine
         .app_access(
