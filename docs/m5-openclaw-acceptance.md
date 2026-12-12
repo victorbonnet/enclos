@@ -130,19 +130,60 @@ requested release. For a manual SDK run against the retained minimum, set
 
 On 2026-12-12, `org-runtime-check openclaw latest --enclos <worktree>` passed
 against OpenClaw 2026.12.10 on Linux with enclos `f70f8b304d2f` plus the
-tested-version changes. Of 198 tests counted, 197 passed and one Darwin-only
+tested-version changes. The implementation and upstream-source evidence in this
+section was committed at base `f70f8b304d2faa41b650e5e834c3924281e9667e` and
+candidate `b0be11b314234296501bfe62fd4a81ef7a05bcb3`; the note below records a
+focused contract comparison between OpenClaw tags, not a full audit of the
+2,755-commit range. Of 198 tests counted, 197 passed and one Darwin-only
 launcher test was skipped. The channel suite passed 149/149 with the installed
 SDK, including native approval probes. The launcher suite passed 30 tests and
 the transfer suite passed all 18.
 
-The published npm packages for 2026.12.8 and 2026.12.10 both declare the
-approval exports imported by the channel entry point in
-`approval-delivery-runtime`, `approval-handler-runtime`, and
-`approval-gateway-runtime`. The upstream implementation diff for approval,
-plugin loading, installer, service and lifecycle behavior remains unreviewed
-here. Live VM installation, Gateway startup and plugin loading, service
-behavior, live approvals and paired-app delivery remain unverified for
-2026.12.10. Hosted CI and macOS results are separate from this Linux run.
+The upstream comparison uses exact release tags: 2026.12.8
+`8929f82b5bc613f89dfc9caf6cb853eb5671e18c`, 2026.12.9
+`a7cfd28082cf62cee3c065ad3d3fc8059c92bae4`, and 2026.12.10
+`8b0a634486928a2d88520cac13863a00286a8ef0` (from
+`https://github.com/openclaw/openclaw.git`). I read the 2026.12.9 and
+2026.12.10 release notes and reviewed the scoped implementation diff for
+`src/infra/approval-native-runtime.ts`,
+`src/infra/approval-native-route-coordinator.ts`,
+`src/infra/approval-native-runtime-types.ts`,
+`src/infra/approval-handler-runtime-types.ts`,
+`src/config/command-owner-selectors.ts`,
+`src/plugin-sdk/channel-config-helpers.ts`, Slack native approval delivery,
+channel approver selectors, `scripts/install.sh`, daemon install/start lifecycle,
+service documentation, and updater documentation. The overall tag range is
+2,755 commits; this is a targeted contract review, not a claim to have audited
+all intervening changes.
+
+The 12.9 approval change records a target as uncertain when Slack dispatch may
+have reached the platform but its response is lost. The route coordinator then
+avoids replaying the approval via a fallback, and treats a possibly delivered
+origin as such; definitive pre-connect/rejection errors remain distinguishable.
+The 12.9 selector helper adds account-qualified `commands.ownerAllowFrom`
+resolution for channel approval handlers and exports it through
+`plugin-sdk/channel-config-helpers`. The current channel SDK checks establish
+that Enclos's imported symbols are available in 12.10; source inspection shows
+these additions do not remove or rename the approval exports used by Enclos.
+The 12.9 release notes also describe broad migration/setup/reliability changes,
+including removed legacy compaction plugin exports; Enclos does not use those
+surfaces in the checked approval contract.
+
+For installation/service/lifecycle, 12.9 introduces staged macOS npm package
+publication, additional `--verify`/readiness behavior, service-start repair after
+replacement, and managed-service selection/runtime changes. The examined docs
+and implementation describe installer readiness checking without activating a
+stopped Linux service, and service start can repair a specific stopped macOS
+LaunchAgent condition after confirming the old listener is gone. 12.10's release
+notes describe a patch centered on Astra/provider behavior and persistent
+reasoning; the compared `scripts/install.sh`, daemon install and service lifecycle
+paths show no further change to the Enclos-used plugin SDK or approval contracts.
+Minimum OpenClaw 2026.11.5 remains unchanged; no evidence in this scoped review
+requires raising it.
+
+Live VM installation, Gateway startup and plugin loading, service behavior,
+live approvals and paired-app delivery remain unverified for 2026.12.10. Hosted
+CI and macOS results are separate from this Linux run.
 
 ### Historical OpenClaw 2026.12.8 checked-release record
 
