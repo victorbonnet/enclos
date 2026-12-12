@@ -4105,8 +4105,8 @@ fn run_session(
                     .policy_authority(store, device, person, &sandbox)
                     .and_then(|name| {
                         hub.engine(crate::state::Wait::Background)
-                        .mobile_policy_preview(&name, &base, &change)
-                        .map_err(|e| e.to_string())
+                            .mobile_policy_preview(&name, &base, &change)
+                            .map_err(|e| e.to_string())
                     });
                 match result {
                     Ok(mut preview) => {
