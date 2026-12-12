@@ -1,6 +1,6 @@
 //! `enclos dashboard` (ADR 0040; design §6): a runtime's dashboard, opened
 //! to the user running the command. Linux uses its namespace relay;
-//! macOS inherits a host-bound private Unix listener (ADR 0063, proposed).
+//! macOS inherits a host-bound private Unix listener (ADR 0063).
 //! The runtime's dashboard runs as a recorded session under the sandbox's
 //! policy, its port read from the host as the runtime's service's is
 //! (`listener`), and the host's 127.0.0.1 is opened to this user alone

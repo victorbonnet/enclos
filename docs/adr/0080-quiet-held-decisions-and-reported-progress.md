@@ -4,7 +4,7 @@ status: accepted
 
 # Quiet held decisions and reported progress
 
-The architecture and a 15-minute grace were approved for #392 on 2026-11-30. This decision amends the hold classification, action and notification design in proposed ADRs [0066](0066-held-tasks-stay-with-the-runtime.md), [0072](0072-a-held-task-asks-the-person-only-when-its-agent-says-so.md) and [0073](0073-the-person-answers-a-held-task-from-its-card.md). Those ADRs retain their proposal status.
+The architecture and a 15-minute grace were approved for #392 on 2026-11-30. This decision amends the hold classification, action and notification design in proposed ADRs [0066](0066-held-tasks-stay-with-the-runtime.md), [0072](0072-a-held-task-asks-the-person-only-when-its-agent-says-so.md) and [0073](0073-the-person-answers-a-held-task-from-its-card.md). Those ADRs retained their proposal status then; 0066 and 0073 were accepted on 2026-12-12, and 0072 is still proposed.
 
 The runtime remains authoritative. Its channel negotiates independently whether it reports current holds, durable episodes, reminder eligibility and feature progress. The bridge projects bounded reports to the host's person on still-paired devices. When all required decision sources are readable, complete and trustworthy as one consistent observation, a current person-directed hold appears immediately. Explicit team waits stay out of Needs you. Unknown ownership stays visible, without a reminder. A complete source read over the negotiated projection limit may expire omitted cards, whose current state is then unknown. A later snapshot can restore them. Ordinary questions, runtime approvals and policy requests retain their own paths.
 

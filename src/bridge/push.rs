@@ -1,4 +1,4 @@
-//! Push through FCM (ADR 0065, proposed; `docs/protocol.md`,
+//! Push through FCM (ADR 0065; `docs/protocol.md`,
 //! Notifications): when an agent's message, a question or a runtime
 //! approval reaches a person with none of their devices connected, the
 //! bridge sends each of their devices that gave a token a data message that

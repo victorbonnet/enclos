@@ -1,4 +1,4 @@
-//! The bridge's device leg (ADR 0042, proposed; `docs/protocol.md`, The
+//! The bridge's device leg (ADR 0042; `docs/protocol.md`, The
 //! device leg): a WebSocket listener on the host's loopback, which its
 //! transport puts on the person's network (`tailscale serve`, the only one
 //! for now). Each connection is a Noise session with a paired device, or
@@ -342,13 +342,13 @@ struct Hub {
     /// connects again without the `commands` capability.
     commands: Mutex<HashMap<String, Vec<Command>>>,
     /// What each agent not idle is doing, as its plugin last said (ADR
-    /// 0068, proposed): kept while its plugin is connected.
+    /// 0068): kept while its plugin is connected.
     activity: Mutex<HashMap<String, (u64, enclos_protocol::task::Activity)>>,
     /// The lock that tells `enclos status` a bridge runs, held while the
     /// hub lives (`store::live_path`).
     _live: Option<std::fs::File>,
     /// Each group's discussion, while one runs or since the last ended
-    /// (ADR 0045, proposed); its turns are also in the database.
+    /// (ADR 0045); its turns are also in the database.
     groups: Mutex<HashMap<String, Discussion>>,
     /// The `/stop` messages the bridge sent members: the runtime's answer
     /// to one (Hermes: "Stopped") is not the member speaking in the group.
@@ -394,10 +394,10 @@ struct Hub {
     received: Mutex<Option<ReceivedHook>>,
     silence: Duration,
     /// The key the bridge signs each runtime-approval decision with (ADR
-    /// 0060, proposed), which the plugin checks; without it the bridge
+    /// 0060), which the plugin checks; without it the bridge
     /// passes on no runtime-approval decision.
     approval_key: Option<enclos_protocol::decision::DecisionKey>,
-    /// Where pushes go (ADR 0065, proposed), and the host's name in each;
+    /// Where pushes go (ADR 0065), and the host's name in each;
     /// none in tests that do not ask for it.
     push: Option<(super::push::Pusher, String)>,
 }
@@ -1349,7 +1349,7 @@ impl Hub {
             return Ok(());
         }
         // The Home the bridge chose for it, which the runtime takes from
-        // the `hello` (ADR 0067, proposed): none once it was forgotten.
+        // the `hello` (ADR 0067): none once it was forgotten.
         let home = self
             .store()
             .and_then(|store| store.home_of(agent).map_err(|e| e.to_string()))?
@@ -1589,7 +1589,7 @@ impl Hub {
                         hub.routine_error(&store, &agent, &routine_connection, error);
                     }
                     // Every task the runtime holds now, whole: the cards in
-                    // the agent's Home follow it (ADR 0066, proposed).
+                    // the agent's Home follow it (ADR 0066).
                     FromPlugin::HeldTasks { tasks } => {
                         let result = hub.held_tasks_report(&store, &agent, tasks);
                         if let Err((_, why)) = &result {
@@ -1680,7 +1680,7 @@ impl Hub {
                         hub.pace(&agent);
                         // A runtime's task event keeps its task, cleaned
                         // here; one without a usable task is its text alone,
-                        // as a `notify` (ADR 0071, proposed).
+                        // as a `notify` (ADR 0071).
                         let task_event = match (kind, task_event) {
                             (OutKind::TaskEvent, Some(event)) => {
                                 let sandbox = agent.split_once('/').map_or("", |(s, _)| s);
@@ -1966,7 +1966,7 @@ impl Hub {
                         }
                     }
                     // What the agent is doing: kept while it is connected,
-                    // passed on live (ADR 0068, proposed).
+                    // passed on live (ADR 0068).
                     FromPlugin::Activity(activity) if reports_activity => {
                         let activity = activity
                             .cleaned(now(), |c| approvals::speaks_in(&store, &agent, c.as_str()));
@@ -2315,7 +2315,7 @@ impl Hub {
             let from_host = host.as_deref() == Some(message.person.as_str());
             // A message with files is never signed: the signature covers its
             // text, not its files, so it would vouch for bytes it never saw
-            // (ADR 0077, proposed).
+            // (ADR 0077).
             let signed = if files.is_empty() {
                 self.host_signature(store, agent, &message, from_host)
             } else {
@@ -2430,7 +2430,7 @@ impl Hub {
     }
 
     /// The bridge's signature of `message` as it now goes to `agent`'s
-    /// plugin (ADR 0077, proposed): only for the host's person's message in
+    /// plugin (ADR 0077): only for the host's person's message in
     /// a direct conversation, which a device sent and the person wrote
     /// (not a held task's answer, whose text the bridge composes around
     /// the agent's own words), and only when the bridge holds its signing
@@ -2813,7 +2813,7 @@ pub fn serve(
     Ok(())
 }
 
-/// How the bridge pushes (ADR 0065, proposed): the file of the key it
+/// How the bridge pushes (ADR 0065): the file of the key it
 /// sends with, read whenever it changes, and the host's name, which each
 /// push carries and its preview is bound to.
 pub struct Push {
@@ -3054,7 +3054,7 @@ enum Unread {
 
 /// `body` as a device gets it: a task event, to a device that does not
 /// draw them (`task_events`) or kept without its task, is the runtime's text
-/// as a `notify`, as before task events (ADR 0071, proposed).
+/// as a `notify`, as before task events (ADR 0071).
 pub(super) fn for_device(body: ToDevice, task_events: bool) -> ToDevice {
     match body {
         ToDevice::Message(mut m) => {
@@ -4610,7 +4610,7 @@ fn run_session(
                             log_too_large(store, &device.id, person, &what, &body);
                         }
                     }
-                    // Every kept task, whatever `since` (ADR 0068, proposed)
+                    // Every kept task, whatever `since` (ADR 0068)
                     for task in hub.tasks_for_sync(store, person)? {
                         let what = format!("task {}", task.id);
                         let body = ToDevice::Task { task };
@@ -5000,7 +5000,7 @@ const INCOMING: &str = ".incoming";
 const INBOX: [&str; 2] = [".enclos-app", "media"];
 
 /// Where any process of a sandbox may drop files for the bridge to list to
-/// paired devices (ADR 0078, proposed): `.enclos-app/artefacts`, beside the
+/// paired devices (ADR 0078): `.enclos-app/artefacts`, beside the
 /// plugin's `media` folder.
 const ARTEFACTS: [&str; 2] = [".enclos-app", "artefacts"];
 
@@ -10509,7 +10509,7 @@ printf '%s\n' '{"sandbox":"lab","runtime":"hermes","installed":true,"login":"enc
     }
 
     /// The `conversation.deleted` of a forget reach the device that asked
-    /// before its `ack` (ADR 0067, proposed), and again at its next sync.
+    /// before its `ack` (ADR 0067), and again at its next sync.
     #[test]
     fn a_forget_tells_the_asking_device_of_each_deletion_before_its_ack() {
         let folder = tempfile::tempdir().unwrap();

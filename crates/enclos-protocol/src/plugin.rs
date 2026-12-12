@@ -134,7 +134,7 @@ pub enum FromBridge {
         /// `HostMessage`): only on a message the host's person sent from a
         /// paired device in a direct conversation, with no attachments, so
         /// never alongside `files`. A channel may give that turn its
-        /// runtime's owner authority, after checking it (ADR 0077, proposed).
+        /// runtime's owner authority, after checking it (ADR 0077).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         signed: Option<crate::decision::SignedDecision>,
     },
@@ -261,7 +261,7 @@ pub enum FromPlugin {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attachments: Vec<OutAttachment>,
         /// With `kind: task_event`, the task and what happened to it, read
-        /// from the runtime's state (ADR 0071, proposed). A bridge keeps the
+        /// from the runtime's state (ADR 0071). A bridge keeps the
         /// text alone, as a `notify`, when it is missing or unusable; one
         /// that does not parse reads as missing, so the message is not lost.
         #[serde(
@@ -493,7 +493,7 @@ pub enum Capability {
     /// It sends its runtime's task events as `message.out` of `kind:
     /// task_event`; a bridge that takes them names it in its `hello`, a
     /// device that draws them in its `auth`, and each gets them as `notify`
-    /// otherwise (ADR 0071, proposed).
+    /// otherwise (ADR 0071).
     TaskEvents,
     /// A device that renders the host's paused state (`pause.state`) names
     /// this in its `auth.capabilities`.

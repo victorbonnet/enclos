@@ -173,10 +173,10 @@ Proof obligations still to run: **P1** (slice A) the derived word and the record
 | ADR 0010 | accepted | Followed; migration 14 stays appended and the two new facts are columns of tables it creates |
 | **ADR 0028** — "`connect` starts the sandbox's services when the runtime is installed and its service is neither installed nor running" | **accepted** | **Contradicted by the guarantee as written, and amended in the guarantee slice, not this one.** `connect` would otherwise install and start a covered sandbox's services: the pause's exact inverse. Until that slice lands, a covered sandbox can still be connected, and this ADR makes no claim that it cannot |
 | ADR 0031 | accepted | Reused with the opposite intent: a pause must drain and not let the manager start the service again (P2) |
-| ADR 0042 | proposed | Amended: the host's person may also stop and start the host's work from a paired device, for all or named sandboxes |
-| ADR 0046 | proposed | Followed, including the one host-wide fence |
-| ADR 0047 | proposed | Followed; its screen-lock requirement is **not** extended to pause |
-| ADR 0064 | proposed | Followed for the authority pattern; its sentence that service startup and removal remain host operations is narrowed for start and stop *as a pause* |
+| ADR 0042 | accepted | Amended: the host's person may also stop and start the host's work from a paired device, for all or named sandboxes |
+| ADR 0046 | accepted | Followed, including the one host-wide fence |
+| ADR 0047 | accepted | Followed; its screen-lock requirement is **not** extended to pause |
+| ADR 0064 | accepted | Followed for the authority pattern; its sentence that service startup and removal remain host operations is narrowed for start and stop *as a pause* |
 | ADR 0074 | proposed | Referenced, not amended: `runtime install` installs and restarts a service, which is why it is in the guarantee's refusal set |
 | [design §2](../design.md#2-scope) non-goal | text | Amended in this pull request |
 

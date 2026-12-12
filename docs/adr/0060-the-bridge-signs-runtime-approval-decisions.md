@@ -1,14 +1,14 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # The bridge signs runtime-approval decisions
 
-Amended by [0077](0077-the-hosts-person-speaks-to-openclaw-with-its-owner-authority.md) (proposed): the key also signs the host's person's direct messages, under another label, for OpenClaw's owner authority.
+Amended by [0077](0077-the-hosts-person-speaks-to-openclaw-with-its-owner-authority.md): the key also signs the host's person's direct messages, under another label, for OpenClaw's owner authority.
 
 A runtime approval ([0053](0053-runtime-approvals-use-exact-native-requests-and-explicit-scopes.md)) reaches the agent's channel plugin as a `question.answer` from the bridge. The plugin knows the bridge only by the agent's token, which the agent can read ([0036](0036-an-agent-has-its-own-bot.md)), on a socket in the sandbox home. So a program of the sandbox can connect to its own plugin while the bridge is away, or listen on the socket's path and take the bridge's messages, and send an approval of its own command. A typed `/approve` in a `message.in` that says `host: true` does the same.
 
-Decision (proposed):
+Decision:
 
 - **The key.** The bridge signs every runtime-approval decision with a P-256 key of its own, made by the first command that needs it and kept in `app-approvals.key` in enclos's data folder, `0600`. It signs nothing else, and each statement starts with the label `enclos/runtime-approval/1`. It is not the bridge's X25519 Noise key, which cannot sign. No sandbox reads it: bubblewrap hides the whole data folder, and Seatbelt hides it with the bridge's database and Noise key, which a sandbox could read before.
 - **What is signed.** The agent (`sandbox/agent`), the conversation, the approval's id, the id of the `question.answer` that carries the decision, the action, the approval's command, reason and patterns exactly as defined, and the signing time, each field after its length. The answer carries the time and the signature (`signed: {at, sig}`).

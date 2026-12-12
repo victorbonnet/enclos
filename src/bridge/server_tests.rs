@@ -3945,7 +3945,7 @@ fn an_agents_message_goes_to_its_own_conversation_else_to_its_home() {
 
 /// A forgotten agent's message for no conversation of its own goes
 /// nowhere, and its deleted Home is not made again; once it is set up
-/// again, such a message goes to its new Home (ADR 0067, proposed).
+/// again, such a message goes to its new Home (ADR 0067).
 #[test]
 fn a_forgotten_agents_message_has_no_home_until_it_is_set_up_again() {
     let dir = tempfile::tempdir().unwrap();

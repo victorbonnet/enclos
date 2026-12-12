@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # Held tasks stay with the runtime
@@ -8,7 +8,7 @@ An agent can hand work to its runtime to run in the background, and that work ca
 
 OpenClaw has no equivalent board: its 2026.11.2 release removed the Tasks and TaskFlow registry. Its closest state is a paused native subagent, which its parent or an operator resumes through the Gateway's `sessions.send`. Lobster's approval and input checkpoints are already a runtime approval or a question ([0052](0052-questions-keep-their-runtime-waiter-and-structured-app-controls.md), [0053](0053-runtime-approvals-use-exact-native-requests-and-explicit-scopes.md)).
 
-Decision (proposed):
+Decision:
 
 - **A held task** is background work an agent's runtime started that has stopped and waits for a person before it runs again. The runtime owns it: its definition, state, retries and history. enclos keeps no second board and never runs or retries the work.
 - **An optional `held_tasks` channel capability**, announced in both the bridge's and the plugin's `hello`, carries held tasks to the app. The plugin reads them from the runtime's own state, prompted by the runtime's events and read again on reconnect, never from the text of its notifications. Each carries the runtime's id for the task, its title, the agent that started the work and the one doing it, why it is held and its last error (bounded, hidden characters removed), since when, and an opaque revision.

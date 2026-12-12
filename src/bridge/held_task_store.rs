@@ -1,4 +1,4 @@
-//! Held tasks' cards (ADR 0066, proposed; `docs/protocol.md`, Held tasks):
+//! Held tasks' cards (ADR 0066; `docs/protocol.md`, Held tasks):
 //! one per task an agent's runtime holds, in that agent's Home, with the
 //! history messages that say when a task was held and when it no longer is,
 //! stored together.

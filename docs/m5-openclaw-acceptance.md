@@ -19,7 +19,7 @@ by an unconditional scheduler mutation substitutes for native revision checks.
 Native approvals negotiate independent offered scopes and preserve OpenClaw's
 persistence description. Once/Always/Deny does not invent Session. Structured
 cards require the exact native request and current account, conversation and person.
-Following proposed ADR 0060, the channel reads the bridge's public key at startup.
+Following ADR 0060, the channel reads the bridge's public key at startup.
 It verifies each decision against its own card, the answer request id and action.
 Decisions older than 60 seconds or more than five seconds ahead are refused.
 The channel logs and refuses invalid signatures with `not_allowed` and denies the
