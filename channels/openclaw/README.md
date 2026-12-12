@@ -7,7 +7,7 @@ route to the host. Text and unsolicited output are baseline. Typing, native
 command discovery, exact tool events and sandbox policy requests are negotiated
 only when their native adapters/hooks have been registered.
 
-CI runs the native SDK tests on Linux and macOS with **OpenClaw 2026.12.8**
+CI runs the native SDK tests on Linux and macOS with **OpenClaw 2026.12.10**
 (tested) and **OpenClaw 2026.11.5** (minimum). The channel requires the minimum
 release or newer and checks the native interfaces at account startup.
 Source observations cited for 2026.11.5 remain unverified for later releases.
@@ -256,7 +256,7 @@ canonical resolver transport: it verifies native action sets, exact reviewer
 parameters and receipts without starting a gateway client or executing a command.
 The SDK tests exercise selected interfaces directly. A separate historical
 loader fixture registered the channel built with 2026.12.1 metadata on
-OpenClaw 2026.11.5 and 2026.12.1. The current 2026.12.8 metadata is outside
+OpenClaw 2026.11.5 and 2026.12.1. The current 2026.12.10 metadata is outside
 that fixture's coverage. Live Gateway loading, Seatbelt socket reachability,
 and real model or scheduled output require separate verification. See
 `prototype/m5/` for historical live observations.

@@ -1,6 +1,6 @@
 # OpenClaw on a Mac
 
-This guide uses the M5 OpenClaw CLI adapter. CI targets OpenClaw 2026.12.8
+This guide uses the M5 OpenClaw CLI adapter. CI targets OpenClaw 2026.12.10
 for channel SDK tests. Source observations cited for 2026.11.5 remain
 unverified for later releases.
 The steps below create sandbox `claw` with agents `main` and `scout`. Use the Mac
@@ -387,10 +387,10 @@ OpenClaw is not recorded.
 It also keeps any value you set, `true` included, through `agent add`, imports
 and upgrades. An upgrade runs `openclaw doctor --fix --non-interactive`, which
 may rewrite `openclaw.json`; a probe against OpenClaw 2026.12.4 confirmed that
-release kept `allowLegacyAuth: false` through the rewrite. OpenClaw 2026.12.8 has
-not been live-probed for this behavior. An export never carries the
-`browser` section, and one whose shared settings do is refused as host-owned
-configuration. OpenClaw 2026.11.6
+release kept `allowLegacyAuth: false` through the rewrite. Live verification of
+this behavior remains outstanding for OpenClaw 2026.12.8 and 2026.12.10.
+An export never carries the `browser` section, and one whose shared settings
+do is refused as host-owned configuration. OpenClaw 2026.11.6
 documents `true` as its default for a migration window, to be set to `false`
 once every relay client uses v2, and its `doctor` warns while it is on. To turn
 the legacy login off in such a sandbox, or back on with `true`, name any agent

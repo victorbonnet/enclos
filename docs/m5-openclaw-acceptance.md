@@ -105,26 +105,52 @@ ENCLOS_OPENCLAW_PACKAGE=/path/to/openclaw \
 
 Without this variable, native-package tests explicitly skip. Standard transport,
 protocol, routing, files and authority tests still run. CI runs the native SDK
-suite against both the tested release (2026.12.8) and retained minimum
+suite against both the tested release (2026.12.10) and retained minimum
 (2026.11.5) in separate matrix legs on Linux and macOS. SDK tests exercise
 selected interfaces. Source contracts cited for 2026.11.5 remain unverified for
 later releases. See the loader fixture results below. Live Gateway loading
 requires separate evidence.
 
-To check OpenClaw 2026.12.8 with an explicit exact-version expectation:
+To check OpenClaw 2026.12.10 with an explicit exact-version expectation:
 
 ```sh
 ENCLOS_OPENCLAW_PACKAGE=/path/to/openclaw \
-ENCLOS_OPENCLAW_EXPECTED_VERSION=2026.12.8 \
+ENCLOS_OPENCLAW_EXPECTED_VERSION=2026.12.10 \
   node --test channels/openclaw/tests/*.test.js
 ```
 
 The override must be a nonempty release version and must exactly match the
-installed package. Without it, the expectation is `TESTED_OPENCLAW` (2026.12.8).
+installed package. Without it, the expectation is `TESTED_OPENCLAW` (2026.12.10).
 The exact match catches cases where the package under test differs from the
 requested release. For a manual SDK run against the retained minimum, set
 `ENCLOS_OPENCLAW_EXPECTED_VERSION=2026.11.5` and point
 `ENCLOS_OPENCLAW_PACKAGE` at that release. The override applies only to tests.
+
+### Current OpenClaw 2026.12.10 checked-release record
+
+On 2026-12-12, `org-runtime-check openclaw latest --enclos <worktree>` passed
+against OpenClaw 2026.12.10 on Linux with enclos `f70f8b304d2f` plus the
+tested-version changes. Of 198 tests counted, 197 passed and one Darwin-only
+launcher test was skipped. The channel suite passed 149/149 with the installed
+SDK, including native approval probes. The launcher suite passed 30 tests and
+the transfer suite passed all 18.
+
+The published npm packages for 2026.12.8 and 2026.12.10 both declare the
+approval exports imported by the channel entry point in
+`approval-delivery-runtime`, `approval-handler-runtime`, and
+`approval-gateway-runtime`. The upstream implementation diff for approval,
+plugin loading, installer, service and lifecycle behavior remains unreviewed
+here. Live VM installation, Gateway startup and plugin loading, service
+behavior, live approvals and paired-app delivery remain unverified for
+2026.12.10. Hosted CI and macOS results are separate from this Linux run.
+
+### Historical OpenClaw 2026.12.8 checked-release record
+
+On 2026-12-11, the Linux runtime checker against OpenClaw 2026.12.8 and
+enclos candidate `92efb8160bd6` recorded 150 channel tests passed with no
+skips, 30 launcher tests passed with one Darwin-only skip, and 18 transfer
+tests passed. Live VM installation, Gateway loading and service behavior
+remained unverified for 2026.12.8.
 
 ### Historical OpenClaw 2026.12.7 compatibility check
 
@@ -154,14 +180,6 @@ only; macOS/hosted CI and live Gateway loading remain separate verification.
 The live VM runtime install stopped before OpenClaw was installed because the
 Node 24.22.1 download returned HTTP 403, so Gateway/plugin loading and service
 behavior remain unverified.
-
-### Current OpenClaw 2026.12.8 checked-release record
-
-The checked-release invariant now includes 2026.12.8, matching
-`TESTED_OPENCLAW` and the CI SDK install. The existing source and SDK evidence
-for 2026.12.7 above remains historical evidence and is not represented as a
-2026.12.8 live-install result. Live VM installation remains unverified: the
-previous Node 24.22.1 download returned HTTP 403; it was not retried or bypassed.
 
 ### Historical OpenClaw 2026.12.6 compatibility check
 
