@@ -2,7 +2,7 @@
 
 *enclos* (French for an enclosure, said "ahn-KLOH") creates sandboxes on your machine, installs agent runtimes in them and runs agents there, with a policy and an audit log. It manages only the sandboxes it creates.
 
-> **Status: 0.4.0; on Linux since 0.3.0.** enclos runs [Hermes](https://hermes-agent.nousresearch.com) agents in sandboxes on an Apple silicon Mac, with Seatbelt, and on Linux (Ubuntu 24.04 and 26.04, Debian 13, 64-bit Raspberry Pi OS; x86_64 or arm64), with bubblewrap. It is early software: read the [release notes](docs/release-notes/0.4.0.md) and [the known gaps](docs/release-notes/0.3.0.md#known-gaps), and expect state may not carry over between 0.x releases.
+> **Status: 0.5.0; on Linux since 0.3.0.** enclos runs [Hermes](https://hermes-agent.nousresearch.com) agents in sandboxes on an Apple silicon Mac, with Seatbelt, and on Linux (Ubuntu 24.04 and 26.04, Debian 13, 64-bit Raspberry Pi OS; x86_64 or arm64), with bubblewrap. 0.5.0 is the first release with the bridge for the mobile app, which is still in development: its acceptance scenario has not run. OpenClaw, a second runtime, is on `main` and in no release; its acceptance is incomplete on macOS and has not started on Linux ([the record](docs/m5-openclaw-acceptance.md)). It is early software: read the [release notes](docs/release-notes/0.5.0.md) and [the known gaps](docs/release-notes/0.5.0.md#known-gaps), and expect state may not carry over between 0.x releases.
 
 ## Why
 
@@ -74,7 +74,7 @@ src/
 ├── engine.rs, engine/  # Where the components meet: lock, audit, then the work
 ├── policy/             # Layers, snapshots and validation
 ├── backend/            # Compile a policy, wrap a command: seatbelt/, bubblewrap/
-├── runtime/            # Runtime adapters: Hermes
+├── runtime/            # Runtime adapters: Hermes, OpenClaw (on main, unreleased)
 ├── service/            # The host's service manager: launchd or systemd
 ├── lifecycle/          # A session's members, and a safe stop
 ├── probes/             # Escape probes for enclos policy test

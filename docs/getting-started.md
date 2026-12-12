@@ -2,7 +2,7 @@
 
 This guide runs Hermes agents in a sandbox on your Mac. It creates a sandbox called `lab` with two agents, `main` and `scout`. Pick any name you like for the sandbox; avoid `home`, which makes paths such as `sandboxes/home/home` hard to read.
 
-For the M5 OpenClaw runtime, follow [OpenClaw on a Mac](openclaw.md), including its native agent selection, protected Gateway credential and provider-login steps.
+OpenClaw is on `main` and in no release, so it needs a build from source, and its acceptance is incomplete; for it, follow [OpenClaw on a Mac](openclaw.md), including its native agent selection, protected Gateway credential and provider-login steps.
 
 The words used here:
 
@@ -214,7 +214,7 @@ enclos refuses a variable the policy does not grant the agent, and a value that 
 
 - **Browser tools:** Chromium does not start inside the sandbox yet, so Hermes's browser tools are unavailable.
 
-The [release notes](release-notes/0.1.0.md) list every known gap.
+The [release notes](release-notes/0.5.0.md#known-gaps) list the known gaps and link to those of earlier releases, which still apply.
 
 ## If you used an earlier build
 
