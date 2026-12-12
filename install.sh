@@ -98,6 +98,28 @@ latest_tag() {
   printf '%s\n' "$tag"
 }
 
+# Capture installation evidence before creating any files. See src/layout.rs
+# for the state paths. Defaults also count when an earlier shell used them
+# without the current overrides.
+existing_install() {
+  local bin="$1/bin" system="$2" path
+  local -a paths=("$bin/enclos" "$bin/enclos.previous" "$bin"/.enclos-install.??????)
+
+  if command -v enclos >/dev/null 2>&1; then return 0; fi
+  case "${ENCLOS_HOME:-}" in /*) paths+=("$ENCLOS_HOME") ;; esac
+  if [ "$system" = Darwin ]; then
+    paths+=("$HOME/.enclos")
+  else
+    paths+=("$HOME/.config/enclos" "$HOME/.local/share/enclos")
+    case "${XDG_CONFIG_HOME:-}" in /*) paths+=("$XDG_CONFIG_HOME/enclos") ;; esac
+    case "${XDG_DATA_HOME:-}" in /*) paths+=("$XDG_DATA_HOME/enclos") ;; esac
+  fi
+  for path in "${paths[@]}"; do
+    if [ -e "$path" ] || [ -L "$path" ]; then return 0; fi
+  done
+  return 1
+}
+
 install_latest() {
   local prefix="$1"
   local tag digest named extra actual listing binary version
@@ -155,7 +177,7 @@ install_latest() {
 }
 
 main() {
-  local prefix="${HOME:?HOME must be set}/.local" system macos machine systemd="" found
+  local prefix="${HOME:?HOME must be set}/.local" system macos machine systemd="" found existing=0
 
   while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -213,8 +235,14 @@ main() {
   trap 'exit 130' INT
   trap 'exit 143' TERM
 
+  if existing_install "$prefix" "$system"; then
+    existing=1
+  fi
   install_latest "$prefix"
 
+  if [ "$existing" -eq 1 ]; then
+    printf '\nExisting enclos installation detected.\n'
+  fi
   printf '\nInstalled enclos in %s/bin.\n' "$prefix"
   case ":$PATH:" in
     *":$prefix/bin:"*) ;;
@@ -225,8 +253,10 @@ main() {
     printf '\nAnother enclos comes first on your PATH: %s\n' "$found"
     printf 'Remove it (for one built with cargo: cargo uninstall enclos), or put %s first.\n' "$prefix/bin"
   fi
-  if [ "$system" = Linux ]; then
-    if [ -n "$systemd" ]; then warn "$systemd"; fi
+  if [ -n "$systemd" ]; then warn "$systemd"; fi
+  if [ "$existing" -eq 1 ]; then
+    printf '\nFollow the upgrade steps before starting sandboxes or the app bridge:\n  %s/blob/main/docs/release-notes/0.6.0.md#upgrading\n' "$repository"
+  elif [ "$system" = Linux ]; then
     printf '\nNext, with the bubblewrap package installed:\n  enclos init\n  enclos doctor\n  enclos sandbox create lab --backend bubblewrap --template assistant\n'
     printf 'What Linux needs: %s/blob/main/docs/getting-started.md#linux-requirements\n' "$repository"
   else
