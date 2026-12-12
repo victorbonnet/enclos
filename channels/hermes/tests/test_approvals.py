@@ -119,6 +119,9 @@ class OutsideAConversation(unittest.TestCase):
         self.dir = Path(folder.name)
         # A worker's settings may name the sandbox's first agent's socket.
         self.first_socket = str(self.dir / "default.sock")
+        # The agents' channels listen: their sockets exist.
+        for agent in ("default", "designer"):
+            (self.dir / f"{agent}.sock").touch()
         self.board = self.dir / "kanban.db"
         conn = sqlite3.connect(self.board)
         conn.execute("CREATE TABLE tasks (id TEXT PRIMARY KEY, title TEXT)")
@@ -189,6 +192,11 @@ class OutsideAConversation(unittest.TestCase):
         self.assertIn("no enclos socket", self.tool(ctx, {"kind": "write", "target": "/w"})["error"])
         self.assertIn("error", self.tool(self.register(), {"kind": "exec", "target": "rm"}))
         self.assertIn("error", self.tool(self.register(), {"kind": "write", "target": "/w", "private": "yes"}))
+        self.assertEqual(self.kept(), [])
+
+    def test_without_the_agents_channel_running_nothing_is_kept(self):
+        (self.dir / "designer.sock").unlink()
+        self.assertIn("not running", self.tool(self.register(), {"kind": "write", "target": "/w"})["error"])
         self.assertEqual(self.kept(), [])
 
     def test_a_full_drop_folder_refuses_the_request(self):

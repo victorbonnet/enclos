@@ -307,7 +307,11 @@ def register(ctx, adapters, socket_path, platform="enclos", current_agent: Optio
         socket = socket_path()
         if not socket:
             raise RuntimeError("This agent has no enclos socket set, so the request cannot reach the person.")
-        drop(agent_socket(socket, name), kind, target, action, private)
+        own = agent_socket(socket, name)
+        # The agent's connection listens there: without it, nothing would ever send the request.
+        if not os.path.exists(own):
+            raise RuntimeError("This agent's enclos channel is not running, so the request cannot reach the person.")
+        drop(own, kind, target, action, private)
         return None
 
     def ask(args, **_):
