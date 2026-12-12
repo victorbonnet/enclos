@@ -52,7 +52,7 @@ The plugin listens; the bridge connects. Several bridges never connect at once: 
 
 | `type` | From | Fields | Meaning |
 | --- | --- | --- | --- |
-| `approval.request` | plugin | `conversation`, `access`: `{kind: network|write|read, target, private: boolean}`, `action` (short description) | Request a sandbox policy grant; no authority and no host command |
+| `approval.request` | plugin | `conversation` (where the agent asked; its Home for a request made outside any conversation, such as while it works on a task), `access`: `{kind: network|write|read, target, private: boolean}`, `action` (short description) | Request a sandbox policy grant; no authority and no host command |
 | `policy.context` | bridge | `text` | The active policy described for the agent's future turns; only for plugins announcing `approval` |
 | `question.ask` | plugin | `conversation`, `question`: `{id,text,choices,multiple,approval?}` | Introduce a structured question or explicitly typed runtime approval bound to a native waiter; see [Questions](#questions) and [Runtime approvals](#runtime-approvals) |
 | `question.update` | plugin | `question` (id), `state`, `answer`?, `of`? | Current native question state; `of` correlates an explicit answer |
