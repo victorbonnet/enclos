@@ -18,9 +18,9 @@ use std::time::{Duration, Instant};
 
 use enclos_protocol::usage::{UsageTokens, UsageTotal};
 
-use super::Hub;
+use super::{Device, ErrorBody, ErrorCode, Hub, Link, MessageId, Store, ToDevice};
 use crate::bridge::store::{AGENT_USAGE_DAYS, HourRow, RuntimeHours};
-use crate::engine::{Engine, Fact, UsageView};
+use crate::engine::{Fact, UsageView};
 use crate::model::audit::Actor;
 
 /// How long a read serves usage windows before the next one reads again.
@@ -148,7 +148,7 @@ impl Hub {
         self.runtime_usage.get(|| {
             let since = crate::bridge::store::now() - AGENT_USAGE_DAYS * 86_400;
             let since = crate::model::Timestamp::from_second(since).ok()?;
-            let engine = Engine::open(self.layout.clone(), crate::state::Wait::Background);
+            let engine = self.engine(crate::state::Wait::Background);
             match engine.usage_of_running(by, since, READ_LIMIT) {
                 Ok(view) => Some(runtime_hours(&view)),
                 Err(e) => {
@@ -158,6 +158,212 @@ impl Hub {
             }
         })
     }
+}
+
+/// What a device asked of a usage window (`usage.get`), as it wrote it.
+pub(super) struct Asked {
+    pub since: u64,
+    pub bucket: Option<u32>,
+    pub offset: Option<i32>,
+    pub sandbox: Option<String>,
+    pub agent: Option<String>,
+    pub cost: bool,
+}
+
+/// Answers a device's `usage.get`: a refusal for a window it may not ask,
+/// else the report, read from the store and, for the host's person, from
+/// the runtimes' own records.
+pub(super) fn usage_get(
+    hub: &Hub,
+    store: &Store,
+    link: &mut Link,
+    device: &Device,
+    person: &str,
+    of: MessageId,
+    asked: Asked,
+) -> Result<(), String> {
+    let Asked {
+        since,
+        bucket,
+        offset,
+        sandbox,
+        agent,
+        cost,
+    } = asked;
+    let since = i64::try_from(since).unwrap_or(i64::MAX);
+    let max = enclos_protocol::usage::MAX_OFFSET;
+    let offset = offset.unwrap_or(0);
+    // A series of more buckets than it holds would leave the
+    // window's start blank: refused, as a wrong bucket is.
+    let now = crate::bridge::store::now();
+    let refused = match bucket {
+        Some(b) if !enclos_protocol::usage::BUCKETS.contains(&b) => {
+            Some("A usage bucket is an hour (3600) or a day (86400).".to_owned())
+        }
+        Some(b)
+            if (now - since.min(now)) / i64::from(b) + 1
+                > i64::try_from(enclos_protocol::usage::MAX_POINTS).unwrap_or(i64::MAX) =>
+        {
+            Some(format!(
+                "A usage series holds at most {} buckets: ask for days over a longer window.",
+                enclos_protocol::usage::MAX_POINTS
+            ))
+        }
+        _ if offset.abs() > max => {
+            Some("A device's offset from UTC is at most 14 hours.".to_owned())
+        }
+        _ if agent.is_some() && sandbox.is_none() => {
+            Some("A usage window of one agent names its sandbox too.".to_owned())
+        }
+        _ if [&sandbox, &agent].iter().any(|name| {
+            name.as_deref()
+                .is_some_and(|n| n.is_empty() || n.chars().count() > super::MAX_SCOPE_CHARS)
+        }) =>
+        {
+            Some("A usage window names a sandbox or an agent of at most 128 characters.".to_owned())
+        }
+        _ => None,
+    };
+    let scope = match (sandbox.as_deref(), agent.as_deref()) {
+        (Some(sandbox), Some(agent)) => crate::bridge::store::Scope::Agent { sandbox, agent },
+        (Some(sandbox), None) => crate::bridge::store::Scope::Sandbox(sandbox),
+        _ => crate::bridge::store::Scope::Host,
+    };
+    // The agents' calls outside app conversations are the
+    // host's person's to see, as the host is.
+    let outside = store.host_person().map_err(|e| e.to_string())?.as_deref() == Some(person);
+    let read = match refused {
+        Some(_) => Ok((Default::default(), Vec::new())),
+        None => {
+            // Read each time, so a price the user corrects
+            // applies without a restart; the bundled list is
+            // read once.
+            let prices = crate::pricing::PriceList::load(&hub.layout.prices_file());
+            if let Some(line) = super::prices_refusal_to_log(&prices.override_read) {
+                eprintln!(
+                    "enclos app: {} was not read ({line}): the bundled prices alone are used",
+                    prices.override_file.display()
+                );
+            }
+            // For the host's person, every call the agents'
+            // runtimes recorded, as `enclos usage` shows them
+            // (issue #366): board work too, which no plugin
+            // reports.
+            let runtime = match outside {
+                true => hub.runtime_hours(&super::authority::device_actor(
+                    person,
+                    &device.id,
+                    Some(&of.to_string()),
+                )),
+                false => None,
+            };
+            let ask = crate::bridge::store::WindowAsk {
+                owner: Some(person),
+                since,
+                outside,
+                series: bucket.map(|b| (b, offset)),
+                scope,
+                sum: scope != crate::bridge::store::Scope::Host,
+            };
+            if let Some(why) = runtime.as_ref().and_then(|r| r.window_refusal(&ask)) {
+                link.send(ToDevice::Error(ErrorBody {
+                    of: Some(of),
+                    code: ErrorCode::OperationFailed,
+                    message: why.into(),
+                }))?;
+                return Ok(());
+            }
+            store
+                .usage_report_with(&ask, &prices.list, runtime.as_deref())
+                .and_then(|window| {
+                    let mut reporters = match outside {
+                        true => store.outside_reporters()?,
+                        false => Vec::new(),
+                    };
+                    // Read from its records: every call counted.
+                    if let Some(runtime) = &runtime {
+                        reporters.extend(runtime.agents.iter().cloned());
+                    }
+                    Ok((window, reporters))
+                })
+        }
+    };
+    match (refused, read) {
+        (Some(why), _) => link.send(ToDevice::Error(ErrorBody {
+            of: Some(of),
+            code: ErrorCode::BadMessage,
+            message: why,
+        }))?,
+        (None, Ok((window, reporters))) => {
+            let crate::bridge::store::Window {
+                mut agents,
+                mut sandboxes,
+                series,
+                mut sum,
+            } = window;
+            // Costs, and the sandboxes' totals, to a device that
+            // asks for them: its rows are the fewer for it. A
+            // window of one sandbox or agent always has them.
+            let costed = cost || scope != crate::bridge::store::Scope::Host;
+            let cap = match (bucket, costed) {
+                (Some(_), false) => enclos_protocol::usage::MAX_REPORT_AGENTS_WITH_SERIES,
+                (None, false) => enclos_protocol::usage::MAX_REPORT_AGENTS,
+                (Some(_), true) => enclos_protocol::usage::MAX_COSTED_AGENTS_WITH_SERIES,
+                (None, true) => enclos_protocol::usage::MAX_COSTED_AGENTS,
+            };
+            if !costed {
+                sandboxes.clear();
+            }
+            if agents.len() > cap {
+                // The heaviest, then back in name order; a stable
+                // sort keeps names in order among equals.
+                agents.sort_by_key(|(_, total, _)| std::cmp::Reverse(total.tokens.total()));
+                agents.truncate(cap);
+                agents.sort_by(|a, b| a.0.cmp(&b.0));
+            }
+            let most = enclos_protocol::usage::MAX_REPORT_SANDBOXES;
+            if sandboxes.len() > most {
+                sandboxes.sort_by_key(|s| std::cmp::Reverse(s.total.tokens.total()));
+                sandboxes.truncate(most);
+                sandboxes.sort_by(|a, b| a.sandbox.cmp(&b.sandbox));
+            }
+            // The window holds at most this many buckets
+            // (refused past them): the latest, should a clock
+            // have moved.
+            let cut = sum.len().saturating_sub(enclos_protocol::usage::MAX_POINTS);
+            sum.drain(..cut);
+            link.send(ToDevice::UsageReport {
+                of,
+                // The hour that holds `since`, where the sums start.
+                since: u64::try_from(since.max(0) / 3600 * 3600).unwrap_or(0),
+                agents: agents
+                    .into_iter()
+                    .map(|(agent, total, cost)| enclos_protocol::usage::AgentUsage {
+                        // Its calls outside the app counted, as
+                        // its plugin said it reports them.
+                        outside: reporters.contains(&agent),
+                        agent,
+                        total,
+                        cost: costed.then_some(cost),
+                    })
+                    .collect(),
+                outside,
+                bucket,
+                series,
+                sandboxes,
+                sum,
+            })?;
+        }
+        (None, Err(e)) => {
+            eprintln!("enclos app: usage could not be read: {e}");
+            link.send(ToDevice::Error(ErrorBody {
+                of: Some(of),
+                code: ErrorCode::Internal,
+                message: "The bridge could not read usage.".into(),
+            }))?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

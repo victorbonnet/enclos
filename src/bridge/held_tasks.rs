@@ -616,7 +616,7 @@ impl Hub {
                 .get(agent)
                 .filter(|(person, _)| continuing && person == &host)
                 .map(|(_, token)| token.clone())
-                .map_or_else(crate::bridge::ids::new_id, Ok)
+                .map_or_else(crate::ids::new_id, Ok)
                 .map_err(|_| {
                     (
                         ErrorCode::Internal,
@@ -2139,7 +2139,7 @@ mod tests {
         use base64::Engine as _;
         use enclos_protocol::preview::{PushFields, open};
         let mut quiet = device("quiet", OWNER);
-        quiet.push_key = crate::bridge::ids::random_bytes(32).unwrap();
+        quiet.push_key = crate::ids::random_bytes(32).unwrap();
         assert_eq!(quiet.push_key.len(), 32);
         let mut guest = device("guest", GUEST);
         guest.push_key = quiet.push_key.clone();

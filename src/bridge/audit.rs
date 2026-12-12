@@ -29,13 +29,13 @@ impl Hub {
                     error(code, message)
                 }
             })?;
-        let entries =
-            crate::engine::Engine::open(self.layout.clone(), crate::state::Wait::Background)
-                .audit(None)
-                .map_err(|e| {
-                    eprintln!("enclos app: an audit read failed: {e}");
-                    error(ErrorCode::Internal, NOT_READ.to_owned())
-                })?;
+        let entries = self
+            .engine(crate::state::Wait::Background)
+            .audit(None)
+            .map_err(|e| {
+                eprintln!("enclos app: an audit read failed: {e}");
+                error(ErrorCode::Internal, NOT_READ.to_owned())
+            })?;
         Ok(page(entries, of, before))
     }
 }

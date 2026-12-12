@@ -153,7 +153,7 @@ impl Hub {
         let (Ok(sandbox), Ok(agent)) = (sandbox.parse(), agent.parse()) else {
             return false;
         };
-        crate::engine::Engine::open(self.layout.clone(), crate::state::Wait::Background)
+        self.engine(crate::state::Wait::Background)
             .app_agent_data_absent(&sandbox, &agent)
             .unwrap_or_else(|e| {
                 eprintln!("enclos app: cannot tell whether {target} has data left: {e}");

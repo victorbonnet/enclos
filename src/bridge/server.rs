@@ -102,7 +102,6 @@ use tungstenite::{Message, WebSocket};
 use super::groups::{
     Discussion, Ended, MAX_MEMBERS, MAX_ROUNDS, MIN_MEMBERS, Said, TURN_TIMEOUT, prompt, turn_id,
 };
-use super::ids::{new_id, random_bytes};
 use super::pace::Pace;
 use super::pausing::Pausing;
 use super::plugin::{self, PluginCloser, PluginError, PluginWriter, connect_within};
@@ -116,6 +115,7 @@ use super::store::{
 };
 use super::text::plain;
 use super::transport::{Caller, Exposure, Transport, caller_address};
+use crate::ids::{new_id, random_bytes};
 use crate::runtime::home::{open_folder, open_home};
 
 /// How long a pairing waits for the terminal's answer.
@@ -433,6 +433,14 @@ impl Drop for Waiting {
 }
 
 impl Hub {
+    /// The engine over this install, opened for one request. What has the
+    /// hub asks here, the one place to change how it is built; a thread or
+    /// a type that owns only the layout (the served list, a task board's
+    /// dashboard, pausing, provisioning) still opens its own.
+    pub(super) fn engine(&self, wait: crate::state::Wait) -> crate::engine::Engine {
+        crate::engine::Engine::open(self.layout.clone(), wait)
+    }
+
     /// Looks the runtimes' latest releases up on a thread of its own, as a
     /// lookup may wait on the network, then sends `person`'s devices the
     /// sandboxes again with them (ADR 0074, proposed). Nothing when another
@@ -1369,9 +1377,9 @@ impl Hub {
         if hello.capabilities.contains(&Capability::Approval)
             && let Some((sandbox, _)) = agent.split_once('/')
             && let Ok(name) = sandbox.parse()
-            && let Ok(text) =
-                crate::engine::Engine::open(self.layout.clone(), crate::state::Wait::Background)
-                    .access_context(&name)
+            && let Ok(text) = self
+                .engine(crate::state::Wait::Background)
+                .access_context(&name)
         {
             let _ = writer.send(FromBridge::PolicyContext { text });
         }
@@ -2385,13 +2393,13 @@ impl Hub {
         // said so whether or not its channel ever answered (A3, A4), and only
         // this read tells. A channel that never answered pays the read and
         // then answers without waiting (A5).
-        let state =
-            match crate::engine::Engine::open(self.layout.clone(), crate::state::Wait::Command)
-                .sandbox_state(&name)
-            {
-                Ok(state) => state,
-                Err(_) => return Hold::Fallback(failure.why.clone()),
-            };
+        let state = match self
+            .engine(crate::state::Wait::Command)
+            .sandbox_state(&name)
+        {
+            Ok(state) => state,
+            Err(_) => return Hold::Fallback(failure.why.clone()),
+        };
         match state {
             SandboxState::Stopped | SandboxState::Created => Hold::Stopped,
             SandboxState::Running => {
@@ -3836,194 +3844,22 @@ fn run_session(
                 sandbox,
                 agent,
                 cost,
-            } => {
-                let since = i64::try_from(since).unwrap_or(i64::MAX);
-                let max = enclos_protocol::usage::MAX_OFFSET;
-                let offset = offset.unwrap_or(0);
-                // A series of more buckets than it holds would leave the
-                // window's start blank: refused, as a wrong bucket is.
-                let now = crate::bridge::store::now();
-                let refused = match bucket {
-                    Some(b) if !enclos_protocol::usage::BUCKETS.contains(&b) => {
-                        Some("A usage bucket is an hour (3600) or a day (86400).".to_owned())
-                    }
-                    Some(b)
-                        if (now - since.min(now)) / i64::from(b) + 1
-                            > i64::try_from(enclos_protocol::usage::MAX_POINTS)
-                                .unwrap_or(i64::MAX) =>
-                    {
-                        Some(format!(
-                            "A usage series holds at most {} buckets: ask for days over a longer window.",
-                            enclos_protocol::usage::MAX_POINTS
-                        ))
-                    }
-                    _ if offset.abs() > max => {
-                        Some("A device's offset from UTC is at most 14 hours.".to_owned())
-                    }
-                    _ if agent.is_some() && sandbox.is_none() => {
-                        Some("A usage window of one agent names its sandbox too.".to_owned())
-                    }
-                    _ if [&sandbox, &agent].iter().any(|name| {
-                        name.as_deref()
-                            .is_some_and(|n| n.is_empty() || n.chars().count() > MAX_SCOPE_CHARS)
-                    }) =>
-                    {
-                        Some(
-                            "A usage window names a sandbox or an agent of at most 128 characters."
-                                .to_owned(),
-                        )
-                    }
-                    _ => None,
-                };
-                let scope = match (sandbox.as_deref(), agent.as_deref()) {
-                    (Some(sandbox), Some(agent)) => {
-                        crate::bridge::store::Scope::Agent { sandbox, agent }
-                    }
-                    (Some(sandbox), None) => crate::bridge::store::Scope::Sandbox(sandbox),
-                    _ => crate::bridge::store::Scope::Host,
-                };
-                // The agents' calls outside app conversations are the
-                // host's person's to see, as the host is.
-                let outside =
-                    store.host_person().map_err(|e| e.to_string())?.as_deref() == Some(person);
-                let read = match refused {
-                    Some(_) => Ok((Default::default(), Vec::new())),
-                    None => {
-                        // Read each time, so a price the user corrects
-                        // applies without a restart; the bundled list is
-                        // read once.
-                        let prices = crate::pricing::PriceList::load(&hub.layout.prices_file());
-                        if let Some(line) = prices_refusal_to_log(&prices.override_read) {
-                            eprintln!(
-                                "enclos app: {} was not read ({line}): the bundled prices alone are used",
-                                prices.override_file.display()
-                            );
-                        }
-                        // For the host's person, every call the agents'
-                        // runtimes recorded, as `enclos usage` shows them
-                        // (issue #366): board work too, which no plugin
-                        // reports.
-                        let runtime = match outside {
-                            true => hub.runtime_hours(&authority::device_actor(
-                                person,
-                                &device.id,
-                                Some(&message.id.to_string()),
-                            )),
-                            false => None,
-                        };
-                        let ask = crate::bridge::store::WindowAsk {
-                            owner: Some(person),
-                            since,
-                            outside,
-                            series: bucket.map(|b| (b, offset)),
-                            scope,
-                            sum: scope != crate::bridge::store::Scope::Host,
-                        };
-                        if let Some(why) = runtime.as_ref().and_then(|r| r.window_refusal(&ask)) {
-                            link.send(ToDevice::Error(ErrorBody {
-                                of: Some(message.id),
-                                code: ErrorCode::OperationFailed,
-                                message: why.into(),
-                            }))?;
-                            continue;
-                        }
-                        store
-                            .usage_report_with(&ask, &prices.list, runtime.as_deref())
-                            .and_then(|window| {
-                                let mut reporters = match outside {
-                                    true => store.outside_reporters()?,
-                                    false => Vec::new(),
-                                };
-                                // Read from its records: every call counted.
-                                if let Some(runtime) = &runtime {
-                                    reporters.extend(runtime.agents.iter().cloned());
-                                }
-                                Ok((window, reporters))
-                            })
-                    }
-                };
-                match (refused, read) {
-                    (Some(why), _) => link.send(ToDevice::Error(ErrorBody {
-                        of: Some(message.id),
-                        code: ErrorCode::BadMessage,
-                        message: why,
-                    }))?,
-                    (None, Ok((window, reporters))) => {
-                        let crate::bridge::store::Window {
-                            mut agents,
-                            mut sandboxes,
-                            series,
-                            mut sum,
-                        } = window;
-                        // Costs, and the sandboxes' totals, to a device that
-                        // asks for them: its rows are the fewer for it. A
-                        // window of one sandbox or agent always has them.
-                        let costed = cost || scope != crate::bridge::store::Scope::Host;
-                        let cap = match (bucket, costed) {
-                            (Some(_), false) => {
-                                enclos_protocol::usage::MAX_REPORT_AGENTS_WITH_SERIES
-                            }
-                            (None, false) => enclos_protocol::usage::MAX_REPORT_AGENTS,
-                            (Some(_), true) => {
-                                enclos_protocol::usage::MAX_COSTED_AGENTS_WITH_SERIES
-                            }
-                            (None, true) => enclos_protocol::usage::MAX_COSTED_AGENTS,
-                        };
-                        if !costed {
-                            sandboxes.clear();
-                        }
-                        if agents.len() > cap {
-                            // The heaviest, then back in name order; a stable
-                            // sort keeps names in order among equals.
-                            agents.sort_by_key(|(_, total, _)| {
-                                std::cmp::Reverse(total.tokens.total())
-                            });
-                            agents.truncate(cap);
-                            agents.sort_by(|a, b| a.0.cmp(&b.0));
-                        }
-                        let most = enclos_protocol::usage::MAX_REPORT_SANDBOXES;
-                        if sandboxes.len() > most {
-                            sandboxes.sort_by_key(|s| std::cmp::Reverse(s.total.tokens.total()));
-                            sandboxes.truncate(most);
-                            sandboxes.sort_by(|a, b| a.sandbox.cmp(&b.sandbox));
-                        }
-                        // The window holds at most this many buckets
-                        // (refused past them): the latest, should a clock
-                        // have moved.
-                        let cut = sum.len().saturating_sub(enclos_protocol::usage::MAX_POINTS);
-                        sum.drain(..cut);
-                        link.send(ToDevice::UsageReport {
-                            of: message.id,
-                            // The hour that holds `since`, where the sums start.
-                            since: u64::try_from(since.max(0) / 3600 * 3600).unwrap_or(0),
-                            agents: agents
-                                .into_iter()
-                                .map(|(agent, total, cost)| enclos_protocol::usage::AgentUsage {
-                                    // Its calls outside the app counted, as
-                                    // its plugin said it reports them.
-                                    outside: reporters.contains(&agent),
-                                    agent,
-                                    total,
-                                    cost: costed.then_some(cost),
-                                })
-                                .collect(),
-                            outside,
-                            bucket,
-                            series,
-                            sandboxes,
-                            sum,
-                        })?;
-                    }
-                    (None, Err(e)) => {
-                        eprintln!("enclos app: usage could not be read: {e}");
-                        link.send(ToDevice::Error(ErrorBody {
-                            of: Some(message.id),
-                            code: ErrorCode::Internal,
-                            message: "The bridge could not read usage.".into(),
-                        }))?;
-                    }
-                }
-            }
+            } => runtime_usage::usage_get(
+                hub,
+                store,
+                link,
+                device,
+                person,
+                message.id,
+                runtime_usage::Asked {
+                    since,
+                    bucket,
+                    offset,
+                    sandbox,
+                    agent,
+                    cost,
+                },
+            )?,
             FromDevice::Audit { before } => {
                 let response = hub
                     .host_audit(store, device, person, message.id, before)
@@ -4268,12 +4104,9 @@ fn run_session(
                 let result = hub
                     .policy_authority(store, device, person, &sandbox)
                     .and_then(|name| {
-                        crate::engine::Engine::open(
-                            hub.layout.clone(),
-                            crate::state::Wait::Background,
-                        )
-                        .mobile_policy_preview(&name, &base, &change)
-                        .map_err(|e| e.to_string())
+                        hub.engine(crate::state::Wait::Background)
+                            .mobile_policy_preview(&name, &base, &change)
+                            .map_err(|e| e.to_string())
                     });
                 match result {
                     Ok(mut preview) => {
@@ -4953,7 +4786,7 @@ fn send_history(
 /// Audited as `enclos app unpair` is: when the audit log cannot be
 /// written, the device stays paired and the request fails.
 fn forget(hub: &Hub, store: &Store, device: &Device, person: &str) -> Result<(), String> {
-    let engine = crate::engine::Engine::open(hub.layout.clone(), crate::state::Wait::Background);
+    let engine = hub.engine(crate::state::Wait::Background);
     let by = authority::device_actor(person, &device.id, None);
     engine
         .app_access(
@@ -7605,7 +7438,7 @@ printf '%s\n' '{"sandbox":"lab","runtime":"hermes","installed":true,"login":"enc
         let store = Store::open(&bridge.store).unwrap();
         store.add_pairing(b"open", now() + 300).unwrap();
         // A code the bridge never gave out
-        let wrong = crate::bridge::ids::random_bytes(16).unwrap();
+        let wrong = crate::ids::random_bytes(16).unwrap();
         let mut answered = 0;
         for _ in 0..REFUSALS_PER_MINUTE + 5 {
             if ask_to_pair(&bridge, &wrong, "Pixel").1.is_some() {
