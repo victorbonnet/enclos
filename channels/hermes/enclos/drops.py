@@ -69,6 +69,10 @@ def put(path: str, record: dict[str, Any], limit: int) -> None:
         raise
 
 
+class Deferred(Exception):
+    """Keep this record for another pass and continue with independent records."""
+
+
 def take(path: str, handle: Callable[[dict[str, Any]], bool], limit: int, what: str) -> int:
     """Hands each file of the folder `path` to `handle`, oldest first, at most
     `limit`, and returns how many it took. `handle` returns True when it is
@@ -107,6 +111,8 @@ def take(path: str, handle: Callable[[dict[str, Any]], bool], limit: int, what: 
             continue
         try:
             done = handle(record)
+        except Deferred:
+            continue
         except ValueError as error:
             logger.warning("[enclos] A kept %s was refused and removed (%s)", what, error)
             _remove(file)

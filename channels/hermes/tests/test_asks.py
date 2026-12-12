@@ -526,6 +526,62 @@ class BoardRun(unittest.TestCase):
         later = [entry("t_1", 200, **{held_tasks.HOLD: 9})]
         self.assertNotIn("ask", self.main._asks.attach(later)[0])
 
+    def test_listing_value_error_keeps_the_batch_and_warns_once(self):
+        self.call("enclos_ask_person", GOOD)
+        with mock.patch.object(self.main._held.board, "read", side_effect=ValueError("bad boards file")):
+            with self.assertLogs(asks.logger, level="WARNING") as logs:
+                self.apply()
+                self.apply()
+            self.assertEqual(len(logs.records), 1)
+        self.assertEqual(len(self.kept()), 1)
+        self.apply()
+        self.assertEqual(self.pokes, 1)
+
+    def test_partial_read_skips_cached_hold_and_applies_next_fresh_ask(self):
+        self.call("enclos_ask_person", GOOD)
+        self.held["main"].append(entry("other/t_2", 101, **{held_tasks.HOLD: 8}))
+        self.call("enclos_ask_person", {**GOOD, "task": "other/t_2"})
+        partial = held_tasks.Reading(self.held["main"])
+        partial.current = False
+        partial.cached = frozenset(["t_1"])
+        with mock.patch.object(self.main._held.board, "read", return_value=partial):
+            self.apply()
+        self.assertEqual([r["task"] for r in self.kept()], ["t_1"])
+        self.assertEqual(self.pokes, 1)
+        self.apply()
+        self.assertEqual(self.kept(), [])
+        self.assertEqual(self.pokes, 2)
+
+    def test_incomplete_board_read_defers_a_worker_ask_until_recovery(self):
+        self.call("enclos_ask_person", GOOD)
+        partial = held_tasks.Reading()
+        partial.current = False
+        with mock.patch.object(self.main._held.board, "read", return_value=partial):
+            self.apply()
+        self.assertEqual(len(self.kept()), 1)
+        self.assertEqual(self.pokes, 0)
+        self.apply()
+        self.apply()
+        self.assertEqual(self.pokes, 1)
+        self.assertEqual(self.main._asks.attach(self.held["main"])[0]["ask"]["decision"], GOOD["decision"])
+
+    def test_a_worker_ask_arriving_during_the_read_waits_for_the_next_batch(self):
+        self.call("enclos_ask_person", GOOD)
+
+        def read(profile):
+            # The old hold ended. The next one starts after this snapshot.
+            snapshot = held_tasks.Reading()
+            self.held["main"] = [entry("t_1", 200, **{held_tasks.HOLD: 9})]
+            self.assertEqual(self.call("enclos_ask_person", GOOD)["status"], "asked")
+            return snapshot
+
+        with mock.patch.object(self.main._held.board, "read", side_effect=read):
+            self.apply()
+        self.assertEqual([r["hold"] for r in self.kept()], [9])
+        self.apply()
+        self.assertEqual(self.pokes, 1)
+        self.assertEqual(self.main._asks.attach(self.held["main"])[0]["ask"]["decision"], GOOD["decision"])
+
     def test_a_record_kept_for_a_hold_that_ended_leaves_the_current_hold_s_ask(self):
         # The bridge was away while the task was resumed, held again and
         # asked about in the conversation: the record left from the first

@@ -385,23 +385,43 @@ _UNSAVED: set[str] = set()
 
 async def apply_kept(adapter) -> None:
     """A pass of the agent's connection (`drops.watch`): applies what its
-    board runs kept (`apply`), against the board read now, then reads the
-    held tasks again. Without a board, nothing kept can be checked: it is
+    board runs kept against a reading taken after listing the batch. A failed
+    listing defers the batch. On a partial read only fresh matching holds can
+    be applied. Other records wait for a complete read before refusal.
+    Without a board, nothing kept can be checked: it is
     removed. An ask the asks file cannot save waits for the next pass."""
     folder = drops.folder(adapter._path, "asks")
     if not os.path.isdir(folder):
         return
     applied: list[str] = []
+    deferred = False
 
     def take() -> None:
         board = adapter._held.board
-        held = ({entry["task"]: entry for entry in held_tasks._fresh(board.read, adapter._agent)}
-                if board is not None else {})
+        held = None
+        partial = False
 
         def handle(record: dict[str, Any]) -> bool:
+            nonlocal held, partial, deferred
             if board is None:
                 raise ValueError("this Hermes has no kanban board the app can read")
-            apply(adapter._asks, record, held)
+            # drops.take has already fixed the batch before calling this handler.
+            if held is None:
+                try:
+                    reading = held_tasks._fresh(board.read, adapter._agent)
+                    partial = not getattr(reading, "current", getattr(board, "current", True))
+                    cached = getattr(reading, "cached", ())
+                    held = {entry["task"]: entry for entry in reading if entry["task"] not in cached}
+                except Exception as error:
+                    # A listing error is never a refusal of this worker's record.
+                    raise OSError("the task boards could not be read") from error
+            try:
+                apply(adapter._asks, record, held)
+            except ValueError:
+                if not partial:
+                    raise
+                deferred = True
+                raise drops.Deferred from None
             applied.append(record.get("task"))
             return True
 
@@ -410,6 +430,8 @@ async def apply_kept(adapter) -> None:
     name = getattr(adapter, "name", "enclos")
     try:
         await asyncio.to_thread(take)
+        if deferred:
+            raise OSError("some task boards are unavailable")
     except OSError as error:
         # The asks file cannot be read or written, which the held tasks say too.
         (logger.debug if name in _UNSAVED else logger.warning)(
