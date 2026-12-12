@@ -143,6 +143,11 @@ pub const MIGRATIONS: &[&str] = &[
     // 15: durable per-instance identity for each sandbox record
     "ALTER TABLE sandboxes ADD COLUMN instance_id TEXT NOT NULL DEFAULT '';
     UPDATE sandboxes SET instance_id = lower(hex(randomblob(16))) WHERE instance_id = '';",
+    // 16: the refused connections alone, in the order `net denied` groups
+    // them, so reading a sandbox's refusals does not read every connection
+    // it ever made
+    "CREATE INDEX net_events_denied ON net_events (sandbox, host, port, reason, at)
+        WHERE verdict = 'denied';",
 ];
 
 /// The schema version this enclos reads and writes.
