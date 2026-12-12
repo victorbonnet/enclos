@@ -216,10 +216,23 @@ fn a_running_proxy_ends_a_member_listening_beyond_loopback() {
         std::thread::sleep(std::time::Duration::from_millis(100));
     };
     assert_eq!(status.signal(), Some(9), "{status:?}");
-    let entries = engine.audit(None).unwrap();
-    let entry = entries.last().unwrap();
-    assert_eq!(entry.intent.command, "listener end");
-    let message = &entry.finished.as_ref().unwrap().outcome.message;
+
+    // The member can exit before the proxy finishes writing its audit entry.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let message = loop {
+        let mut entries = engine.audit(None).unwrap();
+        if let Some(entry) = entries.pop()
+            && entry.intent.command == "listener end"
+            && let Some(finished) = entry.finished
+        {
+            break finished.outcome.message;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for the latest audit entry to be a completed listener end for *:{port}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
     assert!(
         message.ends_with(&format!("listening on *:{port}")),
         "{message}"
