@@ -8,7 +8,7 @@ from pathlib import Path
 import types
 from unittest.mock import Mock, patch
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from enclos import approvals, protocol
+from enclos import approvals, drops, protocol
 
 class Approvals(unittest.TestCase):
     def test_only_a_concrete_denied_file_operation_is_automatically_reported(self):
@@ -148,7 +148,7 @@ class OutsideAConversation(unittest.TestCase):
         return json.loads(ctx.register_tool.call_args.kwargs["handler"](args))
 
     def kept(self, agent="designer"):
-        folder = Path(approvals.drops(str(self.dir / f"{agent}.sock")))
+        folder = Path(approvals.folder(str(self.dir / f"{agent}.sock")))
         return [json.loads(p.read_text()) for p in sorted(folder.glob("*.json"))] if folder.exists() else []
 
     def test_a_kanban_runs_request_is_kept_for_the_agents_connection_naming_its_task(self):
@@ -162,7 +162,7 @@ class OutsideAConversation(unittest.TestCase):
         self.assertEqual(kept["action"], "Save the mockups (for the task \u201cDraw the onboarding screens\u201d)")
         # The agent's own folder, never the first agent's.
         self.assertEqual(self.kept("default"), [])
-        folder = approvals.drops(str(self.dir / "designer.sock"))
+        folder = approvals.folder(str(self.dir / "designer.sock"))
         self.assertEqual(os.stat(folder).st_mode & 0o777, 0o700)
         self.assertEqual([n for n in os.listdir(folder) if not n.endswith(".json")], [])
 
@@ -212,7 +212,7 @@ class OutsideAConversation(unittest.TestCase):
         for target in ("/w/a", "/w/b"):
             self.tool(ctx, {"kind": "write", "target": target})
         socket = str(self.dir / "designer.sock")
-        folder = Path(approvals.drops(socket))
+        folder = Path(approvals.folder(socket))
         (folder / ("0" * 32 + ".json")).write_text("not json")
         (folder / "notes.txt").write_text("left alone")
         sent = approvals.take_drops(socket, "home-1", lambda message: True)
@@ -251,13 +251,13 @@ class OutsideAConversation(unittest.TestCase):
         adapter._bridge = writer = object()
 
         async def run():
-            task = asyncio.ensure_future(approvals.watch(adapter, writer))
+            task = asyncio.ensure_future(drops.watch(adapter, writer, [approvals.send_kept]))
             await asyncio.sleep(0.05)
             self.assertEqual(written, [])        # no Home yet: it waits
             adapter._routines.home_channel = "home-1"
             await asyncio.wait_for(task, 1)
 
-        with patch.object(approvals, "DROP_SECONDS", 0.01):
+        with patch.object(drops, "SECONDS", 0.01):
             asyncio.run(run())
         [message] = written
         self.assertEqual(message["conversation"], "home-1")
