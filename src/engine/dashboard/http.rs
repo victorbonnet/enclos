@@ -4,16 +4,24 @@
 //! `Origin`, rewrites its first request, and asks the runtime to close. Only
 //! a confirmed WebSocket 101 response turns the connection into a byte relay.
 //! Interim `1xx` responses are forwarded and the final response still gets
-//! `Referrer-Policy: no-referrer`.
+//! `Referrer-Policy: no-referrer`. The request body is uploaded while the
+//! runtime's responses are read, so a runtime may answer before, during or
+//! without reading the body.
 
 use std::io::{self, Read, Write};
-use std::net::TcpStream;
+use std::net::{Shutdown, TcpStream};
 use std::os::unix::net::UnixStream;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, Scope, ScopedJoinHandle};
+use std::time::{Duration, Instant};
 
 const MAX_HEADERS: usize = 64 * 1024;
 const MAX_INTERIM_RESPONSES: usize = 8;
 const HEADER_WAIT: Duration = Duration::from_secs(5);
+/// How long the upload waits on a socket before it looks whether `begin` has
+/// stopped it. This bounds how long a final response waits for the upload to
+/// give the client back to `carry`.
+const UPLOAD_SLICE: Duration = Duration::from_millis(50);
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Body {
@@ -653,84 +661,279 @@ impl ChunkedScanner {
     }
 }
 
-/// The client ended its upload short of the declared body. As in `carry`, the
-/// upload ends alone: the runtime sees the short body, and `begin` still reads
-/// and forwards the final response the runtime has sent or sends, such as a
-/// `413` refusing the body unread. A runtime that only closes still fails
-/// `begin`, so no response reaches the client.
+/// The upload ends alone, as in `carry`: the runtime sees the body end short,
+/// and `begin` still reads and forwards the final response the runtime has
+/// sent or sends, such as a `413` refusing the body unread. A runtime that
+/// only closes still fails `begin`, so no response reaches the client.
 fn end_short_upload(upstream: &UnixStream) {
     // The runtime may already have closed; its buffered answer still counts.
-    let _ = upstream.shutdown(std::net::Shutdown::Write);
+    let _ = upstream.shutdown(Shutdown::Write);
 }
 
-/// Relays the remaining HTTP request body from the client to the runtime while
-/// `begin` waits for the final response block after forwarding an interim `1xx`.
-/// A malformed chunked body or a failed read or write is an error; a client
-/// that closes short of the body ends the upload (see `end_short_upload`).
-fn relay_request_body(
-    client: &mut TcpStream,
-    upstream: &mut UnixStream,
-    body: &Body,
-    forwarded: &[u8],
-) -> io::Result<()> {
-    let mut scanner = match body {
-        Body::None | Body::Unknown | Body::Length(0) => return Ok(()),
-        Body::Length(_) => None,
-        Body::Chunked => {
-            let mut scanner = ChunkedScanner::new();
-            if scanner.feed(forwarded)? {
-                return Ok(());
-            }
-            Some(scanner)
-        }
-    };
-    client.set_read_timeout(Some(crate::proxy::IDLE_TIMEOUT))?;
-    let result = (|| -> io::Result<()> {
-        upstream.set_write_timeout(Some(crate::proxy::IDLE_TIMEOUT))?;
-        let mut buf = [0u8; 8192];
+/// What is left of a request body after the bytes read with its headers.
+enum Upload {
+    Length(u64),
+    Chunked(ChunkedScanner),
+}
+
+impl Upload {
+    /// The body left once `forwarded` went with the headers, or `None` when
+    /// none is left or its framing cannot be bounded (`Body::Unknown`, left to
+    /// `carry`). A malformed chunked prefix is an error.
+    fn after(body: &Body, forwarded: &[u8]) -> io::Result<Option<Self>> {
         match body {
-            Body::Length(left) => {
-                let mut remaining = *left;
-                while remaining > 0 {
-                    let limit = remaining.min(buf.len() as u64) as usize;
-                    let n = match client.read(&mut buf[..limit]) {
-                        Ok(n) => n,
-                        Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(err) => return Err(err),
-                    };
-                    if n == 0 {
-                        end_short_upload(upstream);
-                        return Ok(());
-                    }
-                    upstream.write_all(&buf[..n])?;
-                    remaining -= n as u64;
-                }
-                Ok(())
-            }
+            Body::None | Body::Unknown | Body::Length(0) => Ok(None),
+            Body::Length(left) => Ok(Some(Self::Length(*left))),
             Body::Chunked => {
-                let scanner = scanner.as_mut().expect("chunked scanner initialized");
-                loop {
-                    let n = match client.read(&mut buf) {
-                        Ok(n) => n,
-                        Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(err) => return Err(err),
+                let mut scanner = ChunkedScanner::new();
+                Ok((!scanner.feed(forwarded)?).then_some(Self::Chunked(scanner)))
+            }
+        }
+    }
+
+    /// How many bytes the next read from the client may take.
+    fn limit(&self, room: usize) -> usize {
+        match self {
+            Self::Length(left) => (*left).min(room as u64) as usize,
+            Self::Chunked(_) => room,
+        }
+    }
+
+    /// Accounts for `bytes` read from the client; whether the body is complete.
+    fn take(&mut self, bytes: &[u8]) -> io::Result<bool> {
+        match self {
+            Self::Length(left) => {
+                *left -= bytes.len() as u64;
+                Ok(*left == 0)
+            }
+            Self::Chunked(scanner) => scanner.feed(bytes),
+        }
+    }
+}
+
+/// How an upload failed, which decides what becomes of the runtime connection.
+enum UploadFailure {
+    /// The runtime refused or stalled the body: the upload ends alone and
+    /// `begin` still forwards a final response the runtime sent.
+    Runtime(io::Error),
+    /// The client failed or sent a malformed body: the runtime connection is
+    /// shut down so `begin` stops waiting for an answer that will not come.
+    Client(io::Error),
+}
+
+/// Whether a socket wait only used up its slice.
+fn waited(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
+    )
+}
+
+/// Uploads the rest of the request body from the client to the runtime while
+/// `begin` reads the runtime's responses. It ends at the end of the body; when
+/// the client closes short of it (see `end_short_upload`); or once `stop` is
+/// set because the client has its final response, leaving what the client
+/// still sends to `carry`. Bytes already read from the client are written
+/// first, for at most `HEADER_WAIT` after `stop`, so `carry` relays the rest
+/// in order; a runtime that neither reads them nor closes in that time has its
+/// upload ended.
+fn upload_body(
+    mut left: Upload,
+    client: &TcpStream,
+    upstream: &UnixStream,
+    stop: &AtomicBool,
+) -> io::Result<()> {
+    match relay_upload(&mut left, client, upstream, stop) {
+        Ok(()) => Ok(()),
+        Err(UploadFailure::Runtime(error)) => {
+            end_short_upload(upstream);
+            Err(error)
+        }
+        Err(UploadFailure::Client(error)) => {
+            let _ = upstream.shutdown(Shutdown::Both);
+            Err(error)
+        }
+    }
+}
+
+fn relay_upload(
+    left: &mut Upload,
+    mut client: &TcpStream,
+    mut upstream: &UnixStream,
+    stop: &AtomicBool,
+) -> Result<(), UploadFailure> {
+    // Each wait lasts one slice so the upload sees `stop` promptly. A client
+    // whose timeout cannot be set is not read at all: a read without a timeout
+    // could not be stopped.
+    client
+        .set_read_timeout(Some(UPLOAD_SLICE))
+        .map_err(UploadFailure::Runtime)?;
+    upstream
+        .set_write_timeout(Some(UPLOAD_SLICE))
+        .map_err(UploadFailure::Runtime)?;
+    let idle = crate::proxy::IDLE_TIMEOUT;
+    let mut buf = [0u8; 8192];
+    let mut active = Instant::now();
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if active.elapsed() >= idle {
+            return Err(UploadFailure::Client(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "dashboard request body stalled",
+            )));
+        }
+        let limit = left.limit(buf.len());
+        let n = match client.read(&mut buf[..limit]) {
+            Ok(n) => n,
+            Err(error) if waited(&error) => continue,
+            Err(error) => return Err(UploadFailure::Client(error)),
+        };
+        if n == 0 {
+            end_short_upload(upstream);
+            return Ok(());
+        }
+        active = Instant::now();
+        let complete = left.take(&buf[..n]).map_err(UploadFailure::Client)?;
+        let mut sent = 0;
+        let mut stopped: Option<Instant> = None;
+        while sent < n {
+            match upstream.write(&buf[sent..n]) {
+                Ok(0) => {
+                    return Err(UploadFailure::Runtime(io::ErrorKind::WriteZero.into()));
+                }
+                Ok(written) => {
+                    sent += written;
+                    active = Instant::now();
+                }
+                Err(error) if waited(&error) => {
+                    let late = if stop.load(Ordering::Acquire) {
+                        stopped.get_or_insert_with(Instant::now).elapsed() >= HEADER_WAIT
+                    } else {
+                        active.elapsed() >= idle
                     };
-                    if n == 0 {
-                        end_short_upload(upstream);
-                        return Ok(());
-                    }
-                    let done = scanner.feed(&buf[..n])?;
-                    upstream.write_all(&buf[..n])?;
-                    if done {
-                        return Ok(());
+                    if late {
+                        return Err(UploadFailure::Runtime(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "dashboard stopped reading the request body",
+                        )));
                     }
                 }
+                Err(error) => return Err(UploadFailure::Runtime(error)),
             }
-            Body::None | Body::Unknown => unreachable!(),
         }
-    })();
+        if complete {
+            return Ok(());
+        }
+    }
+}
+
+/// Starts uploading what is left of `request`'s body, if anything is.
+fn start_upload<'scope, 'env>(
+    scope: &'scope Scope<'scope, 'env>,
+    request: &'env Request,
+    client: &'env TcpStream,
+    upstream: &'env UnixStream,
+    stop: &'env AtomicBool,
+) -> io::Result<Option<ScopedJoinHandle<'scope, io::Result<()>>>> {
+    let forwarded_start = header_end(&request.bytes).expect("rewrite wrote the header terminator");
+    let Some(left) = Upload::after(&request.body, &request.bytes[forwarded_start..])? else {
+        return Ok(None);
+    };
+    thread::Builder::new()
+        .spawn_scoped(scope, move || upload_body(left, client, upstream, stop))
+        .map(Some)
+}
+
+/// Sets `stop` when dropped, so that leaving the scope early, even by a
+/// panic, never waits on an upload for longer than its slice.
+struct StopUpload<'a>(&'a AtomicBool);
+
+impl Drop for StopUpload<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+/// Forwards interim responses until the runtime's final response, which it
+/// returns with `Referrer-Policy: no-referrer`, or `None` after too many
+/// interim responses. The body upload starts at once, or after a `100` when
+/// the client waits for one (`Expect: 100-continue`).
+fn await_final<'scope, 'env>(
+    scope: &'scope Scope<'scope, 'env>,
+    request: &'env Request,
+    mut client: &'env TcpStream,
+    mut upstream: &'env UnixStream,
+    stop: &'env AtomicBool,
+    upload: &mut Option<ScopedJoinHandle<'scope, io::Result<()>>>,
+) -> io::Result<Option<Vec<u8>>> {
+    let mut started = !request.expect_continue;
+    if started {
+        *upload = start_upload(scope, request, client, upstream, stop)?;
+    }
+    let mut pending = Vec::new();
+    let mut interim_count = 0usize;
+    loop {
+        let answer = read_headers_after(&mut upstream, pending)?;
+        let end = header_end(&answer).expect("read_headers_after found the terminator");
+        let Some(status) = response_status_code(&answer).filter(|&code| is_interim_status(code))
+        else {
+            return Ok(Some(with_no_referrer(&answer)));
+        };
+        interim_count += 1;
+        if interim_count > MAX_INTERIM_RESPONSES {
+            return Ok(None);
+        }
+        client.write_all(&answer[..end])?;
+        if !started && status == 100 {
+            started = true;
+            *upload = start_upload(scope, request, client, upstream, stop)?;
+        }
+        pending = answer[end..].to_vec();
+    }
+}
+
+/// Relays one ordinary HTTP exchange up to the final response, uploading the
+/// body alongside. Whether the final response reached the client (`false`
+/// after too many interim responses).
+///
+/// The final response is written while the upload still runs, so neither
+/// waits on the other; the upload is then stopped and joined. Once the client
+/// has a final response, a failed upload, such as a runtime that refused the
+/// body, does not take it back. Without one, any failure is an error.
+fn exchange(client: &TcpStream, upstream: &UnixStream, request: &Request) -> io::Result<bool> {
+    let stop = AtomicBool::new(false);
+    let (answered, uploaded) =
+        thread::scope(|scope| {
+            let _stop = StopUpload(&stop);
+            let mut upload = None;
+            let answered = await_final(scope, request, client, upstream, &stop, &mut upload)
+                .and_then(|answer| match answer {
+                    Some(answer) => {
+                        let mut client = client;
+                        client.write_all(&answer).map(|()| true)
+                    }
+                    None => Ok(false),
+                });
+            stop.store(true, Ordering::Release);
+            if !matches!(answered, Ok(true)) {
+                // Nothing more goes through: wake an upload blocked on the runtime.
+                let _ = upstream.shutdown(Shutdown::Both);
+            }
+            let uploaded = upload.map_or(Ok(()), |upload| {
+                upload
+                    .join()
+                    .unwrap_or_else(|_| Err(io::Error::other("dashboard upload panicked")))
+            });
+            (answered, uploaded)
+        });
+    // The upload's slice must not outlive it: `carry` reads without one.
     let _ = client.set_read_timeout(None);
-    result
+    match answered {
+        Ok(answered) => Ok(answered),
+        Err(error) => Err(uploaded.err().unwrap_or(error)),
+    }
 }
 
 /// Do not tunnel an Upgrade attempt until the runtime actually switches.
@@ -764,38 +967,13 @@ pub(super) fn begin(
         let _ = upstream.set_read_timeout(None);
         let _ = client.set_write_timeout(None);
     } else {
-        let forwarded_start =
-            header_end(&request.bytes).expect("rewrite wrote the header terminator");
-        let forwarded = &request.bytes[forwarded_start..];
         upstream.set_read_timeout(Some(crate::proxy::IDLE_TIMEOUT))?;
         client.set_write_timeout(Some(HEADER_WAIT))?;
-        let mut pending = Vec::new();
-        let mut interim_count = 0usize;
-        let mut relayed = false;
-        loop {
-            let answer = read_headers_after(upstream, pending)?;
-            let end = header_end(&answer).expect("read_headers_after found the terminator");
-            if let Some(status) =
-                response_status_code(&answer).filter(|&code| is_interim_status(code))
-            {
-                interim_count += 1;
-                if interim_count > MAX_INTERIM_RESPONSES {
-                    respond(client, "502 Bad Gateway");
-                    return Err(io::Error::other(
-                        "dashboard received too many interim responses",
-                    ));
-                }
-                client.write_all(&answer[..end])?;
-                if !relayed && (!request.expect_continue || status == 100) {
-                    relayed = true;
-                    relay_request_body(client, upstream, &request.body, forwarded)?;
-                }
-                pending = answer[end..].to_vec();
-                continue;
-            }
-            let rewritten = with_no_referrer(&answer);
-            client.write_all(&rewritten)?;
-            break;
+        if !exchange(client, upstream, &request)? {
+            respond(client, "502 Bad Gateway");
+            return Err(io::Error::other(
+                "dashboard received too many interim responses",
+            ));
         }
         // See the upgrade branch: a response already relayed survives a
         // refused timeout reset.
@@ -1280,9 +1458,15 @@ mod tests {
                 b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 413 Content Too Large\r\nReferrer-Policy: unsafe-url\r\nContent-Length: 2\r\n\r\nno",
             )
             .unwrap();
+        runtime.shutdown(std::net::Shutdown::Write).unwrap();
+        // The upload may stop at the 413 before it reads the short body;
+        // `carry` then relays it, as the dashboard listener does.
         let proxy = std::thread::spawn(move || {
             let request = authorize(&mut client, "/capability/").unwrap();
             let result = begin(&mut client, &mut upstream, request);
+            if result.is_ok() {
+                crate::relay::carry(&client, &upstream, HEADER_WAIT);
+            }
             drop(upstream);
             let _ = client.shutdown(std::net::Shutdown::Both);
             drop(client);
@@ -1321,6 +1505,277 @@ mod tests {
         runtime.read_to_end(&mut seen).unwrap();
         let end = header_end(&seen).unwrap();
         assert_eq!(&seen[end..], b"ab");
+    }
+
+    const CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
+    const EARLY_413: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 413 Content Too Large\r\nReferrer-Policy: unsafe-url\r\nContent-Length: 2\r\n\r\nno";
+    const OK: &[u8] =
+        b"HTTP/1.1 200 OK\r\nReferrer-Policy: unsafe-url\r\nContent-Length: 2\r\n\r\nok";
+
+    /// Each request body framing, with a five-byte body split in two parts.
+    const FRAMINGS: [(&str, &[u8], &[u8]); 2] = [
+        ("Content-Length: 5", b"ab", b"cde"),
+        (
+            "Transfer-Encoding: chunked",
+            b"5\r\nab",
+            b"cde\r\n0\r\n\r\n",
+        ),
+    ];
+
+    /// A browser, the proxy's ends of its connection and of the runtime's,
+    /// and the runtime; the test's ends wait at most `HEADER_WAIT`.
+    fn connected() -> (TcpStream, TcpStream, UnixStream, UnixStream) {
+        let listener = crate::test_ports::tcp_listener(std::net::Ipv4Addr::LOCALHOST);
+        let browser = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        browser.set_read_timeout(Some(HEADER_WAIT)).unwrap();
+        browser.set_write_timeout(Some(HEADER_WAIT)).unwrap();
+        let (client, _) = listener.accept().unwrap();
+        let (upstream, runtime) = UnixStream::pair().unwrap();
+        runtime.set_read_timeout(Some(HEADER_WAIT)).unwrap();
+        runtime.set_write_timeout(Some(HEADER_WAIT)).unwrap();
+        (browser, client, upstream, runtime)
+    }
+
+    /// Relays one connection as the dashboard listener does.
+    fn proxy(
+        mut client: TcpStream,
+        mut upstream: UnixStream,
+    ) -> thread::JoinHandle<io::Result<()>> {
+        thread::spawn(move || {
+            let request = authorize(&mut client, "/capability/")?;
+            begin(&mut client, &mut upstream, request)?;
+            crate::relay::carry(&client, &upstream, HEADER_WAIT);
+            Ok(())
+        })
+    }
+
+    fn upload_headers(framing: &str, expect_continue: bool) -> Vec<u8> {
+        let expect = if expect_continue {
+            "Expect: 100-continue\r\n"
+        } else {
+            ""
+        };
+        format!(
+            "POST /capability/upload HTTP/1.1\r\nHost: 127.0.0.1:41003\r\n{expect}{framing}\r\n\r\n"
+        )
+        .into_bytes()
+    }
+
+    /// Reads `stream` until what it read ends with `end`.
+    fn read_until(stream: &mut impl Read, end: &[u8]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        while !bytes.ends_with(end) {
+            let mut part = [0u8; 4096];
+            let n = stream.read(&mut part).unwrap();
+            assert!(n > 0, "closed after {:?}", String::from_utf8_lossy(&bytes));
+            bytes.extend_from_slice(&part[..n]);
+        }
+        bytes
+    }
+
+    fn assert_final(response: &[u8], status: &str, body: &str) {
+        let response = std::str::from_utf8(response).unwrap();
+        assert!(response.starts_with(status), "{response:?}");
+        assert!(!response.contains("unsafe-url"), "{response:?}");
+        assert_eq!(
+            response.matches("Referrer-Policy: no-referrer\r\n").count(),
+            1,
+            "final response must contain exactly one Referrer-Policy: no-referrer"
+        );
+        assert!(
+            response.ends_with(&format!("\r\n\r\n{body}")),
+            "{response:?}"
+        );
+    }
+
+    #[test]
+    fn an_early_final_response_survives_a_runtime_that_stopped_reading_the_body() {
+        for (framing, first, _) in FRAMINGS {
+            let (mut browser, client, upstream, mut runtime) = connected();
+            let proxy = proxy(client, upstream);
+            browser.write_all(&upload_headers(framing, true)).unwrap();
+            let _request = read_headers(&mut runtime).unwrap();
+            runtime.write_all(EARLY_413).unwrap();
+            // The runtime stops reading before the browser sends any body, so
+            // a write of the body to it fails with a broken pipe.
+            runtime.shutdown(std::net::Shutdown::Read).unwrap();
+            browser.write_all(first).unwrap();
+            browser.shutdown(std::net::Shutdown::Write).unwrap();
+            runtime.shutdown(std::net::Shutdown::Write).unwrap();
+            let mut answer = Vec::new();
+            browser.read_to_end(&mut answer).unwrap();
+            let response = answer
+                .strip_prefix(CONTINUE)
+                .unwrap_or_else(|| panic!("{framing}: {answer:?}"));
+            assert_final(response, "HTTP/1.1 413 Content Too Large\r\n", "no");
+            proxy.join().unwrap().unwrap();
+        }
+    }
+
+    #[test]
+    fn an_early_final_response_does_not_wait_for_the_rest_of_the_upload() {
+        for (framing, first, rest) in FRAMINGS {
+            let (mut browser, client, upstream, mut runtime) = connected();
+            let proxy = proxy(client, upstream);
+            browser.write_all(&upload_headers(framing, true)).unwrap();
+            let request = read_headers(&mut runtime).unwrap();
+            let end = header_end(&request).unwrap();
+            runtime.write_all(EARLY_413).unwrap();
+            // The browser keeps its upload open until it has the response.
+            browser.write_all(first).unwrap();
+            let answer = read_until(&mut browser, b"\r\n\r\nno");
+            let response = answer
+                .strip_prefix(CONTINUE)
+                .unwrap_or_else(|| panic!("{framing}: {answer:?}"));
+            assert_final(response, "HTTP/1.1 413 Content Too Large\r\n", "no");
+            // The rest of the body follows through `carry`, in order and once.
+            browser.write_all(rest).unwrap();
+            browser.shutdown(std::net::Shutdown::Write).unwrap();
+            runtime.shutdown(std::net::Shutdown::Write).unwrap();
+            let mut body = request[end..].to_vec();
+            runtime.read_to_end(&mut body).unwrap();
+            assert_eq!(body, [first, rest].concat(), "{framing}");
+            let mut tail = Vec::new();
+            browser.read_to_end(&mut tail).unwrap();
+            assert!(tail.is_empty(), "{framing}: {tail:?}");
+            proxy.join().unwrap().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_short_upload_ends_the_runtime_read_before_the_final_response() {
+        for (framing, first, _) in FRAMINGS {
+            let (mut browser, client, upstream, mut runtime) = connected();
+            let proxy = proxy(client, upstream);
+            browser.write_all(&upload_headers(framing, true)).unwrap();
+            let request = read_headers(&mut runtime).unwrap();
+            let end = header_end(&request).unwrap();
+            runtime.write_all(CONTINUE).unwrap();
+            assert_eq!(read_until(&mut browser, CONTINUE), CONTINUE);
+            browser.write_all(first).unwrap();
+            browser.shutdown(std::net::Shutdown::Write).unwrap();
+            // `begin` still awaits the final response, so only its upload
+            // can end the runtime's read of the body.
+            let mut body = request[end..].to_vec();
+            runtime.read_to_end(&mut body).unwrap();
+            assert_eq!(body, first, "{framing}");
+            runtime.write_all(OK).unwrap();
+            runtime.shutdown(std::net::Shutdown::Write).unwrap();
+            let mut response = Vec::new();
+            browser.read_to_end(&mut response).unwrap();
+            assert_final(&response, "HTTP/1.1 200 OK\r\n", "ok");
+            proxy.join().unwrap().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_complete_upload_is_answered_while_the_browser_keeps_its_connection_open() {
+        for (framing, first, rest) in FRAMINGS {
+            let whole = [first, rest].concat();
+            for expect_continue in [true, false] {
+                let (mut browser, client, upstream, mut runtime) = connected();
+                let proxy = proxy(client, upstream);
+                browser
+                    .write_all(&upload_headers(framing, expect_continue))
+                    .unwrap();
+                let request = read_headers(&mut runtime).unwrap();
+                let end = header_end(&request).unwrap();
+                let mut body = request[end..].to_vec();
+                if expect_continue {
+                    runtime.write_all(CONTINUE).unwrap();
+                    assert_eq!(read_until(&mut browser, CONTINUE), CONTINUE);
+                }
+                // The body follows the headers the runtime already has, and
+                // the runtime answers only once it has read all of it.
+                browser.write_all(&whole).unwrap();
+                body.extend(read_until(&mut runtime, rest));
+                assert_eq!(body, whole, "{framing}");
+                runtime.write_all(OK).unwrap();
+                let response = read_until(&mut browser, b"\r\n\r\nok");
+                let response = response.strip_prefix(CONTINUE).unwrap_or(&response);
+                assert_final(response, "HTTP/1.1 200 OK\r\n", "ok");
+                browser.shutdown(std::net::Shutdown::Write).unwrap();
+                runtime.shutdown(std::net::Shutdown::Write).unwrap();
+                let mut more = Vec::new();
+                runtime.read_to_end(&mut more).unwrap();
+                assert!(more.is_empty(), "{framing}: {more:?}");
+                proxy.join().unwrap().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn an_upload_refused_by_the_runtime_leaves_its_answer_readable() {
+        let (mut browser, client, upstream, mut runtime) = connected();
+        upstream.set_read_timeout(Some(HEADER_WAIT)).unwrap();
+        runtime.shutdown(std::net::Shutdown::Read).unwrap();
+        browser.write_all(b"ab").unwrap();
+        let stop = AtomicBool::new(false);
+        let error = upload_body(Upload::Length(5), &client, &upstream, &stop).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        runtime.write_all(&EARLY_413[CONTINUE.len()..]).unwrap();
+        let answer = read_headers(&mut &upstream).unwrap();
+        assert!(answer.starts_with(b"HTTP/1.1 413 "), "{answer:?}");
+    }
+
+    #[test]
+    fn a_stopped_upload_returns_within_its_slice_and_leaves_the_rest_unread() {
+        let (mut browser, client, upstream, mut runtime) = connected();
+        let stop = AtomicBool::new(false);
+        let (ended, wait_end) = std::sync::mpsc::channel();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let _ = ended.send(upload_body(Upload::Length(5), &client, &upstream, &stop));
+            });
+            browser.write_all(b"ab").unwrap();
+            let mut seen = [0u8; 2];
+            runtime.read_exact(&mut seen).unwrap();
+            assert_eq!(&seen, b"ab");
+            stop.store(true, Ordering::Release);
+            let result = wait_end.recv_timeout(HEADER_WAIT);
+            if result.is_err() {
+                // Wake the upload so the scope can end and report the failure.
+                let _ = client.shutdown(std::net::Shutdown::Both);
+            }
+            result.expect("a stopped upload returns").unwrap();
+        });
+        // The rest of the body is still the client's to read, and the
+        // runtime's write half is still open for `carry`.
+        browser.write_all(b"cde").unwrap();
+        client.set_read_timeout(Some(HEADER_WAIT)).unwrap();
+        let mut rest = [0u8; 3];
+        (&client).read_exact(&mut rest).unwrap();
+        assert_eq!(&rest, b"cde");
+        (&upstream).write_all(b"x").unwrap();
+        let mut next = [0u8; 1];
+        runtime.read_exact(&mut next).unwrap();
+        assert_eq!(&next, b"x");
+    }
+
+    #[test]
+    fn a_chunked_upload_ends_at_its_last_chunk_while_the_client_stays() {
+        let (mut browser, client, upstream, mut runtime) = connected();
+        let body = b"5;x=1\r\nabcde\r\n0\r\nX-Trailer: yes\r\n\r\n";
+        let left = Upload::after(&Body::Chunked, b"").unwrap().unwrap();
+        let stop = AtomicBool::new(false);
+        let (ended, wait_end) = std::sync::mpsc::channel();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let _ = ended.send(upload_body(left, &client, &upstream, &stop));
+            });
+            for part in body.chunks(4) {
+                browser.write_all(part).unwrap();
+            }
+            let result = wait_end.recv_timeout(HEADER_WAIT);
+            // Without its end the upload would wait for more: stop it.
+            stop.store(true, Ordering::Release);
+            result
+                .expect("a complete chunked body ends the upload")
+                .unwrap();
+        });
+        let mut seen = vec![0u8; body.len()];
+        runtime.read_exact(&mut seen).unwrap();
+        assert_eq!(seen, body);
     }
 
     #[test]
