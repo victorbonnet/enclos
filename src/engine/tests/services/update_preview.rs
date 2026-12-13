@@ -100,10 +100,10 @@ fn no_updater_yet(engine: &mut Engine) -> Rc<Cell<usize>> {
 
 /// The preview reads what the update would interrupt, as `runtime update`
 /// says it, and leaves the logical state [`Untouched`] compares as it was.
-/// The test checks that no updater starts, no fake service operation occurs,
-/// and no session ends. It does not prove zero host side effects: turn
-/// acquisition can create lock files, and fixed host-inspection commands may
-/// run. The updater is a stand-in, checked not to start.
+/// The test checks that no updater starts, no fake service start/stop occurs,
+/// and the compared logical state is unchanged. It does not prove zero host
+/// side effects: turn acquisition can create lock files, fake service listings
+/// occur, and fixed host-inspection commands may run.
 #[test]
 fn a_preview_reads_what_an_update_interrupts_and_leaves_the_sandbox_as_it_was() {
     let (_dir, mut engine, fake, name) = running_hermes("0.23.1");
@@ -514,9 +514,9 @@ fn a_passed_check_holds_nothing_off() {
 
 /// While `runtime update` holds the sandbox's update claim, before its
 /// updater is launched, a new preview is refused, as is the check of one
-/// read before. Neither acts on logical sandbox/update state or triggers a
-/// fake service operation; another sandbox is not held back. The update then
-/// launches its updater normally.
+/// read before. Neither changes compared logical state nor triggers a fake
+/// service start/stop; service listings do occur. Another sandbox is not held
+/// back. The update then launches its updater normally.
 #[test]
 fn a_preview_and_its_check_are_refused_while_an_update_claim_is_held_before_launch() {
     let (_dir, mut engine, fake, name) = running_hermes("0.23.1");
@@ -574,7 +574,7 @@ fn a_preview_and_its_check_are_refused_while_an_update_claim_is_held_before_laun
     assert_eq!(said.len(), 2);
     for said in said.iter() {
         assert!(
-            said.contains("a runtime update of sandbox home is already running, so this one did not start and nothing was changed"),
+            said.contains("a runtime update of sandbox home is already running, so this one did not start. No logical sandbox or update state was changed (local housekeeping may have occurred)"),
             "{said}"
         );
     }

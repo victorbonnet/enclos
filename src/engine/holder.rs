@@ -336,7 +336,7 @@ impl Engine {
         let Some(turn) = self.update_turn(name)? else {
             return Err(Error::Session {
                 what: format!(
-                    "a runtime update of sandbox {name} is already running, so this one did not start and nothing was changed: no service was stopped, no session ended and its log was kept. Run `enclos runtime update {name}` again once it has ended."
+                    "a runtime update of sandbox {name} is already running, so this one did not start. No logical sandbox or update state was changed (local housekeeping may have occurred): no service was stopped, no session ended and its log was kept. Run `enclos runtime update {name}` again once it has ended."
                 ),
             });
         };
@@ -710,7 +710,7 @@ fn named_output(rest: &str) -> Option<(u64, Option<u64>)> {
 fn unfinished_update(name: &SandboxName, what: &str) -> Error {
     Error::Session {
         what: format!(
-            "an earlier runtime update of sandbox {name} did not end (its process ended before it cleaned up, or its updater was not seen to end), and its updater may still run, so the sandbox was not {what} and nothing was changed. Run `enclos sandbox stop {name}`, which ends every session of it and clears this once nothing of that update runs, then run the command again."
+            "an earlier runtime update of sandbox {name} did not end (its process ended before it cleaned up, or its updater was not seen to end), and its updater may still run, so the sandbox was not {what}. No logical sandbox or update state was changed (local housekeeping may have occurred). Run `enclos sandbox stop {name}`, which ends every session of it and clears this once nothing of that update runs, then run the command again."
         ),
     }
 }
