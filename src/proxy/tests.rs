@@ -1493,12 +1493,26 @@ fn a_tunnel_whose_server_speaks_first_works_and_is_logged_as_not_tls() {
 }
 
 fn a_client_done_before_it_sent_anything_still_gets_the_servers_answer() {
+    let diagnostic =
+        ON_UNIX.get() && std::env::var_os("ENCLOS_PROXY_HALF_CLOSE_DIAGNOSTIC").is_some();
+    let started = Instant::now();
+    let (observed, server) = std::sync::mpsc::sync_channel(4);
     let listener = tcp_listener(Ipv4Addr::LOCALHOST);
     let port = listener.local_addr().unwrap().port();
     std::thread::spawn(move || {
-        if let Some(mut conn) = listener.incoming().flatten().next() {
+        let accepts = listener.incoming().inspect(|result| {
+            if diagnostic {
+                let accepted = result.as_ref().map(|_| ());
+                let _ = observed.try_send((started.elapsed(), format!("accept={accepted:?}")));
+            }
+        });
+        if let Some(mut conn) = accepts.flatten().next() {
             std::thread::sleep(Duration::from_millis(100));
-            let _ = conn.write_all(b"220 banner\r\n");
+            let written = conn.write_all(b"220 banner\r\n");
+            drop(conn);
+            if diagnostic {
+                let _ = observed.try_send((started.elapsed(), format!("write_all={written:?}")));
+            }
         }
     });
     let proxy = start(
@@ -1506,12 +1520,56 @@ fn a_client_done_before_it_sent_anything_still_gets_the_servers_answer() {
         LOCAL,
         loopback_is_global,
     );
-    let mut conn = tunnel(&proxy, "mail.example.com", port);
+    let (mut conn, reply) = send(
+        proxy.addr.clone(),
+        &format!("CONNECT mail.example.com:{port} HTTP/1.1\r\n\r\n"),
+    );
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
     conn.shutdown(std::net::Shutdown::Write).unwrap();
+    let shutdown_at = started.elapsed();
     let mut answer = String::new();
-    conn.read_to_string(&mut answer).unwrap();
+    let read = conn.read_to_string(&mut answer);
+    if diagnostic {
+        let read_at = started.elapsed();
+        // A live row starts with zero bytes. Only a finish supplies the
+        // final counters, and it can land just after the client reads EOF.
+        let (finished, events) = {
+            let events = proxy.log.0.lock().unwrap();
+            let finished = proxy.log.1.load(std::sync::atomic::Ordering::SeqCst);
+            (finished, events.clone())
+        };
+        eprintln!(
+            "half-close client: CONNECT tail={:?}, write shutdown={shutdown_at:?}, \
+             read ended={read_at:?}, result (Ok means EOF)={read:?}, bytes={:?}",
+            reply
+                .split_once("\r\n\r\n")
+                .map(|(_, tail)| tail.as_bytes()),
+            answer.as_bytes(),
+        );
+        eprintln!(
+            "half-close proxy after client read: finishes observed={finished}, events={events:?}"
+        );
+    }
+    let report_server = || {
+        // The server publishes the write result after dropping its socket.
+        let observations = std::iter::from_fn(|| server.recv_timeout(Duration::from_secs(2)).ok())
+            .take(4)
+            .collect::<Vec<_>>();
+        eprintln!("half-close server observations: {observations:?}");
+    };
+    if diagnostic && (read.is_err() || answer != "220 banner\r\n") {
+        report_server();
+        let finished = proxy.log.wait_finished(1);
+        eprintln!("half-close proxy after waiting on failure: events={finished:?}");
+    }
+    read.unwrap();
     assert_eq!(answer, "220 banner\r\n");
     let e = closed(&proxy);
+    if diagnostic {
+        report_server();
+        let finished = proxy.log.1.load(std::sync::atomic::Ordering::SeqCst);
+        eprintln!("half-close proxy after waiting: finishes observed={finished}, event={e:?}");
+    }
     assert_eq!(
         (e.verdict, e.reason, e.name_seen),
         (Verdict::Allowed, None, None)
