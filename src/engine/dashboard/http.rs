@@ -41,7 +41,6 @@ pub(super) struct Request {
     pub bytes: Vec<u8>,
     pub upgrade: bool,
     pub body: Body,
-    pub expect_continue: bool,
 }
 
 /// Generates a random 256-bit URL capability prefix (`/<64-hex>/`).
@@ -218,7 +217,6 @@ fn rewrite(bytes: &[u8], headers_end: usize, prefix: &str) -> io::Result<Request
     let mut upgrade_websocket = false;
     let mut upgrade_count = 0usize;
     let mut connection_upgrade = false;
-    let mut expect_continue = false;
     let mut content_length: Option<u64> = None;
     let mut content_length_invalid = false;
     let mut transfer_encoding_chunked: Option<bool> = None;
@@ -263,9 +261,6 @@ fn rewrite(bytes: &[u8], headers_end: usize, prefix: &str) -> io::Result<Request
         }
         if key.eq_ignore_ascii_case(b"connection") && has_upgrade_token(value) {
             connection_upgrade = true;
-        }
-        if key.eq_ignore_ascii_case(b"expect") && has_token(value, b"100-continue") {
-            expect_continue = true;
         }
         if key.eq_ignore_ascii_case(b"content-length") {
             if content_length.is_some() || content_length_invalid {
@@ -356,7 +351,6 @@ fn rewrite(bytes: &[u8], headers_end: usize, prefix: &str) -> io::Result<Request
         bytes: result,
         upgrade,
         body,
-        expect_continue,
     })
 }
 
@@ -858,8 +852,11 @@ impl Drop for StopUpload<'_> {
 
 /// Forwards interim responses until the runtime's final response, which it
 /// returns with `Referrer-Policy: no-referrer`, or `None` after too many
-/// interim responses. The body upload starts at once, or after a `100` when
-/// the client waits for one (`Expect: 100-continue`).
+/// interim responses. The body upload starts at once, even when the client
+/// asked for a `100` first (`Expect: 100-continue`): such a client may send
+/// its body before the `100`, and a runtime may wait for that body without
+/// ever sending one. A client that does wait simply sends nothing until the
+/// `100` is forwarded here, or until the final response stops the upload.
 fn await_final<'scope, 'env>(
     scope: &'scope Scope<'scope, 'env>,
     request: &'env Request,
@@ -868,28 +865,20 @@ fn await_final<'scope, 'env>(
     stop: &'env AtomicBool,
     upload: &mut Option<ScopedJoinHandle<'scope, io::Result<()>>>,
 ) -> io::Result<Option<Vec<u8>>> {
-    let mut started = !request.expect_continue;
-    if started {
-        *upload = start_upload(scope, request, client, upstream, stop)?;
-    }
+    *upload = start_upload(scope, request, client, upstream, stop)?;
     let mut pending = Vec::new();
     let mut interim_count = 0usize;
     loop {
         let answer = read_headers_after(&mut upstream, pending)?;
         let end = header_end(&answer).expect("read_headers_after found the terminator");
-        let Some(status) = response_status_code(&answer).filter(|&code| is_interim_status(code))
-        else {
+        if !response_status_code(&answer).is_some_and(is_interim_status) {
             return Ok(Some(with_no_referrer(&answer)));
-        };
+        }
         interim_count += 1;
         if interim_count > MAX_INTERIM_RESPONSES {
             return Ok(None);
         }
         client.write_all(&answer[..end])?;
-        if !started && status == 100 {
-            started = true;
-            *upload = start_upload(scope, request, client, upstream, stop)?;
-        }
         pending = answer[end..].to_vec();
     }
 }
@@ -1705,7 +1694,91 @@ mod tests {
     }
 
     #[test]
+    fn a_body_sent_before_the_100_reaches_a_runtime_that_waits_for_it() {
+        for (framing, first, rest) in FRAMINGS {
+            for late_continue in [false, true] {
+                let (mut browser, client, upstream, mut runtime) = connected();
+                let proxy = proxy(client, upstream);
+                // The browser asks for a 100 but does not wait for it, and the
+                // runtime reads the whole body before it sends anything.
+                browser
+                    .write_all(&[upload_headers(framing, true).as_slice(), first].concat())
+                    .unwrap();
+                let request = read_headers(&mut runtime).unwrap();
+                let end = header_end(&request).unwrap();
+                let mut body = request[end..].to_vec();
+                browser.write_all(rest).unwrap();
+                body.extend(read_until(&mut runtime, rest));
+                assert_eq!(body, [first, rest].concat(), "{framing}");
+                // A 100 sent after the body is still forwarded, before the
+                // final response.
+                if late_continue {
+                    runtime.write_all(CONTINUE).unwrap();
+                }
+                runtime.write_all(OK).unwrap();
+                let answer = read_until(&mut browser, b"\r\n\r\nok");
+                let response = if late_continue {
+                    answer
+                        .strip_prefix(CONTINUE)
+                        .unwrap_or_else(|| panic!("{framing}: {answer:?}"))
+                } else {
+                    &answer
+                };
+                assert_final(response, "HTTP/1.1 200 OK\r\n", "ok");
+                browser.shutdown(std::net::Shutdown::Write).unwrap();
+                runtime.shutdown(std::net::Shutdown::Write).unwrap();
+                let mut more = Vec::new();
+                runtime.read_to_end(&mut more).unwrap();
+                assert!(more.is_empty(), "{framing}: {more:?}");
+                proxy.join().unwrap().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn a_client_waiting_for_a_100_gets_the_final_response_sent_instead() {
+        for (framing, _, _) in FRAMINGS {
+            let (mut browser, client, upstream, mut runtime) = connected();
+            let proxy = proxy(client, upstream);
+            browser.write_all(&upload_headers(framing, true)).unwrap();
+            let _request = read_headers(&mut runtime).unwrap();
+            // The runtime refuses the body without a 100, so the browser,
+            // still waiting for one, never sends it.
+            runtime.write_all(&EARLY_413[CONTINUE.len()..]).unwrap();
+            let response = read_until(&mut browser, b"\r\n\r\nno");
+            assert_final(&response, "HTTP/1.1 413 Content Too Large\r\n", "no");
+            browser.shutdown(std::net::Shutdown::Write).unwrap();
+            runtime.shutdown(std::net::Shutdown::Write).unwrap();
+            let mut more = Vec::new();
+            runtime.read_to_end(&mut more).unwrap();
+            assert!(more.is_empty(), "{framing}: {more:?}");
+            proxy.join().unwrap().unwrap();
+        }
+    }
+
+    #[test]
     fn an_upload_refused_by_the_runtime_leaves_its_answer_readable() {
+        let (mut browser, client, upstream, mut runtime) = connected();
+        upstream.set_read_timeout(Some(HEADER_WAIT)).unwrap();
+        // The runtime answers and closes without reading the body, so the
+        // first write of the body to it is refused rather than left waiting.
+        runtime.write_all(&EARLY_413[CONTINUE.len()..]).unwrap();
+        drop(runtime);
+        browser.write_all(b"ab").unwrap();
+        let stop = AtomicBool::new(false);
+        let error = upload_body(Upload::Length(5), &client, &upstream, &stop).unwrap_err();
+        assert!(!waited(&error), "{error:?}");
+        let answer = read_headers(&mut &upstream).unwrap();
+        assert!(answer.starts_with(b"HTTP/1.1 413 "), "{answer:?}");
+    }
+
+    /// A refused upload ends only the runtime's read of the body: the runtime
+    /// can still answer afterwards. Linux refuses a write to a Unix socket
+    /// whose peer shut down reading; macOS accepts it, so the upload there
+    /// would wait for the rest of the body instead of failing.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_runtime_that_stopped_reading_can_answer_after_refusing_the_upload() {
         let (mut browser, client, upstream, mut runtime) = connected();
         upstream.set_read_timeout(Some(HEADER_WAIT)).unwrap();
         runtime.shutdown(std::net::Shutdown::Read).unwrap();
@@ -1838,20 +1911,25 @@ mod tests {
     }
 
     #[test]
-    fn request_framing_records_body_and_expect_continue() {
+    fn request_framing_records_body() {
         let parsed = |raw: &[u8]| {
             let end = header_end(raw).unwrap();
             rewrite(raw, end, "/capability/").unwrap()
         };
         let r = parsed(b"GET /capability/ HTTP/1.1\r\nHost: localhost\r\n\r\n");
         assert_eq!(r.body, Body::None);
-        assert!(!r.expect_continue);
 
+        // `Expect` does not change the framing and is passed on as sent.
         let r = parsed(
             b"POST /capability/ HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nExpect: 100-Continue\r\n\r\nab",
         );
         assert_eq!(r.body, Body::Length(3));
-        assert!(r.expect_continue);
+        let expect: &[u8] = b"\r\nExpect: 100-Continue\r\n";
+        assert!(
+            r.bytes.windows(expect.len()).any(|line| line == expect),
+            "{:?}",
+            String::from_utf8_lossy(&r.bytes)
+        );
 
         let r = parsed(
             b"POST /capability/ HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\n",
