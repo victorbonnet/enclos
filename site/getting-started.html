@@ -96,7 +96,7 @@
 <span class="comment"># what is in force, and every version so far</span>
 <span class="command">enclos policy show lab</span>
 <span class="command">enclos policy history lab</span></code></pre></div>
-      <p>Set <code>mode = "allowlist"</code> under <code>[network]</code> to keep a sandbox to the hosts you list and those its runtime needs. A change to the network applies at once. A change to what the sandbox may write waits as the pending policy while sessions run; <code>enclos --yes policy apply lab</code> restarts the sandbox into it. <a href="./policy-compilation.html">How a policy compiles</a> explains why, and lists <a href="./policy-compilation.html#settings">every setting</a>.</p>
+      <p>Set <code>mode = "allowlist"</code> under <code>[network]</code> to keep a sandbox to the hosts you list and those its runtime needs. A change to the network alone applies at once, running sessions included. An edit that also changes what the sandbox may write, whether it may listen, its secrets or its limits applies at once only when no session runs; otherwise the whole edit, its network part included, waits as the pending policy, and <code>enclos --yes policy apply lab</code> restarts the sandbox into it (without <code>--yes</code>, it stops if the restart would end a session you started). While a change waits, a network-only edit still applies at once unless the waiting change also changes the network. <a href="./policy-compilation.html">How a policy compiles</a> explains why, and lists <a href="./policy-compilation.html#settings">every setting</a>.</p>
 
       <h2>Run more than one</h2>
       <p>To add a sandbox, repeat the steps with another name. Each one has its own Hermes install, login, policy and proxy, and cannot read the others’ files.</p>

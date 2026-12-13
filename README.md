@@ -112,7 +112,7 @@ The [getting started guide](docs/getting-started.md) explains each step and what
 
 To open Hermes's dashboard, run `enclos dashboard lab` and keep it running until Ctrl-C. Enclos prints a protected address; on macOS its full path is a credential, so keep it private. The gateway's own port withholds the browser token and is not a usable dashboard. On macOS this build uses a private inherited socket ([ADR 0063](docs/adr/0063-a-dashboard-on-macos-uses-a-private-inherited-socket.md)); Linux uses its namespace relay.
 
-For ongoing work, see [Operating several agents](docs/agent-operations.md) for a minimal sandbox, a pause rehearsal and a sleeping phone check on main.
+For ongoing work, see [Operating several agents](docs/agent-operations.md) for a minimal sandbox, a pause rehearsal and a sleeping phone check.
 
 ## From Claude Code or Codex
 
