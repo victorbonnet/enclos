@@ -402,13 +402,17 @@ jobs:
           RELEASE_VERSION: ${{ needs.build.outputs.version }}
           NOTES_FILE: notes/release-notes.md
         run: |
-          # The notes the notes job picked. Without them, stop before creating
-          # or publishing anything: a draft an earlier attempt left stays a
-          # draft, with whatever notes it has, since nothing here can check
-          # them. Rerunning all the jobs picks the notes again.
+          # The notes the notes job picked. A missing notes artifact already
+          # fails its download step above, so this only catches a downloaded
+          # artifact without the file or with an empty one. Either way, stop
+          # before creating or publishing anything: a draft an earlier attempt
+          # left stays a draft, with whatever notes it has, since nothing here
+          # can check them. GitHub allows rerunning all the jobs, which picks
+          # the notes again, for 30 days after the run started; past that,
+          # change nothing and ask the owner (docs/releases.md).
           if [[ ! -f "$NOTES_FILE" || ! -s "$NOTES_FILE" ]]; then
             echo "No release notes at $NOTES_FILE; refusing to create or publish release $RELEASE_TAG." >&2
-            echo "A draft of it, if any, stays a draft. Rerun all jobs so the notes job picks the notes again." >&2
+            echo "A draft of it, if any, stays a draft. Rerun all jobs so the notes job picks the notes again; GitHub allows that for 30 days after the run started. Past that, change nothing and ask the owner (docs/releases.md)." >&2
             exit 1
           fi
           # A prerelease has a suffix after `-`; build metadata after `+`

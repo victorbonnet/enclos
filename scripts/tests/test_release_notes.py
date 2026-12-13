@@ -557,8 +557,10 @@ class WorkflowRunTests(unittest.TestCase):
         self.assertEqual(self.github_release(), {"draft": False, "body": NOTES["0.7.0-rc.1"]})
 
     def test_a_draft_without_the_notes_artifact_stays_a_draft(self):
-        # The notes artifact is gone: nothing can check the draft's notes,
-        # so nothing is uploaded, edited or published.
+        # No notes file reaches the publish script: nothing can check the
+        # draft's notes, so nothing is uploaded, edited or published. (In a
+        # hosted run, a missing notes artifact fails its download step before
+        # this script; this covers the script's own guard.)
         self.existing(draft=True, body=OTHER_NOTES)
         result = self.publish("v0.6.0", "0.6.0")
         self.assertEqual(result.returncode, 1)
@@ -569,8 +571,8 @@ class WorkflowRunTests(unittest.TestCase):
         self.assertEqual(self.github_release(), {"draft": True, "body": OTHER_NOTES})
 
     def test_a_draft_without_the_notes_artifact_is_published_once_rerun(self):
-        # Rerunning all jobs: the notes job picks the file again, and
-        # publish applies it to the draft.
+        # Rerunning all jobs, within GitHub's 30-day rerun window: the notes
+        # job picks the file again, and publish applies it to the draft.
         self.existing(draft=True, body=OTHER_NOTES)
         self.assertEqual(self.publish("v0.6.0", "0.6.0").returncode, 1)
         self.release("v0.6.0")
