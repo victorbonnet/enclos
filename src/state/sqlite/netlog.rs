@@ -143,17 +143,25 @@ pub fn denied(
     denied_from(conn, sandbox, false)
 }
 
-pub(super) fn denied_from(
-    conn: &Connection,
-    sandbox: &SandboxName,
-    exclude_probes: bool,
-) -> Result<Vec<DeniedDestination>, ReadError> {
+/// The refused destinations of sandbox `?1`, grouped. Its `verdict='denied'`
+/// term is what lets SQLite read the `net_events_denied` index alone.
+pub(super) fn denied_sql(exclude_probes: bool) -> String {
     let filter = if exclude_probes {
         " AND NOT EXISTS (SELECT 1 FROM probe_sources.events p WHERE p.event=net_events.id AND p.sandbox=net_events.sandbox AND p.at=net_events.at)"
     } else {
         ""
     };
-    let mut stmt=conn.prepare(&format!("SELECT host, port, reason, COUNT(*), MIN(at), MAX(at) FROM net_events WHERE sandbox=?1 AND verdict='denied'{filter} GROUP BY host,port,reason ORDER BY MAX(at) DESC"))?;
+    format!(
+        "SELECT host, port, reason, COUNT(*), MIN(at), MAX(at) FROM net_events WHERE sandbox=?1 AND verdict='denied'{filter} GROUP BY host,port,reason ORDER BY MAX(at) DESC"
+    )
+}
+
+pub(super) fn denied_from(
+    conn: &Connection,
+    sandbox: &SandboxName,
+    exclude_probes: bool,
+) -> Result<Vec<DeniedDestination>, ReadError> {
+    let mut stmt = conn.prepare(&denied_sql(exclude_probes))?;
     let mut rows = stmt.query(params![sandbox.as_str()])?;
     let mut denied = Vec::new();
     while let Some(row) = rows.next()? {

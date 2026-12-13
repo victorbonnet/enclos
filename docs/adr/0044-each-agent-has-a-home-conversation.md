@@ -1,12 +1,12 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # Each agent has a Home conversation, the runtime's home channel
 
-Runtimes send some messages to no conversation in particular: Hermes delivers to its **home channel** a cron job that has no chat of its own, `send_message` with no target, and its own notices (gateway online, shutting down, low disk, a stranger writing). A person sets that channel with `/sethome` in a chat. In the mobile app ([0042](0042-a-bridge-on-each-host-serves-the-mobile-app.md), proposed) each conversation is its own chat, so Hermes asked for `/sethome` at the start of every new conversation, an ordinary conversation then collected its notices, and the bridge stored what came for a chat it did not know without anyone to deliver it to.
+Runtimes send some messages to no conversation in particular: Hermes delivers to its **home channel** a cron job that has no chat of its own, `send_message` with no target, and its own notices (gateway online, shutting down, low disk, a stranger writing). A person sets that channel with `/sethome` in a chat. In the mobile app ([0042](0042-a-bridge-on-each-host-serves-the-mobile-app.md)) each conversation is its own chat, so Hermes asked for `/sethome` at the start of every new conversation, an ordinary conversation then collected its notices, and the bridge stored what came for a chat it did not know without anyone to deliver it to.
 
-Decision (proposed): **each agent has one Home conversation**, which the bridge makes and keeps:
+Decision: **each agent has one Home conversation**, which the bridge makes and keeps:
 
 - Its id is fixed, `home.<sandbox>.<agent>`, so the bridge and the runtime agree without asking. `enclos runtime configure --channel app` gives it to the runtime as its home channel (Hermes: `MOBILE_APP_HOME_CHANNEL`), and the bridge names it again in its `hello` to the plugin. `/sethome` is answered, not run.
 - It belongs to the **host's person**: the person of the first device paired with `enclos app pair` at the host's own terminal, which the bridge keeps. The terminal says so before it asks to accept that device. The transport is not asked whose host this is: a tagged node has no user login, and the person at the terminal is the one who decides. Before any device is paired, Home has no owner and keeps what comes for it. It is named Home, so the runtime's names do not replace it, and no device may start one.

@@ -1,4 +1,4 @@
-"""Task events (ADR 0071, proposed; docs/protocol.md, Task events): Hermes's
+"""Task events (ADR 0071; docs/protocol.md, Task events): Hermes's
 kanban pings, sent to the app as task lines rather than as the agent talking.
 
 Hermes subscribes the conversation that asks for a task (`notify+wake`), and

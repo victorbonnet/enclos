@@ -1132,6 +1132,47 @@ class AdapterTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.adapter._spoken_waiting)
         writer.close()
 
+    async def test_a_spoken_turn_is_said_to_its_end_while_a_second_one_waits(self):
+        reader, writer = await self.bridge()
+        await self.spoken_hello(reader, writer)
+        first = line("message.in", conversation="c-1", person="alice@example.com", text="First.", spoken=True)
+        writer.write(first)
+        await writer.drain()
+        await self.frames(reader, 1)
+        self.assertEqual(self.adapter._spoken_turn("c-1"), json.loads(first)["id"])
+        with patch.object(self.adapter, "_session_busy", return_value=True):
+            second = line("message.in", conversation="c-1", person="alice@example.com", text="Second.", spoken=True)
+            writer.write(second)
+            await writer.drain()
+            await self.frames(reader, 1)
+        a, b = self.adapter.received
+        # The first is still the one answered: its reply is said as its own
+        self.assertEqual(self.adapter._spoken_turn("c-1"), a.message_id)
+        await self.adapter.play_tts(chat_id="c-1", audio_path=self.audio("first.mp3"))
+        [said] = await self.frames(reader, 1)
+        self.assertEqual((said["spoken"], said["reply_to"]), (True, a.message_id))
+        # It ends while the second waits: nothing is said until the second starts
+        await self.adapter.on_processing_complete(a, None)
+        self.assertFalse(self.adapter._should_auto_tts_for_chat("c-1"))
+        await self.adapter.on_processing_start(b)
+        self.assertEqual(self.adapter._spoken_turn("c-1"), b.message_id)
+        await self.adapter.on_processing_complete(b, None)
+        self.assertFalse(self.adapter._should_auto_tts_for_chat("c-1"))
+        # A typed message that comes while a spoken turn runs leaves it said; its own
+        # turn, once Hermes starts it, is not
+        writer.write(line("message.in", conversation="c-1", person="alice@example.com", text="Third.", spoken=True))
+        await writer.drain()
+        await self.frames(reader, 1)
+        with patch.object(self.adapter, "_session_busy", return_value=True):
+            writer.write(line("message.in", conversation="c-1", person="alice@example.com", text="typed"))
+            await writer.drain()
+            await self.frames(reader, 1)
+        c, d = self.adapter.received[2:]
+        self.assertEqual(self.adapter._spoken_turn("c-1"), c.message_id)
+        await self.adapter.on_processing_start(d)
+        self.assertFalse(self.adapter._should_auto_tts_for_chat("c-1"))
+        writer.close()
+
     async def test_a_spoken_turn_stopped_while_its_clip_is_transcribed_starts_no_turn(self):
         import threading
         reader, writer = await self.bridge()

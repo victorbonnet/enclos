@@ -48,7 +48,7 @@ export function readToken(file) {
 function digest(value) { return createHash('sha256').update(JSON.stringify(value)).digest('hex'); }
 
 export class ChannelTransport {
-  constructor(account, { onMessage, onControl, onHello, onStop = () => {}, capabilities = [], canDeliver = () => true, supportsAttachments = false, admit = () => {}, voice }) {
+  constructor(account, { onMessage, onControl, onHello, onStop = () => {}, capabilities = [], canDeliver = () => true, admit = () => {}, voice }) {
     this.account = account;
     this.onMessage = onMessage;
     // Refuses a message (by throwing) before it binds a route or leaves a receipt.
@@ -60,7 +60,6 @@ export class ChannelTransport {
     this.bridgeCapabilities = new Set();
     this.bridgeHello = undefined;
     this.canDeliver = canDeliver;
-    this.supportsAttachments = supportsAttachments;
     // Spoken turns: { takes(hello), clips } when the runtime can hear and
     // speak. The voice clip of one is the only file this channel receives.
     this.voice = voice;
@@ -387,8 +386,11 @@ export class ChannelTransport {
   }
 
   async accept(incoming) {
-    if (incoming.attachments?.length && !this.supportsAttachments) throw new ProtocolError('unsupported', 'this channel does not yet accept attachments');
-    const hash = digest([incoming.conversation, incoming.person, incoming.text, ...(incoming.attachments?.length ? [incoming.attachments] : []),
+    // The bridge sends a person's files (`files`, then `message.part`) only to a plugin that names
+    // `incoming_files`, which this one does not: the one file it takes is the voice clip of a spoken
+    // turn (ADR 0085, proposed). `attachments` is an agent's field, never a person's.
+    if ((incoming.files?.length && incoming.spoken !== true) || incoming.attachments?.length) throw new ProtocolError('unsupported', 'this channel does not take files yet');
+    const hash = digest([incoming.conversation, incoming.person, incoming.text,
       ...(incoming.spoken === true ? [{ spoken: true, files: incoming.files ?? [] }] : [])]);
     const old = this.state.receipts[incoming.id];
     if (old) {

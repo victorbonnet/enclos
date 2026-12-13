@@ -10,7 +10,7 @@ So an agent comes in only from an export the user made with the runtime's own co
 
 This narrows [0001](0001-manage-only-created-sandboxes.md): enclos still never looks for agents on the host; it imports one only from an archive the user names.
 
-[Proposed ADR 0061](0061-agent-exports-include-enclos-presentation.md) proposes an extension for complete Enclos exports; this accepted decision remains in force for raw runtime imports until that proposal is accepted.
+[ADR 0061](0061-agent-exports-include-enclos-presentation.md) extends this for complete Enclos exports; this decision remains in force for raw runtime imports.
 
 ## Considered options
 

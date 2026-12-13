@@ -58,9 +58,9 @@ pub struct SecretError {
 /// `service`, which names the enclos install; on Linux libsecret when a
 /// Secret Service answers, else `file`.
 pub fn host(service: String, file: PathBuf) -> Box<dyn Stores> {
-    match cfg!(target_os = "macos") {
-        true => Box::new(keychain::Keychain::from_env(service)),
-        false => Box::new(Picked::new(
+    match crate::layout::Os::current() {
+        crate::layout::Os::MacOs => Box::new(keychain::Keychain::from_env(service)),
+        crate::layout::Os::Linux => Box::new(Picked::new(
             Box::new(libsecret::Libsecret::from_env(service)),
             Box::new(file::FileStore::new(file)),
         )),

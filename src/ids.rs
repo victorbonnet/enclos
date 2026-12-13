@@ -1,5 +1,6 @@
-//! New ids for messages and conversations: random, as UUIDs are, read from
-//! the system's random source.
+//! New ids and random bytes, read from the system's random source: for the
+//! bridge's messages and conversations, and for what the engine names
+//! (an export, a claim, a probe). It belongs to neither.
 
 /// `n` bytes from the system's random source.
 pub fn random_bytes(n: usize) -> std::io::Result<Vec<u8>> {

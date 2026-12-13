@@ -211,7 +211,7 @@ impl Hub {
             return self
                 .audience
                 .lock()
-                .expect("not poisoned")
+                .unwrap_or_else(crate::bridge::poisoned)
                 .as_ref()
                 .and_then(|by_person| by_person.get(_person))
                 .cloned();
@@ -231,7 +231,7 @@ impl Hub {
         let photos = store.avatar_metadata().unwrap_or_default();
         let names = store.agent_name_metadata().unwrap_or_default();
         let host = store.host_person().map_err(|e| e.to_string())?;
-        let plugins = self.plugins.lock().expect("not poisoned");
+        let plugins = self.plugins.lock().unwrap_or_else(crate::bridge::poisoned);
         Ok(self
             .agents()
             .iter()
@@ -355,7 +355,7 @@ impl Hub {
         let message = photo_message(agent, saved.clone(), String::new());
         match host {
             Ok(host) => {
-                let devices = self.devices.lock().expect("not poisoned");
+                let devices = self.devices.lock().unwrap_or_else(crate::bridge::poisoned);
                 for (id, (person, sender, _)) in devices.iter() {
                     if id != &device.id
                         && self.sees_agent_with_host(host.as_deref(), person, agent)

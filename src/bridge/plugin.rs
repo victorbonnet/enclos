@@ -17,7 +17,7 @@ use enclos_protocol::{
     ConversationId, DecodeError, Envelope, MAX_MESSAGE_BYTES, MessageId, Person, encode_line,
 };
 
-use super::ids::new_id;
+use crate::ids::new_id;
 
 /// How long the plugin has, in all, to answer the bridge's `hello`.
 pub(super) const HELLO_TIMEOUT: Duration = Duration::from_secs(10);

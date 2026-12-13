@@ -24,7 +24,8 @@ The generic concept is the spoken turn: a person's message that came as speech a
 - A runtime approval is not decided by voice. The transcript comes from inside the sandbox, so a spoken "yes" would be the sandbox reporting the person's consent, which a signed decision exists to prevent ([ADR 0060](0060-the-bridge-signs-runtime-approval-decisions.md), proposed). The plugin gives a transcript the checks a typed message gets; the app announces an approval and leaves it for the screen. Deciding by voice needs the confirmation recognised on the device, and its own ADR.
 - What a typed message may do, a spoken one may: on Hermes a spoken "yes" answers a command confirmation (as before `/new`), which grants the agent nothing.
 - On Hermes, audio the agent itself sends during a spoken turn (its own `text_to_speech`) is taken as the spoken reply.
-- `message.heard` is not kept by the plugin until acknowledged: if it is lost on the plugin leg, the conversation shows the spoken message without its words. Once the bridge has the words, a device that missed them is told again at its next sync.
+- `message.heard` is not kept by the plugin until acknowledged: if it is lost on the plugin leg, the conversation shows the spoken message without its words. Once the bridge has the words, a device that missed them is told again at its next sync, for its person's latest 20 heard spoken messages; older ones stay without words on that device until it syncs from the start. Following transcripts as updates of their own was not built: a phone in voice mode is connected when its words come.
+- A device knows its own spoken turn by `message.stored`, which the bridge sends to the device that sent it with the `seq` it was stored as: a `message` names no device, and two phones' clips can have the same size.
 - A spoken turn stored for a plugin that no longer names `voice` is refused, not kept: kept, it would hold its conversation's later messages.
 
 ## To verify

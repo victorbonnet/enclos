@@ -1,5 +1,5 @@
 //! Tasks and agent activity, as an agent's plugin reports them
-//! (`docs/protocol.md`, Tasks and agent activity; ADR 0068, proposed):
+//! (`docs/protocol.md`, Tasks and agent activity; ADR 0068):
 //! checked against the connection, cleaned, kept and passed on.
 use super::*;
 use enclos_protocol::task::{Activity, Task};
@@ -28,7 +28,7 @@ impl Hub {
         activity: Activity,
     ) {
         let before = {
-            let mut current = self.activity.lock().expect("not poisoned");
+            let mut current = self.activity.lock().unwrap_or_else(crate::bridge::poisoned);
             if current.get(agent).is_some_and(|(g, _)| *g > generation) {
                 return;
             }
@@ -52,7 +52,7 @@ impl Hub {
     /// it closed, and no plugin is left to say the agent stopped.
     pub(super) fn end_activity(&self, store: Option<&Store>, agent: &str, generation: u64) {
         let before = {
-            let mut current = self.activity.lock().expect("not poisoned");
+            let mut current = self.activity.lock().unwrap_or_else(crate::bridge::poisoned);
             if current.get(agent).is_none_or(|(g, _)| *g != generation) {
                 return;
             }
@@ -91,7 +91,7 @@ impl Hub {
         let people: HashSet<String> = self
             .devices
             .lock()
-            .expect("not poisoned")
+            .unwrap_or_else(crate::bridge::poisoned)
             .values()
             .map(|(person, _, _)| person.clone())
             .collect();
@@ -148,7 +148,7 @@ impl Hub {
         let current: Vec<(String, Activity)> = self
             .activity
             .lock()
-            .expect("not poisoned")
+            .unwrap_or_else(crate::bridge::poisoned)
             .iter()
             .map(|(agent, (_, activity))| (agent.clone(), activity.clone()))
             .collect();

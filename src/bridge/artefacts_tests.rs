@@ -1,4 +1,4 @@
-//! Tests for the per-sandbox artefacts folder (ADR 0078, proposed).
+//! Tests for the per-sandbox artefacts folder (ADR 0078).
 
 use super::*;
 use crate::bridge::server::artefacts::{

@@ -21,3 +21,12 @@ Explicit plugin errors naming a stored incoming file operation now settle pendin
 Native capture is shielded through completion before active staging is released. A definitive refusal before the native write emits a correlated error; cancellation or a write with an uncertain outcome does not announce terminal failure. Owner-accepted limitation: in the rare case where the native chat is deleted during native handoff, a typed not-found error can report terminal failure and release plugin staging even though the runtime may already have committed. This limitation is not fixed; generic store errors remain uncertain, and no other authority, safety, lifetime or retry invariant is excepted. Failure to save the diagnostic receipt marker after admission does not undo admission or request a resend. New immutable-capture staging manifests permit expiry after 24 hours even across the commit-to-marker crash gap. Older pending staging without that manifest remains conservatively retained; it has no equivalent bounded-lifetime guarantee.
 
 Image arrival checks enter the producer's owning profile scope before loading configuration or resolving the conversation model. The conversation resolver is a compatibility-guarded private Hermes seam; image routing and auxiliary requirement checks use public Hermes functions. Synthetic tests hold execution scheduling and substitute runtime scope/client-construction seams; they do not demonstrate a native app turn or model perception.
+
+## Runtimes
+
+Generic: a person's files reach an agent with their message; the plugin that names `incoming_files` receives them (`files`, then `message.part`) and gives them to its runtime.
+
+- **Hermes**: as this ADR describes.
+- **OpenClaw**: not supported, because its channel plugin does not take files in the protocol's shape yet. It names no `incoming_files` and refuses a `message.in` that carries files as `unsupported`. Sending an agent's files to a person works.
+
+What a person sees where it is missing: the app does not offer to attach files to a conversation with such an agent, and a stored message with files waits for a plugin that takes them (`docs/protocol.md`, Sending files).

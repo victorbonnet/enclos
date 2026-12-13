@@ -30,7 +30,9 @@ pub enum Operation {
     },
 }
 
-const MOBILE_RUNTIMES: [RuntimeKind; 2] = [RuntimeKind::Hermes, RuntimeKind::OpenClaw];
+/// The runtimes a device may ask to install: every one this enclos knows,
+/// so a new runtime is not added here by hand.
+const MOBILE_RUNTIMES: [RuntimeKind; RuntimeKind::ALL.len()] = RuntimeKind::ALL;
 
 impl Operation {
     pub fn create(sandbox: &str, template: &str) -> Result<Self, String> {

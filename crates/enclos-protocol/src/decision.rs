@@ -1,4 +1,4 @@
-//! Signed decisions (ADR 0060, proposed; `docs/protocol.md`, Runtime
+//! Signed decisions (ADR 0060; `docs/protocol.md`, Runtime
 //! approvals): the bridge signs each person's runtime-approval decision it
 //! passes to an agent's channel plugin, with a key no sandbox reads, and the
 //! plugin acts on a decision only with that signature. The plugin token
@@ -15,8 +15,8 @@
 //! ECDSA P-256 with SHA-256, `r` then `s`, 64 bytes, in base64url without
 //! padding; the public key is SEC1 uncompressed, 65 bytes, encoded the same.
 //!
-//! The same key signs one other statement, under its own label (ADR 0077,
-//! proposed): a message the host's person sent from a paired device in a
+//! The same key signs one other statement, under its own label (ADR 0077):
+//! a message the host's person sent from a paired device in a
 //! direct conversation, so that a channel can give that turn its runtime's
 //! owner authority. Its fields are [`HOST_MESSAGE_LABEL`], the agent, the
 //! conversation, the message's id, the person, the text and the signing
@@ -107,7 +107,7 @@ impl Decision<'_> {
 }
 
 /// A message of the host's person, field by field, as its statement holds
-/// it (ADR 0077, proposed).
+/// it (ADR 0077).
 #[derive(Debug, Clone, Copy)]
 pub struct HostMessage<'a> {
     /// The agent it is for, `sandbox/agent`.

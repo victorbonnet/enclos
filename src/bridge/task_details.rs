@@ -132,7 +132,7 @@ impl Hub {
         // simply not be open yet.
         let opened = self.plugin(&agent);
         let found = {
-            let plugins = self.plugins.lock().expect("not poisoned");
+            let plugins = self.plugins.lock().unwrap_or_else(crate::bridge::poisoned);
             plugins.get(&agent).map(|plugin| {
                 (
                     Arc::clone(&plugin.out),
@@ -180,7 +180,10 @@ impl Hub {
                 )
             })?;
         {
-            let mut requests = self.task_details.lock().expect("not poisoned");
+            let mut requests = self
+                .task_details
+                .lock()
+                .unwrap_or_else(crate::bridge::poisoned);
             if requests.pending.len() >= MAX_PENDING {
                 return Err(failure(
                     original,
@@ -205,13 +208,13 @@ impl Hub {
         }
         let sent = out
             .lock()
-            .expect("not poisoned")
+            .unwrap_or_else(crate::bridge::poisoned)
             .writer
             .send_with_id(rpc.clone(), FromBridge::TaskGet { task, held });
         if let Err(e) = sent {
             self.task_details
                 .lock()
-                .expect("not poisoned")
+                .unwrap_or_else(crate::bridge::poisoned)
                 .pending
                 .remove(rpc.as_str());
             return Err(failure(
@@ -225,7 +228,10 @@ impl Hub {
 
     /// Takes the read `of` names, if it was sent to `agent` on `connection`.
     fn take_task_get(&self, agent: &str, connection: &str, of: &MessageId) -> Option<Pending> {
-        let mut requests = self.task_details.lock().expect("not poisoned");
+        let mut requests = self
+            .task_details
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned);
         let ours = requests
             .pending
             .get(of.as_str())
@@ -286,7 +292,10 @@ impl Hub {
     /// The agent's channel closed: the reads sent on it get no answer.
     pub(super) fn task_details_disconnected(&self, store: &Store, agent: &str, connection: &str) {
         let pending: Vec<Pending> = {
-            let mut requests = self.task_details.lock().expect("not poisoned");
+            let mut requests = self
+                .task_details
+                .lock()
+                .unwrap_or_else(crate::bridge::poisoned);
             let keys: Vec<String> = requests
                 .pending
                 .iter()
@@ -310,7 +319,10 @@ impl Hub {
     /// Every second: ends the reads the runtime left unanswered.
     pub(super) fn expire_task_gets(&self, store: &Store) {
         let pending: Vec<Pending> = {
-            let mut requests = self.task_details.lock().expect("not poisoned");
+            let mut requests = self
+                .task_details
+                .lock()
+                .unwrap_or_else(crate::bridge::poisoned);
             let keys: Vec<String> = requests
                 .pending
                 .iter()
@@ -373,7 +385,7 @@ impl Hub {
         if let Some((owner, sender, _)) = self
             .devices
             .lock()
-            .expect("not poisoned")
+            .unwrap_or_else(crate::bridge::poisoned)
             .get(&pending.device)
             && owner == &pending.person
         {

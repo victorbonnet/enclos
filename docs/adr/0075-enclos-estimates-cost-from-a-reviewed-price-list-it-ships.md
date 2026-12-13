@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # enclos estimates cost from a reviewed price list it ships

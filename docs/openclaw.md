@@ -1,6 +1,6 @@
 # OpenClaw on a Mac
 
-This guide uses the M5 OpenClaw CLI adapter. CI targets OpenClaw 2026.12.3
+This guide uses the M5 OpenClaw CLI adapter. CI targets OpenClaw 2026.12.8
 for channel SDK tests. Source observations cited for 2026.11.5 remain
 unverified for later releases.
 The steps below create sandbox `claw` with agents `main` and `scout`. Use the Mac
@@ -386,8 +386,9 @@ OpenClaw is not recorded.
 
 It also keeps any value you set, `true` included, through `agent add`, imports
 and upgrades. An upgrade runs `openclaw doctor --fix --non-interactive`, which
-may rewrite `openclaw.json`; the current OpenClaw release (2026.12.4, probed)
-keeps `allowLegacyAuth: false` through that rewrite. An export never carries the
+may rewrite `openclaw.json`; a probe against OpenClaw 2026.12.4 confirmed that
+release kept `allowLegacyAuth: false` through the rewrite. OpenClaw 2026.12.8 has
+not been live-probed for this behavior. An export never carries the
 `browser` section, and one whose shared settings do is refused as host-owned
 configuration. OpenClaw 2026.11.6
 documents `true` as its default for a migration window, to be set to `false`
@@ -520,14 +521,14 @@ One linked plugin package lives at `~/.enclos-openclaw` in the sandbox; native
 accounts have separate sockets, protected credential paths and durable state.
 The canonical binder preserves unrelated bindings and rejects another agent's
 claim on the exact route. Accounts are enabled only after binding succeeds.
-App configuration grants conversation access to the enclos plugin before
+App configuration grants conversation access to the channel plugin before
 activation, as required by the native SDK's policy-context hook. The hook adds
 the host's policy context only to enclos-owned turns.
 
 App configuration also adds `enclos:host` to `commands.ownerAllowFrom`, after
 the sandbox's other owners, which it keeps, just before it enables the account
-([ADR 0077](adr/0077-the-hosts-person-speaks-to-openclaw-with-its-owner-authority.md),
-proposed). The channel passes a message to OpenClaw from the sender `host` only
+([ADR 0077](adr/0077-the-hosts-person-speaks-to-openclaw-with-its-owner-authority.md)).
+The channel passes a message to OpenClaw from the sender `host` only
 when the bridge signed it as the host's person's, in a direct conversation.
 By OpenClaw 2026.11.5's source, those turns, Home's included, then have its
 owner-only tools, such as `automations` for the agent's scheduled jobs; other

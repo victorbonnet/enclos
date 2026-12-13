@@ -1,4 +1,4 @@
-//! Task events (ADR 0071, proposed; `docs/protocol.md`, Task events): a
+//! Task events (ADR 0071; `docs/protocol.md`, Task events): a
 //! change of a task that its runtime announces to a conversation (Hermes's
 //! kanban notifier pings the conversation that asked for the task). The
 //! plugin sends it as a `message.out` of `kind: "task_event"` that keeps

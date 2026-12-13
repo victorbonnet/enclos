@@ -1,12 +1,12 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # Routines stay with the runtime
 
 The mobile app needs to manage an agent's scheduled work, as Hermes's Routines screens do. Hermes already owns its schedules, execution, output and delivery; copying them into the bridge would create two schedulers whose definitions and state could disagree.
 
-Decision (proposed): a **routine belongs to its agent's runtime**. An optional `routines` channel capability exposes typed, correlated management requests through the bridge. The runtime keeps the definitions, validates schedules, executes work under its existing sandbox policy and reports observed run state. The phone is an editor, and the bridge authorizes and routes requests; neither schedules work. A future OpenClaw plugin can implement the same contract with its own scheduler.
+Decision: a **routine belongs to its agent's runtime**. An optional `routines` channel capability exposes typed, correlated management requests through the bridge. The runtime keeps the definitions, validates schedules, executes work under its existing sandbox policy and reports observed run state. The phone is an editor, and the bridge authorizes and routes requests; neither schedules work. A future OpenClaw plugin can implement the same contract with its own scheduler.
 
 Managing routines initially requires the host's person on a still-paired device, because a runtime's routine store is shared by an agent, rather than owned by an app conversation. App delivery targets are limited to that person's direct or Home conversations with that same agent. Routines with external runtime-native destinations are shown read-only, preserving those settings. Choosing a script or working directory does not widen the sandbox's policy.
 

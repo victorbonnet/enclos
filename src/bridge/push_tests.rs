@@ -295,14 +295,7 @@ fn a_push_carries_strings_alone_and_a_preview_only_its_device_opens() {
         open(&test_push_key(), &fields, &sealed).unwrap(),
         job("d-1", 42).preview
     );
-    assert!(
-        open(
-            &crate::bridge::ids::random_bytes(32).unwrap(),
-            &fields,
-            &sealed
-        )
-        .is_err()
-    );
+    assert!(open(&crate::ids::random_bytes(32).unwrap(), &fields, &sealed).is_err());
     assert!(
         open(
             &test_push_key(),

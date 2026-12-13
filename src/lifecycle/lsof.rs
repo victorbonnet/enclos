@@ -35,7 +35,10 @@ pub fn all_tcp_listeners() -> Result<Vec<(u32, SocketAddr)>, ListenersError> {
 /// The uid of the connected client socket. The reverse (accepted) socket
 /// belongs to enclos and must never be mistaken for the caller. Missing,
 /// unreadable, malformed or conflicting ownership fails closed.
-pub fn tcp_client_owner(client: SocketAddr, server: SocketAddr) -> std::io::Result<Option<u32>> {
+pub fn tcp_client_owner(
+    client: SocketAddr,
+    server: SocketAddr,
+) -> Result<Option<u32>, ListenersError> {
     let output = super::bounded::output_within(
         Command::new("/usr/sbin/lsof").env("LC_ALL", "C").args([
             "-nP",
@@ -45,10 +48,11 @@ pub fn tcp_client_owner(client: SocketAddr, server: SocketAddr) -> std::io::Resu
             "-Fpun",
         ]),
         super::bounded::LIMIT,
-    )?;
+    )
+    .map_err(|e| ListenersError::Lsof(e.to_string()))?;
     if !output.status.success() && !(output.status.code() == Some(1) && output.stdout.is_empty()) {
-        return Err(std::io::Error::other(
-            "lsof could not identify the dashboard client",
+        return Err(ListenersError::Lsof(
+            "lsof could not identify the dashboard client".into(),
         ));
     }
     Ok(client_owner(

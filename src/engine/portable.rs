@@ -7,8 +7,9 @@ use std::path::{Path, PathBuf};
 use super::import::{ImportArchive, Source, opened_path};
 use super::{Added, AgentAdded, Archive, Engine};
 use crate::agent_export::{self, Manifest, Presentation};
-use crate::bridge::{ids::new_id, store::Store};
+use crate::bridge::store::Store;
 use crate::error::{Error, Result};
+use crate::ids::new_id;
 use crate::model::{
     agent::AgentName,
     audit::Actor,
@@ -471,7 +472,7 @@ impl Engine {
         let conversations = match &state {
             Some(s) => {
                 // The destination's Home: a new one if an agent of its name
-                // was forgotten (ADR 0067, proposed).
+                // was forgotten (ADR 0067).
                 let home = crate::bridge::store::setup_home(
                     &self.app_store_path(),
                     &format!("{name}/{agent}"),

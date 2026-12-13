@@ -932,6 +932,54 @@ fn approval_closed_after_a_policy_change_stays_closed_under_that_policy() {
 }
 
 #[test]
+fn a_write_request_inside_the_sandbox_home_is_answered_to_the_agent_not_sent() {
+    use enclos_protocol::approval::{Access, AccessKind};
+    let (dir, engine, name, hub, store, _device) = sandbox_approval_hub();
+    let agent = format!("{name}/main");
+    let write = |path: std::path::PathBuf| Access {
+        kind: AccessKind::Write,
+        target: path.display().to_string(),
+        private: false,
+    };
+    let inside = engine
+        .sandbox_home(&name)
+        .join("repo/.git/refs/heads/topic");
+    let told = hub
+        .request_access(&store, &agent, None, write(inside), "Delete a branch")
+        .unwrap_err();
+    assert!(told.contains("already lets the sandbox write"), "{told}");
+    assert!(store.approvals().unwrap().is_empty());
+    // A folder outside is still asked of the person.
+    let project = dir.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    hub.request_access(&store, &agent, None, write(project), "Build")
+        .unwrap();
+    let requests = store.approvals().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].available, "{:?}", requests[0].reason);
+}
+
+#[test]
+fn a_read_request_for_a_readable_path_is_answered_to_the_agent_not_sent() {
+    use enclos_protocol::approval::{Access, AccessKind};
+    let (_dir, engine, name, hub, store, _device) = sandbox_approval_hub();
+    let agent = format!("{name}/main");
+    let read = |path: std::path::PathBuf| Access {
+        kind: AccessKind::Read,
+        target: path.display().to_string(),
+        private: false,
+    };
+    let report = engine
+        .sandbox_home(&name)
+        .join("org/reports/security/t_5e1dadca/assessment.md");
+    let told = hub
+        .request_access(&store, &agent, None, read(report), "Read the assessment")
+        .unwrap_err();
+    assert!(told.contains("can already read it"), "{told}");
+    assert!(store.approvals().unwrap().is_empty());
+}
+
+#[test]
 fn approval_close_marks_a_diagnostic_probe_as_one_instead() {
     let (_dir, hub, store) = diagnostic_approval_hub();
     let owner = "owner@example.com";
@@ -3947,7 +3995,7 @@ fn an_agents_message_goes_to_its_own_conversation_else_to_its_home() {
 
 /// A forgotten agent's message for no conversation of its own goes
 /// nowhere, and its deleted Home is not made again; once it is set up
-/// again, such a message goes to its new Home (ADR 0067, proposed).
+/// again, such a message goes to its new Home (ADR 0067).
 #[test]
 fn a_forgotten_agents_message_has_no_home_until_it_is_set_up_again() {
     let dir = tempfile::tempdir().unwrap();

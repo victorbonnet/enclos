@@ -36,6 +36,7 @@ from . import lines, protocol
 from .outbox import Outbox
 from . import approvals
 from . import decisions
+from . import drops
 from . import asks
 from . import held_tasks
 from . import model, image_eligibility
@@ -575,6 +576,12 @@ class EnclosAdapter(BasePlatformAdapter):
             # The agent's held tasks, the whole list now when the bridge takes
             # them, then on changes.
             self._held.start()
+            # What the agent's turns kept where this connection is not (a
+            # task's worker process): policy requests and asks on held tasks,
+            # at once and then every few seconds.
+            kept = asyncio.create_task(drops.watch(self, writer, (approvals.send_kept, asks.apply_kept)))
+            self._routine_tasks.add(kept)
+            kept.add_done_callback(self._routine_tasks.discard)
             while True:
                 try:
                     line = await lines.read_line(reader)
@@ -969,15 +976,20 @@ class EnclosAdapter(BasePlatformAdapter):
         # The conversation's answer is said from here until this turn ends
         # (`on_processing_complete`); a typed message there ends that, and its own
         # answer is not said.
-        _spoken_turn_ended(self, conversation)
-        if spoken and self._session_busy(self._approval_session_keys(event, conversation)):
-            # Another turn runs there, whose answer is not this one's: it is said
-            # from the moment Hermes starts this message's own turn
-            # (`on_processing_start`). Merged into the running turn instead, it is
-            # answered as text.
-            _spoken_turn_waits(self, conversation, message["id"])
-        elif spoken:
-            _spoken_turn_began(self, conversation, message["id"])
+        # Asked only where it matters: for a spoken message, or where a spoken turn is
+        # answered or waits.
+        concerned = spoken or any(conversation in (getattr(self, name, None) or {})
+                                  for name in ("_spoken", "_spoken_waiting"))
+        if concerned and self._session_busy(self._approval_session_keys(event, conversation)):
+            # Another turn runs there, and stays what it is: a spoken one is still
+            # said to its end. This message's answer is said, or not, from the moment
+            # Hermes starts its own turn (`on_processing_start`). A spoken one merged
+            # into the running turn instead is answered as text.
+            _spoken_turn_waits(self, conversation, message["id"] if spoken else None)
+        else:
+            _spoken_turn_ended(self, conversation)
+            if spoken:
+                _spoken_turn_began(self, conversation, message["id"])
         try:
             if media:
                 await self._admit_files(event)
@@ -1153,7 +1165,9 @@ class EnclosAdapter(BasePlatformAdapter):
 
     async def on_processing_start(self, event) -> None:
         self._interrupts.start(event)
-        _spoken_turn_started(self, getattr(event, "message_id", None))
+        source = getattr(event, "source", None)
+        _spoken_turn_started(self, getattr(event, "message_id", None),
+                             source.get("chat_id") if isinstance(source, dict) else getattr(source, "chat_id", None))
         native_hook = getattr(super(), "on_processing_start", None)
         if callable(native_hook):
             await native_hook(event)
@@ -1695,6 +1709,11 @@ def _usage(background: bool, usage: Any = None, model: Any = None, platform: Any
     `enclos usage` still counts it from Hermes's records. A failed call
     carries no usage.
 
+    A board task's run is made in a worker process of Hermes's own, where
+    no connection is (`_ADAPTERS` is empty): its calls are not sent, and the
+    bridge counts them for the host's person from Hermes's records instead
+    (docs/protocol.md, Usage, issue #366).
+
     It never fails the turn: what goes wrong is logged, as a warning the
     first time, so that a Hermes whose hooks changed says so once."""
     if not _USAGE_HOOKS:
@@ -1788,29 +1807,40 @@ def _spoken_turn_began(adapter, conversation: str, message_id: str) -> None:
     spoken[conversation] = message_id
 
 
-def _spoken_turn_waits(adapter, conversation: str, message_id: str) -> None:
-    """A spoken message came while another turn runs in `conversation`: nothing is
-    said for it until its own turn starts (`_spoken_turn_started`). One per
-    conversation: a later one replaces it."""
+def _spoken_turn_waits(adapter, conversation: str, message_id: Optional[str]) -> None:
+    """A message came while another turn runs in `conversation`: the turn that runs
+    keeps what it is. A spoken message (`message_id`) is said only once its own turn
+    starts (`_spoken_turn_started`); one per conversation, a later message replaces it,
+    and a typed one (None) leaves none waiting."""
     waiting = getattr(adapter, "_spoken_waiting", None)
     if waiting is None:
         waiting = adapter._spoken_waiting = {}
-    waiting[conversation] = message_id
+    if message_id is None:
+        waiting.pop(conversation, None)
+    else:
+        waiting[conversation] = message_id
 
 
-def _spoken_turn_started(adapter, message_id: Optional[str]) -> None:
-    """Hermes starts the turn of `message_id`: when it is a spoken message that
-    waited, its answer is said from here."""
+def _spoken_turn_started(adapter, message_id: Optional[str], conversation: Optional[str] = None) -> None:
+    """Hermes starts the turn of `message_id` in `conversation`: when it is a spoken
+    message that waited, its answer is said from here; when it is any other message,
+    the spoken turn answered there before it is over."""
+    if message_id is None:
+        return
     waiting = getattr(adapter, "_spoken_waiting", None) or {}
     for chat, of in tuple(waiting.items()):
-        if message_id is not None and of == message_id:
+        if of == message_id:
             del waiting[chat]
             _spoken_turn_began(adapter, chat, of)
+            return
+    spoken = getattr(adapter, "_spoken", None) or {}
+    if conversation is not None and spoken.get(str(conversation)) not in (None, message_id):
+        del spoken[str(conversation)]
 
 
 def _spoken_turn_ended(adapter, conversation: Optional[str] = None, message_id: Optional[str] = None) -> None:
-    """No spoken turn is answered any more in `conversation`, or none of `message_id`;
-    none waits there either."""
+    """No spoken turn is answered any more in `conversation`, and none waits there; or,
+    by `message_id` alone, that message's turn is over, whichever it was."""
     for name in ("_spoken", "_spoken_waiting"):
         spoken = getattr(adapter, name, None) or {}
         for chat, of in tuple(spoken.items()):
@@ -1906,8 +1936,9 @@ def _env_enablement() -> dict | None:
 def register(ctx) -> None:
     questions.register_skill(ctx)
     suggested_replies.register(ctx, _ADAPTERS, PLATFORM)
-    asks.register(ctx, _ADAPTERS, _current_agent)
-    approvals.register(ctx, _ADAPTERS, lambda: _setting(None, "socket", "MOBILE_APP_SOCKET"), PLATFORM)
+    asks.register(ctx, _ADAPTERS, _current_agent, lambda: _setting(None, "socket", "MOBILE_APP_SOCKET"))
+    approvals.register(ctx, _ADAPTERS, lambda: _setting(None, "socket", "MOBILE_APP_SOCKET"), PLATFORM,
+                       _current_agent)
     ctx.register_platform(
         name=PLATFORM, label="enclos app", adapter_factory=lambda cfg: EnclosAdapter(cfg),
         check_fn=check_requirements, validate_config=validate_config,

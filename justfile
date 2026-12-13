@@ -40,6 +40,6 @@ openclaw-launchers:
 
 # The script the bridge adds to a runtime's task board page (Node 24)
 bridge-page:
-    node --test src/bridge/*.test.mjs
+    node --test src/runtime/hermes/*.test.mjs
 
 ci: fmt clippy test deny hermes-plugin prices-script hermes-transfer openclaw-transfer openclaw-launchers openclaw-channel bridge-page

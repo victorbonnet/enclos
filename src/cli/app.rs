@@ -1,4 +1,4 @@
-//! `enclos app`: the mobile app's side of enclos (ADR 0042, proposed). For
+//! `enclos app`: the mobile app's side of enclos (ADR 0042). For
 //! now `app chat`, which talks to an agent through its app channel from the
 //! terminal, the way the bridge will for a phone.
 
@@ -10,7 +10,6 @@ use serde_json::{Value, json};
 
 use super::output;
 use super::runtime::ChannelTarget;
-use enclos::bridge::ids::{new_id, random_bytes};
 use enclos::bridge::keys::{approval_key, bridge_keypair};
 use enclos::bridge::pausing::HostPausing;
 use enclos::bridge::plugin::{PluginError, PluginReader, PluginWriter, connect};
@@ -18,9 +17,10 @@ use enclos::bridge::provisioning::Host;
 use enclos::bridge::server::{self, AgentSource, AgentWatch};
 use enclos::bridge::store::now;
 use enclos::bridge::store::{From, LogLine, Store};
-use enclos::bridge::transport::Transport;
+use enclos::bridge::transport::{Exposure, Transport};
 use enclos::engine::{Engine, printable_line};
 use enclos::error::{Error, Result, exit};
+use enclos::ids::{new_id, random_bytes};
 use enclos::model::audit::Actor;
 use enclos_protocol::device::ConversationMessage;
 use enclos_protocol::pairing::PairLink;
@@ -47,7 +47,7 @@ impl AppArgs {
 enum AppVerb {
     /// Talk to an agent through its app channel, from this terminal: each
     /// line typed is a message, and what the agent says is printed,
-    /// including what it sends on its own, such as a cron job's output.
+    /// including what it sends on its own, such as a routine's result.
     Chat {
         /// The agent: `home` for the sandbox's built-in agent, or
         /// `home/main`.
@@ -95,7 +95,7 @@ enum AppVerb {
         #[arg(short = 'n', default_value_t = 50)]
         lines: i64,
     },
-    /// Push to paired devices through FCM (ADR 0065, proposed): give the
+    /// Push to paired devices through FCM (ADR 0065): give the
     /// bridge a key to send with, or take it away.
     Push {
         #[command(subcommand)]
@@ -236,10 +236,21 @@ fn serve(engine: &Engine, port: u16, transport: Transport) -> Result<u8> {
     })?;
     // Read again while the bridge runs, as enclos's state changes.
     let watch = AgentWatch::start(AgentSource::of_state(engine.app_layout())).map_err(failed)?;
+    // What the transport's own settings say of the port, not what enclos
+    // hopes: a port open to the internet is said by the bridge as it closes.
+    let reach = match transport.exposure(port) {
+        Exposure::Network => format!("{transport} serves it to your network."),
+        Exposure::NotServed | Exposure::Unknown(_) => format!(
+            "Put it on your network with:\n  {}",
+            transport.expose_hint(port)
+        ),
+        Exposure::Internet(_) | Exposure::Unnamed(_) => {
+            format!("{transport} opens it to callers the bridge refuses, as it says below.")
+        }
+    };
     eprintln!(
-        "The bridge serves {} agent(s) on 127.0.0.1:{port}, through {transport}, and follows the agents given or losing an app channel while it runs. Put it on your network with:\n  {}\nthen pair a device with `enclos app pair`. Ctrl-C to stop.",
+        "The bridge serves {} agent(s) on 127.0.0.1:{port}, through {transport}, and follows the agents given or losing an app channel while it runs. {reach}\nPair a device with `enclos app pair`. Ctrl-C to stop.",
         watch.agents().len(),
-        transport.expose_hint(port)
     );
     for agent in watch.agents() {
         eprintln!("  {}", agent.name);
@@ -759,7 +770,7 @@ fn chat(
     )
     .map_err(failed)?;
     let plugin_error = |e: PluginError| failed(e.to_string());
-    // The Home the bridge chose for the agent (ADR 0067, proposed).
+    // The Home the bridge chose for the agent (ADR 0067).
     let home = store
         .home_of(&format!("{sandbox}/{agent}"))
         .map_err(|e| failed(format!("cannot read the bridge's database: {e}")))?
@@ -910,7 +921,7 @@ fn read_agent(
             continue;
         };
         // A task event is kept here as its text alone, a `notify`, as a
-        // bridge keeps one whose task it cannot use (ADR 0071, proposed).
+        // bridge keeps one whose task it cannot use (ADR 0071).
         let kind = match kind {
             OutKind::Reply => "reply",
             OutKind::Notify | OutKind::TaskEvent => "notify",

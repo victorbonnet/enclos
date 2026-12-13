@@ -530,7 +530,7 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
-      - run: node --test src/bridge/*.test.mjs
+      - run: node --test src/runtime/hermes/*.test.mjs
 
   # Test the current and minimum supported native SDK releases in disposable
   # prefixes without package lifecycle scripts or onboarding.

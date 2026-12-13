@@ -1,12 +1,12 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # Each host sends push through FCM with a key its user gives it
 
 [ADR 0042](0042-a-bridge-on-each-host-serves-the-mobile-app.md) sends notifications through FCM, from the host, with the preview encrypted for the device (`docs/protocol.md`, Notifications). Sending through FCM needs a Google service-account key of the Firebase project the app was built with, and whoever holds it can send to every device of that app. That key cannot be given to every host. Today the host's user is the only person ([ADR 0043](0043-sharing-an-agent-is-not-hosting-it.md)), and the person who runs the hosts also builds the app.
 
-Decision (proposed):
+Decision:
 
 - **The bridge sends directly to FCM.** It uses FCM's HTTP v1 API, signed in as a service account whose key the host's user gives it. No service of enclos's stands between them. Sending to Google is the bridge's first connection off the host. No sandbox gets a new route.
 - **A dedicated, narrow key.** The service account belongs to the app's Firebase project and holds one permission, `cloudmessaging.messages.create`, through a custom role. It is never the Firebase Admin SDK's own account, which can do much more. `enclos app push key <file>` reads the key from that file and checks that it is a service-account key. It keeps the key's project id and writes the key to `app-push-key.json` in enclos's data folder, `0600`, hidden from every sandbox like the bridge's other keys. Setting or removing the key is an audit entry. The key itself is never printed or logged.

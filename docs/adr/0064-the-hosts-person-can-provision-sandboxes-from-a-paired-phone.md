@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # The host's person can provision sandboxes from a paired phone

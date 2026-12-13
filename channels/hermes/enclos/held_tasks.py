@@ -329,13 +329,27 @@ def _reason(kind: str, payload: dict) -> str:
     return ""
 
 
+def _filed_kind(payload: dict) -> Any:
+    """The block kind the worker filed. Hermes records a `dependency` block
+    with no open parent as `needs_input`, keeping the filed kind in
+    `requested_kind` with `rekind_reason` `no_open_parent` (`block_task`,
+    Hermes 1.0.0): the worker said it waits on other work, not on a person."""
+    if payload.get("rekind_reason") == "no_open_parent":
+        requested = payload.get("requested_kind")
+        if isinstance(requested, str) and requested.strip():
+            return requested
+    return payload.get("kind")
+
+
 def _waits_on(kind: str, payload: dict, asked: bool = False) -> str:
     """Who the hold waits for: the person, or the team's own schedule."""
     if asked:
         return "person"           # the agent put a question to the person: that is their decision
-    if kind != "blocked":
-        return "person"           # gave_up, block_loop_detected, no bound at all
-    block_kind = payload.get("kind")
+    if kind not in ("blocked", _LOOP):
+        return "person"           # gave_up, no bound at all
+    # The loop breaker's event carries the kind the task kept being blocked
+    # for: a task routed to triage over a team wait is still the team's.
+    block_kind = _filed_kind(payload)
     if isinstance(block_kind, str) and block_kind.strip().lower() in _TEAM_KINDS:
         return "team"
     return "person"
@@ -353,6 +367,8 @@ class Reading(list):
     same time by another thread (a tool's) cannot answer for this one."""
 
     current = True
+    # Cached entries cannot authorize a worker ask on an incomplete reading.
+    cached: frozenset[str] = frozenset()
 
 
 class Board:
@@ -396,12 +412,14 @@ class Board:
         list without a board's tasks would release their cards."""
         held: list[dict[str, Any]] = []
         current = True
+        cached = set()
         for slug, path in self._databases():
             try:
                 entries = self._read_board(slug, path, profile)
             except Exception as error:
                 current = False
                 entries = self._last.get(slug, [])
+                cached.update(entry["task"] for entry in entries)
                 self._cannot_read(slug, error, len(entries))
             else:
                 self._last[slug] = entries
@@ -412,6 +430,7 @@ class Board:
         seen: set[str] = set()
         unique = Reading()
         unique.current = self.current = current
+        unique.cached = frozenset(cached)
         for entry in held:
             if entry["task"] not in seen:
                 seen.add(entry["task"])

@@ -1,4 +1,4 @@
-//! Push through FCM (ADR 0065, proposed; `docs/protocol.md`,
+//! Push through FCM (ADR 0065; `docs/protocol.md`,
 //! Notifications): when an agent's message, a question or a runtime
 //! approval reaches a person with none of their devices connected, the
 //! bridge sends each of their devices that gave a token a data message that
@@ -227,7 +227,7 @@ pub fn write_key(path: &Path, json: &[u8]) -> Result<PushKey, String> {
     let mut temporary = path.as_os_str().to_owned();
     temporary.push(format!(
         ".{}.new",
-        super::ids::new_id().map_err(|e| e.to_string())?
+        crate::ids::new_id().map_err(|e| e.to_string())?
     ));
     let temporary = PathBuf::from(temporary);
     let written = std::fs::OpenOptions::new()
@@ -776,7 +776,7 @@ fn record(path: &Path, job: &Job, outcome: &Outcome) {
 #[cfg(test)]
 pub(crate) fn test_push_key() -> Vec<u8> {
     static KEY: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
-    KEY.get_or_init(|| super::ids::random_bytes(32).expect("random bytes"))
+    KEY.get_or_init(|| crate::ids::random_bytes(32).expect("random bytes"))
         .clone()
 }
 

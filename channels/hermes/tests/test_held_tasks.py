@@ -630,6 +630,26 @@ class Reading(FakeBoardCase):
         [entry] = self.board.read("main")
         self.assertEqual(entry["waits_on"], "team")
 
+    def test_waits_on_reads_the_kind_the_worker_filed_when_hermes_rekinded_it(self):
+        # Hermes 1.0.0 records a dependency block with no open parent as
+        # needs_input, keeping the filed kind: still a wait on other work.
+        rekinded = {"reason": "Waiting on the reviewer card", "kind": "needs_input",
+                    "requested_kind": "dependency", "rekind_reason": "no_open_parent"}
+        self.kb.create("t_blocked")
+        self.kb.hold("t_blocked", payload=dict(rekinded, recurrences=1))
+        self.kb.create("t_looped")
+        self.kb.loop("t_looped", payload=dict(rekinded, recurrences=2, limit=2))
+        # A real question for a person, and a requested kind without Hermes's
+        # reason, stay the person's.
+        self.kb.create("t_asked")
+        self.kb.loop("t_asked", payload={"kind": "needs_input", "recurrences": 2, "limit": 2})
+        self.kb.create("t_odd")
+        self.kb.hold("t_odd", payload={"kind": "needs_input", "requested_kind": "dependency"})
+        got = {entry["task"]: (entry["waits_on"], entry["decision_owner"])
+               for entry in self.board.read("main")}
+        self.assertEqual(got, {"t_blocked": ("team", "team"), "t_looped": ("team", "team"),
+                               "t_asked": ("person", "unknown"), "t_odd": ("person", "unknown")})
+
     def test_waits_on_transient(self):
         self.kb.create("t_tr")
         self.kb.hold("t_tr", payload={"reason": "Rate limited", "kind": "transient"})
@@ -672,8 +692,15 @@ class Reading(FakeBoardCase):
     def test_waits_on_loop_triaged_card(self):
         self.kb.create("t_loop_team")
         self.kb.loop("t_loop_team", payload={"reason": "Looped", "kind": "transient", "recurrences": 2, "limit": 2})
-        [entry] = self.board.read("main")
-        self.assertEqual(entry["waits_on"], "person")
+        # Routed to triage over an input block, or with no kind: the block
+        # kind alone does not say who must decide (ADR 0080).
+        self.kb.create("t_loop_input")
+        self.kb.loop("t_loop_input", payload={"reason": "Looped", "kind": "needs_input", "recurrences": 2, "limit": 2})
+        self.kb.create("t_loop_bare")
+        self.kb.loop("t_loop_bare", payload={"reason": "Looped"})
+        got = {entry["task"]: (entry["waits_on"], entry["decision_owner"]) for entry in self.board.read("main")}
+        self.assertEqual(got, {"t_loop_team": ("team", "team"), "t_loop_input": ("person", "unknown"),
+                               "t_loop_bare": ("person", "unknown")})
 
     def test_waits_on_blocked_with_no_bound_event(self):
         self.kb.create("t_nobound", status="blocked", at=4_000)

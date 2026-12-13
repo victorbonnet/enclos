@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # A per-sandbox artefacts folder the bridge lists
@@ -15,7 +15,7 @@ message. The file then lives in the conversation that carried it, is invisible
 on the sandbox's page, and — for an APK — cannot be saved on the phone at all,
 so it cannot be installed (enclos#373, enclos-app#96).
 
-Decision (proposed):
+Decision:
 
 - **A folder**, `<sandbox home>/.enclos-app/artefacts/`, beside the plugin's
   `media`, writable by any process of that sandbox, as everything in its home

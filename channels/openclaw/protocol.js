@@ -38,8 +38,7 @@ export function decode(line) {
     } else if (value.type === 'message.in') {
       checkedId(value.conversation, 'conversation'); checkedId(value.person, 'person');
       if (typeof value.text !== 'string') throw new Error('text must be text');
-      if (value.attachments != null && !Array.isArray(value.attachments)) throw new Error('attachments must be an array');
-      if (value.files != null && !Array.isArray(value.files)) throw new Error('files must be an array');
+      for (const field of ['files', 'attachments']) if (value[field] != null && !Array.isArray(value[field])) throw new Error(`${field} must be an array`);
       if (value.spoken != null && typeof value.spoken !== 'boolean') throw new Error('spoken must be true or false');
     } else if (value.type === 'message.part') {
       // Its other fields are checked by the clip's receiver, whose refusal

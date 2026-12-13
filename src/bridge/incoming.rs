@@ -109,16 +109,18 @@ pub(super) fn begin(
         };
         return refuse(&id, NotAllowed, why);
     }
-    if questions::typed_approval(&text) {
+    let name = format!("{sandbox}/{agent}");
+    // What the agent's runtime reads as a command is its adapter's to say.
+    let runtime = hub.runtime_of(&name);
+    if crate::runtime::commands::typed_approval(&runtime, &text) {
         let why = "Runtime approvals are decided with the app's buttons, not typed commands.";
         return refuse(&id, NotAllowed, why);
     }
-    if home_command(&text) {
+    if crate::runtime::commands::plugin_answers(&runtime, &text) {
         // Answered by the plugin, not given to the runtime: its files would be lost
-        let why = "/sethome is answered, not run: send the files with another message.";
+        let why = "This command is answered, not run: send the files with another message.";
         return refuse(&id, NotAllowed, why);
     }
-    let name = format!("{sandbox}/{agent}");
     // Its echo, its files' ids as long as the bridge's, fits one message
     let echo = echo(
         &conversation,
@@ -324,6 +326,9 @@ fn finish(
             return refuse(&u.id, ErrorCode::Conflict, why);
         }
     };
+    if u.spoken {
+        hub.tell_stored(store, &origin)?;
+    }
     if let Added::New(seq) = added {
         // Recorded: one not moved now is moved when the bridge starts again
         u.kept = true;
@@ -381,20 +386,11 @@ pub(super) fn takes_voice(hub: &Hub, agent: &str) -> bool {
 
 /// Whether `agent`'s plugin, connected now, names `incoming_files`.
 fn takes_files(hub: &Hub, agent: &str, images: bool) -> bool {
-    let plugins = hub.plugins.lock().expect("not poisoned");
+    let plugins = hub.plugins.lock().unwrap_or_else(crate::bridge::poisoned);
     plugins.get(agent).is_some_and(|p| {
         p.capabilities.contains(&Capability::IncomingFiles)
             && (!images || p.capabilities.contains(&Capability::IncomingImages))
     })
-}
-
-/// Whether `text` is `/sethome` (or `/set-home`), which the plugin answers
-/// without giving it to the runtime (ADR 0044).
-fn home_command(text: &str) -> bool {
-    let first = text.split_whitespace().next().unwrap_or_default();
-    ["/sethome", "/set-home"]
-        .iter()
-        .any(|c| first.eq_ignore_ascii_case(c))
 }
 
 /// The echo of a person's message with `files`, each named `id` until it is

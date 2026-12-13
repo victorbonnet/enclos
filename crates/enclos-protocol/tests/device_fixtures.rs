@@ -77,6 +77,10 @@ const TO_DEVICE: &[(&str, &str)] = &[
         "to_device_message_heard",
         include_str!("fixtures/device/to_device_message_heard.json"),
     ),
+    (
+        "to_device_message_stored",
+        include_str!("fixtures/device/to_device_message_stored.json"),
+    ),
 ];
 
 const FROM_DEVICE: &[(&str, &str)] = &[

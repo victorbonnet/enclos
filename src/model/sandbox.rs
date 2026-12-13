@@ -119,6 +119,46 @@ impl BackendKind {
         matches!(self, BackendKind::Seatbelt)
     }
 
+    /// Whether a session of this kind has a PID namespace of its own (ADR
+    /// 0039), so that it and the sandbox's service do not see each other as
+    /// processes of one namespace. A Seatbelt session shares the host's.
+    pub fn own_pid_namespace(self) -> bool {
+        match self {
+            BackendKind::Seatbelt => false,
+            BackendKind::Bubblewrap | BackendKind::OpenShell | BackendKind::Libkrun => true,
+        }
+    }
+
+    /// The limits of `[resources]` a backend of this kind holds. `validate`
+    /// refuses each one it does not. A limit held here may still run
+    /// unapplied on one host, once its user accepts that: `memory` on a
+    /// Linux host without the memory controller (ADR 0038).
+    pub const fn limits(self) -> Limits {
+        match self {
+            BackendKind::Seatbelt => Limits {
+                open_files: true,
+                file_size: false,
+                cpu_seconds: false,
+                memory: false,
+                cpu: false,
+            },
+            BackendKind::Bubblewrap => Limits {
+                open_files: true,
+                file_size: false,
+                cpu_seconds: false,
+                memory: true,
+                cpu: true,
+            },
+            BackendKind::OpenShell | BackendKind::Libkrun => Limits {
+                open_files: false,
+                file_size: false,
+                cpu_seconds: false,
+                memory: false,
+                cpu: false,
+            },
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             BackendKind::Seatbelt => "seatbelt",
@@ -161,6 +201,17 @@ impl BackendKind {
             BackendKind::Bubblewrap | BackendKind::OpenShell | BackendKind::Libkrun => false,
         }
     }
+}
+
+/// Which limits of `[resources]` a kind of backend holds, one field for
+/// each field of the policy's section.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    pub open_files: bool,
+    pub file_size: bool,
+    pub cpu_seconds: bool,
+    pub memory: bool,
+    pub cpu: bool,
 }
 
 /// A backend name enclos does not know.

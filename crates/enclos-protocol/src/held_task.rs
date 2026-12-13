@@ -1,4 +1,4 @@
-//! Held tasks (ADR 0066, proposed; `docs/protocol.md`, Held tasks):
+//! Held tasks (ADR 0066; `docs/protocol.md`, Held tasks):
 //! background work an agent's runtime started that has stopped and waits
 //! for a person before it runs again (a blocked task on Hermes's kanban
 //! board). The runtime keeps the task; the bridge keeps a card for it in
@@ -47,7 +47,7 @@ pub const ANSWERED_IN_CONVERSATION: &str = "Answered in the conversation.";
 pub const ASKED_THE_AGENT: &str = "Asked the agent to look into it.";
 
 /// What the agent that started a held task wrote for the person when it
-/// handed the hold to them (ADR 0073, proposed): the card shows it first,
+/// handed the hold to them (ADR 0073): the card shows it first,
 /// and the person answers it from the app.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HeldTaskAsk {
@@ -319,10 +319,13 @@ pub struct HeldTask {
     /// as from an older plugin, it reads as true.
     #[serde(default = "resumable")]
     pub resumable: bool,
-    /// Who this hold waits for: the person, or the team's own schedule.
-    /// Absent or any value other than `"team"` reads as [`WaitsOn::Person`]
-    /// and never refuses the message (unlike `resumable`, which gates an
-    /// action and refuses a non-boolean).
+    /// Who this hold waits for: `person`, `team` or `unknown`. The plugins
+    /// of this repository write the first two; the bridge writes `unknown`
+    /// for a hold of a decision-snapshot source whose owner is not
+    /// established, and passes on one a plugin wrote. Absent, or
+    /// any value other than `"team"` and `"unknown"`, reads as
+    /// [`WaitsOn::Person`] and never refuses the message (unlike
+    /// `resumable`, which gates an action and refuses a non-boolean).
     #[serde(default)]
     pub waits_on: WaitsOn,
     /// Explicit classification from a source that negotiated decision snapshots.
@@ -1305,6 +1308,31 @@ mod tests {
         ];
         for bad in bad {
             assert!(decode_from_device(bad).is_err());
+        }
+    }
+}
+
+#[cfg(test)]
+mod waits_on_values_tests {
+    use super::WaitsOn;
+
+    /// The three values read back as themselves; anything else, of any JSON
+    /// type, reads as the person rather than refusing the message.
+    #[test]
+    fn waits_on_has_three_values_and_reads_any_other_as_the_person() {
+        for (wire, value) in [
+            ("\"person\"", WaitsOn::Person),
+            ("\"team\"", WaitsOn::Team),
+            ("\"unknown\"", WaitsOn::Unknown),
+        ] {
+            assert_eq!(serde_json::from_str::<WaitsOn>(wire).unwrap(), value);
+            assert_eq!(serde_json::to_string(&value).unwrap(), wire);
+        }
+        for other in ["\"later\"", "\"Team\"", "7", "null", "[]"] {
+            assert_eq!(
+                serde_json::from_str::<WaitsOn>(other).unwrap(),
+                WaitsOn::Person
+            );
         }
     }
 }

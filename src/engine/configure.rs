@@ -85,7 +85,7 @@ pub enum ChannelSet {
         /// host.
         reachable: bool,
     },
-    /// The mobile app's channel (ADR 0042, proposed), which answers whom
+    /// The mobile app's channel (ADR 0042), which answers whom
     /// the bridge lets in.
     App {
         /// The variable the agent's token is read from.
@@ -463,8 +463,8 @@ impl Engine {
         ))
     }
 
-    /// What sets up the mobile app's channel for `agent` (ADR 0042,
-    /// proposed): the runtime's plugin copied into the sandbox home from
+    /// What sets up the mobile app's channel for `agent` (ADR 0042):
+    /// the runtime's plugin copied into the sandbox home from
     /// `installers/`, the runtime's commands that turn it on, and the
     /// settings that give it its socket. Refused first: people to answer
     /// or a token variable of another name, which the bridge decides
@@ -531,8 +531,8 @@ impl Engine {
             )));
         }
         // The agent's Home conversation, as the bridge names it (ADR 0044):
-        // a new one once it was forgotten, which this claims (ADR 0067,
-        // proposed). A dry run claims nothing.
+        // a new one once it was forgotten, which this claims (ADR 0067).
+        // A dry run claims nothing.
         let home = crate::bridge::store::setup_home(
             &self.app_store_path(),
             &format!("{name}/{agent}"),

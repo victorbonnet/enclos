@@ -1,4 +1,4 @@
-//! A runtime's task events (ADR 0071, proposed; `docs/protocol.md`, Task
+//! A runtime's task events (ADR 0071; `docs/protocol.md`, Task
 //! events): a `message.out` of `kind: task_event` from a plugin is kept with
 //! its task, cleaned by the bridge, passed on live and at sync to a device
 //! that draws it, and as the runtime's text, a `notify`, to one that does not.

@@ -53,6 +53,8 @@ struct Grant {
     endpoint: AgentEndpoint,
     sandbox: SandboxName,
     board: String,
+    /// The task board of the agent's runtime, as it declares it.
+    surface: &'static crate::runtime::task_board::RuntimeTaskBoard,
 }
 
 impl Grant {
@@ -106,7 +108,10 @@ impl BrowserSession {
     fn read_caller(&self, hub: &Hub, login: &str, address: &str) -> Option<Caller> {
         // One lookup per session at a time, even when a page requests assets
         // in parallel. Only the bound node is allowed to refresh the cache.
-        let mut cached = self.read_peer.lock().expect("not poisoned");
+        let mut cached = self
+            .read_peer
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned);
         if cached.until > Instant::now()
             && cached.address == address
             && cached.caller.login == login
@@ -148,12 +153,12 @@ impl TaskBoards {
     pub(super) fn sweep(&self) {
         self.records
             .lock()
-            .expect("not poisoned")
+            .unwrap_or_else(crate::bridge::poisoned)
             .sweep(Instant::now());
     }
 
     fn issue(&self, ticket: String, grant: Grant) -> bool {
-        let mut records = self.records.lock().expect("not poisoned");
+        let mut records = self.records.lock().unwrap_or_else(crate::bridge::poisoned);
         let now = Instant::now();
         records.sweep(now);
         // A repeated tap replaces this device's unused ticket for this board.
@@ -177,7 +182,7 @@ impl TaskBoards {
 
     /// Wrong callers leave the ticket available for the intended browser.
     fn redeem(&self, key: &str, check: impl FnOnce(&Grant) -> bool) -> Option<Grant> {
-        let mut records = self.records.lock().expect("not poisoned");
+        let mut records = self.records.lock().unwrap_or_else(crate::bridge::poisoned);
         records.sweep(Instant::now());
         let grant = &records.tickets.get(key)?.grant;
         // The closure only compares the transport identity, with no I/O.
@@ -196,7 +201,7 @@ impl TaskBoards {
     ) -> Option<(String, BrowserSession)> {
         let id = token().ok()?;
         let cookie = token().ok()?;
-        let mut records = self.records.lock().expect("not poisoned");
+        let mut records = self.records.lock().unwrap_or_else(crate::bridge::poisoned);
         let now = Instant::now();
         records.sweep(now);
         let key = grant.sandbox.as_str().to_owned();
@@ -232,7 +237,7 @@ impl TaskBoards {
     }
 
     fn session(&self, id: &str) -> Option<BrowserSession> {
-        let mut records = self.records.lock().expect("not poisoned");
+        let mut records = self.records.lock().unwrap_or_else(crate::bridge::poisoned);
         records.sweep(Instant::now());
         records.sessions.get(id).cloned()
     }
@@ -240,7 +245,7 @@ impl TaskBoards {
     fn forget(&self, id: &str) {
         self.records
             .lock()
-            .expect("not poisoned")
+            .unwrap_or_else(crate::bridge::poisoned)
             .sessions
             .remove(id);
     }
@@ -273,12 +278,13 @@ impl Dashboard {
             let result =
                 engine.task_board_until(&actor, &sandbox, &stop, SESSION_LIFE, &mut |upstream| {
                     if let Some(state) = state.upgrade() {
-                        *state.startup.lock().expect("not poisoned") = Startup::Ready(upstream);
+                        *state.startup.lock().unwrap_or_else(crate::bridge::poisoned) =
+                            Startup::Ready(upstream);
                         state.changed.notify_all();
                     }
                 });
             if let Some(state) = state.upgrade() {
-                *state.startup.lock().expect("not poisoned") = Startup::Ended;
+                *state.startup.lock().unwrap_or_else(crate::bridge::poisoned) = Startup::Ended;
                 state.changed.notify_all();
             }
             if let Err(error) = result {
@@ -289,15 +295,18 @@ impl Dashboard {
     }
 
     fn ended(&self) -> bool {
-        matches!(*self.startup.lock().expect("not poisoned"), Startup::Ended)
+        matches!(
+            *self.startup.lock().unwrap_or_else(crate::bridge::poisoned),
+            Startup::Ended
+        )
     }
 
     fn upstream(&self, wait: Duration) -> Option<TaskBoardUpstream> {
-        let state = self.startup.lock().expect("not poisoned");
+        let state = self.startup.lock().unwrap_or_else(crate::bridge::poisoned);
         let (state, _) = self
             .changed
             .wait_timeout_while(state, wait, |state| matches!(state, Startup::Starting))
-            .expect("not poisoned");
+            .unwrap_or_else(crate::bridge::poisoned);
         match &*state {
             Startup::Ready(upstream) => Some(upstream.clone()),
             _ => None,
@@ -328,9 +337,17 @@ impl Hub {
         self.held_task_authority(store, device, person, &request)
             .map_err(|(code, why)| error(code, &why))?;
         let agents = self.agents();
-        let endpoint = agents
+        // The runtime's name is the sandbox's recorded one (`served`), never
+        // what a plugin says of itself.
+        let (endpoint, surface) = agents
             .iter()
-            .find(|agent| agent.name == request.agent && agent.runtime == "hermes")
+            .find(|agent| agent.name == request.agent)
+            .and_then(|agent| {
+                Some((
+                    agent,
+                    crate::runtime::task_board::task_board(&agent.runtime)?,
+                ))
+            })
             .ok_or_else(|| {
                 error(
                     ErrorCode::Unsupported,
@@ -383,6 +400,7 @@ impl Hub {
                 endpoint: endpoint.clone(),
                 sandbox,
                 board,
+                surface,
             },
         ) {
             return Err(error(
@@ -525,7 +543,7 @@ impl Hub {
                 client,
                 "200 OK",
                 "text/plain",
-                &format!("{prefix}kanban"),
+                &format!("{prefix}{}", session.grant.surface.page),
                 &cookie,
             );
         }
@@ -576,6 +594,7 @@ impl Hub {
         let native_task = task.split_once('/').map_or(task, |(_, id)| id);
         task_board_proxy::forward(
             client,
+            session.grant.surface,
             &upstream,
             &request.method,
             &format!("/{path}"),
@@ -853,6 +872,7 @@ mod tests {
             },
             sandbox: "lab".parse().unwrap(),
             board: "review".into(),
+            surface: crate::runtime::task_board::task_board("hermes").unwrap(),
         }
     }
 

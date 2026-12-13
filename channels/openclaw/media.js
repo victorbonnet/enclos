@@ -23,22 +23,6 @@ function metadata(value) {
       !Number.isSafeInteger(value.size) || value.size < 0 || value.size > MAX_MEDIA_BYTES) throw new Error('invalid channel attachment');
 }
 
-export function inboundMedia(account, attachments = [], messageId) {
-  if (!Array.isArray(attachments) || attachments.length > MAX_FILES) throw new Error('a message carries at most ten files');
-  const folder = mediaFolder(account); let total = 0;
-  return attachments.map(attachment => {
-    metadata(attachment); total += attachment.size;
-    if (total > MAX_MEDIA_BYTES) throw new Error('message attachments exceed 25 MiB');
-    const file = path.join(folder, attachment.file);
-    const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
-    try {
-      const stat = fs.fstatSync(fd);
-      if (!stat.isFile() || stat.nlink !== 1 || stat.size !== attachment.size) throw new Error('attachment is not the declared regular file');
-    } finally { fs.closeSync(fd); }
-    return { path: file, contentType: attachment.mime, messageId };
-  });
-}
-
 export async function withStagedMedia(account, urls, options, send) {
   const staged = urls.length ? await stageMedia(account, urls, options) : [];
   try {

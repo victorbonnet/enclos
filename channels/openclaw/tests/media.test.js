@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { inboundMedia, mediaFolder, stageMedia, MAX_MEDIA_BYTES } from '../media.js';
+import { mediaFolder, stageMedia } from '../media.js';
 import { accountFixture } from './helpers.js';
 
 test('local HTML keeps its bytes and travels as a bounded ordinary attachment', async t => {
@@ -18,18 +18,6 @@ test('local HTML keeps its bytes and travels as a bounded ordinary attachment', 
   assert.equal(attachment.mime, 'text/html'); assert.equal(attachment.name, 'page.html');
   assert.equal(attachment.size, bytes.length); assert.ok(attachment.file.endsWith('.html'));
   assert.deepEqual(fs.readFileSync(path.join(mediaFolder(account), attachment.file)), bytes);
-  assert.deepEqual(inboundMedia(account, [attachment], 'native-input'), [{ path: path.join(mediaFolder(account), attachment.file), contentType: 'text/html', messageId: 'native-input' }]);
-});
-
-test('attachment metadata cannot name another path, a link or a different-size file', t => {
-  const account = accountFixture(t), folder = mediaFolder(account);
-  fs.writeFileSync(path.join(folder, 'file.txt'), 'hello');
-  const metadata = { file: 'file.txt', name: 'file.txt', size: 5, mime: 'text/plain' };
-  assert.throws(() => inboundMedia(account, [{ ...metadata, file: '../host' }], 'id'));
-  assert.throws(() => inboundMedia(account, [{ ...metadata, size: 6 }], 'id'));
-  assert.throws(() => inboundMedia(account, [{ ...metadata, size: MAX_MEDIA_BYTES + 1 }], 'id'));
-  fs.symlinkSync(path.join(folder, 'file.txt'), path.join(folder, 'linked.txt'));
-  assert.throws(() => inboundMedia(account, [{ ...metadata, file: 'linked.txt' }], 'id'));
 });
 
 test('remote output is not fetched and revoked media preparation writes nothing', async t => {

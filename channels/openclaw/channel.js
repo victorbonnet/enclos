@@ -7,7 +7,7 @@ import { checkedId, message, ProtocolError } from './protocol.js';
 import { commandCatalog, registerFeatures } from './features.js';
 import { RoutineInventory } from './routines.js';
 import { ModelSettings } from './model.js';
-import { inboundMedia, mediaFolder, withStagedMedia } from './media.js';
+import { mediaFolder, withStagedMedia } from './media.js';
 import { createNativeTitles } from './native-titles.js';
 import { createNativeTurns } from './native-turns.js';
 import { createActivity } from './activity.js';
@@ -15,7 +15,7 @@ import { registerUsage } from './usage.js';
 import { hostSender } from './host-messages.js';
 import { audioMime, ClipReceiver, heardText, SPOKEN_INSTRUCTION } from './voice.js';
 
-export const TESTED_OPENCLAW = '2026.12.3';
+export const TESTED_OPENCLAW = '2026.12.8';
 const MINIMUM_OPENCLAW = '2026.11.5';
 const release = /^v?(\d+\.\d+\.\d+)([+-].+)?$/u;
 function supportsRelease(version) {
@@ -199,10 +199,9 @@ export function createChannel(sdk = {}) {
     };
     const takes = hello => takesVoice(hello, currentConfig(ctx.cfg));
     transport = new ChannelTransport(account, {
-      supportsAttachments: hasMedia,
       voice: { takes, clips },
       admit: incoming => { senders.set(incoming, senderOf(incoming)); },
-      capabilities: hello => ['typing', 'abort', ...(hasMedia ? ['attachments'] : []), ...(sdk.commands ? ['commands'] : []), ...(hooks.tools ? ['tools'] : []), ...(hooks.policy ? ['approval'] : []), ...(titles?.available ? ['titles'] : []), ...(routines.available() ? ['routines'] : []), ...(models.available() ? ['model'] : []), ...(usage ? ['usage', 'agent_usage'] : []), ...(takes(hello) ? ['voice'] : []), ...controllers().flatMap(controller => controller.capabilities?.(hello) ?? [])],
+      capabilities: hello => ['typing', 'abort', ...(sdk.commands ? ['commands'] : []), ...(hooks.tools ? ['tools'] : []), ...(hooks.policy ? ['approval'] : []), ...(titles?.available ? ['titles'] : []), ...(routines.available() ? ['routines'] : []), ...(models.available() ? ['model'] : []), ...(usage ? ['usage', 'agent_usage'] : []), ...(takes(hello) ? ['voice'] : []), ...controllers().flatMap(controller => controller.capabilities?.(hello) ?? [])],
       canDeliver: (frame, hello) => controllers().every(controller => controller.canDeliver?.(frame, hello) !== false),
       onHello(hello, owner) {
         if (sdk.commands) owner.write(message('commands', { commands: commandCatalog(sdk.commands, currentConfig(ctx.cfg)) }));
@@ -259,7 +258,6 @@ export function createChannel(sdk = {}) {
           // Best effort, as `typing` is: not kept, and no `ack` is awaited.
           if (!transport.closed) transport.write(message('message.heard', { of: incoming.id, text }));
         }
-        const media = hasMedia && !spoken ? inboundMedia(account, incoming.attachments, incoming.id) : [];
         const nativeRoute = channel.routing.resolveAgentRoute({ cfg, channel: 'enclos', accountId: account.accountId,
           peer: { kind: 'direct', id: incoming.conversation }, dmScope: 'per-account-channel-peer' });
         if (nativeRoute.agentId !== account.agentId || nativeRoute.matchedBy === 'default') throw new Error('enclos account needs an explicit native binding to its agent');
@@ -302,7 +300,8 @@ export function createChannel(sdk = {}) {
           // before the agent's copy of the words where that hook is missing.
           message: { body: text, rawBody: text, bodyForAgent: spoken && !hooks.context ? `${SPOKEN_INSTRUCTION}\n\n${text}` : text, commandBody: text,
             inboundEventKind: 'user_request', ...(spoken ? { sourceModality: 'voice' } : {}) },
-          media,
+          // A person's files are not taken yet: the channel names no `incoming_files`.
+          media: [],
           command: { kind: isCommand ? 'text-slash' : 'normal', body: text, authorized: isCommand && ingress.commandAccess?.authorized === true },
           channelIngress: ingress,
         });

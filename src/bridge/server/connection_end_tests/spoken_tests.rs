@@ -177,8 +177,14 @@ fn a_voice_clip_reaches_a_plugin_that_names_voice_and_its_words_and_reply_come_b
     // Its echo says it is spoken, with the clip, then what was heard and
     // the reply said aloud arrive.
     let (mut echo, mut heard, mut reply) = (None, None, None);
+    let mut stored = None;
     while echo.is_none() || heard.is_none() || reply.is_none() {
         match device.receive().expect("closed") {
+            // Which stored message its clip became, before that message
+            ToDevice::MessageStored { of, seq, .. } => {
+                assert!(echo.is_none());
+                stored = Some((of.as_str().to_owned(), seq));
+            }
             // Its first copy: one sent again later carries what was heard
             ToDevice::Message(m) if m.kind == "message" && echo.is_none() => echo = Some(m),
             ToDevice::Message(m) if m.kind == "reply" => reply = Some(m),
@@ -189,6 +195,7 @@ fn a_voice_clip_reaches_a_plugin_that_names_voice_and_its_words_and_reply_come_b
     let (echo, heard, reply) = (echo.unwrap(), heard.unwrap(), reply.unwrap());
     // The plugin may have reported the words before the echo was written
     assert!(echo.spoken && echo.text.is_empty());
+    assert_eq!(stored, Some(("m-1".to_owned(), echo.seq)));
     assert!(echo.heard.is_none() || echo.heard.as_deref() == Some("What is the weather?"));
     assert_eq!(echo.attachments[0].mime, "audio/wav");
     // Trimmed, kept once: the second report is dropped
@@ -250,8 +257,10 @@ fn spoken_words_sent_again_are_not_refused_as_new_when_the_plugin_is_gone() {
     std::fs::remove_file(folder.path().join("home/.enclos-app/main.sock")).unwrap();
     bridge.hub.plugins.lock().unwrap().clear();
     device.send("m-1", words());
+    let mut stored = Vec::new();
     let told = loop {
         match device.receive().expect("closed") {
+            ToDevice::MessageStored { of, .. } => stored.push(of.as_str().to_owned()),
             ToDevice::Ack { of } if of.as_str() == "m-1" => break String::new(),
             ToDevice::Error(e) if e.of.as_ref().map(MessageId::as_str) == Some("m-1") => {
                 break e.message;
@@ -260,6 +269,8 @@ fn spoken_words_sent_again_are_not_refused_as_new_when_the_plugin_is_gone() {
         }
     };
     assert!(!told.contains("nothing was sent"), "{told}");
+    // Told which stored message it is, the first time and again
+    assert_eq!(stored, ["m-1", "m-1"]);
     assert_eq!(
         synced(&mut device, 0)
             .0

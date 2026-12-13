@@ -46,8 +46,8 @@ pub struct Message {
     pub question: Option<enclos_protocol::QuestionId>,
     /// The held task this message is about: a card of its conversation's agent.
     pub held_task: Option<enclos_protocol::HeldTaskId>,
-    /// For `kind: task_event`, the task and what happened to it (ADR 0071,
-    /// proposed); none when it was not kept or can no longer be read, and
+    /// For `kind: task_event`, the task and what happened to it (ADR 0071);
+    /// none when it was not kept or can no longer be read, and
     /// the message then reaches devices as a `notify`.
     pub task_event: Option<enclos_protocol::task_event::TaskEvent>,
     pub seq: i64,
@@ -196,7 +196,7 @@ pub const BY_PERSON: &str = "person";
 /// bridge and the runtime, which `runtime configure` tells, agree on it
 /// without asking; without `:` or `/`, which runtimes put in their own
 /// keys. An agent made again after it was forgotten gets another
-/// ([`Store::home_of`], ADR 0067, proposed).
+/// ([`Store::home_of`], ADR 0067).
 pub fn home_id(agent: &str) -> String {
     format!("home.{}", agent.replace('/', "."))
 }
@@ -598,13 +598,13 @@ fn upgrade(db: &Connection) -> rusqlite::Result<()> {
     ] {
         add_column(db, "conversations", column, kind)?;
     }
-    // A group's agent messages say which member spoke (ADR 0045, proposed).
+    // A group's agent messages say which member spoke (ADR 0045).
     add_column(db, "messages", "speaker", "TEXT")?;
     add_column(db, "messages", "question", "TEXT")?;
-    // A history line about a held task names it (ADR 0066, proposed).
+    // A history line about a held task names it (ADR 0066).
     add_column(db, "messages", "held_task", "TEXT")?;
     add_column(db, "messages", "suggested_replies", "TEXT")?;
-    // A runtime's task event keeps its task with the line (ADR 0071, proposed).
+    // A runtime's task event keeps its task with the line (ADR 0071).
     add_column(db, "messages", "task_event", "TEXT")?;
     // Spoken turns (ADR 0085, proposed): appended, so an older bridge
     // still reads and inserts its own columns.
@@ -625,7 +625,7 @@ fn upgrade(db: &Connection) -> rusqlite::Result<()> {
         }
     }
     add_column(db, "questions", "confirmed", "INTEGER NOT NULL DEFAULT 0")?;
-    // What the person answered a held card with (ADR 0073, proposed).
+    // What the person answered a held card with (ADR 0073).
     add_column(db, "held_tasks", "answer", "TEXT")?;
     add_column(db, "held_tasks", "alert_fence", "TEXT")?;
     // Preserve unresolved answer records from earlier development builds.
@@ -702,7 +702,7 @@ CREATE TABLE IF NOT EXISTS questions (
     confirmed INTEGER NOT NULL DEFAULT 0,
     ask_message TEXT NOT NULL UNIQUE
 );
--- A held task's card (ADR 0066, proposed): `body` is the task as its
+-- A held task's card (ADR 0066): `body` is the task as its
 -- plugin last reported it, normalized, with the runtime's revision.
 CREATE TABLE IF NOT EXISTS held_tasks (
     agent TEXT NOT NULL,
@@ -917,14 +917,14 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("pairings", "request_node_id", "TEXT"),
     // The device a pairing made, for the terminal's audit entry.
     ("pairings", "device", "TEXT"),
-    // Why the last push to the device failed (ADR 0065, proposed); none
+    // Why the last push to the device failed (ADR 0065); none
     // once one goes through.
     ("devices", "push_failure", "TEXT"),
 ];
 
 /// Adds `messages.composed`: 1 for a person's message whose text the bridge
 /// composed, as a held task's answer, which quotes what the agent wrote:
-/// never signed as the host's person's own (ADR 0077, proposed). Defaults
+/// never signed as the host's person's own (ADR 0077). Defaults
 /// to 1 so a message already pending from an older bridge, or inserted
 /// without the column by an older bridge running against the migrated
 /// database, is taken as composed and goes unsigned; current writes set
@@ -1081,6 +1081,10 @@ fn name_revision(row: &rusqlite::Row, column: usize) -> rusqlite::Result<u64> {
     let revision: i64 = row.get(column)?;
     u64::try_from(revision).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(column, revision))
 }
+
+/// The most characters of a person's message a notice that it was not
+/// delivered quotes.
+const TEXT_REFUSAL_QUOTE: usize = 80;
 
 impl Store {
     /// The host's shared display name, or the stable identifier at revision zero.
@@ -2333,7 +2337,7 @@ impl Store {
     }
 
     /// As [`Store::add_pieces_with_replies`], with a runtime's task event
-    /// kept on each piece (ADR 0071, proposed).
+    /// kept on each piece (ADR 0071).
     #[allow(clippy::too_many_arguments)]
     pub fn add_agent_pieces(
         &self,
@@ -2576,6 +2580,18 @@ impl Store {
             .map(|found| found.is_some())
     }
 
+    /// The conversation and `seq` of the spoken message a device sent with
+    /// this `origin`, when one is stored.
+    pub fn spoken_from(&self, origin: &str) -> rusqlite::Result<Option<(String, i64)>> {
+        self.db
+            .query_row(
+                "SELECT conversation, seq FROM messages WHERE origin=?1 AND spoken=1",
+                params![origin],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+    }
+
     /// Settles the spoken words `id` (no voice clip) that `agent`'s plugin
     /// will not be given: no longer pending. The device and operation they
     /// came from, when they were still pending.
@@ -2766,6 +2782,52 @@ impl Store {
         tx.execute("UPDATE messages SET pending=0 WHERE id=?1", [id])?;
         tx.commit()?;
         Ok((inserted == 1).then(|| (device.to_owned(), operation.to_owned())))
+    }
+
+    /// Settle a person's pending text message that the agent's plugin
+    /// answered with an error: it is no longer pending, so it is not sent
+    /// again, and one status notice in its conversation says so. Returns the
+    /// device and the operation it came from, once. A message with files is
+    /// [`Self::refuse_incoming`]'s; one already acknowledged, or settled
+    /// before, is left as it is.
+    pub fn refuse_text(
+        &self,
+        id: &str,
+        agent: &str,
+        label: &str,
+        reason: &str,
+    ) -> rusqlite::Result<Option<(String, String)>> {
+        let Some((sandbox, name)) = agent.split_once('/') else {
+            return Ok(None);
+        };
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.db,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        let source: Option<(String, String, String)> = tx.query_row(
+            "SELECT m.origin, m.conversation, m.text FROM messages m JOIN conversations c ON c.id=m.conversation
+             WHERE m.id=?1 AND m.pending=1 AND m.origin IS NOT NULL AND c.sandbox=?2 AND c.agent=?3
+             AND NOT EXISTS (SELECT 1 FROM attachments a WHERE a.message=m.id)",
+            params![id, sandbox, name], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).optional()?;
+        let Some((origin, conversation, text)) = source else {
+            return Ok(None);
+        };
+        let Some((device, operation)) = origin.split_once('/') else {
+            return Ok(None);
+        };
+        let mut start: String = text.chars().take(TEXT_REFUSAL_QUOTE).collect();
+        if start.len() < text.len() {
+            start.push('…');
+        }
+        let notice = format!("{label}: \"{start}\". {reason}");
+        tx.execute(
+            "INSERT INTO messages (id, conversation, text, kind, at) VALUES (?1, ?2, ?3, 'status', ?4)",
+            params![format!("incoming-refusal/{id}"), conversation, notice, now()],
+        )?;
+        tx.execute("UPDATE messages SET pending=0 WHERE id=?1", [id])?;
+        tx.commit()?;
+        Ok(Some((device.to_owned(), operation.to_owned())))
     }
 
     /// The messages of `owner`'s conversations after `since`, in order.
@@ -4433,6 +4495,120 @@ mod tests {
         assert!(store.heard_until("p", seq - 1, 20).unwrap().is_empty());
         assert!(store.heard_until("q", seq, 20).unwrap().is_empty());
         assert!(store.heard_until("p", seq, 0).unwrap().is_empty());
+        assert_eq!(
+            store.spoken_from("d/op").unwrap(),
+            Some(("c".to_owned(), seq))
+        );
+        assert_eq!(store.spoken_from("d/typed").unwrap(), None);
+
+        // Bounded: of 21 heard spoken messages, the latest 20 are told again,
+        // oldest first, and the first of them is not
+        let mut last = seq;
+        for n in 0..20 {
+            let Added::New(at) = store
+                .add_spoken_from_device(&format!("d/more-{n}"), &format!("more-{n}"), "c", "p", "x")
+                .unwrap()
+            else {
+                panic!("stored before");
+            };
+            store
+                .db
+                .execute(
+                    "UPDATE messages SET heard='again' WHERE id=?1",
+                    [format!("more-{n}")],
+                )
+                .unwrap();
+            last = at;
+        }
+        let told = store.heard_until("p", last, 20).unwrap();
+        assert_eq!(told.len(), 20);
+        assert!(told.iter().all(|(_, at, _)| *at != seq));
+        assert_eq!(told.last().unwrap().1, last);
+        assert!(told.windows(2).all(|w| w[0].1 < w[1].1));
+    }
+
+    #[test]
+    fn a_refused_text_message_is_settled_once_with_a_notice() {
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::open(&folder.path().join("db")).unwrap();
+        store.conversation("c", "lab", "main", "p").unwrap();
+        store
+            .add_from_device("d/op", "text", "c", "p", "hello")
+            .unwrap();
+        // Another agent's plugin settles nothing.
+        assert!(
+            store
+                .refuse_text("text", "lab/other", "Not delivered", "refused")
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(store.pending("lab", "main").unwrap().len(), 1);
+        assert_eq!(
+            store
+                .refuse_text("text", "lab/main", "Not delivered", "refused")
+                .unwrap(),
+            Some(("d".to_owned(), "op".to_owned()))
+        );
+        assert!(store.pending("lab", "main").unwrap().is_empty());
+        // A second error for the same message adds nothing.
+        assert!(
+            store
+                .refuse_text("text", "lab/main", "Not delivered", "refused")
+                .unwrap()
+                .is_none()
+        );
+        let notices: Vec<_> = store
+            .messages_after("c", 0)
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.kind == "status")
+            .collect();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].text, "Not delivered: \"hello\". refused");
+    }
+
+    #[test]
+    fn a_notice_of_a_refused_text_quotes_its_start_only() {
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::open(&folder.path().join("db")).unwrap();
+        store.conversation("c", "lab", "main", "p").unwrap();
+        let long = "é".repeat(200);
+        store
+            .add_from_device("d/op", "text", "c", "p", &long)
+            .unwrap();
+        store
+            .refuse_text("text", "lab/main", "Not delivered", "refused")
+            .unwrap();
+        let history = store.messages_after("c", 0).unwrap();
+        let notice = history.iter().find(|m| m.kind == "status").unwrap();
+        assert_eq!(
+            notice.text,
+            format!("Not delivered: \"{}…\". refused", "é".repeat(80))
+        );
+    }
+
+    #[test]
+    fn a_text_message_the_plugin_acknowledged_is_not_refused_later() {
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::open(&folder.path().join("db")).unwrap();
+        store.conversation("c", "lab", "main", "p").unwrap();
+        store
+            .add_from_device("d/op", "text", "c", "p", "hello")
+            .unwrap();
+        store.delivered("text", "lab/main").unwrap();
+        assert!(
+            store
+                .refuse_text("text", "lab/main", "Not delivered", "refused")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .messages_after("c", 0)
+                .unwrap()
+                .iter()
+                .all(|m| m.kind != "status")
+        );
     }
 
     #[test]

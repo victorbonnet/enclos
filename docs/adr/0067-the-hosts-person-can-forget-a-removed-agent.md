@@ -1,12 +1,12 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # The host's person can forget a removed agent
 
-Removing an agent or its sandbox on the host leaves the person's conversations with it on the bridge. [0062](0062-conversation-deletion-retires-native-chats-before-bridge-history.md) (proposed) lets the app delete an ordinary direct or group conversation, including one with a removed agent, but never Home: [0044](0044-each-agent-has-a-home-conversation.md) (proposed) makes Home the agent's permanent destination and [0049](0049-conversation-archives-belong-to-the-bridge.md) (proposed) forbids archiving it. Both assume the agent still exists. Once it is gone, its Home receives nothing, yet stays at the top of Agents with no way to clear it. On a Mac, after `sandbox rm` of a sandbox with two agents, their two Homes stayed in the app for good, beside one agent's 24 direct conversations that had to be deleted one by one.
+Removing an agent or its sandbox on the host leaves the person's conversations with it on the bridge. [0062](0062-conversation-deletion-retires-native-chats-before-bridge-history.md) lets the app delete an ordinary direct or group conversation, including one with a removed agent, but never Home: [0044](0044-each-agent-has-a-home-conversation.md) makes Home the agent's permanent destination and [0049](0049-conversation-archives-belong-to-the-bridge.md) forbids archiving it. Both assume the agent still exists. Once it is gone, its Home receives nothing, yet stays at the top of Agents with no way to clear it. On a Mac, after `sandbox rm` of a sandbox with two agents, their two Homes stayed in the app for good, beside one agent's 24 direct conversations that had to be deleted one by one.
 
-Decision (proposed):
+Decision:
 
 - **Forget is one action on a removed agent**, from its page in the app. It permanently deletes the agent's Home and every direct conversation the host's person has with it. Groups the agent was in stay, each deleted on its own under 0062, because they hold other agents' chats.
 - **Only a removed agent can be forgotten.** The bridge uses 0062's check: the runtime's no-follow identity and folder checks find no native identity or data, as after `sandbox rm`. A missing channel, a removed record, `agent rm --keep-data` or a folder enclos cannot read is not enough, and the bridge refuses. The bridge tells the app which agents it has confirmed removed, and the app offers Forget only for those and only when the bridge announces the capability.

@@ -4,7 +4,7 @@ status: accepted
 
 # On Linux, `enclos dashboard` opens a sandbox's dashboard to the user running it
 
-Proposed amendment: [0063](0063-a-dashboard-on-macos-uses-a-private-inherited-socket.md) supersedes this decision's macOS exception. It implements `enclos dashboard` there through a private inherited socket; this decision's Linux namespace relay remains in force, and now also enforces the same random 256-bit URL capability, loopback `Host`/matching `Origin` HTTP gate, and `Referrer-Policy: no-referrer` header against DNS rebinding and cross-origin requests from a same-uid browser.
+Amendment: [0063](0063-a-dashboard-on-macos-uses-a-private-inherited-socket.md) supersedes this decision's macOS exception. It implements `enclos dashboard` there through a private inherited socket; this decision's Linux namespace relay remains in force, and now also enforces the same random 256-bit URL capability, loopback `Host`/matching `Origin` HTTP gate, and `Referrer-Policy: no-referrer` header against DNS rebinding and cross-origin requests from a same-uid browser.
 
 Amends [0028](0028-a-runtime-listens-and-its-sessions-reach-its-service.md) for the bubblewrap backend.
 
@@ -21,6 +21,13 @@ Decision, on the bubblewrap backend:
 - **Listening.** `policy show` and `policy test` say that the sandbox may listen, and that its listeners are reachable from its own sessions and, through `enclos dashboard`, by the user running it. No rule needs to keep the sandbox off enclos's proxy ports: those ports are on the host's loopback, which a sandbox's namespace does not share. `status` naming listeners beyond loopback stays as 0028 has it, since none of them serve the host's network on Linux.
 
 Reason: the network namespace that keeps the sandbox off the host's loopback and network (0004) also keeps the host off the sandbox's listeners, and on this path nothing else looks at who connects, so the check on the owner is what keeps the token from another local user. Milestone 5.1's host-service forward is a different thing, which gives a sandbox a port of the host. On GitHub's runners the path was measured with Hermes's real dashboard (`prototype/m3/README.md`): the page, its assets and WebSockets served to this user, also through `ssh -L`, and a second user refused with no byte and no token, itself and through its own tunnel.
+
+## Runtimes
+
+- **Generic:** a runtime's dashboard, a page for a browser on the host, opened with `enclos dashboard <sandbox>`.
+- **Hermes:** its adapter declares one, and enclos runs `hermes dashboard` as a recorded session.
+- **OpenClaw:** not supported, because its adapter declares no dashboard.
+- **Where it is missing:** `enclos dashboard` refuses and says the sandbox's runtime has no dashboard. For OpenClaw, `enclos connect <sandbox> -- openclaw dashboard --json` is the way ([OpenClaw on a Mac](../openclaw.md)).
 
 ## Considered options
 
