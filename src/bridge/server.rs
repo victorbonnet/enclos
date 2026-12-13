@@ -321,13 +321,13 @@ struct Hub {
     open_item_devices: Mutex<HashSet<String>>,
     /// Resumes of held tasks sent to plugins, and each agent's connection.
     held_tasks: Mutex<held_tasks::HeldTaskRequests>,
-    /// Orders every held card's store write, and the queuing of its frames
-    /// for devices, against `held_tasks.sync.v1` cuts (each a store read and
-    /// the draining of one connection's outbox), so a snapshot hands over to
-    /// live frames with nothing missed or reordered. It also holds the card
-    /// writes the store still owes.
+    /// Orders held card writes and their outbox enqueues against
+    /// `held_tasks.sync.v1` cuts. It also holds the card writes the store
+    /// still owes.
     /// Lock hierarchy: `[admission] -> [held_tasks] -> [plugins/agents] -> held_sync_order -> [devices]`.
     held_sync_order: Mutex<held_tasks::HeldSyncOrder>,
+    #[cfg(test)]
+    held_sync_after_begin: Mutex<Option<HeldSyncAfterBegin>>,
     decision_projection: Mutex<decision_projection::Projection>,
     task_boards: task_boards::TaskBoards,
     /// The last read of what the agents' runtimes recorded of their usage
@@ -914,6 +914,8 @@ impl Hub {
             open_item_devices: Mutex::new(HashSet::new()),
             held_tasks: Mutex::new(Default::default()),
             held_sync_order: Mutex::new(Default::default()),
+            #[cfg(test)]
+            held_sync_after_begin: Mutex::new(None),
             decision_projection: Mutex::new(Default::default()),
             task_boards: task_boards::TaskBoards::default(),
             runtime_usage: Default::default(),
@@ -4756,11 +4758,9 @@ struct HeldSyncCut {
 }
 
 /// Takes a `held_tasks.sync.v1` cut for `device`'s connection: drains its
-/// outbox and reads the store under `hub.held_sync_order`, which every held
-/// card's writer holds from its store write until its frames are queued. So
-/// every card change is either in the store read and its frames among those
-/// drained (before the cut), or neither, and its frames still in the outbox
-/// (after it).
+/// outbox and reads the store under `hub.held_sync_order`. This orders
+/// writes and their enqueues on this connection, when those enqueues occur.
+/// The snapshot itself only lists in-scope cards.
 fn take_held_sync_cut(
     hub: &Hub,
     store: &Store,
@@ -4988,6 +4988,9 @@ fn prepare_held_sync_items(
     Ok(items)
 }
 
+#[cfg(test)]
+type HeldSyncAfterBegin = Box<dyn FnOnce(&TcpStream) + Send>;
+
 /// Sends a `held_tasks.sync.v1` transaction on an opted-in host session:
 /// the frames queued before the cut (less those the snapshot supersedes),
 /// then `begin`, the items and `end`. Frames queued after the cut stay in
@@ -5039,8 +5042,16 @@ fn send_held_tasks_sync(
             Some(why),
         );
     }
+    #[cfg(test)]
+    let mut after_begin = transaction
+        .as_ref()
+        .and_then(|_| hub.held_sync_after_begin.lock().unwrap().take());
     for plain in transaction.iter().flatten() {
         link.send_prepared(plain)?;
+        #[cfg(test)]
+        if let Some(hook) = after_begin.take() {
+            hook(link.socket.get_ref());
+        }
     }
     Ok(())
 }
@@ -8236,6 +8247,14 @@ printf '%s\n' '{"sandbox":"lab","runtime":"hermes","installed":true,"login":"enc
         socket: &Path,
         then: impl Fn(BufReader<UnixStream>, UnixStream) + Send + Sync + 'static,
     ) {
+        plugin_with_capabilities(socket, vec![], then);
+    }
+
+    fn plugin_with_capabilities(
+        socket: &Path,
+        capabilities: Vec<Capability>,
+        then: impl Fn(BufReader<UnixStream>, UnixStream) + Send + Sync + 'static,
+    ) {
         let listener = UnixListener::bind(socket).unwrap();
         std::thread::spawn(move || {
             for stream in listener.incoming().take(2) {
@@ -8248,7 +8267,7 @@ printf '%s\n' '{"sandbox":"lab","runtime":"hermes","installed":true,"login":"enc
                 let hello = FromPlugin::Hello {
                     runtime: "hermes".into(),
                     agent: "main".into(),
-                    capabilities: vec![],
+                    capabilities: capabilities.clone(),
                 };
                 out.write_all(&encode_line(&Envelope::new(id, hello)))
                     .unwrap();
@@ -10874,6 +10893,268 @@ printf '%s\n' '{"sandbox":"lab","runtime":"hermes","installed":true,"login":"enc
             episode: None,
             ask: None,
         }
+    }
+
+    fn held_sync_reporter(
+        bridge: &Bridge,
+        capabilities: Vec<Capability>,
+    ) -> (BufReader<UnixStream>, UnixStream) {
+        let (connected, connection) = std::sync::mpsc::channel();
+        plugin_with_capabilities(&bridge.socket, capabilities, move |reader, writer| {
+            connected.send((reader, writer)).unwrap();
+        });
+        bridge.hub.plugin("lab/main").unwrap();
+        let (reader, writer) = connection.recv_timeout(Duration::from_secs(5)).unwrap();
+        reader
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        (reader, writer)
+    }
+
+    fn report_held_sync_tasks(writer: &mut UnixStream, id: &str, report: FromPlugin) {
+        writer
+            .write_all(&encode_line(&Envelope::new(
+                MessageId::new(id).unwrap(),
+                report,
+            )))
+            .unwrap();
+    }
+
+    fn expect_held_sync_report_ack(reader: &mut BufReader<UnixStream>, id: &str) {
+        let mut line = Vec::new();
+        assert!(reader.read_until(b'\n', &mut line).unwrap() > 0);
+        let frame = decode_from_bridge(&line).unwrap();
+        assert!(
+            matches!(&frame.body, FromBridge::Ack { of } if of.as_str() == id),
+            "{frame:?}"
+        );
+    }
+
+    fn request_held_sync(device: &mut PhoneLink, since: i64) {
+        device.send(
+            "sync",
+            FromDevice::Sync {
+                since,
+                open_items: false,
+            },
+        );
+    }
+
+    #[test]
+    fn held_tasks_sync_v1_omits_a_card_released_while_offline() {
+        use enclos_protocol::held_task::{DecisionOwner, HeldTaskState, HoldSnapshot};
+
+        let folder = tempfile::tempdir().unwrap();
+        let bridge = bridge(folder.path());
+        let store = Store::open(&bridge.store).unwrap();
+        store.set_host(PERSON).unwrap();
+        let (mut reports, mut writer) = held_sync_reporter(
+            &bridge,
+            vec![Capability::HeldTasks, Capability::HeldTaskDecisions],
+        );
+        let snapshot = |revision, tasks| {
+            FromPlugin::HeldTaskSnapshot(HoldSnapshot {
+                revision,
+                observed_at: crate::bridge::store::now(),
+                truncated: false,
+                tasks,
+            })
+        };
+        let mut task = held_task_fixture("t_offline", "Offline");
+        task.decision_owner = Some(DecisionOwner::Person);
+        report_held_sync_tasks(&mut writer, "held", snapshot(1, vec![task]));
+        expect_held_sync_report_ack(&mut reports, "held");
+
+        let phone = paired(&bridge, "n-pixel");
+        let (mut device, _) =
+            connect_with(&bridge, &phone, PERSON, vec![Capability::HeldTasksSyncV1]);
+        request_held_sync(&mut device, 0);
+        let before = collect_until_synced(&mut device);
+        assert!(before.iter().any(
+            |frame| matches!(frame, ToDevice::HeldTasksSyncItem { held_task, .. }
+            if held_task.task.as_str() == "t_offline" && held_task.state == HeldTaskState::Held)
+        ));
+        assert!(before.iter().any(|frame| matches!(
+            frame,
+            ToDevice::HeldTasksSyncEnd {
+                count: 1,
+                complete: true,
+                ..
+            }
+        )));
+        let Some(ToDevice::Synced { seq }) = before.last() else {
+            unreachable!();
+        };
+        drop(device);
+        assert!(eventually(|| !bridge
+            .hub
+            .devices
+            .lock()
+            .unwrap()
+            .contains_key(&phone.id)));
+
+        report_held_sync_tasks(&mut writer, "released", snapshot(2, vec![]));
+        expect_held_sync_report_ack(&mut reports, "released");
+        let released = store.held_task("lab/main", "t_offline").unwrap().unwrap();
+        assert_eq!(released.info.state, HeldTaskState::Released);
+
+        let (mut device, _) =
+            connect_with(&bridge, &phone, PERSON, vec![Capability::HeldTasksSyncV1]);
+        request_held_sync(&mut device, *seq);
+        let after = collect_until_synced(&mut device);
+        let begin = after
+            .iter()
+            .position(|frame| matches!(frame, ToDevice::HeldTasksSyncBegin { .. }))
+            .unwrap();
+        let ToDevice::HeldTasksSyncBegin { sync_id, .. } = &after[begin] else {
+            unreachable!();
+        };
+        assert!(
+            matches!(&after[begin + 1], ToDevice::HeldTasksSyncEnd { sync_id: end, count: 0, complete: true, .. } if end == sync_id)
+        );
+        assert!(!after.iter().any(|frame| matches!(frame, ToDevice::HeldTask { held_task } if held_task.task.as_str() == "t_offline")), "{after:?}");
+    }
+
+    #[test]
+    fn held_tasks_sync_v1_interrupted_session_reconnects_with_a_fresh_transaction() {
+        let folder = tempfile::tempdir().unwrap();
+        let bridge = bridge(folder.path());
+        Store::open(&bridge.store)
+            .unwrap()
+            .set_host(PERSON)
+            .unwrap();
+        let (mut reports, mut writer) = held_sync_reporter(&bridge, vec![Capability::HeldTasks]);
+        report_held_sync_tasks(
+            &mut writer,
+            "held",
+            FromPlugin::HeldTasks {
+                tasks: vec![held_task_fixture("t_kept", "Kept")],
+            },
+        );
+        expect_held_sync_report_ack(&mut reports, "held");
+
+        let phone = paired(&bridge, "n-pixel");
+        let (mut device, _) =
+            connect_with(&bridge, &phone, PERSON, vec![Capability::HeldTasksSyncV1]);
+        *bridge.hub.held_sync_after_begin.lock().unwrap() = Some(Box::new(|stream| {
+            stream.shutdown(std::net::Shutdown::Write).unwrap();
+        }));
+        request_held_sync(&mut device, 0);
+        let interrupted = loop {
+            match device.receive() {
+                Some(ToDevice::HeldTasksSyncBegin { sync_id, .. }) => break sync_id,
+                Some(
+                    ToDevice::HeldTasksSyncItem { .. }
+                    | ToDevice::HeldTasksSyncEnd { .. }
+                    | ToDevice::Synced { .. },
+                ) => panic!("unexpected completion before begin"),
+                Some(_) => {}
+                None => panic!("disconnected before begin"),
+            }
+        };
+        assert_eq!(
+            device.receive(),
+            None,
+            "no item, end or synced follows begin"
+        );
+        assert!(eventually(|| !bridge
+            .hub
+            .devices
+            .lock()
+            .unwrap()
+            .contains_key(&phone.id)));
+
+        let (mut device, _) =
+            connect_with(&bridge, &phone, PERSON, vec![Capability::HeldTasksSyncV1]);
+        request_held_sync(&mut device, 0);
+        let frames = collect_until_synced(&mut device);
+        let begin = frames
+            .iter()
+            .position(|frame| matches!(frame, ToDevice::HeldTasksSyncBegin { .. }))
+            .unwrap();
+        let ToDevice::HeldTasksSyncBegin { sync_id, .. } = &frames[begin] else {
+            unreachable!();
+        };
+        assert_ne!(*sync_id, interrupted);
+        assert!(
+            matches!(&frames[begin + 1], ToDevice::HeldTasksSyncItem { sync_id: item, index: 0, held_task } if item == sync_id && held_task.task.as_str() == "t_kept")
+        );
+        assert!(
+            matches!(&frames[begin + 2], ToDevice::HeldTasksSyncEnd { sync_id: end, count: 1, complete: true, .. } if end == sync_id)
+        );
+    }
+
+    #[test]
+    fn held_tasks_sync_v1_report_at_cut_can_commit_before_end_but_card_follows_synced() {
+        use enclos_protocol::held_task::HeldTaskState;
+
+        let folder = tempfile::tempdir().unwrap();
+        let bridge = bridge(folder.path());
+        Store::open(&bridge.store)
+            .unwrap()
+            .set_host(PERSON)
+            .unwrap();
+        let (mut reports, mut writer) = held_sync_reporter(&bridge, vec![Capability::HeldTasks]);
+        report_held_sync_tasks(
+            &mut writer,
+            "held",
+            FromPlugin::HeldTasks {
+                tasks: vec![held_task_fixture("t_race", "Race")],
+            },
+        );
+        expect_held_sync_report_ack(&mut reports, "held");
+
+        let phone = paired(&bridge, "n-pixel");
+        let (mut device, _) =
+            connect_with(&bridge, &phone, PERSON, vec![Capability::HeldTasksSyncV1]);
+        let mut racing_writer = writer.try_clone().unwrap();
+        bridge.hub.held_sync_order.lock().unwrap().at_cut = Some(Box::new(move || {
+            // Submit while the cut still holds the ordering lock.
+            report_held_sync_tasks(
+                &mut racing_writer,
+                "released",
+                FromPlugin::HeldTasks { tasks: vec![] },
+            );
+        }));
+        *bridge.hub.held_sync_after_begin.lock().unwrap() = Some(Box::new(move |_| {
+            // The producer has stored and queued the release before the item and end.
+            expect_held_sync_report_ack(&mut reports, "released");
+        }));
+
+        request_held_sync(&mut device, 0);
+        let frames = collect_until_synced(&mut device);
+        let begin = frames
+            .iter()
+            .position(|frame| matches!(frame, ToDevice::HeldTasksSyncBegin { .. }))
+            .unwrap();
+        let [
+            ToDevice::HeldTasksSyncBegin { sync_id, .. },
+            ToDevice::HeldTasksSyncItem {
+                sync_id: item,
+                index: 0,
+                held_task,
+            },
+            ToDevice::HeldTasksSyncEnd {
+                sync_id: end,
+                count: 1,
+                complete: true,
+                ..
+            },
+            ToDevice::Synced { .. },
+        ] = &frames[begin..]
+        else {
+            panic!("expected uninterrupted snapshot and synced: {frames:?}");
+        };
+        assert_eq!(item, sync_id);
+        assert_eq!(end, sync_id);
+        assert_eq!(held_task.task.as_str(), "t_race");
+        assert_eq!(held_task.state, HeldTaskState::Held);
+        assert!(!frames[..begin].iter().any(|frame| matches!(frame, ToDevice::HeldTask { held_task } if held_task.task.as_str() == "t_race" && held_task.state == HeldTaskState::Released)));
+        assert!(
+            matches!(device.receive(), Some(ToDevice::HeldTask { held_task: released })
+            if released.task == held_task.task && released.state == HeldTaskState::Released && released.revision == held_task.revision + 1)
+        );
     }
 
     #[test]
