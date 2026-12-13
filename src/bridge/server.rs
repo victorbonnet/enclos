@@ -321,6 +321,13 @@ struct Hub {
     open_item_devices: Mutex<HashSet<String>>,
     /// Resumes of held tasks sent to plugins, and each agent's connection.
     held_tasks: Mutex<held_tasks::HeldTaskRequests>,
+    /// Orders every held card's store write, and the queuing of its frames
+    /// for devices, against `held_tasks.sync.v1` cuts (each a store read and
+    /// the draining of one connection's outbox), so a snapshot hands over to
+    /// live frames with nothing missed or reordered. It also holds the card
+    /// writes the store still owes.
+    /// Lock hierarchy: `[admission] -> [held_tasks] -> [plugins/agents] -> held_sync_order -> [devices]`.
+    held_sync_order: Mutex<held_tasks::HeldSyncOrder>,
     decision_projection: Mutex<decision_projection::Projection>,
     task_boards: task_boards::TaskBoards,
     /// The last read of what the agents' runtimes recorded of their usage
@@ -906,6 +913,7 @@ impl Hub {
             open_items: Mutex::new(HashMap::new()),
             open_item_devices: Mutex::new(HashSet::new()),
             held_tasks: Mutex::new(Default::default()),
+            held_sync_order: Mutex::new(Default::default()),
             decision_projection: Mutex::new(Default::default()),
             task_boards: task_boards::TaskBoards::default(),
             runtime_usage: Default::default(),
@@ -3113,6 +3121,8 @@ struct Link {
     pause_state: bool,
     /// Whether the device declared `pause.subset` in its `auth`.
     pause_subset: bool,
+    /// Whether this authenticated host session negotiated `held_tasks.sync.v1`.
+    held_tasks_sync: bool,
 }
 
 impl Link {
@@ -3128,7 +3138,11 @@ impl Link {
         let body = for_device(body, self.task_events);
         let id = MessageId::new(new_id().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
         let plain = encode_line(&Envelope::new(id, body));
-        let sealed = self.session.encrypt(&plain).map_err(|e| e.to_string())?;
+        self.send_prepared(&plain)
+    }
+
+    fn send_prepared(&mut self, plain: &[u8]) -> Result<(), String> {
+        let sealed = self.session.encrypt(plain).map_err(|e| e.to_string())?;
         self.socket
             .send(Message::Binary(sealed.into()))
             .map_err(|e| match e {
@@ -3451,6 +3465,7 @@ fn connection(
         task_events: false,
         pause_state: false,
         pause_subset: false,
+        held_tasks_sync: false,
     };
     let known = store
         .device_by_noise_key(&noise_key)
@@ -3591,11 +3606,17 @@ fn connection(
             device_capabilities.contains(&Capability::HeldTaskDecisions),
         )
         .map_err(|error| error.to_string())?;
+    let mut capabilities = hub
+        .capabilities_in(&store, &person)
+        .map_err(|e| e.to_string())?;
+    let is_host = store.host_person().map_err(|e| e.to_string())?.as_deref() == Some(&person);
+    let held_tasks_sync = is_host && device_capabilities.contains(&Capability::HeldTasksSyncV1);
+    if held_tasks_sync {
+        capabilities.push(enclos_protocol::device::HELD_TASKS_SYNC_V1.to_owned());
+    }
     link.send(ToDevice::Authenticated {
         person: person.clone(),
-        capabilities: hub
-            .capabilities_in(&store, &person)
-            .map_err(|e| e.to_string())?,
+        capabilities,
     })?;
     // Authenticated: no longer among the callers that are few at once
     drop(waiting);
@@ -3608,6 +3629,7 @@ fn connection(
     link.task_events = device_capabilities.contains(&Capability::TaskEvents);
     link.pause_state = device_capabilities.contains(&Capability::Pause);
     link.pause_subset = device_capabilities.contains(&Capability::PauseSubset);
+    link.held_tasks_sync = held_tasks_sync;
     let this = hub.generations.fetch_add(1, Ordering::Relaxed);
     {
         let mut devices = hub.devices.lock().unwrap_or_else(crate::bridge::poisoned);
@@ -4517,18 +4539,22 @@ fn run_session(
                         })?;
                     }
                 }
-                // Held tasks' cards still held or answered, whatever `since`:
-                // a card's first message may predate it, and a device that
-                // lost an answer's reply learns it was taken (ADR 0073).
-                for card in store
-                    .synced_held_tasks_for(person)
-                    .map_err(|e| e.to_string())?
-                {
-                    let body = ToDevice::HeldTask {
-                        held_task: card.info,
-                    };
-                    if fits_device(&body) {
-                        link.send(body)?;
+                // Legacy (non-opted-in) peers receive held/answered cards as
+                // individual `held_task` frames before history, unchanged.
+                if !link.held_tasks_sync {
+                    // Held tasks' cards still held or answered, whatever `since`:
+                    // a card's first message may predate it, and a device that
+                    // lost an answer's reply learns it was taken (ADR 0073).
+                    for card in store
+                        .synced_held_tasks_for(person)
+                        .map_err(|e| e.to_string())?
+                    {
+                        let body = ToDevice::HeldTask {
+                            held_task: card.info,
+                        };
+                        if fits_device(&body) {
+                            link.send(body)?;
+                        }
                     }
                 }
                 // Where each group's discussion is, before its messages.
@@ -4540,7 +4566,7 @@ fn run_session(
                 // Read before the history: a message stored after it has a
                 // higher `seq`
                 let newest = store.newest_seq().map_err(|e| e.to_string())?;
-                let cursor = send_history(hub, store, link, &device.id, person, since)?;
+                let cursor = send_history(hub, store, link, &device.id, person, since, true)?;
                 if open_items {
                     for frame in hub.open_item_frames(store, person)? {
                         link.send(frame)?;
@@ -4569,17 +4595,16 @@ fn run_session(
                         }
                     }
                 }
-                link.send(ToDevice::Synced { seq: cursor.synced })?;
-                // What was stored meanwhile is in the history above, or
-                // comes after it. A `since` past every stored message (an
-                // `app.db` restored from an older copy) is not taken as sent,
-                // or the messages up to it would never reach the device.
                 let shown = if cursor.sent > since {
                     cursor.sent
                 } else {
                     since.min(newest)
                 };
                 sent = Some(sent.map_or(shown, |s| s.max(shown)));
+                if link.held_tasks_sync {
+                    send_held_tasks_sync(hub, store, link, device, person, outbox, &mut sent)?;
+                }
+                link.send(ToDevice::Synced { seq: cursor.synced })?;
             }
             FromDevice::AttachmentGet { attachment, offset } => {
                 send_attachment(hub, store, link, person, &attachment, offset, message.id)?;
@@ -4665,11 +4690,357 @@ fn drain(
                 if let Some(after) = *sent
                     && m.seq > after
                 {
-                    *sent = Some(send_history(hub, store, link, device, person, after)?.sent);
+                    *sent = Some(
+                        send_history(
+                            hub,
+                            store,
+                            link,
+                            device,
+                            person,
+                            after,
+                            !link.held_tasks_sync,
+                        )?
+                        .sent,
+                    );
                 }
             }
             other => link.send(other)?,
         }
+    }
+    Ok(())
+}
+
+/// Serializes `body` with a fresh message id and checks its exact wire size
+/// against [`MAX_DEVICE_MESSAGE`]. Returns `Ok(None)` if the exact serialized
+/// bytes exceed the device frame limit.
+fn prepare_device_frame(body: ToDevice) -> Result<Option<Vec<u8>>, String> {
+    let id = MessageId::new(new_id().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    let plain = encode_line(&Envelope::new(id, body));
+    if plain.len() <= MAX_DEVICE_MESSAGE {
+        Ok(Some(plain))
+    } else {
+        Ok(None)
+    }
+}
+
+/// The most bytes of prepared `held_tasks.sync.item` frames one transaction
+/// stages before it sends them: more ends it `complete: false`.
+const MAX_HELD_TASKS_SYNC_BYTES: usize = 4 * 1024 * 1024;
+/// The longest a transaction may take from its cut to its last prepared
+/// frame: longer ends it `complete: false`.
+const MAX_HELD_TASKS_SYNC_PREPARE: Duration = Duration::from_secs(5);
+
+/// The bounds one `held_tasks.sync.v1` transaction is prepared within.
+struct HeldSyncLimits {
+    bytes: usize,
+    prepare: Duration,
+}
+
+const HELD_SYNC_LIMITS: HeldSyncLimits = HeldSyncLimits {
+    bytes: MAX_HELD_TASKS_SYNC_BYTES,
+    prepare: MAX_HELD_TASKS_SYNC_PREPARE,
+};
+
+/// What a `held_tasks.sync.v1` cut took, all under `hub.held_sync_order`.
+struct HeldSyncCut {
+    /// Every frame queued for the connection before the cut, in order.
+    pre_cut: Vec<ToDevice>,
+    /// The store's `held` and `answered` cards at the cut, or why not.
+    snapshot: Result<crate::bridge::store::CompleteHeldTasksSnapshot, String>,
+    /// When the snapshot is not complete (or the person is not the host's):
+    /// the cards a peer without `held_tasks.sync.v1` is sent at sync, read
+    /// at the same cut, so the device still gets each card it can read.
+    fallback: Vec<enclos_protocol::held_task::HeldTaskInfo>,
+    /// When the cut was taken.
+    at: Instant,
+}
+
+/// Takes a `held_tasks.sync.v1` cut for `device`'s connection: drains its
+/// outbox and reads the store under `hub.held_sync_order`, which every held
+/// card's writer holds from its store write until its frames are queued. So
+/// every card change is either in the store read and its frames among those
+/// drained (before the cut), or neither, and its frames still in the outbox
+/// (after it).
+fn take_held_sync_cut(
+    hub: &Hub,
+    store: &Store,
+    device: &Device,
+    person: &str,
+    outbox: &Receiver<ToDevice>,
+) -> HeldSyncCut {
+    use crate::bridge::store::CompleteHeldTasksSnapshot;
+    #[cfg_attr(not(test), allow(unused_mut))]
+    let mut order = hub
+        .held_sync_order
+        .lock()
+        .unwrap_or_else(crate::bridge::poisoned);
+    let pre_cut: Vec<ToDevice> = outbox.try_iter().collect();
+    let snapshot = if order.has_pending_store_writes() {
+        Ok(CompleteHeldTasksSnapshot::Incomplete(
+            "the store has unrecorded resumes or pending expiries".into(),
+        ))
+    } else {
+        store
+            .complete_held_tasks_for_host(person, device)
+            .map_err(|e| format!("held task snapshot query failed: {e}"))
+    };
+    let fallback = match &snapshot {
+        Ok(CompleteHeldTasksSnapshot::Complete(_) | CompleteHeldTasksSnapshot::NotAuthorized) => {
+            vec![]
+        }
+        _ => match store.synced_held_tasks_for(person) {
+            Ok(cards) => cards.into_iter().map(|card| card.info).collect(),
+            Err(e) => {
+                eprintln!("enclos app: held tasks could not be read for {person}'s sync: {e}");
+                vec![]
+            }
+        },
+    };
+    let at = Instant::now();
+    #[cfg(test)]
+    if let Some(hook) = order.at_cut.take() {
+        hook();
+    }
+    drop(order);
+    HeldSyncCut {
+        pre_cut,
+        snapshot,
+        fallback,
+        at,
+    }
+}
+
+/// What a sync sends of held cards, in order.
+#[derive(Debug)]
+enum HeldSyncPlan {
+    /// The device is no longer paired with the keys it connected with.
+    CutOff,
+    Send {
+        /// First: the frames queued before the cut that are not
+        /// superseded, then any per-card fallback.
+        before: Vec<ToDevice>,
+        /// Then the transaction's exact frames: `begin`, the items, `end`.
+        /// None when the person is no longer the host's.
+        transaction: Option<Vec<Vec<u8>>>,
+        /// Why `end` says `complete: false`, when it does.
+        incomplete: Option<String>,
+    },
+}
+
+/// Plans what a sync sends of `cut`. A complete snapshot drops only the
+/// queued `held`/`answered` cards it lists at the same or a later revision;
+/// every other queued frame (a card that left `held`/`answered`, a resume's
+/// result, a message) goes out before `begin`. An incomplete one keeps
+/// every queued frame and adds the per-card list, so cards still reach the
+/// device while its `end` says `complete: false`.
+fn plan_held_sync(
+    cut: HeldSyncCut,
+    sync_id: &MessageId,
+    limits: &HeldSyncLimits,
+) -> Result<HeldSyncPlan, String> {
+    use crate::bridge::store::CompleteHeldTasksSnapshot;
+    use enclos_protocol::device::{HELD_TASKS_SYNC_SCOPE_VERSION, HELD_TASKS_SYNC_STATES};
+
+    let HeldSyncCut {
+        pre_cut,
+        snapshot,
+        fallback,
+        at,
+    } = cut;
+    let with_fallback =
+        |mut before: Vec<ToDevice>, fallback: Vec<enclos_protocol::held_task::HeldTaskInfo>| {
+            before.extend(
+                fallback
+                    .into_iter()
+                    .map(|held_task| ToDevice::HeldTask { held_task })
+                    .filter(fits_device),
+            );
+            before
+        };
+    let cards = match snapshot {
+        Ok(CompleteHeldTasksSnapshot::NotAuthorized) => return Ok(HeldSyncPlan::CutOff),
+        Ok(CompleteHeldTasksSnapshot::NotHost) => {
+            return Ok(HeldSyncPlan::Send {
+                before: with_fallback(pre_cut, fallback),
+                transaction: None,
+                incomplete: None,
+            });
+        }
+        Ok(CompleteHeldTasksSnapshot::Complete(cards)) => Ok(cards),
+        Ok(CompleteHeldTasksSnapshot::Incomplete(why)) | Err(why) => Err(why),
+    };
+    let states = HELD_TASKS_SYNC_STATES.to_vec();
+    let end = |count: u32, complete: bool| {
+        prepare_device_frame(ToDevice::HeldTasksSyncEnd {
+            sync_id: sync_id.clone(),
+            scope_version: HELD_TASKS_SYNC_SCOPE_VERSION,
+            states: states.clone(),
+            count,
+            complete,
+        })?
+        .ok_or_else(|| "held_tasks.sync.end exceeds the device message limit".to_owned())
+    };
+    let begin = prepare_device_frame(ToDevice::HeldTasksSyncBegin {
+        sync_id: sync_id.clone(),
+        scope_version: HELD_TASKS_SYNC_SCOPE_VERSION,
+        states: states.clone(),
+    })?
+    .ok_or_else(|| "held_tasks.sync.begin exceeds the device message limit".to_owned())?;
+    let aborted = |before: Vec<ToDevice>, why: String| -> Result<HeldSyncPlan, String> {
+        Ok(HeldSyncPlan::Send {
+            before,
+            transaction: Some(vec![begin.clone(), end(0, false)?]),
+            incomplete: Some(why),
+        })
+    };
+    let cards = match cards {
+        Ok(cards) => cards,
+        Err(why) => return aborted(with_fallback(pre_cut, fallback), why),
+    };
+    let prepared = prepare_held_sync_items(&cards, sync_id, limits, at).and_then(|items| {
+        let count = u32::try_from(items.len())
+            .map_err(|_| "held task snapshot count overflow".to_owned())?;
+        Ok((items, end(count, true)?))
+    });
+    let (items, end) = match prepared {
+        Ok(prepared) => prepared,
+        // Every card of the snapshot was read: each still goes on its own.
+        Err(why) => {
+            let fallback = cards.into_iter().map(|card| card.info).collect();
+            return aborted(with_fallback(pre_cut, fallback), why);
+        }
+    };
+    let listed: HashMap<(&str, &str), u64> = cards
+        .iter()
+        .map(|card| {
+            (
+                (card.info.agent.as_str(), card.info.task.as_str()),
+                card.info.revision,
+            )
+        })
+        .collect();
+    let before = pre_cut
+        .into_iter()
+        .filter(|frame| !superseded_by_snapshot(frame, &listed))
+        .collect();
+    let mut transaction = Vec::with_capacity(items.len() + 2);
+    transaction.push(begin);
+    transaction.extend(items);
+    transaction.push(end);
+    Ok(HeldSyncPlan::Send {
+        before,
+        transaction: Some(transaction),
+        incomplete: None,
+    })
+}
+
+/// Whether a frame queued before a complete snapshot's cut is a `held` or
+/// `answered` card the snapshot lists at the same or a later revision.
+fn superseded_by_snapshot(frame: &ToDevice, listed: &HashMap<(&str, &str), u64>) -> bool {
+    use enclos_protocol::held_task::HeldTaskState;
+    let ToDevice::HeldTask { held_task } = frame else {
+        return false;
+    };
+    matches!(
+        held_task.state,
+        HeldTaskState::Held | HeldTaskState::Answered
+    ) && listed
+        .get(&(held_task.agent.as_str(), held_task.task.as_str()))
+        .is_some_and(|revision| *revision >= held_task.revision)
+}
+
+/// The exact `held_tasks.sync.item` frames of `cards`, each checked against
+/// the device message limit, within `limits` counted from the cut `at`.
+fn prepare_held_sync_items(
+    cards: &[crate::bridge::store::StoredHeldTask],
+    sync_id: &MessageId,
+    limits: &HeldSyncLimits,
+    at: Instant,
+) -> Result<Vec<Vec<u8>>, String> {
+    let mut items = Vec::with_capacity(cards.len());
+    let mut staged = 0usize;
+    for (index, card) in cards.iter().enumerate() {
+        let index =
+            u32::try_from(index).map_err(|_| "held task snapshot index overflow".to_owned())?;
+        let plain = prepare_device_frame(ToDevice::HeldTasksSyncItem {
+            sync_id: sync_id.clone(),
+            index,
+            held_task: card.info.clone(),
+        })?
+        .ok_or_else(|| {
+            format!("held_tasks.sync.item {index} exceeds {MAX_DEVICE_MESSAGE} bytes")
+        })?;
+        staged = staged.saturating_add(plain.len());
+        if staged > limits.bytes {
+            return Err(format!(
+                "held task snapshot exceeds {} staged bytes",
+                limits.bytes
+            ));
+        }
+        if at.elapsed() > limits.prepare {
+            return Err(format!(
+                "held task snapshot took longer than {:?} to prepare",
+                limits.prepare
+            ));
+        }
+        items.push(plain);
+    }
+    Ok(items)
+}
+
+/// Sends a `held_tasks.sync.v1` transaction on an opted-in host session:
+/// the frames queued before the cut (less those the snapshot supersedes),
+/// then `begin`, the items and `end`. Frames queued after the cut stay in
+/// the outbox, for after `end`. A failed send ends the connection with no
+/// `end`.
+fn send_held_tasks_sync(
+    hub: &Hub,
+    store: &Store,
+    link: &mut Link,
+    device: &Device,
+    person: &str,
+    outbox: &Receiver<ToDevice>,
+    sent: &mut Option<i64>,
+) -> Result<(), String> {
+    let cut = take_held_sync_cut(hub, store, device, person, outbox);
+    let sync_id =
+        MessageId::new(new_id().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    let (before, transaction, incomplete) = match plan_held_sync(cut, &sync_id, &HELD_SYNC_LIMITS)?
+    {
+        HeldSyncPlan::CutOff => return Err(cut_off(link)),
+        HeldSyncPlan::Send {
+            before,
+            transaction,
+            incomplete,
+        } => (before, transaction, incomplete),
+    };
+    for frame in before {
+        match frame {
+            // As `drain` does, without the cards' metadata: that is read
+            // now, after the cut, and the snapshot gives each card.
+            ToDevice::Message(m) => {
+                if let Some(after) = *sent
+                    && m.seq > after
+                {
+                    *sent = Some(
+                        send_history(hub, store, link, &device.id, person, after, false)?.sent,
+                    );
+                }
+            }
+            other => link.send(other)?,
+        }
+    }
+    if let Some(why) = &incomplete {
+        eprintln!("enclos app: held_tasks.sync.v1 incomplete for {person}: {why}");
+        let _ = store.log(
+            Some(&device.id),
+            Some(person),
+            "held_tasks_sync_incomplete",
+            Some(why),
+        );
+    }
+    for plain in transaction.iter().flatten() {
+        link.send_prepared(plain)?;
     }
     Ok(())
 }
@@ -4704,6 +5075,7 @@ fn send_history(
     device: &str,
     person: &str,
     since: i64,
+    emit_held_tasks: bool,
 ) -> Result<HistoryCursor, String> {
     let host = store.host_person().map_err(|e| e.to_string())?;
     let mut synced = since;
@@ -4785,7 +5157,8 @@ fn send_history(
         if !withheld {
             synced = m.seq;
         }
-        if let Some(task) = &m.held_task
+        if emit_held_tasks
+            && let Some(task) = &m.held_task
             && let Some(card) = store
                 .held_task_in(&m.conversation, task.as_str())
                 .map_err(|e| e.to_string())?
@@ -10469,5 +10842,569 @@ printf '%s\n' '{"sandbox":"lab","runtime":"hermes","installed":true,"login":"enc
         assert!(synced.contains(&"home.gone.coder".to_owned()), "{synced:?}");
         device.send("removed-2", FromDevice::AgentsRemoved);
         assert!(!answer(&mut device, "removed-2").unwrap().contains(&gone));
+    }
+
+    fn collect_until_synced(device: &mut PhoneLink) -> Vec<ToDevice> {
+        let mut frames = Vec::new();
+        loop {
+            match device.receive() {
+                Some(frame @ ToDevice::Synced { .. }) => {
+                    frames.push(frame);
+                    return frames;
+                }
+                Some(frame) => frames.push(frame),
+                None => panic!("connection closed before synced; got {frames:?}"),
+            }
+        }
+    }
+
+    fn held_task_fixture(id: &str, title: &str) -> enclos_protocol::held_task::HeldTask {
+        enclos_protocol::held_task::HeldTask {
+            task: enclos_protocol::HeldTaskId::new(id).unwrap(),
+            title: title.into(),
+            assignee: None,
+            reason: "Waiting for decision".into(),
+            last_error: None,
+            since: 1_700_000_000,
+            revision: enclos_protocol::HeldTaskRevision::new("e:1").unwrap(),
+            resume: "Resume".into(),
+            resumable: true,
+            waits_on: enclos_protocol::held_task::WaitsOn::Person,
+            decision_owner: None,
+            episode: None,
+            ask: None,
+        }
+    }
+
+    #[test]
+    fn held_tasks_sync_v1_capability_compatibility_and_non_host_isolation() {
+        let folder = tempfile::tempdir().unwrap();
+        let bridge = bridge(folder.path());
+        let store = Store::open(&bridge.store).unwrap();
+        store.set_host(PERSON).unwrap();
+        store
+            .conversation("home.lab.main", "lab", "main", PERSON)
+            .unwrap();
+        store
+            .report_held_tasks(
+                "lab/main",
+                "home.lab.main",
+                &[held_task_fixture("t_1", "Task 1")],
+            )
+            .unwrap();
+
+        // 1. Old host device (does not advertise held_tasks.sync.v1) sees legacy stream unchanged.
+        let phone = paired(&bridge, "n-pixel");
+        let (mut legacy, auth) = connect(&bridge, &phone);
+        assert!(matches!(
+            auth,
+            Some(ToDevice::Authenticated { capabilities, .. })
+                if !capabilities.iter().any(|c| c == enclos_protocol::device::HELD_TASKS_SYNC_V1)
+        ));
+        legacy.send(
+            "sync-legacy",
+            FromDevice::Sync {
+                since: 0,
+                open_items: false,
+            },
+        );
+        let frames = collect_until_synced(&mut legacy);
+        assert!(
+            frames
+                .iter()
+                .any(|f| matches!(f, ToDevice::HeldTask { held_task } if held_task.task.as_str() == "t_1")),
+            "legacy peer should still receive HeldTask: {frames:?}"
+        );
+        assert!(
+            !frames.iter().any(|f| matches!(
+                f,
+                ToDevice::HeldTasksSyncBegin { .. }
+                    | ToDevice::HeldTasksSyncItem { .. }
+                    | ToDevice::HeldTasksSyncEnd { .. }
+            )),
+            "legacy peer must not receive held_tasks.sync.* frames"
+        );
+
+        // 2. Non-host person advertising held_tasks.sync.v1 gets no confirmation and no transaction.
+        let guest_login = "guest@example.com";
+        *bridge.whois_login.lock().unwrap() = guest_login.into();
+        let guest_phone = paired_as(&bridge, "n-pixel", guest_login);
+        let (mut guest, guest_auth) = connect_with(
+            &bridge,
+            &guest_phone,
+            guest_login,
+            vec![Capability::HeldTasksSyncV1],
+        );
+        assert!(matches!(
+            guest_auth,
+            Some(ToDevice::Authenticated { capabilities, .. })
+                if !capabilities.iter().any(|c| c == enclos_protocol::device::HELD_TASKS_SYNC_V1)
+        ));
+        guest.send(
+            "sync-guest",
+            FromDevice::Sync {
+                since: 0,
+                open_items: false,
+            },
+        );
+        let guest_frames = collect_until_synced(&mut guest);
+        assert!(
+            !guest_frames.iter().any(|f| matches!(
+                f,
+                ToDevice::HeldTasksSyncBegin { .. }
+                    | ToDevice::HeldTasksSyncItem { .. }
+                    | ToDevice::HeldTasksSyncEnd { .. }
+            )),
+            "non-host must receive no authoritative held_tasks.sync transaction: {guest_frames:?}"
+        );
+    }
+
+    #[test]
+    fn held_tasks_sync_v1_complete_empty_nonempty_and_host_change() {
+        use enclos_protocol::held_task::HeldTaskState;
+
+        let folder = tempfile::tempdir().unwrap();
+        let bridge = bridge(folder.path());
+        let store = Store::open(&bridge.store).unwrap();
+        store.set_host(PERSON).unwrap();
+        store
+            .conversation("home.lab.main", "lab", "main", PERSON)
+            .unwrap();
+
+        let phone = paired(&bridge, "n-pixel");
+        let (mut device, auth) =
+            connect_with(&bridge, &phone, PERSON, vec![Capability::HeldTasksSyncV1]);
+        assert!(matches!(
+            auth,
+            Some(ToDevice::Authenticated { capabilities, .. })
+                if capabilities.iter().any(|c| c == enclos_protocol::device::HELD_TASKS_SYNC_V1)
+        ));
+
+        // 1. Complete empty snapshot.
+        device.send(
+            "sync-empty",
+            FromDevice::Sync {
+                since: 0,
+                open_items: false,
+            },
+        );
+        let empty_frames = collect_until_synced(&mut device);
+        let begin_pos = empty_frames
+            .iter()
+            .position(|f| matches!(f, ToDevice::HeldTasksSyncBegin { .. }))
+            .expect("missing begin");
+        let end_pos = empty_frames
+            .iter()
+            .position(|f| matches!(f, ToDevice::HeldTasksSyncEnd { .. }))
+            .expect("missing end");
+        assert_eq!(end_pos, begin_pos + 1);
+        let ToDevice::HeldTasksSyncBegin {
+            sync_id: begin_id,
+            scope_version,
+            states,
+        } = &empty_frames[begin_pos]
+        else {
+            unreachable!()
+        };
+        assert_eq!(*scope_version, 1);
+        assert_eq!(*states, vec![HeldTaskState::Held, HeldTaskState::Answered]);
+        assert_eq!(
+            empty_frames[end_pos],
+            ToDevice::HeldTasksSyncEnd {
+                sync_id: begin_id.clone(),
+                scope_version: 1,
+                states: vec![HeldTaskState::Held, HeldTaskState::Answered],
+                count: 0,
+                complete: true,
+            }
+        );
+
+        // 2. Nonempty snapshot: held + answered, excluding released; history precedes begin.
+        store
+            .report_held_tasks(
+                "lab/main",
+                "home.lab.main",
+                &[
+                    held_task_fixture("t_held", "Held task"),
+                    held_task_fixture("t_ans", "Answered task"),
+                    held_task_fixture("t_rel", "Released task"),
+                ],
+            )
+            .unwrap();
+        let ans_rev = store
+            .held_task("lab/main", "t_ans")
+            .unwrap()
+            .unwrap()
+            .info
+            .revision;
+        store
+            .answer_held_task("lab/main", "t_ans", ans_rev, "Go ahead")
+            .unwrap();
+        store
+            .report_held_tasks(
+                "lab/main",
+                "home.lab.main",
+                &[
+                    held_task_fixture("t_held", "Held task"),
+                    held_task_fixture("t_ans", "Answered task"),
+                ],
+            )
+            .unwrap();
+
+        device.send(
+            "sync-nonempty",
+            FromDevice::Sync {
+                since: 0,
+                open_items: false,
+            },
+        );
+        let frames = collect_until_synced(&mut device);
+        let begin_pos = frames
+            .iter()
+            .position(|f| matches!(f, ToDevice::HeldTasksSyncBegin { .. }))
+            .expect("missing begin");
+        let end_pos = frames
+            .iter()
+            .position(|f| matches!(f, ToDevice::HeldTasksSyncEnd { .. }))
+            .expect("missing end");
+        // Every history message and legacy HeldTask from history must precede `begin`.
+        assert!(
+            !frames[begin_pos..]
+                .iter()
+                .any(|f| matches!(f, ToDevice::Message(_) | ToDevice::HeldTask { .. })),
+            "no history message or pre-cut HeldTask may follow begin: {frames:?}"
+        );
+        let ToDevice::HeldTasksSyncBegin { sync_id, .. } = &frames[begin_pos] else {
+            unreachable!()
+        };
+        let items: Vec<(u32, &str, HeldTaskState)> = frames[begin_pos + 1..end_pos]
+            .iter()
+            .map(|f| match f {
+                ToDevice::HeldTasksSyncItem {
+                    sync_id: item_id,
+                    index,
+                    held_task,
+                } => {
+                    assert_eq!(item_id, sync_id);
+                    (*index, held_task.task.as_str(), held_task.state)
+                }
+                other => panic!("unexpected frame between begin and end: {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            items,
+            vec![
+                (0, "t_held", HeldTaskState::Held),
+                (1, "t_ans", HeldTaskState::Answered),
+            ]
+        );
+        assert_eq!(
+            frames[end_pos],
+            ToDevice::HeldTasksSyncEnd {
+                sync_id: sync_id.clone(),
+                scope_version: 1,
+                states: vec![HeldTaskState::Held, HeldTaskState::Answered],
+                count: 2,
+                complete: true,
+            }
+        );
+
+        // 3. Host-person change mid-session: former host receives no authoritative transaction.
+        store.set_host("new-host@example.com").unwrap();
+        device.send(
+            "sync-after-host-change",
+            FromDevice::Sync {
+                since: 0,
+                open_items: false,
+            },
+        );
+        let after_change = collect_until_synced(&mut device);
+        assert!(
+            !after_change.iter().any(|f| matches!(
+                f,
+                ToDevice::HeldTasksSyncBegin { .. }
+                    | ToDevice::HeldTasksSyncItem { .. }
+                    | ToDevice::HeldTasksSyncEnd { .. }
+            )),
+            "former host must not receive held_tasks.sync.* after host change: {after_change:?}"
+        );
+    }
+
+    #[test]
+    fn held_tasks_sync_v1_aborts_on_unreadable_and_oversized_cards() {
+        let folder = tempfile::tempdir().unwrap();
+        let bridge = bridge(folder.path());
+        let store = Store::open(&bridge.store).unwrap();
+        store.set_host(PERSON).unwrap();
+        store
+            .conversation("home.lab.main", "lab", "main", PERSON)
+            .unwrap();
+        store
+            .report_held_tasks(
+                "lab/main",
+                "home.lab.main",
+                &[
+                    held_task_fixture("t_ok", "Valid card"),
+                    held_task_fixture("t_bad", "Bad card"),
+                ],
+            )
+            .unwrap();
+
+        let phone = paired(&bridge, "n-pixel");
+        let (mut device, _) =
+            connect_with(&bridge, &phone, PERSON, vec![Capability::HeldTasksSyncV1]);
+
+        // 1. Corrupt row in held_tasks -> must abort with complete: false and 0 items.
+        rusqlite::Connection::open(&bridge.store)
+            .unwrap()
+            .execute(
+                "UPDATE held_tasks SET body = '{\"not\":\"valid\"}' WHERE task = 't_bad'",
+                [],
+            )
+            .unwrap();
+        device.send(
+            "sync-corrupt",
+            FromDevice::Sync {
+                since: 0,
+                open_items: false,
+            },
+        );
+        let corrupt_frames = collect_until_synced(&mut device);
+        assert!(
+            !corrupt_frames
+                .iter()
+                .any(|f| matches!(f, ToDevice::HeldTasksSyncItem { .. })),
+            "aborted snapshot must not send partial items"
+        );
+        assert!(
+            corrupt_frames.iter().any(|f| matches!(
+                f,
+                ToDevice::HeldTasksSyncEnd {
+                    count: 0,
+                    complete: false,
+                    ..
+                }
+            )),
+            "corrupt row must emit complete: false: {corrupt_frames:?}"
+        );
+        // The device still gets each card it can read, on its own, before
+        // the transaction that says it is incomplete.
+        let begin = corrupt_frames
+            .iter()
+            .position(|f| matches!(f, ToDevice::HeldTasksSyncBegin { .. }))
+            .expect("begin");
+        assert!(
+            corrupt_frames[..begin].iter().any(
+                |f| matches!(f, ToDevice::HeldTask { held_task } if held_task.task.as_str() == "t_ok")
+            ),
+            "the readable card goes on its own: {corrupt_frames:?}"
+        );
+
+        // 2. Oversized card exceeding MAX_DEVICE_MESSAGE -> must abort with complete: false.
+        let huge = "x".repeat(enclos_protocol::device::MAX_DEVICE_MESSAGE);
+        let mut oversized = held_task_fixture("t_bad", "Oversized");
+        oversized.reason = huge;
+        let oversized_json = serde_json::to_string(&oversized).unwrap();
+        rusqlite::Connection::open(&bridge.store)
+            .unwrap()
+            .execute(
+                "UPDATE held_tasks SET body = ?1 WHERE task = 't_bad'",
+                [oversized_json],
+            )
+            .unwrap();
+        device.send(
+            "sync-oversized",
+            FromDevice::Sync {
+                since: 0,
+                open_items: false,
+            },
+        );
+        let oversized_frames = collect_until_synced(&mut device);
+        assert!(
+            !oversized_frames
+                .iter()
+                .any(|f| matches!(f, ToDevice::HeldTasksSyncItem { .. })),
+            "oversized abort must not send partial items"
+        );
+        assert!(
+            oversized_frames.iter().any(|f| matches!(
+                f,
+                ToDevice::HeldTasksSyncEnd {
+                    count: 0,
+                    complete: false,
+                    ..
+                }
+            )),
+            "oversized item must emit complete: false: {oversized_frames:?}"
+        );
+        let begin = oversized_frames
+            .iter()
+            .position(|f| matches!(f, ToDevice::HeldTasksSyncBegin { .. }))
+            .expect("begin");
+        assert!(
+            oversized_frames[..begin].iter().any(
+                |f| matches!(f, ToDevice::HeldTask { held_task } if held_task.task.as_str() == "t_ok")
+            ),
+            "the card that fits goes on its own: {oversized_frames:?}"
+        );
+    }
+
+    #[test]
+    /// On a real session, with real card writers: an answer written while
+    /// the sync waits for the ordering lock goes out before `begin` and is
+    /// in the snapshot; an answer started at the cut goes out after `end`
+    /// and `synced`, and is not in the snapshot.
+    fn held_tasks_sync_v1_orders_real_writers_around_the_transaction() {
+        use enclos_protocol::held_task::{HeldTaskAnswer, HeldTaskAsk, HeldTaskState};
+
+        let folder = tempfile::tempdir().unwrap();
+        let bridge = bridge(folder.path());
+        let store = Store::open(&bridge.store).unwrap();
+        store.set_host(PERSON).unwrap();
+        store
+            .conversation("home.lab.main", "lab", "main", PERSON)
+            .unwrap();
+        let asked = |id: &str| enclos_protocol::held_task::HeldTask {
+            ask: Some(HeldTaskAsk {
+                decision: "Allow one more hour?".into(),
+                blocked: "Both coding runs are used up.".into(),
+                choices: vec!["Allow one fix".into(), "Keep paused".into()],
+                recommended: Some(0),
+                settled: false,
+                asked: None,
+            }),
+            ..held_task_fixture(id, id)
+        };
+        store
+            .report_held_tasks("lab/main", "home.lab.main", &[asked("t_1"), asked("t_2")])
+            .unwrap();
+
+        let phone = paired(&bridge, "n-pixel");
+        let (mut device, _) =
+            connect_with(&bridge, &phone, PERSON, vec![Capability::HeldTasksSyncV1]);
+        let phone = store.device(&phone.id).unwrap().unwrap();
+        let answer = |hub: Arc<Hub>, phone: Device, task: &'static str| {
+            std::thread::spawn(move || {
+                let store = hub.store().unwrap();
+                hub.held_task_answer(
+                    &store,
+                    &phone,
+                    PERSON,
+                    &MessageId::new(format!("tap-{task}")).unwrap(),
+                    &held_tasks::ResumeRequest {
+                        agent: "lab/main".into(),
+                        task: enclos_protocol::HeldTaskId::new(task).unwrap(),
+                        revision: 0,
+                    },
+                    &HeldTaskAnswer::Choice { index: 0 },
+                )
+                .unwrap();
+            })
+        };
+
+        // t_2's answer stops between its write and its frames; t_1's starts
+        // at the cut.
+        let (inside, in_section) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let late = Arc::new(Mutex::new(None));
+        {
+            let late = Arc::clone(&late);
+            let (hub, phone) = (Arc::clone(&bridge.hub), phone.clone());
+            let mut order = bridge.hub.held_sync_order.lock().unwrap();
+            order.before_enqueue = Some(Box::new(move || {
+                inside.send(()).unwrap();
+                released.recv().unwrap();
+            }));
+            order.at_cut = Some(Box::new(move || {
+                *late.lock().unwrap() = Some(answer(hub, phone, "t_1"));
+                std::thread::sleep(Duration::from_millis(100));
+            }));
+        }
+        let early = answer(Arc::clone(&bridge.hub), phone.clone(), "t_2");
+        in_section
+            .recv_timeout(Duration::from_secs(5))
+            .expect("t_2's answer in its critical section");
+        device.send(
+            "sync-ordered",
+            FromDevice::Sync {
+                since: 0,
+                open_items: false,
+            },
+        );
+        std::thread::sleep(Duration::from_millis(200));
+        release.send(()).unwrap();
+        early.join().unwrap();
+        let frames = collect_until_synced(&mut device);
+        late.lock()
+            .unwrap()
+            .take()
+            .expect("t_1's answer started at the cut")
+            .join()
+            .unwrap();
+
+        let begin = frames
+            .iter()
+            .position(|f| matches!(f, ToDevice::HeldTasksSyncBegin { .. }))
+            .expect("begin");
+        let end = frames
+            .iter()
+            .position(|f| matches!(f, ToDevice::HeldTasksSyncEnd { .. }))
+            .expect("end");
+        let card_at = |task: &str| {
+            frames.iter().position(|f| {
+                matches!(f, ToDevice::HeldTask { held_task }
+                    if held_task.task.as_str() == task && held_task.state == HeldTaskState::Answered)
+            })
+        };
+        assert!(
+            card_at("t_2").is_some_and(|at| at < begin),
+            "the answer written before the cut goes before begin: {frames:?}"
+        );
+        assert_eq!(card_at("t_1"), None, "nothing of the later answer yet");
+        let items: Vec<(&str, HeldTaskState)> = frames[begin + 1..end]
+            .iter()
+            .map(|f| match f {
+                ToDevice::HeldTasksSyncItem { held_task, .. } => {
+                    (held_task.task.as_str(), held_task.state)
+                }
+                other => panic!("only items between begin and end, not {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            items,
+            [
+                ("t_1", HeldTaskState::Held),
+                ("t_2", HeldTaskState::Answered)
+            ]
+        );
+        assert!(matches!(
+            frames[end],
+            ToDevice::HeldTasksSyncEnd {
+                count: 2,
+                complete: true,
+                ..
+            }
+        ));
+        assert!(matches!(frames.last(), Some(ToDevice::Synced { .. })));
+        assert!(end < frames.len() - 1, "synced comes after end");
+
+        // After `synced`: t_1's answer, as it was written after the cut.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            assert!(Instant::now() < deadline, "t_1's answer never came");
+            match device.receive() {
+                Some(ToDevice::HeldTask { held_task }) if held_task.task.as_str() == "t_1" => {
+                    assert_eq!(held_task.state, HeldTaskState::Answered);
+                    assert_eq!(held_task.revision, 1);
+                    break;
+                }
+                Some(
+                    frame @ (ToDevice::HeldTasksSyncBegin { .. }
+                    | ToDevice::HeldTasksSyncItem { .. }
+                    | ToDevice::HeldTasksSyncEnd { .. }),
+                ) => panic!("no transaction frame after synced: {frame:?}"),
+                _ => {}
+            }
+        }
     }
 }

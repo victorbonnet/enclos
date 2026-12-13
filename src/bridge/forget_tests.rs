@@ -334,3 +334,74 @@ fn forgetting_an_agent_drops_its_usage_in_and_out_of_the_app() {
     );
     assert!(store.outside_reporters().unwrap().is_empty());
 }
+
+/// Forgetting an agent while a `held_tasks.sync.v1` cut is taken: its held
+/// card is in the snapshot, and the deletion of its Home, which removes
+/// the card, is queued after the cut, so it reaches the device after `end`.
+#[test]
+fn forgetting_an_agent_during_a_held_tasks_sync_cut_is_queued_after_it() {
+    let (_dir, hub, store) = fixture();
+    let (device, rx) = phone(&hub, &store, "phone", "alice");
+    store.ensure_home("gone/coder", "alice", true).unwrap();
+    store
+        .report_held_tasks(
+            "gone/coder",
+            "home.gone.coder",
+            &[enclos_protocol::held_task::HeldTask {
+                task: enclos_protocol::HeldTaskId::new("t1").unwrap(),
+                title: "Task t1".into(),
+                assignee: None,
+                reason: "Waiting".into(),
+                last_error: None,
+                since: 1_700_000_000,
+                revision: enclos_protocol::HeldTaskRevision::new("e:1").unwrap(),
+                resume: "Resume".into(),
+                resumable: true,
+                waits_on: enclos_protocol::held_task::WaitsOn::Person,
+                decision_owner: None,
+                episode: None,
+                ask: None,
+            }],
+        )
+        .unwrap();
+    let forgetting = Arc::new(Mutex::new(None));
+    {
+        let forgetting = Arc::clone(&forgetting);
+        let (writer, device) = (Arc::clone(&hub), device.clone());
+        hub.held_sync_order.lock().unwrap().at_cut = Some(Box::new(move || {
+            *forgetting.lock().unwrap() = Some(std::thread::spawn(move || {
+                let store = writer.store().unwrap();
+                writer
+                    .forget_agent(&store, &device, "alice", "gone/coder")
+                    .unwrap();
+            }));
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }));
+    }
+    let cut = take_held_sync_cut(&hub, &store, &device, "alice", &rx);
+    forgetting
+        .lock()
+        .unwrap()
+        .take()
+        .expect("the forget started at the cut")
+        .join()
+        .unwrap();
+    let Ok(crate::bridge::store::CompleteHeldTasksSnapshot::Complete(cards)) = &cut.snapshot else {
+        panic!("a complete snapshot, not {:?}", cut.snapshot);
+    };
+    assert_eq!(
+        cards
+            .iter()
+            .map(|c| c.info.task.as_str())
+            .collect::<Vec<_>>(),
+        ["t1"]
+    );
+    assert!(
+        !cut.pre_cut
+            .iter()
+            .any(|f| matches!(f, ToDevice::ConversationDeleted { .. })),
+        "nothing of the forget before the cut"
+    );
+    assert_eq!(deleted(&rx), ["home.gone.coder"]);
+    assert!(store.held_task("gone/coder", "t1").unwrap().is_none());
+}

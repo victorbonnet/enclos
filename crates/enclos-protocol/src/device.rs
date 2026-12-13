@@ -361,6 +361,20 @@ pub const PAUSE: &str = "pause";
 /// The bridge accepts `pause`/`resume` with a `sandboxes` subset field,
 /// offered to the host's person only.
 pub const PAUSE_SUBSET: &str = "pause.subset";
+/// The bridge supports the opted-in, connection-scoped complete held-task
+/// snapshot transaction (`held_tasks.sync.begin`/`item`/`end`) for the
+/// authenticated host person.
+pub const HELD_TASKS_SYNC_V1: &str = "held_tasks.sync.v1";
+/// Scope version for `held_tasks.sync.v1` (`held` + `answered` cards).
+pub const HELD_TASKS_SYNC_SCOPE_VERSION: u32 = 1;
+/// Exact fixed lifecycle states covered by `held_tasks.sync.v1` scope version 1.
+pub const HELD_TASKS_SYNC_STATES: [crate::held_task::HeldTaskState; 2] = [
+    crate::held_task::HeldTaskState::Held,
+    crate::held_task::HeldTaskState::Answered,
+];
+/// Maximum number of cards a single `held_tasks.sync.v1` complete transaction
+/// may carry; exceeding it aborts completeness rather than omitting cards.
+pub const MAX_HELD_TASKS_SYNC_ITEMS: usize = 1024;
 /// The bridge lists a sandbox's artefacts folder (`artefacts`, ADR 0078).
 /// It names the list alone, not a fetch: every bridge refuses
 /// `artefact.get`.
@@ -411,6 +425,7 @@ pub const HOST_CAPABILITIES: &[&str] = &[
     SANDBOXES,
     PAUSE,
     PAUSE_SUBSET,
+    HELD_TASKS_SYNC_V1,
 ];
 
 /// Every capability a device's `auth` may name that a bridge acts on: the
@@ -421,6 +436,7 @@ pub const DEVICE_CAPABILITIES: &[Capability] = &[
     Capability::HeldTaskDecisions,
     Capability::Pause,
     Capability::PauseSubset,
+    Capability::HeldTasksSyncV1,
 ];
 
 pub const FROM_DEVICE_TYPES: &[&str] = &[
@@ -541,6 +557,33 @@ pub enum ToDevice {
     #[serde(rename = "held_task")]
     HeldTask {
         held_task: crate::held_task::HeldTaskInfo,
+    },
+    /// Start of a connection-scoped held-task snapshot transaction
+    /// (`held_tasks.sync.v1`), for an opted-in host person only.
+    #[serde(rename = "held_tasks.sync.begin")]
+    HeldTasksSyncBegin {
+        sync_id: MessageId,
+        scope_version: u32,
+        states: Vec<crate::held_task::HeldTaskState>,
+    },
+    /// One card in an active `held_tasks.sync.v1` snapshot transaction, with
+    /// contiguous zero-based `index`.
+    #[serde(rename = "held_tasks.sync.item")]
+    HeldTasksSyncItem {
+        sync_id: MessageId,
+        index: u32,
+        held_task: crate::held_task::HeldTaskInfo,
+    },
+    /// End of a `held_tasks.sync.v1` snapshot transaction. `complete: true` is
+    /// emitted only when every in-scope card was read, validated, size-checked,
+    /// and queued in order on the same connection.
+    #[serde(rename = "held_tasks.sync.end")]
+    HeldTasksSyncEnd {
+        sync_id: MessageId,
+        scope_version: u32,
+        states: Vec<crate::held_task::HeldTaskState>,
+        count: u32,
+        complete: bool,
     },
     /// The runtime resumed the task a `held_task.resume` named.
     #[serde(rename = "held_task.result")]
@@ -826,6 +869,9 @@ pub const TO_DEVICE_TYPES: &[&str] = &[
     "question",
     "question.result",
     "held_task",
+    "held_tasks.sync.begin",
+    "held_tasks.sync.item",
+    "held_tasks.sync.end",
     "held_task.result",
     "held_task.board.link",
     "agent.name",
@@ -2398,4 +2444,116 @@ fn pause_and_resume_refuse_explicit_null_sandboxes() {
             "expected DecodeError::Bad for {expected_id}, got {err:?}"
         );
     }
+}
+
+#[test]
+fn held_tasks_sync_v1_messages_and_capability_round_trip() {
+    use crate::held_task::{HeldTaskInfo, HeldTaskState};
+
+    assert_eq!(HELD_TASKS_SYNC_V1, "held_tasks.sync.v1");
+    assert!(HOST_CAPABILITIES.contains(&HELD_TASKS_SYNC_V1));
+    assert!(DEVICE_CAPABILITIES.contains(&Capability::HeldTasksSyncV1));
+    assert!(TO_DEVICE_TYPES.contains(&"held_tasks.sync.begin"));
+    assert!(TO_DEVICE_TYPES.contains(&"held_tasks.sync.item"));
+    assert!(TO_DEVICE_TYPES.contains(&"held_tasks.sync.end"));
+
+    let auth = br#"{"v":1,"id":"a1","type":"auth","device":"d1","sig":"s","capabilities":["held_tasks.sync.v1"]}"#;
+    let decoded = decode_from_device(auth).unwrap();
+    assert_eq!(
+        decoded.body,
+        FromDevice::Auth {
+            device: "d1".into(),
+            sig: "s".into(),
+            capabilities: vec![Capability::HeldTasksSyncV1],
+        }
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&encode_line(&decoded)).unwrap(),
+        serde_json::from_slice::<serde_json::Value>(auth).unwrap()
+    );
+
+    // Unknown future capability version in auth reads as Capability::Unknown, never fails decode.
+    let future_auth = br#"{"v":1,"id":"a2","type":"auth","device":"d1","sig":"s","capabilities":["held_tasks.sync.v2"]}"#;
+    assert_eq!(
+        decode_from_device(future_auth).unwrap().body,
+        FromDevice::Auth {
+            device: "d1".into(),
+            sig: "s".into(),
+            capabilities: vec![Capability::Unknown],
+        }
+    );
+
+    let sync_id = MessageId::new("sync-01").unwrap();
+    let id = MessageId::new("m-1").unwrap();
+    let begin = ToDevice::HeldTasksSyncBegin {
+        sync_id: sync_id.clone(),
+        scope_version: HELD_TASKS_SYNC_SCOPE_VERSION,
+        states: HELD_TASKS_SYNC_STATES.to_vec(),
+    };
+    let begin_wire = encode_line(&Envelope::new(id.clone(), begin.clone()));
+    assert_eq!(decode_to_device(&begin_wire).unwrap().body, begin);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&begin_wire).unwrap(),
+        serde_json::json!({
+            "v": 1,
+            "id": "m-1",
+            "type": "held_tasks.sync.begin",
+            "sync_id": "sync-01",
+            "scope_version": 1,
+            "states": ["held", "answered"],
+        })
+    );
+
+    let card = HeldTaskInfo {
+        agent: "lab/main".into(),
+        conversation: ConversationId::new("home.lab.main").unwrap(),
+        task: HeldTaskId::new("t_1").unwrap(),
+        title: "Need decision".into(),
+        assignee: None,
+        reason: "Waiting".into(),
+        last_error: None,
+        since: 1_700_000_000,
+        resume: "Resume".into(),
+        resumable: true,
+        ask: None,
+        answer: None,
+        state: HeldTaskState::Held,
+        revision: 3,
+    };
+    let item = ToDevice::HeldTasksSyncItem {
+        sync_id: sync_id.clone(),
+        index: 0,
+        held_task: card,
+    };
+    let item_wire = encode_line(&Envelope::new(id.clone(), item.clone()));
+    assert_eq!(decode_to_device(&item_wire).unwrap().body, item);
+
+    for (count, complete) in [(1, true), (0, false)] {
+        let end = ToDevice::HeldTasksSyncEnd {
+            sync_id: sync_id.clone(),
+            scope_version: HELD_TASKS_SYNC_SCOPE_VERSION,
+            states: HELD_TASKS_SYNC_STATES.to_vec(),
+            count,
+            complete,
+        };
+        let end_wire = encode_line(&Envelope::new(id.clone(), end.clone()));
+        assert_eq!(decode_to_device(&end_wire).unwrap().body, end);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&end_wire).unwrap(),
+            serde_json::json!({
+                "v": 1,
+                "id": "m-1",
+                "type": "held_tasks.sync.end",
+                "sync_id": "sync-01",
+                "scope_version": 1,
+                "states": ["held", "answered"],
+                "count": count,
+                "complete": complete,
+            })
+        );
+    }
+
+    // Empty or control-char sync_id is refused.
+    let bad_sync_id = br#"{"v":1,"id":"m-1","type":"held_tasks.sync.begin","sync_id":"","scope_version":1,"states":["held","answered"]}"#;
+    assert!(decode_to_device(bad_sync_id).is_err());
 }
