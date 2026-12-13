@@ -1559,6 +1559,8 @@ fn a_client_done_before_it_sent_anything_still_gets_the_servers_answer() {
     };
     if diagnostic && (read.is_err() || answer != "220 banner\r\n") {
         report_server();
+        let finished = proxy.log.wait_finished(1);
+        eprintln!("half-close proxy after waiting on failure: events={finished:?}");
     }
     read.unwrap();
     assert_eq!(answer, "220 banner\r\n");
