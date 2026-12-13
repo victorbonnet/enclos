@@ -335,6 +335,10 @@ fn rewrite(bytes: &[u8], headers_end: usize, prefix: &str) -> io::Result<Request
     let already_read = bytes[headers_end..].len() as u64;
     let body = if let Some(chunked) = transfer_encoding_chunked {
         if chunked {
+            // Refuse malformed chunk bytes read with the headers here, before
+            // anything reaches the runtime: once forwarded, the upload would
+            // fail before a final response the runtime sent could be read.
+            ChunkedScanner::new().feed(&bytes[headers_end..])?;
             Body::Chunked
         } else {
             Body::Unknown
@@ -1536,6 +1540,39 @@ mod tests {
             crate::relay::carry(&client, &upstream, HEADER_WAIT);
             Ok(())
         })
+    }
+
+    #[test]
+    fn malformed_initial_chunked_prefix_is_rejected_before_forwarding() {
+        let (mut browser, mut client, upstream, mut runtime) = connected();
+        let proxy = thread::spawn(move || {
+            let result = authorize(&mut client, "/capability/");
+            if let Err(error) = &result {
+                reject(&mut client, error);
+            }
+            drop(upstream);
+            result.map(|_| ())
+        });
+        browser
+            .write_all(
+                b"POST /capability/upload HTTP/1.1\r\nHost: 127.0.0.1:41003\r\nExpect: 100-continue\r\nTransfer-Encoding: chunked\r\n\r\nZ\r\n",
+            )
+            .unwrap();
+
+        let mut response = read_headers(&mut browser).unwrap();
+        assert!(
+            response.starts_with(b"HTTP/1.1 400 Bad Request\r\n"),
+            "{response:?}"
+        );
+        browser.read_to_end(&mut response).unwrap();
+        assert!(response.ends_with(b"400 Bad Request\n"), "{response:?}");
+        assert!(proxy.join().unwrap().is_err());
+        let mut forwarded = Vec::new();
+        runtime.read_to_end(&mut forwarded).unwrap();
+        assert!(
+            forwarded.is_empty(),
+            "malformed request was forwarded: {forwarded:?}"
+        );
     }
 
     fn upload_headers(framing: &str, expect_continue: bool) -> Vec<u8> {
