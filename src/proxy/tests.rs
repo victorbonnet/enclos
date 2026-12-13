@@ -1552,10 +1552,9 @@ fn a_client_done_before_it_sent_anything_still_gets_the_servers_answer() {
     }
     let report_server = || {
         // The server publishes the write result after dropping its socket.
-        let observations =
-            std::iter::from_fn(|| server.recv_timeout(Duration::from_millis(100)).ok())
-                .take(4)
-                .collect::<Vec<_>>();
+        let observations = std::iter::from_fn(|| server.recv_timeout(Duration::from_secs(2)).ok())
+            .take(4)
+            .collect::<Vec<_>>();
         eprintln!("half-close server observations: {observations:?}");
     };
     if diagnostic && (read.is_err() || answer != "220 banner\r\n") {

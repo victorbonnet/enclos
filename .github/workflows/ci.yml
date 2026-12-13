@@ -75,6 +75,8 @@ jobs:
           ENCLOS_PROXY_HALF_CLOSE_DIAGNOSTIC: "1"
         run: |
           revision=$(git rev-parse HEAD)
+          pr_head='${{ github.event.pull_request.head.sha || github.sha }}'
+          echo "Testing PR head $pr_head from checkout $revision"
           test_name=proxy::tests::a_client_done_before_it_sent_anything_still_gets_the_servers_answer::unix
           log="$RUNNER_TEMP/proxy-half-close.log"
           failed=0
