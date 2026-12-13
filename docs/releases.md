@@ -18,12 +18,13 @@ The Linux binaries are static, linked against musl rather than the host's glibc,
 
 ## Publishing one
 
-1. Set the version in `Cargo.toml` (and `Cargo.lock`, with `cargo check`) and in the enclos plugin's two manifests, `plugins/enclos/.claude-plugin/plugin.json` and `plugins/enclos/.codex-plugin/plugin.json` (a test checks they match), write its notes in `docs/release-notes/<version>.md`, merge them, and wait for CI to pass on `main`.
-2. Run the [manual end-to-end test](manual-e2e.md) with a build of that commit, on a Mac and on Linux.
-3. Push a tag named `v` and that version, such as `v0.1.0` for `0.1.0`, on that commit.
-4. Once it is published, put its notes on the release: `gh release edit v0.1.0 --notes-file docs/release-notes/0.1.0.md`. The workflow only generates a list of changes.
+1. In a release pull request, set the version in `Cargo.toml` (and `Cargo.lock`, with `cargo check`) and in the enclos plugin's two manifests, `plugins/enclos/.claude-plugin/plugin.json` and `plugins/enclos/.codex-plugin/plugin.json` (a test checks they match), and write its notes in `docs/release-notes/<version>.md`. That file becomes the release's notes as written. Since the pull request changes `Cargo.toml`, it runs `release.yml` as a dry run, which builds the candidate archives and fails when the notes are missing or empty.
+2. Before merging, the owner runs the [manual end-to-end test](manual-e2e.md) on a Mac and on Linux with the candidate archives from that pull request's `release` workflow run (`gh run download <run id> -n release-<target>`).
+3. Before merging, check the pull request, including the notes, the README, the guides and [`site/`](../site/), for text that is true only before the release is published, such as the installer still serving the previous version. The release is published from the merged commit, and such text would be false from then on.
+4. Merge, and wait for CI to pass on `main`.
+5. Push a tag named `v` and that version, such as `v0.1.0` for `0.1.0`, on the merged commit.
 
-The tag runs [`release.yml`](../.github/workflows/release.yml) in four jobs. **ci-passed** first: the `ci` workflow must have passed on the tagged commit on `main`. It waits for a run still going, and for ten minutes for a run not yet listed (a tag pushed together with its commit can be checked before that run exists). It refuses the tag when the run failed or was cancelled, or when there is still none; rerun `ci` on that commit, then rerun the release. A run on `main` is never cancelled by a later push.
+The tag runs [`release.yml`](../.github/workflows/release.yml) in five jobs. **ci-passed** first: the `ci` workflow must have passed on the tagged commit on `main`. It waits for a run still going, and for ten minutes for a run not yet listed (a tag pushed together with its commit can be checked before that run exists). It refuses the tag when the run failed or was cancelled, or when there is still none; rerun `ci` on that commit, then rerun the release. A run on `main` is never cancelled by a later push.
 
 **build**, once for each archive, with read access only, so dependency build scripts never see a token that can publish:
 
@@ -33,15 +34,18 @@ The tag runs [`release.yml`](../.github/workflows/release.yml) in four jobs. **c
 
 **try**, for the Linux archives, on hosts that did not build them: Ubuntu 26.04, and Debian 13 in a container on each architecture. Each runs `enclos --version` and `enclos doctor`, which must find bubblewrap running. A container shares the runner's kernel, so it shows Debian 13's userland only.
 
-**publish**, which builds nothing, once build and try have passed:
+**notes**, once build has passed, with read access only: checks out the tagged commit without keeping its token, and picks `docs/release-notes/<version>.md` there with [`scripts/release-notes.sh`](../scripts/release-notes.sh), for the version build checked against the tag. A missing or empty file fails this job, so publish never runs and no release is created.
+
+**publish**, which builds nothing and checks out nothing, once build, try and notes have passed:
 
 - checks that it received every archive and checksum, and each archive against its checksum;
 - records a signed [build provenance attestation](https://docs.github.com/actions/security-for-github-actions/using-artifact-attestations) for each archive;
-- uploads every asset to a draft release, downloads and compares them, then publishes it. It creates the release only when GitHub says there is none, and stops on any other error.
+- checks again that it received the notes, and stops before creating anything when they are missing or empty;
+- uploads every asset to a draft release, downloads and compares them, then publishes it. It creates the release only when GitHub says there is none, titled with the tag and with the notes the notes job picked, and stops on any other error.
 
-A version with a suffix, such as `0.2.0-rc.1`, is published as a prerelease and never becomes the latest. A stable version becomes the latest, so publish stable versions in increasing order. If a step fails, the release stays a draft and rerunning the workflow replaces that draft's assets; it refuses to touch a published release.
+A version with a suffix, such as `0.2.0-rc.1`, is published as a prerelease and never becomes the latest; its notes are `docs/release-notes/0.2.0-rc.1.md`, never the stable version's. A stable version becomes the latest, so publish stable versions in increasing order. If a step fails, the release stays a draft and rerunning the workflow replaces that draft's assets and keeps the notes it was created with; it refuses to touch a published release.
 
-A pull request that changes `release.yml`, the packaging script, the toolchain or the dependencies runs build and try as a dry run, and so can a manual run of the workflow: ci-passed checks nothing and nothing is published. CI's `musl` job runs the test suite against the musl build on both architectures on every change.
+A pull request that changes `release.yml`, the packaging or notes script, the toolchain or the dependencies runs build, try and notes as a dry run, for the version in `Cargo.toml`, and so can a manual run of the workflow: ci-passed checks nothing and nothing is published. Its archives are the candidates for the manual end-to-end test. CI's `musl` job runs the test suite against the musl build on both architectures on every change.
 
 ## Checking one
 
