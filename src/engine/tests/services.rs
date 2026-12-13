@@ -5697,3 +5697,5 @@ fn a_stop_keeps_the_mark_while_an_unreadable_process_may_hold_the_output() {
     done(engine.stop_sandbox(&alice(), &name, Confirm::Yes).unwrap());
     assert!(!running_mark(&engine).exists());
 }
+
+mod update_preview;

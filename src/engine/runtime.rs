@@ -233,14 +233,55 @@ impl ServicesAfter {
 /// turn and changes nothing unless they are the same, so the person
 /// authorizes the interruption they were shown and no other. Sessions are
 /// told apart by their ids, which are never reused, so a stop and a start
-/// in between that leave the same state are seen.
+/// in between that leave the same state are seen. The sandbox read is part
+/// of it: a plan shown for one sandbox answers for no other, however alike.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateSeen {
+    sandbox: SandboxName,
     kind: RuntimeKind,
     policy: u32,
     state: SandboxState,
     services: Vec<ServiceLabel>,
     sessions: Vec<crate::model::session::SessionId>,
+}
+
+/// A runtime update as shown to a person before they answer, for a host
+/// caller with no terminal to ask in ([`Engine::preview_runtime_update`]):
+/// what the update would interrupt and the warnings `runtime update` says,
+/// bound to the sandbox it was read from, to whom it was shown, and the
+/// time limit the host gave. Its confirmation
+/// ([`Engine::confirm_runtime_update`]) takes it and nothing else, and is
+/// held to what was read ([`UpdateSeen`]); dropping it is declining, which
+/// changes nothing. It cannot be made or changed outside the engine, nor
+/// confirmed twice. It holds no lock: another command may change the
+/// sandbox meanwhile, and the confirmation is then refused.
+#[derive(Debug)]
+#[must_use = "a preview is confirmed with `Engine::confirm_runtime_update` or dropped to decline"]
+pub struct UpdatePreview {
+    by: Actor,
+    limit: Option<Duration>,
+    plan: Plan,
+    preflight: UpdatePreflight,
+    seen: UpdateSeen,
+}
+
+impl UpdatePreview {
+    /// The sandbox the preview was read from, which its confirmation updates.
+    pub fn sandbox(&self) -> &SandboxName {
+        &self.seen.sandbox
+    }
+
+    /// What the update would change, as `runtime update`'s question says it.
+    pub fn plan(&self) -> &Plan {
+        &self.plan
+    }
+
+    /// What `runtime update` says before it asks: the runtime, the policy's
+    /// missing destinations, the kept release and the running work, which
+    /// are said and not held to.
+    pub fn preflight(&self) -> &UpdatePreflight {
+        &self.preflight
+    }
 }
 
 /// Where a test's barrier is called in `runtime update`
@@ -1107,6 +1148,7 @@ impl Engine {
             .collect();
         sessions.sort_by_key(|id| id.0);
         let seen = UpdateSeen {
+            sandbox: name.clone(),
             kind,
             policy,
             state: state.clone(),
@@ -1151,9 +1193,51 @@ impl Engine {
         shown: &UpdateSeen,
         limit: Option<Duration>,
     ) -> Result<Planned<UpdateEnd>> {
+        // Before anything of `name` is read or claimed: a plan shown for
+        // another sandbox is no answer for this one.
+        if shown.sandbox != *name {
+            return Err(Error::Session {
+                what: format!(
+                    "the update's plan that was answered was shown for sandbox {}, not {name}, so sandbox {name} was not updated and nothing was changed. Run `enclos runtime update {name}` to see what it interrupts.",
+                    shown.sandbox
+                ),
+            });
+        }
         let kind = self.runtime_of(name)?;
         let runtime = adapter(kind);
         self.update_runtime_shown(by, name, runtime.as_ref(), Confirm::Yes, limit, Some(shown))
+    }
+
+    /// What `enclos runtime update` would say and ask before updating `name`
+    /// for `by`, read once, for a host caller to show and confirm with
+    /// [`Engine::confirm_runtime_update`], stopped at `limit` when given.
+    /// Changes nothing, and refused as [`Engine::update_plan`] is.
+    pub fn preview_runtime_update(
+        &self,
+        by: &Actor,
+        name: &SandboxName,
+        limit: Option<Duration>,
+    ) -> Result<UpdatePreview> {
+        let preflight = self.update_preflight(name)?;
+        let (plan, seen) = self.update_plan(name)?;
+        Ok(UpdatePreview {
+            by: by.clone(),
+            limit,
+            plan,
+            preflight,
+            seen,
+        })
+    }
+
+    /// The update `preview` showed, answered yes
+    /// ([`Engine::update_runtime_confirmed`]): of its sandbox, for whom it
+    /// was shown, under its limit, refused with nothing changed unless the
+    /// sandbox is still as it was read.
+    pub fn confirm_runtime_update(&self, preview: UpdatePreview) -> Result<Planned<UpdateEnd>> {
+        let UpdatePreview {
+            by, limit, seen, ..
+        } = preview;
+        self.update_runtime_confirmed(&by, &seen.sandbox, &seen, limit)
     }
 
     /// Calls the test's barrier at `at`, when it set one.
