@@ -3,11 +3,13 @@ name: release
 on:
   push:
     tags: ["v*"]
-  # A dry run: builds, packs and tries every archive, and publishes nothing.
+  # A dry run: builds, packs and tries every archive, picks the release
+  # notes, and publishes nothing.
   pull_request:
     paths:
       - .github/workflows/release.yml
       - scripts/package-release.sh
+      - scripts/release-notes.sh
       - rust-toolchain.toml
       - Cargo.toml
       - Cargo.lock
@@ -320,10 +322,39 @@ jobs:
               printf "%s\n" "$said" | grep -q "bubblewrap: runs here"
             '
 
-  # Signs and publishes what `build` made, without building anything; only
-  # for a tag.
+  # The release's notes, `docs/release-notes/<version>.md` for the version
+  # build checked against the tag, read from the tagged commit with read
+  # access only. A missing or empty file fails here, so publish never creates
+  # a release without them. A dry run checks the notes for Cargo.toml's
+  # version.
+  notes:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Pick the release notes
+        env:
+          RELEASE_VERSION: ${{ needs.build.outputs.version }}
+        run: bash scripts/release-notes.sh "$RELEASE_VERSION" "notes/release-notes.md"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: notes
+          path: notes/release-notes.md
+          if-no-files-found: error
+
+  # Signs and publishes what `build` made, without building anything or
+  # checking out the repository; only for a tag.
   publish:
-    needs: [build, try]
+    needs: [build, try, notes]
     if: github.event_name == 'push'
     runs-on: ubuntu-24.04
     permissions:
@@ -339,6 +370,11 @@ jobs:
           pattern: release-*
           merge-multiple: true
           path: dist
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: notes
+          path: notes
 
       - name: Check the downloaded assets
         run: |
@@ -364,9 +400,25 @@ jobs:
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ github.ref_name }}
           RELEASE_VERSION: ${{ needs.build.outputs.version }}
+          NOTES_FILE: notes/release-notes.md
         run: |
+          # The notes the notes job picked. A missing notes artifact already
+          # fails its download step above, so this only catches a downloaded
+          # artifact without the file or with an empty one. Either way, stop
+          # before creating or publishing anything: a draft an earlier attempt
+          # left stays a draft, with whatever notes it has, since nothing here
+          # can check them. GitHub allows rerunning all the jobs, which picks
+          # the notes again, for 30 days after the run started; past that,
+          # change nothing and ask the owner (docs/releases.md).
+          if [[ ! -f "$NOTES_FILE" || ! -s "$NOTES_FILE" ]]; then
+            echo "No release notes at $NOTES_FILE; refusing to create or publish release $RELEASE_TAG." >&2
+            echo "A draft of it, if any, stays a draft. Rerun all jobs so the notes job picks the notes again; GitHub allows that for 30 days after the run started. Past that, change nothing and ask the owner (docs/releases.md)." >&2
+            exit 1
+          fi
+          # A prerelease has a suffix after `-`; build metadata after `+`
+          # does not make one.
           prerelease=false
-          if [[ "$RELEASE_VERSION" == *-* ]]; then
+          if [[ "${RELEASE_VERSION%%+*}" == *-* ]]; then
             prerelease=true
           fi
           # Create the release only when GitHub says there is none; any other
@@ -378,7 +430,7 @@ jobs:
             fi
           elif [[ "$state" == *"release not found"* ]]; then
             gh release create "$RELEASE_TAG" --verify-tag --draft \
-              --title "$RELEASE_TAG" --generate-notes --prerelease="$prerelease"
+              --title "$RELEASE_TAG" --notes-file "$NOTES_FILE" --prerelease="$prerelease"
           else
             echo "Could not look up release $RELEASE_TAG: $state" >&2
             exit 1
@@ -400,8 +452,12 @@ jobs:
             cmp "dist/$asset" "download/$asset"
             cmp "dist/$asset.sha256" "download/$asset.sha256"
           done
+          # Publish with the picked notes in the same edit, so a draft an
+          # earlier attempt left, with other notes, goes public with these.
           if [[ "$prerelease" == true ]]; then
-            gh release edit "$RELEASE_TAG" --draft=false --prerelease --latest=false
+            gh release edit "$RELEASE_TAG" --notes-file "$NOTES_FILE" \
+              --draft=false --prerelease --latest=false
           else
-            gh release edit "$RELEASE_TAG" --draft=false --prerelease=false --latest
+            gh release edit "$RELEASE_TAG" --notes-file "$NOTES_FILE" \
+              --draft=false --prerelease=false --latest
           fi

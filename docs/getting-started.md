@@ -2,7 +2,7 @@
 
 This guide runs Hermes agents in a sandbox on macOS or Linux. It creates a sandbox called `lab` with two agents, `main` and `scout`. Pick any name you like for the sandbox; avoid `home`, which makes paths such as `sandboxes/home/home` hard to read.
 
-OpenClaw requires enclos 0.6.0 or a source build containing its adapter. Live acceptance is incomplete on macOS and pending on Linux. For setup, follow [OpenClaw on a Mac](openclaw.md), including its native agent selection, protected Gateway credential and provider-login steps.
+OpenClaw requires enclos 0.6.0 or later. Live acceptance is incomplete on macOS and pending on Linux. For setup, follow [OpenClaw on a Mac](openclaw.md), including its native agent selection, protected Gateway credential and provider-login steps.
 
 The words used here:
 
@@ -41,7 +41,7 @@ GitHub's Ubuntu 26.04 runner needs none: its AppArmor has a rule for bubblewrap,
 
 ## Install enclos
 
-This guide covers enclos 0.6.0. The installer follows the [latest published stable release](https://github.com/victorbonnet/enclos/releases/latest). If that release is still 0.5.0, the installer gives you 0.5.0. Check `enclos --version` before using features marked for 0.6.0.
+This guide covers enclos 0.6.0. The installer follows the [latest published stable release](https://github.com/victorbonnet/enclos/releases/latest).
 
 For an existing 0.5.0 installation, follow the [upgrade steps](release-notes/0.6.0.md#upgrading) before running the installer.
 

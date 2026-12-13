@@ -4,7 +4,7 @@
 
 > **For enclos 0.6.0.** enclos runs [Hermes](https://hermes-agent.nousresearch.com) agents in sandboxes on an Apple silicon Mac with Seatbelt and on Linux (Ubuntu 24.04 and 26.04, Debian 13, 64-bit Raspberry Pi OS, x86_64 or arm64) with bubblewrap. 0.5.0 was the first release with the bridge for the mobile app. The app is still in development and its acceptance scenario has yet to run. 0.6.0 adds a second runtime, OpenClaw, with [live acceptance incomplete on macOS and pending on Linux](docs/m5-openclaw-acceptance.md). State may fail to carry over between 0.x releases. See the [0.6.0 release notes](docs/release-notes/0.6.0.md) and [published releases](https://github.com/victorbonnet/enclos/releases).
 
-The installer follows the [latest published stable release](https://github.com/victorbonnet/enclos/releases/latest). If that release is still 0.5.0, the installer gives you 0.5.0. Check `enclos --version` before using features marked for 0.6.0.
+The installer follows the [latest published stable release](https://github.com/victorbonnet/enclos/releases/latest).
 
 ## Why
 
