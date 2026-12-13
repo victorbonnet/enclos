@@ -25,7 +25,7 @@
 
     <main id="main" class="doc wrap">
       <h1>Getting started</h1>
-      <p class="lead">From install to talking to an agent. This guide runs Hermes in a sandbox called <code>lab</code>, on macOS or Linux, which is what enclos runs today.</p>
+      <p class="lead">From install to talking to an agent. This guide runs Hermes in a sandbox called <code>lab</code>, on macOS or Linux. For OpenClaw in enclos 0.6.0, see the <a href="https://github.com/victorbonnet/enclos/blob/main/docs/openclaw.md">OpenClaw setup guide</a>.</p>
 
       <h2>Before you start</h2>
       <ul>
@@ -40,8 +40,9 @@
       <p>On Ubuntu 24.04, AppArmor keeps bubblewrap from making user namespaces until it has a rule for it; Ubuntu 26.04 needs none. The <a href="https://github.com/victorbonnet/enclos/blob/main/docs/getting-started.md#linux-requirements">full guide</a> gives the rule. Once enclos is installed, <code>enclos doctor</code> checks each of these and says how to fix what falls short. Where the kernel has no Landlock, as on Raspberry Pi OS, the sandbox still runs, and <code>doctor</code> says that writes are then held by bubblewrap’s mounts alone and that any program the sandbox can read can run.</p>
 
       <h2>Install enclos</h2>
+      <p>For an existing 0.5.0 installation, follow the <a href="https://github.com/victorbonnet/enclos/blob/main/docs/release-notes/0.6.0.md#upgrading">upgrade steps</a> before running the installer.</p>
       <div class="terminal"><pre><code><span class="command">curl -fsSL https://enclos.dev/install.sh | bash</span></code></pre></div>
-      <p>The installer takes the latest release for your system, checks its SHA-256 checksum and version, and puts <code>enclos</code> in <code>~/.local/bin</code>. If that folder is not on your PATH, run the <code>export</code> line it prints. It never uses sudo, edits your shell files or creates sandboxes.</p>
+      <p>The installer takes the latest published stable release for your system, checks its SHA-256 checksum and version, and puts <code>enclos</code> in <code>~/.local/bin</code>. If that folder is not on your PATH, run the <code>export</code> line it prints. It never uses sudo, edits your shell files or creates sandboxes.</p>
 
       <h2>Create a sandbox and install Hermes</h2>
       <div class="terminal"><pre><code><span class="command">enclos init</span>
@@ -55,7 +56,7 @@
 <span class="comment"># Hermes's own setup: your provider, its login, a model</span>
 <span class="command">enclos connect lab -- hermes -p default setup</span></code></pre></div>
       <p>The install runs inside the sandbox, through its proxy, so it can write only to the sandbox’s home. The sandbox cannot open a browser: when the login shows a URL, open it in your browser yourself. Every agent in the sandbox shares this login.</p>
-      <p>The <code>assistant</code> template reaches the public web on ports 80 and 443, and logs every connection as long as enclos can write its state. To start closed, use <code>--template minimal</code>: it reaches Hermes’s install sources and the ChatGPT subscription’s hosts, and another provider’s hosts need <code>enclos policy allow</code>. See <a href="./policy-compilation.html#templates">what each template can do</a>.</p>
+      <p>The <code>assistant</code> template reaches the public web on ports 80 and 443, and logs every connection as long as enclos can write its state. To start in allowlist mode, use <code>--template minimal</code>. A first install uses the active policy, so allow its installer destinations first. Use <code>enclos --dry-run runtime install hermes --sandbox lab</code> to see which runtime destinations the active policy is missing. See <a href="./policy-compilation.html#templates">what each template can do</a>.</p>
 
       <h2>Add agents</h2>
       <p>Hermes comes with a built-in agent, <code>default</code>. Add more with one command:</p>
@@ -136,7 +137,7 @@
 <span class="command">enclos sandbox rm lab --yes</span></code></pre></div>
 
       <h2>What does not work yet</h2>
-      <p>Chromium does not start inside a sandbox yet, so Hermes’s browser tools are unavailable. The <a href="https://github.com/victorbonnet/enclos/releases/latest">release notes</a> list every known gap, and the <a href="https://github.com/victorbonnet/enclos/blob/main/docs/getting-started.md">full guide</a> covers the rest, such as bringing in an agent you already run.</p>
+      <p>Hermes’s browser tools are unavailable on macOS. Historical Ubuntu 24.04 runner probes loaded a page in Chromium inside bubblewrap with Chromium’s own sandbox disabled. The <a href="https://github.com/victorbonnet/enclos/releases/latest">release notes</a> list every known gap, and the <a href="https://github.com/victorbonnet/enclos/blob/main/docs/getting-started.md">full guide</a> covers the rest, such as bringing in an agent you already run.</p>
     </main>
 
     <footer class="site-footer wrap"><span>French for an enclosure. Said “ahn-KLOH.”</span><div><a href="https://github.com/victorbonnet/enclos">Source</a><a href="https://github.com/victorbonnet/enclos/blob/main/SECURITY.md">Security</a><a href="https://github.com/victorbonnet/enclos/blob/main/LICENSE">MIT license</a></div></footer>

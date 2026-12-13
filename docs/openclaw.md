@@ -1,6 +1,6 @@
 # OpenClaw on a Mac
 
-This guide uses the M5 OpenClaw CLI adapter. CI targets OpenClaw 2026.12.8
+This guide requires enclos 0.6.0 or a source build containing the OpenClaw adapter. CI targets OpenClaw 2026.12.8
 for channel SDK tests. Source observations cited for 2026.11.5 remain
 unverified for later releases.
 The steps below create sandbox `claw` with agents `main` and `scout`. Use the Mac
@@ -495,15 +495,13 @@ Removal uses the native owner helper and requires the authenticated managed
 Gateway to be ready: `enclos agent rm claw/scout`. If a deletion is unconfirmed,
 refresh native discovery with `enclos agent list claw` before retrying; no
 destructive request is automatically replayed. `--keep-data` removes only the
-enclos record. OpenClaw per-agent archive import through `agent add --from` is
-unsupported; native Claws and whole-install backups are not Hermes agent exports.
+enclos record. For per-agent transfer, use `enclos agent export` and `enclos agent import` with an enclos archive. See [OpenClaw transfers](agent-export.md#openclaw-transfers) for destination requirements and archive handling.
 
-## Mobile app, from M5-07 onward
+## Mobile app
 
-The CLI/Telegram adapter in M5-06 does not install the app channel. The following
-stacked PRs add it through `runtime configure … --channel app`, using a distinct
-granted `MOBILE_APP_TOKEN` per agent and the existing paired-device bridge. See
-the [M5 feature matrix and order](m5-openclaw.md#implementation-order).
+Configure the app channel with `runtime configure … --channel app`. Grant a distinct
+`MOBILE_APP_TOKEN` to each agent you want to reach through the paired-device bridge.
+See [Agent capabilities](agent-capabilities.md) for what the channel supports.
 
 For this native version, stop the managed Gateway before channel installation or
 reconfiguration: its live CLI configuration writer cannot authenticate file
