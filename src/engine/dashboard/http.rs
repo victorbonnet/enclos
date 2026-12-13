@@ -653,8 +653,20 @@ impl ChunkedScanner {
     }
 }
 
+/// The client ended its upload short of the declared body. As in `carry`, the
+/// upload ends alone: the runtime sees the short body, and `begin` still reads
+/// and forwards the final response the runtime has sent or sends, such as a
+/// `413` refusing the body unread. A runtime that only closes still fails
+/// `begin`, so no response reaches the client.
+fn end_short_upload(upstream: &UnixStream) {
+    // The runtime may already have closed; its buffered answer still counts.
+    let _ = upstream.shutdown(std::net::Shutdown::Write);
+}
+
 /// Relays the remaining HTTP request body from the client to the runtime while
 /// `begin` waits for the final response block after forwarding an interim `1xx`.
+/// A malformed chunked body or a failed read or write is an error; a client
+/// that closes short of the body ends the upload (see `end_short_upload`).
 fn relay_request_body(
     client: &mut TcpStream,
     upstream: &mut UnixStream,
@@ -687,10 +699,8 @@ fn relay_request_body(
                         Err(err) => return Err(err),
                     };
                     if n == 0 {
-                        return Err(io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            "client closed before completing request body",
-                        ));
+                        end_short_upload(upstream);
+                        return Ok(());
                     }
                     upstream.write_all(&buf[..n])?;
                     remaining -= n as u64;
@@ -706,10 +716,8 @@ fn relay_request_body(
                         Err(err) => return Err(err),
                     };
                     if n == 0 {
-                        return Err(io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            "client closed before completing chunked request body",
-                        ));
+                        end_short_upload(upstream);
+                        return Ok(());
                     }
                     let done = scanner.feed(&buf[..n])?;
                     upstream.write_all(&buf[..n])?;
@@ -1254,6 +1262,65 @@ mod tests {
         assert!(final_response.ends_with("\r\n\r\nok"));
         proxy.join().unwrap();
         assert_eq!(server.join().unwrap(), b"abcde");
+    }
+
+    #[test]
+    fn a_final_response_sent_before_the_body_survives_a_short_client_upload() {
+        let listener = crate::test_ports::tcp_listener(std::net::Ipv4Addr::LOCALHOST);
+        let mut browser = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        browser.set_read_timeout(Some(HEADER_WAIT)).unwrap();
+        browser.set_write_timeout(Some(HEADER_WAIT)).unwrap();
+        let (mut client, _) = listener.accept().unwrap();
+        let (mut upstream, mut runtime) = UnixStream::pair().unwrap();
+        runtime.set_read_timeout(Some(HEADER_WAIT)).unwrap();
+        // The runtime answers 100 and then 413 before reading any body: both
+        // are already buffered when `begin` first reads the runtime.
+        runtime
+            .write_all(
+                b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 413 Content Too Large\r\nReferrer-Policy: unsafe-url\r\nContent-Length: 2\r\n\r\nno",
+            )
+            .unwrap();
+        let proxy = std::thread::spawn(move || {
+            let request = authorize(&mut client, "/capability/").unwrap();
+            let result = begin(&mut client, &mut upstream, request);
+            drop(upstream);
+            let _ = client.shutdown(std::net::Shutdown::Both);
+            drop(client);
+            result
+        });
+        browser
+            .write_all(
+                b"POST /capability/upload HTTP/1.1\r\nHost: 127.0.0.1:41003\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\n",
+            )
+            .unwrap();
+        // The 100 reaching the browser means the proxy is relaying the body.
+        let interim = read_headers(&mut browser).unwrap();
+        let interim_end = header_end(&interim).unwrap();
+        assert_eq!(&interim[..interim_end], b"HTTP/1.1 100 Continue\r\n\r\n");
+        browser.write_all(b"ab").unwrap();
+        browser.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut tail = interim[interim_end..].to_vec();
+        browser.read_to_end(&mut tail).unwrap();
+        let final_response = String::from_utf8(tail).unwrap();
+        assert!(
+            final_response.starts_with("HTTP/1.1 413 Content Too Large\r\n"),
+            "{final_response:?}"
+        );
+        assert!(!final_response.contains("unsafe-url"));
+        assert_eq!(
+            final_response
+                .matches("Referrer-Policy: no-referrer\r\n")
+                .count(),
+            1,
+            "final response must contain exactly one Referrer-Policy: no-referrer"
+        );
+        assert!(final_response.ends_with("\r\n\r\nno"));
+        proxy.join().unwrap().unwrap();
+        // The runtime saw the request headers and only the short body.
+        let mut seen = Vec::new();
+        runtime.read_to_end(&mut seen).unwrap();
+        let end = header_end(&seen).unwrap();
+        assert_eq!(&seen[end..], b"ab");
     }
 
     #[test]
