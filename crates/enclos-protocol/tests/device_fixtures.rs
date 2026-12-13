@@ -22,6 +22,18 @@ const TO_DEVICE: &[(&str, &str)] = &[
         include_str!("fixtures/device/to_device_held_task_answered.json"),
     ),
     (
+        "held_tasks_sync_begin",
+        include_str!("fixtures/device/to_device_held_tasks_sync_begin.json"),
+    ),
+    (
+        "held_tasks_sync_item",
+        include_str!("fixtures/device/to_device_held_tasks_sync_item.json"),
+    ),
+    (
+        "held_tasks_sync_end",
+        include_str!("fixtures/device/to_device_held_tasks_sync_end.json"),
+    ),
+    (
         "task_detail",
         include_str!("fixtures/device/to_device_task_detail.json"),
     ),

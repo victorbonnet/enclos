@@ -1433,6 +1433,7 @@ fn encrypted_device_sync_refreshes_pending_past_since_and_joins_current_terminal
             task_events: false,
             pause_state: false,
             pause_subset: false,
+            held_tasks_sync: false,
         };
         let store = server_hub.store().unwrap();
         run_session(&server_hub, &store, &mut link, &device, OWNER, &rx)
@@ -2317,6 +2318,7 @@ fn device_session(
             task_events: false,
             pause_state: false,
             pause_subset: false,
+            held_tasks_sync: false,
         };
         let store = server_hub.store().unwrap();
         run_session(&server_hub, &store, &mut link, &device, person, &rx)
@@ -2709,6 +2711,7 @@ fn ordinary_question_answers_enforce_audience_rule_host_transfer_and_pairing_at_
                 task_events: false,
                 pause_state: false,
                 pause_subset: false,
+                held_tasks_sync: false,
             };
             let store = server_hub.store().unwrap();
             run_session(
@@ -4477,6 +4480,7 @@ fn encrypted_session_subscribes_before_synced_and_delivers_dismissal_receipts() 
             task_events: false,
             pause_state: false,
             pause_subset: false,
+            held_tasks_sync: false,
         };
         run_session(
             &server_hub,
@@ -4742,6 +4746,7 @@ fn pending_ordinary_question_visibility_enforces_audience_across_live_publish_pu
                 task_events: false,
                 pause_state: false,
                 pause_subset: false,
+                held_tasks_sync: false,
             };
             let store = server_hub.store().unwrap();
             run_session(
@@ -5218,6 +5223,7 @@ fn withheld_pending_question_recovers_original_text_across_reconnect_when_client
                 task_events: false,
                 pause_state: false,
                 pause_subset: false,
+                held_tasks_sync: false,
             };
             let store = server_hub.store().unwrap();
             run_session(&server_hub, &store, &mut link, &device_copy, guest, &rx)
@@ -5486,6 +5492,7 @@ fn withheld_pending_question_does_not_replay_later_history_on_each_live_message(
             task_events: false,
             pause_state: false,
             pause_subset: false,
+            held_tasks_sync: false,
         };
         let store = server_hub.store().unwrap();
         run_session(

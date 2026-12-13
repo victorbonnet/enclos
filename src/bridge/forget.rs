@@ -93,6 +93,10 @@ impl Hub {
         for file in store.forget_files(agent, person).map_err(storage)? {
             self.remove_media(&file)?;
         }
+        let order = self
+            .held_sync_order
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned);
         let (ids, files) = store
             .forget_agent(agent, person, &device.id)
             .map_err(|e| match e {
@@ -107,6 +111,18 @@ impl Hub {
                     )
                 }
             })?;
+        for id in &ids {
+            match ConversationId::new(id.as_str()) {
+                Ok(conversation) => {
+                    self.deliver(person, ToDevice::ConversationDeleted { conversation })
+                }
+                // Not one a device could have been told of either.
+                Err(e) => eprintln!(
+                    "enclos app: forgetting {agent}: conversation {id:?} deleted, but its id is refused ({e})"
+                ),
+            }
+        }
+        drop(order);
         // Any a device added meanwhile: their rows are gone already, so a
         // file left now is said here, or nobody would find it.
         for file in files {
@@ -119,17 +135,6 @@ impl Hub {
             groups.remove(id);
         }
         drop(groups);
-        for id in ids {
-            match ConversationId::new(id.as_str()) {
-                Ok(conversation) => {
-                    self.deliver(person, ToDevice::ConversationDeleted { conversation })
-                }
-                // Not one a device could have been told of either.
-                Err(e) => eprintln!(
-                    "enclos app: forgetting {agent}: conversation {id:?} deleted, but its id is refused ({e})"
-                ),
-            }
-        }
         // Its tasks too (ADR 0068): no plugin is left to report
         // them, and they would count in its sandbox's bound.
         self.tasks_unreported(store, agent);
