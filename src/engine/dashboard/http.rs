@@ -939,10 +939,22 @@ pub(super) fn begin(
     upstream: &mut UnixStream,
     request: Request,
 ) -> io::Result<()> {
+    // Both runtime limits are set before the runtime has the request, so no
+    // `upstream` option change whose error `begin` returns follows its
+    // delivery. Once the runtime has the request it may answer and close at
+    // once, and macOS can reject a later option change on a socket whose peer
+    // has closed with `EINVAL`. That ordering window is one possible
+    // explanation for an `EINVAL` seen from `begin` on macOS CI; the failure
+    // did not show which call failed.
+    let wait = if request.upgrade {
+        HEADER_WAIT
+    } else {
+        crate::proxy::IDLE_TIMEOUT
+    };
     upstream.set_write_timeout(Some(HEADER_WAIT))?;
+    upstream.set_read_timeout(Some(wait))?;
     upstream.write_all(&request.bytes)?;
     if request.upgrade {
-        upstream.set_read_timeout(Some(HEADER_WAIT))?;
         let answer = read_headers(upstream)?;
         let status = answer
             .split(|byte| *byte == b'\n')
@@ -960,7 +972,6 @@ pub(super) fn begin(
         let _ = upstream.set_read_timeout(None);
         let _ = client.set_write_timeout(None);
     } else {
-        upstream.set_read_timeout(Some(crate::proxy::IDLE_TIMEOUT))?;
         client.set_write_timeout(Some(HEADER_WAIT))?;
         if !exchange(client, upstream, &request)? {
             respond(client, "502 Bad Gateway");
@@ -1346,6 +1357,65 @@ mod tests {
         );
         assert!(rest.ends_with("\r\n\r\nok"));
         server.join().unwrap();
+    }
+
+    /// A runtime may answer and close as soon as it has the request, and
+    /// macOS can reject later socket option changes with `EINVAL`. `begin`
+    /// must not need one after that point: the runtime sees both limits
+    /// already set.
+    #[test]
+    fn runtime_limits_are_set_before_the_runtime_has_the_request() {
+        let cookie = "x".repeat(48 * 1024);
+        for (head, reply, read_limit) in [
+            (
+                "POST /capability/upload HTTP/1.1\r\nHost: 127.0.0.1:41003\r\nExpect: 100-continue\r\n",
+                b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+                    .as_slice(),
+                crate::proxy::IDLE_TIMEOUT,
+            ),
+            (
+                "GET /capability/ws HTTP/1.1\r\nHost: 127.0.0.1:41003\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n",
+                b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+                HEADER_WAIT,
+            ),
+        ] {
+            let listener = crate::test_ports::tcp_listener(std::net::Ipv4Addr::LOCALHOST);
+            let mut browser = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            browser.set_read_timeout(Some(HEADER_WAIT)).unwrap();
+            let (mut client, _) = listener.accept().unwrap();
+            let (mut upstream, mut runtime) = UnixStream::pair().unwrap();
+            // Small buffers and a large request keep `begin` in `write_all`
+            // while the runtime looks, so a limit set after the write is seen
+            // as missing rather than winning a race.
+            rustix::net::sockopt::set_socket_send_buffer_size(&upstream, 4096).unwrap();
+            rustix::net::sockopt::set_socket_recv_buffer_size(&runtime, 4096).unwrap();
+            // Same socket as `upstream`: its options are what `begin` set.
+            let seen = upstream.try_clone().unwrap();
+            let server = std::thread::spawn(move || {
+                runtime.set_read_timeout(Some(HEADER_WAIT)).unwrap();
+                let mut first = vec![0; 16];
+                runtime.read_exact(&mut first).unwrap();
+                let limits = (seen.read_timeout().unwrap(), seen.write_timeout().unwrap());
+                let _request = read_headers_after(&mut runtime, first).unwrap();
+                runtime.write_all(reply).unwrap();
+                limits
+            });
+            let bytes = format!("{head}Cookie: {cookie}\r\n\r\n");
+            let bytes = bytes.as_bytes();
+            let request = rewrite(bytes, bytes.len(), "/capability/").unwrap();
+            begin(&mut client, &mut upstream, request).unwrap();
+            assert_eq!(
+                server.join().unwrap(),
+                (Some(read_limit), Some(HEADER_WAIT)),
+                "runtime limits must be in place before the request is written"
+            );
+            drop(upstream);
+            let _ = client.shutdown(std::net::Shutdown::Both);
+            drop(client);
+            let mut answer = String::new();
+            browser.read_to_string(&mut answer).unwrap();
+            assert!(answer.starts_with(std::str::from_utf8(&reply[..12]).unwrap()));
+        }
     }
 
     #[test]
