@@ -1,6 +1,8 @@
 # Releases
 
-This build uses CLI JSON schema 2. Status no longer has the `dashboard` URL fact; readers use `dashboard_command`, which is null when the runtime is not ready. Consumers that require schema 1 must explicitly handle version 2 before upgrading. State, audit-file and mobile protocol versions are separate and unchanged by this CLI change.
+See the [0.6.0 release notes](release-notes/0.6.0.md) for highlights, known gaps and upgrade guidance.
+
+enclos 0.5.0 introduced CLI JSON schema 2, which 0.6.0 also uses. In status output, read `dashboard_command` in place of the old `dashboard` URL field. It is null when the dashboard command is unavailable. Consumers that require schema 1 must handle version 2 before upgrading. The [0.6.0 upgrade steps](release-notes/0.6.0.md#upgrading) cover the separate state database migration.
 
 A release is a GitHub Release with three archives, each with its checksum beside it:
 

@@ -29,7 +29,7 @@ Both exit 1 when they find something, and say what to do. `enclos state repair` 
 - **A bot does not answer.** Its token must be granted under `[secrets.agents.<agent>]`, applied (`policy apply`) and the agent configured (`runtime configure ... --channel telegram --allow-user <id>`), with the sandbox started. `enclos logs <sandbox>` shows the gateway's view; `enclos doctor` names a `${VAR}` the policy does not grant.
 - **An agent made inside the sandbox is missing from `agent list`.** It is reported as not tracked; `enclos agent add <sandbox>/<agent>` adopts it.
 - **A service will not start.** `enclos logs <sandbox>`, then `enclos sandbox show <sandbox>`. A proxy socket path that is too long: set `ENCLOS_HOME` to a shorter folder, or use a shorter sandbox name.
-- **Hermes's browser tools fail.** Chromium does not start in a sandbox yet: a known gap.
+- **Hermes's browser tools fail.** The tools are unavailable on macOS and unverified on Linux. See the [Linux prototype record](https://github.com/victorbonnet/enclos/blob/main/prototype/m3/README.md) for what the historical Chromium probes covered.
 - **`policy test` says NOT READY.** Something got out. Do not start the sandbox's agents; tell the user the line it printed, and suggest opening an issue at https://github.com/victorbonnet/enclos/issues.
 
 ## Known gaps
@@ -37,7 +37,7 @@ Both exit 1 when they find something, and say what to do. `enclos state repair` 
 From the release notes (https://github.com/victorbonnet/enclos/tree/main/docs/release-notes); read the latest ones there when they matter.
 
 - **Threat model:** accidental damage by agents the user mostly trusts; not malicious code exploiting the kernel.
-- **Platforms:** Apple silicon Macs and Linux (x86_64, arm64; systemd 254 or later) in releases, Linux from 0.3.0; `autonomous` is macOS only. The runtimes are Hermes and, on `main` and in no release yet, OpenClaw.
+- **Platforms:** Apple silicon Macs and Linux (x86_64, arm64; systemd 254 or later) in releases, Linux from 0.3.0; `autonomous` is macOS only. The runtimes are Hermes and, from enclos 0.6.0, OpenClaw.
 - **Environment variables:** any process of the user's can read another's start-up environment, sandboxed or not, Apple's own programs aside. A Hermes gateway gets its secrets through a file, but a `connect` or `exec` session gets them as variables. Advise against keeping secrets in exported shell variables while sandboxes run.
 - **Processes are visible:** a sandbox can list what runs on the host.
 - **Agents share a sandbox's files:** isolation is per sandbox; a secret granted to one agent is kept apart from the others, not hidden from them.
