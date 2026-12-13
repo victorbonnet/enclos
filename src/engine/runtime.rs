@@ -235,9 +235,22 @@ impl ServicesAfter {
 /// told apart by their ids, which are never reused, so a stop and a start
 /// in between that leave the same state are seen. The sandbox read is part
 /// of it: a plan shown for one sandbox answers for no other, however alike.
+/// So is which one it is: its install (the data folder, as spelled by the
+/// engine that read it) and its instance, which a sandbox removed and
+/// created again under the same name does not share.
+///
+/// The update holds them as read at its looks, the last just before its
+/// step 6, in the sandbox's lifecycle turn, which every start, stop and
+/// session start waits for. A policy change takes the state lock only, not
+/// that turn: one in force after the last look is not held off by it. Its
+/// updater then does not start under it, and what step 6 stopped is put
+/// back as for any updater that did not run: the interruption shown
+/// happens, the update does not.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateSeen {
+    install: PathBuf,
     sandbox: SandboxName,
+    instance: String,
     kind: RuntimeKind,
     policy: u32,
     state: SandboxState,
@@ -251,10 +264,14 @@ pub struct UpdateSeen {
 /// bound to the sandbox it was read from, to whom it was shown, and the
 /// time limit the host gave. Its confirmation
 /// ([`Engine::confirm_runtime_update`]) takes it and nothing else, and is
-/// held to what was read ([`UpdateSeen`]); dropping it is declining, which
-/// changes nothing. It cannot be made or changed outside the engine, nor
-/// confirmed twice. It holds no lock: another command may change the
-/// sandbox meanwhile, and the confirmation is then refused.
+/// held to what was read ([`UpdateSeen`]), as far as that says; dropping it
+/// is declining, which changes nothing. It cannot be made or changed outside
+/// the engine, nor confirmed twice, and is confirmed by no other install. It
+/// holds no lock: another command may change the sandbox meanwhile, and the
+/// confirmation is then refused with nothing changed when it finds the
+/// change at one of its looks. A policy put in force after the last of them
+/// is found by the updater's start instead, once step 6 stopped what the
+/// preview said it interrupts ([`UpdateSeen`]).
 #[derive(Debug)]
 #[must_use = "a preview is confirmed with `Engine::confirm_runtime_update` or dropped to decline"]
 pub struct UpdatePreview {
@@ -1131,7 +1148,8 @@ impl Engine {
         kind: RuntimeKind,
         policy: u32,
     ) -> Result<(Observed, UpdateSeen)> {
-        let state = self.record(name)?.state;
+        let record = self.record(name)?;
+        let (state, instance) = (record.state, record.instance_id);
         let mut services = self.installed_labels(name)?;
         services.sort_by(|a, b| a.as_str().cmp(b.as_str()));
         let holder = self.label(name, Unit::Holder)?;
@@ -1148,7 +1166,9 @@ impl Engine {
             .collect();
         sessions.sort_by_key(|id| id.0);
         let seen = UpdateSeen {
+            install: self.layout.data().to_owned(),
             sandbox: name.clone(),
+            instance,
             kind,
             policy,
             state: state.clone(),
@@ -1193,8 +1213,17 @@ impl Engine {
         shown: &UpdateSeen,
         limit: Option<Duration>,
     ) -> Result<Planned<UpdateEnd>> {
-        // Before anything of `name` is read or claimed: a plan shown for
-        // another sandbox is no answer for this one.
+        // Before anything of `name` is read or claimed: a plan shown by
+        // another install, or for another sandbox, is no answer for this
+        // one. The install is told by its data folder as spelled, so one
+        // spelled otherwise is refused too, never taken for this one.
+        if shown.install != self.layout.data() {
+            return Err(Error::Session {
+                what: format!(
+                    "the update's plan that was answered was shown by another enclos install, not this one, so sandbox {name} was not updated and nothing was changed. Run `enclos runtime update {name}` to see what it interrupts."
+                ),
+            });
+        }
         if shown.sandbox != *name {
             return Err(Error::Session {
                 what: format!(
@@ -1232,7 +1261,8 @@ impl Engine {
     /// The update `preview` showed, answered yes
     /// ([`Engine::update_runtime_confirmed`]): of its sandbox, for whom it
     /// was shown, under its limit, refused with nothing changed unless the
-    /// sandbox is still as it was read.
+    /// sandbox is still as it was read, at each look that [`UpdateSeen`]
+    /// says, in the install that read it.
     pub fn confirm_runtime_update(&self, preview: UpdatePreview) -> Result<Planned<UpdateEnd>> {
         let UpdatePreview {
             by, limit, seen, ..
@@ -1382,6 +1412,15 @@ impl Engine {
         // The person answered yes to what they were shown: anything else
         // they did not authorize. Read in the update turn, where no start
         // comes and a stop cancels, and compared again before step 6.
+        if let Some(shown) = shown
+            && shown.instance != seen.instance
+        {
+            return Err(Error::Session {
+                what: format!(
+                    "sandbox {name} was removed and created again after the update's plan was shown, so it was not updated and nothing was changed: the answer was to the sandbox that was shown. Run `enclos runtime update {name}` to see what it interrupts."
+                ),
+            });
+        }
         if let Some(shown) = shown
             && *shown != seen
         {

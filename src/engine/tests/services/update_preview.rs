@@ -272,6 +272,137 @@ fn a_preview_whose_services_changed_is_refused_with_nothing_changed() {
     );
 }
 
+/// The sandbox removed and created again under the same name between the
+/// preview and its confirmation, alike in all else the preview reads (the
+/// runtime, the policy version, the state, no service, no session): it is
+/// another sandbox, and the update is refused with nothing changed.
+#[test]
+fn a_preview_of_a_sandbox_removed_and_created_again_is_refused_with_nothing_changed() {
+    let (_dir, mut engine, fake, name) = hermes_with_services();
+    write_stamp(&engine, &name, "0.23.1");
+    let first = engine.state.get(&name).unwrap().unwrap();
+    let again = Rc::new(RefCell::new(None));
+    let kept = Rc::clone(&again);
+    let drift = move |engine: &Engine| {
+        let name: SandboxName = "home".parse().unwrap();
+        done(
+            engine
+                .remove_sandbox(&alice(), &name, false, Confirm::Yes)
+                .unwrap(),
+        );
+        another_hermes(engine, "home");
+        write_stamp(engine, &name, "0.23.1");
+        *kept.borrow_mut() = Some(engine.state.get(&name).unwrap().unwrap());
+    };
+    refused_after(
+        &mut engine,
+        &fake,
+        &name,
+        drift,
+        "sandbox home was removed and created again after the update's plan was shown, so it was not updated and nothing was changed",
+    );
+    let again = again.borrow_mut().take().expect("created again");
+    assert_ne!(again.instance_id, first.instance_id, "another sandbox");
+    assert_eq!(
+        (again.runtime, again.state),
+        (first.runtime, first.state),
+        "alike in what else the preview reads"
+    );
+}
+
+/// A preview read by one enclos install (its data folder) is no answer in
+/// another, though both have a sandbox of that name alike in all else: the
+/// other's update is refused before anything of it is read or claimed.
+#[test]
+fn a_preview_read_by_another_install_updates_nothing_there() {
+    let (_dir, shown_by, _, name) = hermes_with_services();
+    write_stamp(&shown_by, &name, "0.23.1");
+    let (_other_dir, mut other, fake, same) = hermes_with_services();
+    write_stamp(&other, &same, "0.23.1");
+    assert_eq!(name, same);
+    let spawned = Rc::new(Cell::new(0));
+    stand_in_updater(&mut other, "echo updated", &spawned, |_| {});
+    let preview = shown_by
+        .preview_runtime_update(&alice(), &name, None)
+        .unwrap();
+    let (before, started) = (untouched(&other, &same), fake.started.borrow().len());
+
+    let said = other
+        .confirm_runtime_update(preview)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        said.contains("was shown by another enclos install"),
+        "{said}"
+    );
+    assert_eq!(spawned.get(), 0, "no updater ran");
+    assert!(fake.stopped.borrow().is_empty(), "nothing stopped");
+    assert_eq!(fake.started.borrow().len(), started, "nothing started");
+    assert_eq!(untouched(&other, &same), before);
+}
+
+/// A policy change that applies at once (an allowed destination, which
+/// restarts nothing) made after the confirmation's last look and before
+/// step 6. Read as it is, not endorsed: a policy change takes the state
+/// lock, not the lifecycle turn the update holds from its last look, so it
+/// is not held off there. Step 6 stops what the preview said it interrupts;
+/// the updater does not start under the policy nobody was shown, the
+/// services are put back, and the run is in the audit log as failed. The
+/// interruption happens with no update.
+#[test]
+fn a_policy_applied_after_the_last_look_interrupts_and_updates_nothing() {
+    let (_dir, mut engine, fake, name) = running_hermes("0.23.1");
+    let [proxy, gateway] =
+        [Unit::Proxy, Unit::Runtime(GATEWAY)].map(|u| engine.label(&name, u).unwrap());
+    let spawned = Rc::new(Cell::new(0));
+    stand_in_updater(&mut engine, "echo updated", &spawned, |_| {});
+    let applied = Rc::new(Cell::new(None));
+    let kept = Rc::clone(&applied);
+    at_each_step(&mut engine, move |engine, at| {
+        if at == UpdateAt::StepSix && kept.get().is_none() {
+            let name: SandboxName = "home".parse().unwrap();
+            let done = done(
+                engine
+                    .policy_allow(&alice(), &name, "example.org", Confirm::Yes)
+                    .unwrap(),
+            );
+            kept.set(Some(done.version.version));
+        }
+    });
+    let preview = engine
+        .preview_runtime_update(&alice(), &name, None)
+        .unwrap();
+    let shown = engine.policy(&name).unwrap().version.version;
+
+    let said = engine
+        .confirm_runtime_update(preview)
+        .unwrap_err()
+        .to_string();
+    let applied = applied.get().expect("a policy applied at step 6");
+    assert_ne!(applied, shown, "a new active version");
+    assert!(
+        said.contains(&format!(
+            "policy v{applied} of sandbox home went in force after its runtime update began under v{shown}, so the updater did not start"
+        )),
+        "{said}"
+    );
+    assert_eq!(spawned.get(), 0, "no updater ran");
+    assert_eq!(
+        *fake.stopped.borrow(),
+        [gateway.clone(), proxy.clone()],
+        "step 6 stopped what the preview said it interrupts"
+    );
+    let installed = engine.installed_labels(&name).unwrap();
+    assert!(
+        installed.contains(&gateway) && installed.contains(&proxy),
+        "put back: {installed:?}"
+    );
+    assert_eq!(state_of(&engine, &name), SandboxState::Running);
+    let (result, message) = last_update_entry(&engine);
+    assert_eq!(result, AuditResult::Failed, "{message}");
+    assert!(!running_mark(&engine).exists());
+}
+
 /// Records an open `exec` session of `name` whose process is `job`.
 fn record_session(engine: &Engine, name: &SandboxName, job: &std::process::Child) -> SessionId {
     let root = crate::lifecycle::process::reference_of_child(job).unwrap();
