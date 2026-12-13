@@ -939,9 +939,13 @@ pub(super) fn begin(
     upstream: &mut UnixStream,
     request: Request,
 ) -> io::Result<()> {
-    // Both runtime limits are set before the runtime has the request. Once it
-    // has it, the runtime may answer and close at once, and macOS then
-    // refuses any socket option change with `EINVAL`, losing that answer.
+    // Both runtime limits are set before the runtime has the request, so no
+    // `upstream` option change whose error `begin` returns follows its
+    // delivery. Once the runtime has the request it may answer and close at
+    // once, and macOS can reject a later option change on a socket whose peer
+    // has closed with `EINVAL`. That ordering window is one possible
+    // explanation for an `EINVAL` seen from `begin` on macOS CI; the failure
+    // did not show which call failed.
     let wait = if request.upgrade {
         HEADER_WAIT
     } else {
@@ -1356,8 +1360,9 @@ mod tests {
     }
 
     /// A runtime may answer and close as soon as it has the request, and
-    /// macOS then refuses socket option changes (`EINVAL`). `begin` must not
-    /// need one after that point: the runtime sees both limits already set.
+    /// macOS can reject later socket option changes with `EINVAL`. `begin`
+    /// must not need one after that point: the runtime sees both limits
+    /// already set.
     #[test]
     fn runtime_limits_are_set_before_the_runtime_has_the_request() {
         let cookie = "x".repeat(48 * 1024);
