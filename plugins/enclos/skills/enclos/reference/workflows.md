@@ -26,7 +26,7 @@ enclos sandbox create lab --template assistant   # or --template minimal: only t
 enclos runtime install hermes --sandbox lab      # Hermes's own installer, inside the sandbox; a few minutes
 ```
 
-Ask the user which template: `assistant` lets agents reach the public web on ports 80 and 443; `minimal` reaches only Hermes's own hosts (its install sources and the ChatGPT subscription's) plus what is allowed later; `autonomous`, macOS only, also writes everywhere the user can but the sensitive paths, so it can change or remove their files: offer it only when they ask for an agent that looks after the host, and say that. The template is required on purpose, so the widest is never picked by leaving it out. Avoid the sandbox name `home`.
+Ask the user which template: `assistant` lets agents reach the public web on ports 80 and 443; `minimal` reaches explicitly allowed destinations and those added by the runtime. From enclos 0.6.0, a first runtime install uses the active policy before the runtime's destinations are added. Grant any destinations the installer needs before starting; `autonomous`, macOS only, also writes everywhere the user can but the sensitive paths, so it can change or remove their files: offer it only when they ask for an agent that looks after the host, and say that. The template is required on purpose, so the widest is never picked by leaving it out. Avoid the sandbox name `home`.
 
 The login is the user's: give them
 
