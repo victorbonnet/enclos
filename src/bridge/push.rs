@@ -386,10 +386,12 @@ struct FileStamp {
 
 impl Fcm {
     pub fn new(path: PathBuf) -> Fcm {
+        // Ring is the only rustls provider enabled by this workspace.
+        let crypto_provider = rustls::ClientConfig::builder().crypto_provider().clone();
         let tls = ureq::tls::TlsConfig::builder()
             .provider(ureq::tls::TlsProvider::Rustls)
             .root_certs(ureq::tls::RootCerts::PlatformVerifier)
-            .unversioned_rustls_crypto_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .unversioned_rustls_crypto_provider(crypto_provider)
             .build();
         let agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
