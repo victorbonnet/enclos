@@ -1,11 +1,15 @@
 //! A runtime update's preview for a host caller (ADR 0074, proposed), and
 //! its check: a reading of what the update would interrupt, and a second
-//! reading compared to it. Neither runs an update, stops or starts a
-//! service, ends a session or records anything, whatever it answers. The
-//! updater is the stand-in of the update's other tests, there to show it
-//! never starts.
+//! reading compared to it. These tests show that neither, whatever it
+//! answers, starts the updater, stops or starts a service through the
+//! fake service manager, ends a session, or changes what [`Untouched`]
+//! compares. They do not show that nothing at all is written: the turns
+//! taken in passing, and their lock files, are not compared. The updater
+//! is the stand-in of the update's other tests, there to show it never
+//! starts.
 
 use super::*;
+use crate::model::policy::{PendingPolicy, PolicySnapshot, PolicyVersion};
 use crate::model::sandbox::SandboxRecord;
 
 /// The words a check is refused with when the sandbox is not as its
@@ -40,23 +44,32 @@ fn another_hermes(engine: &Engine, name: &str) -> SandboxName {
     other
 }
 
-/// What a test compares to tell nothing of the sandbox changed: its record,
-/// its active policy, its services, its open sessions, its update log, its
-/// update marks and the audit log.
+/// What a test compares to tell the sandbox and its update were left as
+/// they were: its record, its active policy (version and snapshot), its
+/// pending policy (the record and its snapshot, or none), the bytes of
+/// its `policy.toml`, its installed services, its open sessions, the
+/// bytes of its update log (or that there is none), whether each update
+/// mark is there, and the whole audit log.
 #[derive(Debug, PartialEq)]
 struct Untouched {
     record: SandboxRecord,
-    policy: u32,
-    pending: bool,
+    policy: (PolicyVersion, PolicySnapshot),
+    pending: Option<(PendingPolicy, PolicySnapshot)>,
+    policy_file: Vec<u8>,
     installed: Vec<ServiceLabel>,
     sessions: Vec<SessionId>,
-    log: bool,
+    log: Option<Vec<u8>>,
     marks: [bool; 3],
     audit: Vec<AuditEntry>,
 }
 
 fn untouched(engine: &Engine, name: &SandboxName) -> Untouched {
     let policy = engine.policy(name).unwrap();
+    let log = match std::fs::read(engine.update_log(name)) {
+        Ok(bytes) => Some(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => panic!("the update log cannot be read: {e}"),
+    };
     let mark = |kind: &str| {
         engine
             .layout
@@ -66,11 +79,12 @@ fn untouched(engine: &Engine, name: &SandboxName) -> Untouched {
     };
     Untouched {
         record: engine.state.get(name).unwrap().unwrap(),
-        policy: policy.version.version,
-        pending: policy.pending.is_some(),
+        policy_file: std::fs::read(&policy.file).unwrap(),
+        policy: (policy.version, policy.snapshot),
+        pending: policy.pending,
         installed: engine.installed_labels(name).unwrap(),
         sessions: open_sessions(engine, name),
-        log: engine.update_log(name).exists(),
+        log,
         marks: ["running", "cancel", "paused"].map(mark),
         audit: engine.audit(None).unwrap(),
     }
@@ -85,9 +99,10 @@ fn no_updater_yet(engine: &mut Engine) -> Rc<Cell<usize>> {
 }
 
 /// The preview reads what the update would interrupt, as `runtime update`
-/// says it, and changes nothing.
+/// says it, leaves what [`Untouched`] compares as it was, and starts,
+/// stops and runs nothing.
 #[test]
-fn a_preview_reads_what_an_update_interrupts_and_changes_nothing() {
+fn a_preview_reads_what_an_update_interrupts_and_leaves_the_sandbox_as_it_was() {
     let (_dir, mut engine, fake, name) = running_hermes("0.23.1");
     let spawned = no_updater_yet(&mut engine);
     let before = untouched(&engine, &name);
@@ -111,11 +126,72 @@ fn a_preview_reads_what_an_update_interrupts_and_changes_nothing() {
     assert_eq!(fake.started.borrow().len(), started);
 }
 
-/// A check of a preview whose sandbox is as it was read passes, as often
-/// as it is asked, and changes nothing: no updater, no stop, no start, no
-/// log, no mark, no audit entry.
+/// The sandbox's runtime changed from Hermes to OpenClaw while a preview
+/// read it: after the preflight read the runtime and before the plan
+/// was read. The change is made from the fake service manager's first
+/// listing, the one in the preflight's reading of the services. This
+/// simulates a concurrent change deterministically; it is not a change
+/// made by a live runtime. The preview is refused, never passing with
+/// one runtime's preflight and another's plan, and after the change no
+/// updater ran, nothing stopped or started, and what [`Untouched`]
+/// compares is as it was. A check cannot pass such a preview either: it
+/// compares the sandbox to what the preflight and the plan both read.
 #[test]
-fn a_check_of_an_unchanged_preview_passes_and_changes_nothing() {
+fn a_preview_refuses_a_runtime_changed_while_it_reads() {
+    let (_dir, mut engine, fake, name) = running_hermes("0.23.1");
+    let spawned = no_updater_yet(&mut engine);
+    let engine = Rc::new(engine);
+    let after_change = Rc::new(RefCell::new(None));
+    let (listings, shared, kept) = (
+        Rc::new(Cell::new(0)),
+        Rc::downgrade(&engine),
+        Rc::clone(&after_change),
+    );
+    *fake.on_installed.borrow_mut() = Some(Box::new(move || {
+        listings.set(listings.get() + 1);
+        if listings.get() != 1 {
+            return;
+        }
+        let engine = shared.upgrade().unwrap();
+        let name: SandboxName = "home".parse().unwrap();
+        rewrite_record(&engine, &name, |r| r.runtime = Some(RuntimeKind::OpenClaw));
+        *kept.borrow_mut() = Some(untouched(&engine, &name));
+    }));
+    let started = fake.started.borrow().len();
+
+    let read = engine.preview_runtime_update(&name);
+    fake.on_installed.borrow_mut().take();
+    let said = match read {
+        Ok(mixed) => panic!(
+            "a preview passed with the preflight of {} and the plan {:?}",
+            mixed.preflight().kind,
+            mixed.plan().changes
+        ),
+        Err(e) => e.to_string(),
+    };
+    assert!(
+        said.contains(
+            "sandbox home changed while the update's plan was read (its runtime, its active policy, its state, its services or its open sessions)"
+        ),
+        "{said}"
+    );
+    let after_change = after_change
+        .borrow_mut()
+        .take()
+        .expect("the change was made");
+    assert_eq!(after_change.record.runtime, Some(RuntimeKind::OpenClaw));
+    assert_eq!(untouched(&engine, &name), after_change);
+    assert_eq!(spawned.get(), 0, "no updater ran");
+    assert!(fake.stopped.borrow().is_empty(), "nothing stopped");
+    assert_eq!(fake.started.borrow().len(), started, "nothing started");
+}
+
+/// A check of a preview whose sandbox is as it was read passes, as often
+/// as it is asked: no updater, no stop, no start, and what [`Untouched`]
+/// compares (the update log's bytes, the marks and the audit log among
+/// it) as it was.
+#[test]
+fn a_check_of_an_unchanged_preview_passes_and_leaves_the_sandbox_as_it_was() {
     let (_dir, mut engine, fake, name) = running_hermes("0.23.1");
     let spawned = no_updater_yet(&mut engine);
     let preview = engine.preview_runtime_update(&name).unwrap();
@@ -131,10 +207,11 @@ fn a_check_of_an_unchanged_preview_passes_and_changes_nothing() {
     assert_eq!(fake.started.borrow().len(), started, "nothing started");
 }
 
-/// Declining is dropping the preview: nothing of the sandbox changed, and
-/// no update turn is left held, so `runtime update` runs as before.
+/// Declining is dropping the preview: what [`Untouched`] compares is as it
+/// was, and no update turn is left held, so `runtime update` runs as
+/// before.
 #[test]
-fn a_declined_preview_changes_nothing_and_holds_nothing() {
+fn a_declined_preview_leaves_the_sandbox_as_it_was_and_holds_nothing() {
     let (_dir, mut engine, fake, name) = running_hermes("0.23.1");
     let spawned = no_updater_yet(&mut engine);
     let before = untouched(&engine, &name);
@@ -158,8 +235,9 @@ fn a_declined_preview_changes_nothing_and_holds_nothing() {
 }
 
 /// Checks `preview` after `drift` changed one thing it was read from, and
-/// that the check is refused with `expected`, nothing stopped, started,
-/// run, logged, marked or recorded since the drift.
+/// that the check is refused with `expected`: since the drift, no updater
+/// ran, nothing stopped or started, and what [`Untouched`] compares is as
+/// it was.
 fn refused_after(
     engine: &mut Engine,
     fake: &FakeServices,
@@ -201,7 +279,8 @@ fn rewrite_record(engine: &Engine, name: &SandboxName, change: impl Fn(&mut Sand
 }
 
 /// Each thing the preview was read from, changed alone between the preview
-/// and its check, refuses the check with nothing changed.
+/// and its check, refuses the check, which leaves the sandbox as it was
+/// ([`refused_after`]).
 #[test]
 fn a_check_refuses_a_preview_whose_runtime_changed() {
     let (_dir, mut engine, fake, name) = running_hermes("0.23.1");
@@ -327,7 +406,8 @@ fn a_check_refuses_a_preview_whose_sessions_changed() {
 /// The sandbox removed and created again under the same name between the
 /// preview and its check, alike in all else the preview reads (the
 /// runtime, the policy version, the state, no service, no session): it is
-/// another sandbox, and the check is refused with nothing changed.
+/// another sandbox, and the check is refused, leaving the sandbox as it
+/// was ([`refused_after`]).
 #[test]
 fn a_check_refuses_a_preview_of_a_sandbox_removed_and_created_again() {
     let (_dir, mut engine, fake, name) = hermes_with_services();
@@ -366,8 +446,8 @@ fn a_check_refuses_a_preview_of_a_sandbox_removed_and_created_again() {
 
 /// A preview read by one enclos install (its data folder) is no reading in
 /// another, though both have a sandbox of that name alike in all else: the
-/// check there is refused before anything of it is read, and changes
-/// nothing in either.
+/// check there is refused before anything of it is read, and leaves the
+/// sandbox of each as it was.
 #[test]
 fn a_check_refuses_a_preview_read_by_another_install() {
     let (_dir, mut shown_by, shown_fake, name) = hermes_with_services();
@@ -431,8 +511,10 @@ fn a_passed_check_holds_nothing_off() {
 
 /// While `runtime update` of the sandbox runs its updater, the sandbox's
 /// update turn is held: a new preview of it is refused, and so is the
-/// check of one read before, with nothing changed by either; another
-/// sandbox is not held back. Only the running update's updater starts.
+/// check of one read before, and neither stops or starts anything, or
+/// changes the update log's bytes or what else [`Untouched`] compares;
+/// another sandbox is not held back. Only the running update's updater
+/// starts.
 #[test]
 fn a_preview_and_its_check_are_refused_while_an_update_runs() {
     let (_dir, mut engine, fake, name) = running_hermes("0.23.1");

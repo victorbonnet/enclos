@@ -249,13 +249,21 @@ pub struct UpdateSeen {
 /// spelled), the sandbox and its instance, which a sandbox removed and
 /// created again under the same name does not share, and [`UpdateSeen`].
 ///
-/// It is a reading and nothing more: no update is run from it, and no
-/// engine call takes it to run one. [`Engine::check_runtime_update_preview`]
-/// says whether the sandbox is still as it was read, which a later
-/// confirmation would need and could not rely on alone: the check holds
-/// no turn or lock once it returns, so a start, a stop, a session or a
-/// policy change may follow it. Dropping it is declining, which changes
-/// nothing. It cannot be made or changed outside the engine.
+/// It is a reading: no update is run from it, and no engine call takes it
+/// to run one. [`Engine::check_runtime_update_preview`] says whether the
+/// sandbox is still as it was read, which a later confirmation would need
+/// and could not rely on alone: the check holds no turn or lock once it
+/// returns, so a start, a stop, a session or a policy change may follow
+/// it. Dropping it is declining. It cannot be made or changed outside the
+/// engine.
+///
+/// Reading a preview and checking one, whatever they answer, change no
+/// sandbox record, policy, service, session, update mark, update log or
+/// audit entry, and start no updater. They are not free of effects all
+/// the same: as `runtime update`'s own reads do, they take and let go of
+/// the sandbox's lifecycle and update turns, whose lock files that may
+/// create, and they ask the host's service manager which of the
+/// sandbox's services are installed, which may run its own command.
 #[derive(Debug)]
 pub struct UpdatePreview {
     install: PathBuf,
@@ -1086,6 +1094,13 @@ impl Engine {
     /// same preconditions as [`Engine::update_runtime`] and returns what text
     /// mode prints before the updater starts.
     pub fn update_preflight(&self, name: &SandboxName) -> Result<UpdatePreflight> {
+        Ok(self.update_preflight_seen(name)?.0)
+    }
+
+    /// [`Engine::update_preflight`], and the sandbox as it read it
+    /// ([`UpdateSeen`]), for [`Engine::preview_runtime_update`] to tell
+    /// that its plan was read from the same sandbox.
+    fn update_preflight_seen(&self, name: &SandboxName) -> Result<(UpdatePreflight, UpdateSeen)> {
         let kind = self.runtime_of(name)?;
         let active = self.policy(name)?;
         // The update writes no policy and its session runs under the active
@@ -1098,7 +1113,7 @@ impl Engine {
             });
         }
         self.claim_update(name, false)?;
-        self.observe_for_update(name, kind, active.version.version)?;
+        let (_, seen) = self.observe_for_update(name, kind, active.version.version)?;
         self.check_start_limits(name)?;
         let runtime = adapter(kind);
         let policy_missing = self.unreachable_destinations(name, runtime.as_ref())?;
@@ -1107,12 +1122,13 @@ impl Engine {
             _ => None,
         };
         let running_work = self.running_work(name);
-        Ok(UpdatePreflight {
+        let preflight = UpdatePreflight {
             kind,
             policy_missing,
             release,
             running_work,
-        })
+        };
+        Ok((preflight, seen))
     }
 
     /// What an update decides from, read once ([`Observed`]): the record's
@@ -1200,10 +1216,30 @@ impl Engine {
 
     /// What `enclos runtime update` would say and ask before updating
     /// `name`, read once for a host caller to show ([`UpdatePreview`]).
-    /// Changes nothing, and refused as [`Engine::update_plan`] is.
+    /// Refused as [`Engine::update_plan`] is, and refused when the sandbox
+    /// changed between the preflight's reading and the plan's (its
+    /// instance, runtime, active policy, state, services or open
+    /// sessions): a preview's preflight and plan are of one sandbox
+    /// instance and one runtime. What it does besides reading is said on
+    /// [`UpdatePreview`].
     pub fn preview_runtime_update(&self, name: &SandboxName) -> Result<UpdatePreview> {
-        let preflight = self.update_preflight(name)?;
+        let first = self.record(name)?.instance_id;
+        let (preflight, read) = self.update_preflight_seen(name)?;
         let (plan, seen, instance) = self.read_update_shown(name)?;
+        if instance != first {
+            return Err(Error::Session {
+                what: format!(
+                    "sandbox {name} was removed and created again while the update's plan was read. Nothing was changed. Run `enclos runtime update {name}` again to see what it interrupts."
+                ),
+            });
+        }
+        if seen != read {
+            return Err(Error::Session {
+                what: format!(
+                    "sandbox {name} changed while the update's plan was read (its runtime, its active policy, its state, its services or its open sessions). Nothing was changed. Run `enclos runtime update {name}` again to see what it interrupts."
+                ),
+            });
+        }
         Ok(UpdatePreview {
             install: self.layout.data().to_owned(),
             sandbox: name.clone(),
@@ -1220,9 +1256,9 @@ impl Engine {
     /// policy, state, services or open sessions differ, and refused as
     /// [`Engine::update_plan`] is (a running update among the refusals).
     ///
-    /// Changes nothing and runs nothing, whatever it answers, and holds no
-    /// turn or lock once it returns: an answer of yes says what was true
-    /// while it read, not what an update would find after it.
+    /// Holds no turn or lock once it returns: an answer of yes says what
+    /// was true while it read, not what an update would find after it.
+    /// What it does besides reading is said on [`UpdatePreview`].
     pub fn check_runtime_update_preview(&self, preview: &UpdatePreview) -> Result<()> {
         let name = &preview.sandbox;
         // Before anything of `name` is read: a preview read by another
