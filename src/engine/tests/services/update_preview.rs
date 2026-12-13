@@ -14,7 +14,7 @@ use crate::model::sandbox::SandboxRecord;
 
 /// The words a check is refused with when the sandbox is not as its
 /// preview was read.
-const STALE: &str = "changed after the update's plan was shown (its runtime, its active policy, its state, its services or its open sessions), so the plan no longer says what an update would interrupt. Nothing was changed.";
+const STALE: &str = "changed after the update's plan was shown (its runtime, its active policy, its state, its services or its open sessions), so the plan no longer says what an update would interrupt. No logical sandbox or update state was changed (local bookkeeping may have occurred).";
 
 /// A second Hermes sandbox `name` beside the first, never started, its runtime's
 /// files there, made as [`hermes_with_services`] makes it.
@@ -99,8 +99,11 @@ fn no_updater_yet(engine: &mut Engine) -> Rc<Cell<usize>> {
 }
 
 /// The preview reads what the update would interrupt, as `runtime update`
-/// says it, leaves what [`Untouched`] compares as it was, and starts,
-/// stops and runs nothing.
+/// says it, and leaves the logical state [`Untouched`] compares as it was.
+/// The test checks that no updater starts, no fake service operation occurs,
+/// and no session ends. It does not prove zero host side effects: turn
+/// acquisition can create lock files, and fixed host-inspection commands may
+/// run. The updater is a stand-in, checked not to start.
 #[test]
 fn a_preview_reads_what_an_update_interrupts_and_leaves_the_sandbox_as_it_was() {
     let (_dir, mut engine, fake, name) = running_hermes("0.23.1");
@@ -431,7 +434,7 @@ fn a_check_refuses_a_preview_of_a_sandbox_removed_and_created_again() {
         &fake,
         &name,
         drift,
-        "sandbox home was removed and created again after the update's plan was shown, so the plan was for another sandbox. Nothing was changed.",
+        "sandbox home was removed and created again after the update's plan was shown, so the plan was for another sandbox. No logical sandbox or update state was changed (local bookkeeping may have occurred).",
     );
     let again = again.borrow_mut().take().expect("created again");
     assert_ne!(again.instance_id, first.instance_id, "another sandbox");
@@ -466,7 +469,7 @@ fn a_check_refuses_a_preview_read_by_another_install() {
         .to_string();
     assert!(
         said.contains("was shown by another enclos install, not this one")
-            && said.contains("Nothing was changed."),
+            && said.contains("No logical sandbox or update state was changed (local bookkeeping may have occurred)."),
         "{said}"
     );
     assert_eq!(spawned.map(|s| s.get()), [0, 0], "no updater ran");
@@ -509,14 +512,13 @@ fn a_passed_check_holds_nothing_off() {
     assert!(fake.stopped.borrow().is_empty(), "nothing stopped");
 }
 
-/// While `runtime update` of the sandbox runs its updater, the sandbox's
-/// update turn is held: a new preview of it is refused, and so is the
-/// check of one read before, and neither stops or starts anything, or
-/// changes the update log's bytes or what else [`Untouched`] compares;
-/// another sandbox is not held back. Only the running update's updater
-/// starts.
+/// While `runtime update` holds the sandbox's update claim, before its
+/// updater is launched, a new preview is refused, as is the check of one
+/// read before. Neither acts on logical sandbox/update state or triggers a
+/// fake service operation; another sandbox is not held back. The update then
+/// launches its updater normally.
 #[test]
-fn a_preview_and_its_check_are_refused_while_an_update_runs() {
+fn a_preview_and_its_check_are_refused_while_an_update_claim_is_held_before_launch() {
     let (_dir, mut engine, fake, name) = running_hermes("0.23.1");
     another_hermes(&engine, "other");
     let spawned = no_updater_yet(&mut engine);
@@ -524,13 +526,17 @@ fn a_preview_and_its_check_are_refused_while_an_update_runs() {
     let said = Rc::new(RefCell::new(Vec::new()));
     let (pending, kept, manager) = (Rc::clone(&earlier), Rc::clone(&said), Rc::downgrade(&fake));
     at_each_step(&mut engine, move |engine, at| {
+        // `Command(0)`: the update holds its claim, and its first updater
+        // command has not been launched yet.
         if at != UpdateAt::Command(0) {
             return;
         }
         let (name, other): (SandboxName, SandboxName) =
             ("home".parse().unwrap(), "other".parse().unwrap());
         let fake = manager.upgrade().unwrap();
-        std::fs::write(engine.update_log(&name), "the update's output\n").unwrap();
+        // Bytes this test puts in the update log (no updater has written to
+        // it yet), so it can show the refused preview and check leave them.
+        std::fs::write(engine.update_log(&name), "bytes seeded by the test\n").unwrap();
         let (stopped, started) = (fake.stopped.borrow().clone(), fake.started.borrow().len());
         let before = untouched(engine, &name);
         let mut said = kept.borrow_mut();
@@ -550,7 +556,7 @@ fn a_preview_and_its_check_are_refused_while_an_update_runs() {
         engine.check_runtime_update_preview(&beside).unwrap();
         assert_eq!(
             std::fs::read_to_string(engine.update_log(&name)).unwrap(),
-            "the update's output\n"
+            "bytes seeded by the test\n"
         );
         assert_eq!(*fake.stopped.borrow(), stopped);
         assert_eq!(fake.started.borrow().len(), started);

@@ -1229,14 +1229,14 @@ impl Engine {
         if instance != first {
             return Err(Error::Session {
                 what: format!(
-                    "sandbox {name} was removed and created again while the update's plan was read. Nothing was changed. Run `enclos runtime update {name}` again to see what it interrupts."
+                    "sandbox {name} was removed and created again while the update's plan was read. No logical sandbox or update state was changed (local bookkeeping may have occurred). Run `enclos runtime update {name}` again to see what it interrupts."
                 ),
             });
         }
         if seen != read {
             return Err(Error::Session {
                 what: format!(
-                    "sandbox {name} changed while the update's plan was read (its runtime, its active policy, its state, its services or its open sessions). Nothing was changed. Run `enclos runtime update {name}` again to see what it interrupts."
+                    "sandbox {name} changed while the update's plan was read (its runtime, its active policy, its state, its services or its open sessions). No logical sandbox or update state was changed (local bookkeeping may have occurred). Run `enclos runtime update {name}` again to see what it interrupts."
                 ),
             });
         }
@@ -1268,7 +1268,7 @@ impl Engine {
         if preview.install != self.layout.data() {
             return Err(Error::Session {
                 what: format!(
-                    "the update's plan for sandbox {name} was shown by another enclos install, not this one, so it does not say what an update here would interrupt. Nothing was changed. Run `enclos runtime update {name}` to see what it interrupts."
+                    "the update's plan for sandbox {name} was shown by another enclos install, not this one, so it does not say what an update here would interrupt. No logical sandbox or update state was changed (local bookkeeping may have occurred). Run `enclos runtime update {name}` to see what it interrupts."
                 ),
             });
         }
@@ -1276,14 +1276,14 @@ impl Engine {
         if instance != preview.instance {
             return Err(Error::Session {
                 what: format!(
-                    "sandbox {name} was removed and created again after the update's plan was shown, so the plan was for another sandbox. Nothing was changed. Run `enclos runtime update {name}` to see what it interrupts."
+                    "sandbox {name} was removed and created again after the update's plan was shown, so the plan was for another sandbox. No logical sandbox or update state was changed (local bookkeeping may have occurred). Run `enclos runtime update {name}` to see what it interrupts."
                 ),
             });
         }
         if seen != preview.seen {
             return Err(Error::Session {
                 what: format!(
-                    "sandbox {name} changed after the update's plan was shown (its runtime, its active policy, its state, its services or its open sessions), so the plan no longer says what an update would interrupt. Nothing was changed. Run `enclos runtime update {name}` again to see what it interrupts now."
+                    "sandbox {name} changed after the update's plan was shown (its runtime, its active policy, its state, its services or its open sessions), so the plan no longer says what an update would interrupt. No logical sandbox or update state was changed (local bookkeeping may have occurred). Run `enclos runtime update {name}` again to see what it interrupts now."
                 ),
             });
         }
@@ -1299,7 +1299,7 @@ impl Engine {
         if self.record(name)?.instance_id != instance {
             return Err(Error::Session {
                 what: format!(
-                    "sandbox {name} was removed and created again while the update's plan was read. Nothing was changed. Run `enclos runtime update {name}` again to see what it interrupts."
+                    "sandbox {name} was removed and created again while the update's plan was read. No logical sandbox or update state was changed (local bookkeeping may have occurred). Run `enclos runtime update {name}` again to see what it interrupts."
                 ),
             });
         }
