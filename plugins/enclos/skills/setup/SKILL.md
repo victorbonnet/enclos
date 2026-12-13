@@ -35,13 +35,15 @@ The sandbox's name is `$ARGUMENTS` if the user gave one; otherwise ask, suggesti
 If `<sandbox>` exists, go on to step 5. Otherwise ask the user which template, and explain the choice:
 
 - `assistant`: its agents reach the public web (ports 80 and 443), logged. The usual choice for an assistant that searches or browses.
-- `minimal`: only Hermes's own hosts (its install sources and the ChatGPT subscription's), and what the user allows later. Their model provider may need `enclos policy allow` if it is not ChatGPT.
+- `minimal`: starts with an empty allowlist. Once Hermes is installed, its adapter adds its install and ChatGPT subscription hosts. Other model providers may need explicit grants.
 
 Then `enclos sandbox create <sandbox> --template <template>`. It uses the default backend `enclos init` chose: Seatbelt on a Mac, bubblewrap on Linux.
 
 ## 5. Hermes
 
-If the sandbox's `runtime` is null: `enclos runtime install hermes --sandbox <sandbox>`. It runs Hermes's own installer inside the sandbox and takes a few minutes; tell the user so before starting it.
+If the sandbox's `runtime` is null, check its active policy with `enclos policy show <sandbox>`. From enclos 0.6.0, a first install in allowlist mode (including `minimal`) needs explicit grants for the installer's downloads. Follow the [first-install guide](https://github.com/victorbonnet/enclos/blob/main/docs/getting-started.md#first-install-with-an-allowlist) and review the installer entries in [Hermes's endpoint list](https://github.com/victorbonnet/enclos/blob/main/src/runtime/hermes/endpoints.toml) with the user. Get their approval before running `enclos policy allow <sandbox> <destination>` for each missing host the installer needs, and check that the grants are active. They apply to the whole sandbox and remain if the install fails. The plan from `enclos --dry-run runtime install hermes --sandbox <sandbox>` can also list model and login hosts that are needed only after installation.
+
+Then run `enclos runtime install hermes --sandbox <sandbox>`. It runs Hermes's own installer inside the sandbox and takes a few minutes. Tell the user so before starting it. If it fails, stop and inspect the error and `enclos net denied <sandbox>` with the user. Use the installer sources to check which refusals matter and get approval for any additional grant before retrying.
 
 ## 6. The login (the user's)
 

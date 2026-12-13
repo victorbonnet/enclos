@@ -4,7 +4,7 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="theme-color" content="#fafaf8">
-    <meta name="description" content="Every enclos command on one page: sandboxes, runtimes and agents, policy and network, secrets, the mobile app, and the host's health.">
+    <meta name="description" content="Commands for enclos 0.6.0 covering sandboxes, runtimes and agents, policy and network, secrets, the mobile app, and host health. Another installed version may differ; enclos &lt;command&gt; --help gives its full text.">
     <meta http-equiv="Content-Security-Policy" content="default-src 'self'; base-uri 'none'; form-action 'none'">
     <meta name="color-scheme" content="light dark">
     <link rel="canonical" href="https://enclos.dev/cheatsheet.html">
@@ -25,10 +25,10 @@
 
     <main id="main" class="doc wrap">
       <h1>Command cheatsheet</h1>
-      <p class="lead">Every enclos command on one page. <code>lab</code> stands for a sandbox, <code>lab/main</code> for one of its agents. <code>enclos &lt;command&gt; --help</code> gives the full text.</p>
+      <p class="lead">Commands for enclos 0.6.0. The installer serves 0.5.0 until the <a href="https://github.com/victorbonnet/enclos/releases/latest">latest published stable release</a> moves to 0.6.0. If <code>enclos --version</code> reports 0.5.0, skip the entries marked “From 0.6.0” and use Hermes for agent transfers. <code>lab</code> stands for a sandbox, <code>lab/main</code> for one of its agents. <code>enclos &lt;command&gt; --help</code> gives the full text for your installed version.</p>
 
       <h2 id="quick-start">Quick start</h2>
-      <p>From install to talking to a Hermes agent. The commands are the same on macOS and Linux; the <a href="./getting-started.html">getting started guide</a> explains each step.</p>
+      <p>From a fresh install to talking to a Hermes agent. The <a href="./getting-started.html">getting started guide</a> explains each step. For an existing 0.5.0 installation, follow the <a href="https://github.com/victorbonnet/enclos/blob/main/docs/release-notes/0.6.0.md#upgrading">upgrade instructions</a> before running the installer.</p>
       <div class="terminal"><pre><code><span class="command">curl -fsSL https://enclos.dev/install.sh | bash</span>
 <span class="command">enclos init</span>
 <span class="command">enclos sandbox create lab --template assistant</span>
@@ -49,20 +49,23 @@
         <div><dt><code>enclos sandbox start lab</code></dt><dd>Run its proxy and its runtime’s services in the background, now and at each login</dd></div>
         <div><dt><code>enclos sandbox stop lab</code></dt><dd>Stop every service, session and process</dd></div>
         <div><dt><code>enclos sandbox restart lab</code></dt><dd>Stop, then start again under the active policy</dd></div>
+        <div><dt><code>enclos sandbox pause lab</code></dt><dd>From 0.6.0. Record the pause and stop runtime services. Sessions and proxies stay active, and commands such as <code>connect</code>, <code>exec</code> and <code>sandbox start</code> can restart services during the pause. Use <code>--all</code> in place of sandbox names to pause all sandboxes</dd></div>
+        <div><dt><code>enclos sandbox resume lab</code></dt><dd>From 0.6.0. Restart runtime services recorded by the pause. Use <code>--all</code> in place of sandbox names to resume all paused sandboxes</dd></div>
         <div><dt><code>enclos sandbox rm lab</code></dt><dd>Remove a stopped sandbox, its secrets and its home; <code>--keep-data</code> keeps the home</dd></div>
       </dl>
 
       <h2 id="agents">Runtimes, agents and sessions</h2>
-      <p>The runtime, Hermes today, runs inside the sandbox. enclos installs it, tracks its agents and opens sessions there.</p>
+      <p>enclos installs runtimes inside sandboxes, tracks their agents and opens sessions there. OpenClaw support starts with enclos 0.6.0.</p>
       <dl class="commands cheatsheet">
         <div><dt><code>enclos runtime install hermes --sandbox lab</code></dt><dd>Install a runtime with its own installer, inside the sandbox</dd></div>
+        <div><dt><code>enclos runtime update lab</code></dt><dd>From 0.6.0. Update the installed runtime. The update can restart runtime services and interrupt work</dd></div>
         <div><dt><code>enclos runtime configure lab/main --set KEY=VALUE</code></dt><dd>Change an agent’s settings with the runtime’s own commands; a secret only as <code>${VAR}</code>. Repeat <code>--set</code> for each setting</dd></div>
         <div><dt><code>enclos runtime configure lab/main --channel telegram --allow-user &lt;id&gt;</code></dt><dd>Give an agent a bot, its token a secret the policy grants it. <code>--channel app</code> connects the agent to the mobile app</dd></div>
-        <div><dt><code>enclos agent add lab/main</code></dt><dd>Create an agent, or track one the runtime already has; <code>--from &lt;archive&gt;</code> imports the runtime’s own export</dd></div>
+        <div><dt><code>enclos agent add lab/main</code></dt><dd>Create an agent or track one the runtime already has. For Hermes only, <code>--from &lt;archive&gt;</code> imports a native <code>hermes profile export</code> archive</dd></div>
         <div><dt><code>enclos agent list lab</code></dt><dd>Every agent, and the ones made inside the sandbox that enclos does not track</dd></div>
         <div><dt><code>enclos agent rm lab/main</code></dt><dd>Remove an agent and its files; <code>--keep-data</code> keeps the files</dd></div>
-        <div><dt><code>enclos agent export lab/main --to &lt;file&gt;</code></dt><dd>Export an agent’s runtime data, credentials, presentation and conversation history to a private file</dd></div>
-        <div><dt><code>enclos agent import lab/main --from &lt;file&gt;</code></dt><dd>Import an export; <code>--metadata-only</code> restores only the name and image of an existing agent</dd></div>
+        <div><dt><code>enclos agent export lab/main --to &lt;file&gt;</code></dt><dd>Export an agent’s runtime data, credentials, presentation and conversation history to a private file. OpenClaw transfers require 0.6.0 or later</dd></div>
+        <div><dt><code>enclos agent import lab/main --from &lt;file&gt;</code></dt><dd>Import an export. OpenClaw transfers require 0.6.0 or later. <code>--metadata-only</code> restores only the name and image of an existing agent</dd></div>
         <div><dt><code>enclos connect lab</code></dt><dd>A shell inside the sandbox</dd></div>
         <div><dt><code>enclos connect lab -- main</code></dt><dd>Run a command inside it, such as the runtime’s own to talk to an agent</dd></div>
         <div><dt><code>enclos exec lab -- &lt;command&gt;</code></dt><dd>Run one command for a script; exits with its code</dd></div>
@@ -73,7 +76,7 @@
       <p>A change applies at once, or waits as the pending policy while sessions run under rules it changes. Every version is kept. <a href="./policy-compilation.html">How a policy compiles</a> explains which is which.</p>
       <dl class="commands cheatsheet">
         <div><dt><code>enclos policy show lab</code></dt><dd>The active policy and the pending change; <code>--pending</code> shows the pending policy in full, <code>--compiled</code> what the backend runs</dd></div>
-        <div><dt><code>enclos policy allow lab api.example.com</code></dt><dd>Let the sandbox reach a host, <code>host:port</code> or <code>*.domain</code>, without a restart</dd></div>
+        <div><dt><code>enclos policy allow lab api.example.com</code></dt><dd>Allow a host, <code>host:port</code> or <code>*.domain</code>. The grant applies without a restart if it can be applied separately from any pending launch rules</dd></div>
         <div><dt><code>enclos policy edit lab</code></dt><dd>Edit <code>policy.toml</code> in your editor, then apply it</dd></div>
         <div><dt><code>enclos policy apply lab</code></dt><dd>Restart the sandbox into its pending policy</dd></div>
         <div><dt><code>enclos policy discard lab</code></dt><dd>Drop the pending policy, and any edit not applied</dd></div>
@@ -105,12 +108,16 @@
         <div><dt><code>enclos app status</code></dt><dd>Who can reach the agents, from which devices, and when each was last seen</dd></div>
         <div><dt><code>enclos app log</code></dt><dd>Connections, disconnections and refusals; <code>-n</code> sets how many lines</dd></div>
         <div><dt><code>enclos app chat lab/main</code></dt><dd>Talk to an agent through its app channel from this terminal; <code>--conversation</code> goes on with one</dd></div>
+        <div><dt><code>enclos app push key &lt;file&gt;</code></dt><dd>From 0.6.0. Set or replace the bridge’s Firebase service-account key for Android push notifications</dd></div>
+        <div><dt><code>enclos app push off</code></dt><dd>From 0.6.0. Remove the bridge’s push key and turn off push notifications</dd></div>
       </dl>
 
       <h2 id="host">Host, logs and audit</h2>
       <dl class="commands cheatsheet">
-        <div><dt><code>enclos init</code></dt><dd>Create enclos’s folders, state database and audit log, and pick the host’s backend. Safe to run again</dd></div>
+        <div><dt><code>enclos init</code></dt><dd>Create enclos’s folders, state database and audit log, and pick the host’s backend. On an existing installation, see the <a href="https://github.com/victorbonnet/enclos/blob/main/docs/release-notes/0.6.0.md#upgrading">upgrade instructions</a> before running it after an update</dd></div>
         <div><dt><code>enclos status</code></dt><dd>What is on this host, what it costs on disk, and what you could do; name a sandbox for only that one</dd></div>
+        <div><dt><code>enclos usage lab --since 7d</code></dt><dd>From 0.6.0. Show model usage and estimated cost from runtime records. <code>--by day</code> uses records kept by the bridge instead</dd></div>
+        <div><dt><code>enclos prices [model]</code></dt><dd>From 0.6.0. Inspect the model price list or look up a model. Use <code>--model-provider</code> to specify the provider</dd></div>
         <div><dt><code>enclos doctor</code></dt><dd>Whether this host runs each backend and each sandbox’s policy compiles</dd></div>
         <div><dt><code>enclos state check</code></dt><dd>Where enclos’s records and the host differ; changes nothing</dd></div>
         <div><dt><code>enclos state repair</code></dt><dd>Fix what <code>state check</code> found, and name what is left for you</dd></div>

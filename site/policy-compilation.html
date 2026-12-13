@@ -67,14 +67,14 @@
         </tbody>
       </table></div>
 
-      <h2>4. The network stays with the proxy</h2>
-      <p>Your allowed hosts are not in the compiled policy. It only sends every connection to the sandbox’s proxy, which reads the active policy for each new connection. So a change to the network applies at once, without a restart.</p>
-      <p>A compiled policy is fixed for the life of a program. So a change to what a sandbox may write waits as the pending policy while sessions run:</p>
+      <h2 id="network-changes">4. The network stays with the proxy</h2>
+      <p>The sandbox’s proxy reads the active policy for each new connection. Changes to destinations or network mode can take effect without restarting sessions. Existing connections keep using the decision made when they opened.</p>
+      <p>Changes to files, listening, secrets or limits wait as a pending policy while sessions run under rules they change. Network changes made in the same edit wait with them. A separate network change can go live while a policy is pending if enclos can apply exactly that network change to the active policy, with the other rules intact. The pending policy gets the change too.</p>
       <div class="table-scroll"><table>
         <thead><tr><th>You change</th><th>New sessions</th><th>Running sessions</th></tr></thead>
         <tbody>
-          <tr><td>Network hosts or mode</td><td>Use it</td><td>Use it at once</td></tr>
-          <tr><td>Files, listening, secrets or limits</td><td>Use it, once it is active</td><td>Wait for <code>enclos policy apply</code></td></tr>
+          <tr><td>Network hosts or mode</td><td>New connections use the active policy</td><td>New connections use the active policy</td></tr>
+          <tr><td>Files, listening, secrets or limits</td><td>Use the active policy at launch</td><td>Keep their launch rules until restarted. <code>enclos policy apply</code> restarts the sandbox into its pending policy</td></tr>
         </tbody>
       </table></div>
 
@@ -103,7 +103,7 @@
         </tbody>
       </table></div>
       <ul>
-        <li><strong><code>minimal</code></strong> reaches nothing until a runtime is installed, then only what that runtime needs and what you list. For Hermes, that is its install sources and the ChatGPT subscription’s hosts; another model provider’s hosts need <code>enclos policy allow</code>. Use it when an agent should reach only what you name, such as one working on outside data through remote MCP servers: allow each server’s host, then tell the runtime of it with its own commands.</li>
+        <li><strong><code>minimal</code></strong> starts with an empty allowlist. From enclos 0.6.0, <a href="https://github.com/victorbonnet/enclos/blob/main/docs/getting-started.md#first-install-with-an-allowlist">grant the installer’s download hosts</a> before a first runtime install. Once enclos records the runtime as installed, its destinations join the hosts you explicitly allow. For Hermes, that is its install sources and the ChatGPT subscription’s hosts; another model provider’s hosts need <code>enclos policy allow</code>. Use it when an agent should reach only what you name, such as one working on outside data through remote MCP servers: allow each server’s host, then tell the runtime of it with its own commands.</li>
         <li><strong><code>assistant</code></strong> adds any public address on ports 80 and 443, so any model provider works without a grant. Use it for personal agents that browse, research and call public APIs. It can send what it reads to a public website: for sensitive work, use an allowlist.</li>
       </ul>
       <p>Under every template, each connection goes through the sandbox’s proxy and is logged, as long as enclos can write its state. A runtime may also ask to listen on TCP, as Hermes does. On macOS, anything in the sandbox can then serve your network; on Linux, only the sandbox’s own sessions reach it, and you, through <code>enclos dashboard</code>. A runtime’s hosts can be broad: Hermes’s include <code>github.com</code> and <code>storage.googleapis.com</code>, which could carry data out.</p>
@@ -155,7 +155,7 @@ env_add = { TELEGRAM_BOT_TOKEN = "secret:lab/main-telegram" }</code></pre></div>
       <p>There is no <code>read</code> list and no <code>write_deny</code>. Reads are open except <code>read_deny</code>, since agents and the tools they install read paths nobody can list upfront. Writes are closed except <code>write</code>, so there is nothing to deny, and a <code>read_deny</code> path refuses writes too.</p>
 
       <h3>[network]</h3>
-      <p>A destination is a full domain name or an IP address, or <code>*.domain</code> for its subdomains, with <code>:port</code> when it is not 443. <code>*</code>, <code>*.com</code>, <code>localhost</code> and loopback addresses are refused, and a private address needs <code>private</code>. A change applies at once, unless it touches <code>listen</code> or the same edit changes files, secrets or limits: then it all waits as the pending policy while sessions run.</p>
+      <p>A destination is a full domain name or an IP address, or <code>*.domain</code> for its subdomains, with <code>:port</code> when it is not 443. <code>*</code>, <code>*.com</code>, <code>localhost</code> and loopback addresses are refused, and a private address needs <code>private</code>. See <a href="#network-changes">when network changes take effect</a>.</p>
       <div class="table-scroll"><table>
         <thead><tr><th>Setting</th><th>Accepts</th><th>Notes</th></tr></thead>
         <tbody>
