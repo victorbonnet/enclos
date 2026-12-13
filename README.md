@@ -4,6 +4,8 @@
 
 > **For enclos 0.6.0.** enclos runs [Hermes](https://hermes-agent.nousresearch.com) agents in sandboxes on an Apple silicon Mac with Seatbelt and on Linux (Ubuntu 24.04 and 26.04, Debian 13, 64-bit Raspberry Pi OS, x86_64 or arm64) with bubblewrap. 0.5.0 was the first release with the bridge for the mobile app. The app is still in development and its acceptance scenario has yet to run. 0.6.0 adds a second runtime, OpenClaw, with [live acceptance incomplete on macOS and pending on Linux](docs/m5-openclaw-acceptance.md). State may fail to carry over between 0.x releases. See the [0.6.0 release notes](docs/release-notes/0.6.0.md) and [published releases](https://github.com/victorbonnet/enclos/releases).
 
+The installer follows the [latest published stable release](https://github.com/victorbonnet/enclos/releases/latest). If that release is still 0.5.0, the installer gives you 0.5.0. Check `enclos --version` before using features marked for 0.6.0.
+
 ## Why
 
 Agents such as Hermes install tools, run code and reach the network on their own. enclos gives each runtime a sandbox of its own, so a misled agent cannot read your SSH keys, delete your files or talk to hosts you did not allow:
@@ -132,12 +134,13 @@ codex plugin marketplace add victorbonnet/enclos && codex plugin add enclos@encl
 | `enclos init` | Create enclos's folders (`~/.enclos` on macOS), the state database and the audit log, and pick this host's default backend |
 | `enclos status [<sandbox>]` | Sandboxes and agents, disk use, installed runtime versions and any known newer release |
 | `enclos sandbox create \| list \| show \| start \| stop \| restart \| rm` | Manage sandboxes and their background services |
-| `enclos sandbox pause <names>` / `enclos sandbox resume <names>` | Record a pause and stop runtime services, or restart the services recorded by the pause. Use `--all` in place of names for the whole host. Sessions and proxies stay active, and `connect`, `exec` and `sandbox start` can restart runtime services during a pause |
+| `enclos sandbox pause <names>` / `enclos sandbox resume <names>` | From 0.6.0. Record a pause and stop runtime services, or restart the services recorded by the pause. Use `--all` in place of names for the whole host. Sessions and proxies stay active, and `connect`, `exec` and `sandbox start` can restart runtime services during a pause |
 | `enclos runtime install <runtime> --sandbox <sandbox>` | Install a runtime in a sandbox |
-| `enclos runtime update <sandbox>` | Run the sandbox runtime's own updater. Service restarts can interrupt work |
-| `enclos usage [<sandbox>] [--since <duration>]` | Show model usage and estimated costs from runtime records. Add `--by day` for daily totals from bridge records |
-| `enclos agent add \| list \| rm` | Manage a sandbox's agents, including ones made inside it with the runtime's own commands, or imported from an export made on your Mac (`--from`) |
-| `enclos agent export` / `enclos agent import` | Transfer an agent using an enclos archive. See the [transfer requirements](docs/agent-export.md) |
+| `enclos runtime update <sandbox>` | From 0.6.0. Run the sandbox runtime's own updater. Service restarts can interrupt work |
+| `enclos usage [<sandbox>] [--since <duration>]` | From 0.6.0. Show model usage and estimated costs from runtime records. Add `--by day` for daily totals from bridge records |
+| `enclos prices [model]` | From 0.6.0. Inspect the model price list or look up a model's rates |
+| `enclos agent add \| list \| rm` | Manage a sandbox's agents, including ones made inside it with the runtime's own commands. For Hermes only, `agent add --from` imports a native `hermes profile export` archive |
+| `enclos agent export` / `enclos agent import` | Transfer an agent using an enclos archive. OpenClaw transfers require 0.6.0 or later. See the [transfer requirements](docs/agent-export.md) |
 | `enclos connect <sandbox> [-- <command>]` | Open a shell in a sandbox, or run a command there, such as the runtime's own to talk to an agent |
 | `enclos policy show \| allow \| test` | Read or widen a sandbox's policy, and run its escape probes |
 | `enclos net log \| denied` | The network log, and what was refused |

@@ -55,13 +55,13 @@
       </dl>
 
       <h2 id="agents">Runtimes, agents and sessions</h2>
-      <p>Hermes runs inside the sandbox. OpenClaw support starts with enclos 0.6.0. enclos installs it, tracks its agents and opens sessions there.</p>
+      <p>enclos installs runtimes inside sandboxes, tracks their agents and opens sessions there. OpenClaw support starts with enclos 0.6.0.</p>
       <dl class="commands cheatsheet">
         <div><dt><code>enclos runtime install hermes --sandbox lab</code></dt><dd>Install a runtime with its own installer, inside the sandbox</dd></div>
         <div><dt><code>enclos runtime update lab</code></dt><dd>From 0.6.0. Update the installed runtime. The update can restart runtime services and interrupt work</dd></div>
         <div><dt><code>enclos runtime configure lab/main --set KEY=VALUE</code></dt><dd>Change an agent’s settings with the runtime’s own commands; a secret only as <code>${VAR}</code>. Repeat <code>--set</code> for each setting</dd></div>
         <div><dt><code>enclos runtime configure lab/main --channel telegram --allow-user &lt;id&gt;</code></dt><dd>Give an agent a bot, its token a secret the policy grants it. <code>--channel app</code> connects the agent to the mobile app</dd></div>
-        <div><dt><code>enclos agent add lab/main</code></dt><dd>Create an agent, or track one the runtime already has; <code>--from &lt;archive&gt;</code> imports the runtime’s own export</dd></div>
+        <div><dt><code>enclos agent add lab/main</code></dt><dd>Create an agent or track one the runtime already has. For Hermes only, <code>--from &lt;archive&gt;</code> imports a native <code>hermes profile export</code> archive</dd></div>
         <div><dt><code>enclos agent list lab</code></dt><dd>Every agent, and the ones made inside the sandbox that enclos does not track</dd></div>
         <div><dt><code>enclos agent rm lab/main</code></dt><dd>Remove an agent and its files; <code>--keep-data</code> keeps the files</dd></div>
         <div><dt><code>enclos agent export lab/main --to &lt;file&gt;</code></dt><dd>Export an agent’s runtime data, credentials, presentation and conversation history to a private file. OpenClaw transfers require 0.6.0 or later</dd></div>

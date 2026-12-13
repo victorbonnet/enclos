@@ -200,8 +200,9 @@ process identities for supervision. Interactive clients keep their terminal
 session.
 
 The `assistant` template permits the public web through the proxy. For an
-allowlist sandbox, use `--template minimal`; it starts with no destinations, so
-allow what the installer needs with `enclos policy allow` before installing.
+allowlist sandbox, use `--template minimal`. It starts with no destinations.
+Follow [First install with an allowlist](getting-started.md#first-install-with-an-allowlist)
+to grant the installer's download hosts before installing.
 OpenClaw's own destinations are added once it is recorded as installed; other
 providers and tools can need additional hosts. Inspect refusals, then allow an
 intended destination with `enclos policy allow claw HOST`. An agent cannot grant
@@ -350,8 +351,8 @@ policy does not list yet. An installer that needs one of them is refused it by
 the proxy and fails; allow it first with `enclos policy allow` if it does. The
 other changes to `policy.toml` the plan lists, and you confirm, are saved before
 the installer runs, without OpenClaw's destinations, and stay if the install
-fails. A failed or interrupted install, however it stops, leaves no OpenClaw
-destination in force: there is nothing for a later command to take back.
+fails. A failed or interrupted first install leaves the adapter's destinations
+unapplied. Explicit grants made with `enclos policy allow` remain in force.
 
 An earlier enclos did allow them for the installer, and an install it left
 interrupted can have left them in the active policy with no runtime recorded.
@@ -495,7 +496,7 @@ Removal uses the native owner helper and requires the authenticated managed
 Gateway to be ready: `enclos agent rm claw/scout`. If a deletion is unconfirmed,
 refresh native discovery with `enclos agent list claw` before retrying; no
 destructive request is automatically replayed. `--keep-data` removes only the
-enclos record. For per-agent transfer, use `enclos agent export` and `enclos agent import` with an enclos archive. See [OpenClaw transfers](agent-export.md#openclaw-transfers) for destination requirements and archive handling.
+enclos record. `enclos agent add --from` is Hermes-only. For per-agent transfer, use `enclos agent export` and `enclos agent import` with an enclos archive. See [OpenClaw transfers](agent-export.md#openclaw-transfers) for destination requirements and archive handling.
 
 ## Mobile app
 

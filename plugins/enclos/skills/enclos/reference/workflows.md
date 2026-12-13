@@ -22,11 +22,14 @@ enclos doctor    # which backend runs here, and whether each sandbox's policy co
 ## The first sandbox
 
 ```bash
-enclos sandbox create lab --template assistant   # or --template minimal: only the runtime's hosts and those listed
-enclos runtime install hermes --sandbox lab      # Hermes's own installer, inside the sandbox; a few minutes
+enclos sandbox create lab --template assistant   # or --template minimal: starts with an empty allowlist
 ```
 
-Ask the user which template: `assistant` lets agents reach the public web on ports 80 and 443; `minimal` reaches explicitly allowed destinations and those added by the runtime. From enclos 0.6.0, a first runtime install uses the active policy before the runtime's destinations are added. Grant any destinations the installer needs before starting; `autonomous`, macOS only, also writes everywhere the user can but the sensitive paths, so it can change or remove their files: offer it only when they ask for an agent that looks after the host, and say that. The template is required on purpose, so the widest is never picked by leaving it out. Avoid the sandbox name `home`.
+Ask the user which template: `assistant` lets agents reach the public web on ports 80 and 443; `minimal` reaches explicitly allowed destinations and those added by the runtime. From enclos 0.6.0, a first runtime install uses the active policy before the runtime's destinations are added. For an allowlist sandbox, follow the [first-install guide](https://github.com/victorbonnet/enclos/blob/main/docs/getting-started.md#first-install-with-an-allowlist) before running the installer above. Ask the user to approve each required destination before adding it. Explicit grants apply to the whole sandbox and remain if installation fails.
+
+The `autonomous` template, macOS only, also writes everywhere the user can but the sensitive paths, so it can change or remove their files: offer it only when they ask for an agent that looks after the host, and say that. The template is required on purpose, so the widest is never picked by leaving it out. Avoid the sandbox name `home`.
+
+Then run `enclos runtime install hermes --sandbox lab`. It runs Hermes's own installer inside the sandbox and takes a few minutes.
 
 The login is the user's: give them
 
