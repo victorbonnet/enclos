@@ -2855,7 +2855,7 @@ fn a_second_update_and_a_start_are_refused_while_an_update_runs() {
     let refused = refused.borrow();
     for said in &refused[..3] {
         assert!(
-            said.contains("a runtime update of sandbox home is already running, so this one did not start and nothing was changed"),
+            said.contains("a runtime update of sandbox home is already running, so this one did not start. No logical sandbox or update state was changed (local housekeeping may have occurred)"),
             "{said}"
         );
     }
@@ -3365,7 +3365,7 @@ fn an_update_that_did_not_end_holds_back_the_next_until_a_stop() {
         .unwrap_err()
         .to_string();
     assert!(
-        said.contains("so the sandbox was not started and nothing was changed"),
+        said.contains("so the sandbox was not started. No logical sandbox or update state was changed (local housekeeping may have occurred)"),
         "{said}"
     );
     assert!(fake.started.borrow().is_empty());
@@ -5697,3 +5697,5 @@ fn a_stop_keeps_the_mark_while_an_unreadable_process_may_hold_the_output() {
     done(engine.stop_sandbox(&alice(), &name, Confirm::Yes).unwrap());
     assert!(!running_mark(&engine).exists());
 }
+
+mod update_preview;
