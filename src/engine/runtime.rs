@@ -233,24 +233,9 @@ impl ServicesAfter {
 /// turn and changes nothing unless they are the same, so the person
 /// authorizes the interruption they were shown and no other. Sessions are
 /// told apart by their ids, which are never reused, so a stop and a start
-/// in between that leave the same state are seen. The sandbox read is part
-/// of it: a plan shown for one sandbox answers for no other, however alike.
-/// So is which one it is: its install (the data folder, as spelled by the
-/// engine that read it) and its instance, which a sandbox removed and
-/// created again under the same name does not share.
-///
-/// The update holds them as read at its looks, the last just before its
-/// step 6, in the sandbox's lifecycle turn, which every start, stop and
-/// session start waits for. A policy change takes the state lock only, not
-/// that turn: one in force after the last look is not held off by it. Its
-/// updater then does not start under it, and what step 6 stopped is put
-/// back as for any updater that did not run: the interruption shown
-/// happens, the update does not.
+/// in between that leave the same state are seen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateSeen {
-    install: PathBuf,
-    sandbox: SandboxName,
-    instance: String,
     kind: RuntimeKind,
     policy: u32,
     state: SandboxState,
@@ -258,34 +243,33 @@ pub struct UpdateSeen {
     sessions: Vec<crate::model::session::SessionId>,
 }
 
-/// A runtime update as shown to a person before they answer, for a host
-/// caller with no terminal to ask in ([`Engine::preview_runtime_update`]):
-/// what the update would interrupt and the warnings `runtime update` says,
-/// bound to the sandbox it was read from, to whom it was shown, and the
-/// time limit the host gave. Its confirmation
-/// ([`Engine::confirm_runtime_update`]) takes it and nothing else, and is
-/// held to what was read ([`UpdateSeen`]), as far as that says; dropping it
-/// is declining, which changes nothing. It cannot be made or changed outside
-/// the engine, nor confirmed twice, and is confirmed by no other install. It
-/// holds no lock: another command may change the sandbox meanwhile, and the
-/// confirmation is then refused with nothing changed when it finds the
-/// change at one of its looks. A policy put in force after the last of them
-/// is found by the updater's start instead, once step 6 stopped what the
-/// preview said it interrupts ([`UpdateSeen`]).
+/// What `runtime update` would say and interrupt in one sandbox, read once
+/// for a host caller to show ([`Engine::preview_runtime_update`]), and
+/// what it was read from: the install that read it (its data folder, as
+/// spelled), the sandbox and its instance, which a sandbox removed and
+/// created again under the same name does not share, and [`UpdateSeen`].
+///
+/// It is a reading and nothing more: no update is run from it, and no
+/// engine call takes it to run one. [`Engine::check_runtime_update_preview`]
+/// says whether the sandbox is still as it was read, which a later
+/// confirmation would need and could not rely on alone: the check holds
+/// no turn or lock once it returns, so a start, a stop, a session or a
+/// policy change may follow it. Dropping it is declining, which changes
+/// nothing. It cannot be made or changed outside the engine.
 #[derive(Debug)]
-#[must_use = "a preview is confirmed with `Engine::confirm_runtime_update` or dropped to decline"]
 pub struct UpdatePreview {
-    by: Actor,
-    limit: Option<Duration>,
+    install: PathBuf,
+    sandbox: SandboxName,
+    instance: String,
     plan: Plan,
     preflight: UpdatePreflight,
     seen: UpdateSeen,
 }
 
 impl UpdatePreview {
-    /// The sandbox the preview was read from, which its confirmation updates.
+    /// The sandbox the preview was read from.
     pub fn sandbox(&self) -> &SandboxName {
-        &self.seen.sandbox
+        &self.sandbox
     }
 
     /// What the update would change, as `runtime update`'s question says it.
@@ -295,7 +279,7 @@ impl UpdatePreview {
 
     /// What `runtime update` says before it asks: the runtime, the policy's
     /// missing destinations, the kept release and the running work, which
-    /// are said and not held to.
+    /// are said and not checked again.
     pub fn preflight(&self) -> &UpdatePreflight {
         &self.preflight
     }
@@ -1148,8 +1132,7 @@ impl Engine {
         kind: RuntimeKind,
         policy: u32,
     ) -> Result<(Observed, UpdateSeen)> {
-        let record = self.record(name)?;
-        let (state, instance) = (record.state, record.instance_id);
+        let state = self.record(name)?.state;
         let mut services = self.installed_labels(name)?;
         services.sort_by(|a, b| a.as_str().cmp(b.as_str()));
         let holder = self.label(name, Unit::Holder)?;
@@ -1166,9 +1149,6 @@ impl Engine {
             .collect();
         sessions.sort_by_key(|id| id.0);
         let seen = UpdateSeen {
-            install: self.layout.data().to_owned(),
-            sandbox: name.clone(),
-            instance,
             kind,
             policy,
             state: state.clone(),
@@ -1213,61 +1193,81 @@ impl Engine {
         shown: &UpdateSeen,
         limit: Option<Duration>,
     ) -> Result<Planned<UpdateEnd>> {
-        // Before anything of `name` is read or claimed: a plan shown by
-        // another install, or for another sandbox, is no answer for this
-        // one. The install is told by its data folder as spelled, so one
-        // spelled otherwise is refused too, never taken for this one.
-        if shown.install != self.layout.data() {
-            return Err(Error::Session {
-                what: format!(
-                    "the update's plan that was answered was shown by another enclos install, not this one, so sandbox {name} was not updated and nothing was changed. Run `enclos runtime update {name}` to see what it interrupts."
-                ),
-            });
-        }
-        if shown.sandbox != *name {
-            return Err(Error::Session {
-                what: format!(
-                    "the update's plan that was answered was shown for sandbox {}, not {name}, so sandbox {name} was not updated and nothing was changed. Run `enclos runtime update {name}` to see what it interrupts.",
-                    shown.sandbox
-                ),
-            });
-        }
         let kind = self.runtime_of(name)?;
         let runtime = adapter(kind);
         self.update_runtime_shown(by, name, runtime.as_ref(), Confirm::Yes, limit, Some(shown))
     }
 
-    /// What `enclos runtime update` would say and ask before updating `name`
-    /// for `by`, read once, for a host caller to show and confirm with
-    /// [`Engine::confirm_runtime_update`], stopped at `limit` when given.
+    /// What `enclos runtime update` would say and ask before updating
+    /// `name`, read once for a host caller to show ([`UpdatePreview`]).
     /// Changes nothing, and refused as [`Engine::update_plan`] is.
-    pub fn preview_runtime_update(
-        &self,
-        by: &Actor,
-        name: &SandboxName,
-        limit: Option<Duration>,
-    ) -> Result<UpdatePreview> {
+    pub fn preview_runtime_update(&self, name: &SandboxName) -> Result<UpdatePreview> {
         let preflight = self.update_preflight(name)?;
-        let (plan, seen) = self.update_plan(name)?;
+        let (plan, seen, instance) = self.read_update_shown(name)?;
         Ok(UpdatePreview {
-            by: by.clone(),
-            limit,
+            install: self.layout.data().to_owned(),
+            sandbox: name.clone(),
+            instance,
             plan,
             preflight,
             seen,
         })
     }
 
-    /// The update `preview` showed, answered yes
-    /// ([`Engine::update_runtime_confirmed`]): of its sandbox, for whom it
-    /// was shown, under its limit, refused with nothing changed unless the
-    /// sandbox is still as it was read, at each look that [`UpdateSeen`]
-    /// says, in the install that read it.
-    pub fn confirm_runtime_update(&self, preview: UpdatePreview) -> Result<Planned<UpdateEnd>> {
-        let UpdatePreview {
-            by, limit, seen, ..
-        } = preview;
-        self.update_runtime_confirmed(&by, &seen.sandbox, &seen, limit)
+    /// Whether the sandbox `preview` was read from is still as it was read,
+    /// read again now: refused when this is another install, when the
+    /// sandbox was removed and created again, or when its runtime, active
+    /// policy, state, services or open sessions differ, and refused as
+    /// [`Engine::update_plan`] is (a running update among the refusals).
+    ///
+    /// Changes nothing and runs nothing, whatever it answers, and holds no
+    /// turn or lock once it returns: an answer of yes says what was true
+    /// while it read, not what an update would find after it.
+    pub fn check_runtime_update_preview(&self, preview: &UpdatePreview) -> Result<()> {
+        let name = &preview.sandbox;
+        // Before anything of `name` is read: a preview read by another
+        // install is no reading of this one's sandbox of that name. The
+        // install is told by its data folder as spelled, so one spelled
+        // otherwise is refused too, never taken for this one.
+        if preview.install != self.layout.data() {
+            return Err(Error::Session {
+                what: format!(
+                    "the update's plan for sandbox {name} was shown by another enclos install, not this one, so it does not say what an update here would interrupt. Nothing was changed. Run `enclos runtime update {name}` to see what it interrupts."
+                ),
+            });
+        }
+        let (_, seen, instance) = self.read_update_shown(name)?;
+        if instance != preview.instance {
+            return Err(Error::Session {
+                what: format!(
+                    "sandbox {name} was removed and created again after the update's plan was shown, so the plan was for another sandbox. Nothing was changed. Run `enclos runtime update {name}` to see what it interrupts."
+                ),
+            });
+        }
+        if seen != preview.seen {
+            return Err(Error::Session {
+                what: format!(
+                    "sandbox {name} changed after the update's plan was shown (its runtime, its active policy, its state, its services or its open sessions), so the plan no longer says what an update would interrupt. Nothing was changed. Run `enclos runtime update {name}` again to see what it interrupts now."
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// [`Engine::update_plan`] of `name` and the instance it was read
+    /// from: the instance is read before and after, and as instances are
+    /// never reused, the two the same means the plan was read from it.
+    fn read_update_shown(&self, name: &SandboxName) -> Result<(Plan, UpdateSeen, String)> {
+        let instance = self.record(name)?.instance_id;
+        let (plan, seen) = self.update_plan(name)?;
+        if self.record(name)?.instance_id != instance {
+            return Err(Error::Session {
+                what: format!(
+                    "sandbox {name} was removed and created again while the update's plan was read. Nothing was changed. Run `enclos runtime update {name}` again to see what it interrupts."
+                ),
+            });
+        }
+        Ok((plan, seen, instance))
     }
 
     /// Calls the test's barrier at `at`, when it set one.
@@ -1412,15 +1412,6 @@ impl Engine {
         // The person answered yes to what they were shown: anything else
         // they did not authorize. Read in the update turn, where no start
         // comes and a stop cancels, and compared again before step 6.
-        if let Some(shown) = shown
-            && shown.instance != seen.instance
-        {
-            return Err(Error::Session {
-                what: format!(
-                    "sandbox {name} was removed and created again after the update's plan was shown, so it was not updated and nothing was changed: the answer was to the sandbox that was shown. Run `enclos runtime update {name}` to see what it interrupts."
-                ),
-            });
-        }
         if let Some(shown) = shown
             && *shown != seen
         {
