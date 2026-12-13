@@ -40,10 +40,12 @@ The tag runs [`release.yml`](../.github/workflows/release.yml) in five jobs. **c
 
 - checks that it received every archive and checksum, and each archive against its checksum;
 - records a signed [build provenance attestation](https://docs.github.com/actions/security-for-github-actions/using-artifact-attestations) for each archive;
-- checks again that it received the notes, and stops before creating anything when they are missing or empty;
-- uploads every asset to a draft release, downloads and compares them, then publishes it. It creates the release only when GitHub says there is none, titled with the tag and with the notes the notes job picked, and stops on any other error.
+- checks again that it received the notes, and stops before creating or publishing anything when they are missing or empty;
+- uploads every asset to a draft release, downloads and compares them, then publishes it with the notes the notes job picked, set in the same edit that publishes it. It creates the release only when GitHub says there is none, titled with the tag and with those notes, and stops on any other error.
 
-A version with a suffix, such as `0.2.0-rc.1`, is published as a prerelease and never becomes the latest; its notes are `docs/release-notes/0.2.0-rc.1.md`, never the stable version's. A stable version becomes the latest, so publish stable versions in increasing order. If a step fails, the release stays a draft and rerunning the workflow replaces that draft's assets and keeps the notes it was created with; it refuses to touch a published release.
+A version with a suffix, such as `0.2.0-rc.1`, is published as a prerelease and never becomes the latest; its notes are `docs/release-notes/0.2.0-rc.1.md`, never the stable version's. Build metadata, as in `0.2.0+build.1` or `0.2.0-rc.1+build.1`, is part of the version and of its notes file's name (`docs/release-notes/0.2.0+build.1.md`), and does not make a prerelease. A stable version becomes the latest, so publish stable versions in increasing order.
+
+If a step fails, the release stays a draft. Rerunning the workflow replaces that draft's assets and publishes it with the notes from the tagged commit, replacing whatever notes the draft had, including any edited on GitHub; it refuses to touch a published release. When publish has no notes artifact, such as after the run's artifacts expired, it stops and the draft stays a draft with its notes unchecked; rerun all jobs, so the notes job picks the notes again. That rebuilds the archives too, and the draft gets the new ones.
 
 A pull request that changes `release.yml`, the packaging or notes script, the toolchain or the dependencies runs build, try and notes as a dry run, for the version in `Cargo.toml`, and so can a manual run of the workflow: ci-passed checks nothing and nothing is published. Its archives are the candidates for the manual end-to-end test. CI's `musl` job runs the test suite against the musl build on both architectures on every change.
 

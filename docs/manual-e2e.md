@@ -9,7 +9,7 @@ It takes about an hour, a quarter of it Hermes's installs. It uses a throwaway e
 You need:
 
 - An Apple silicon Mac on macOS 15 or later, logged in at its screen (the services run under your login session).
-- The build to test on your PATH: `cargo install --locked --path .` from a clone at the commit to release (the release archive is built only once the tag is pushed, after this test). `enclos --version` names it.
+- The build to test on your PATH. Before a release, that is the candidate macOS archive from the release pull request's `release` workflow run, as [publishing one](releases.md#publishing-one) says, not a build from source. `enclos --version` names it.
 - A model provider account Hermes supports, for its login.
 - Two Telegram bots made with [@BotFather](https://t.me/BotFather), each with its token, and your own Telegram user id (from [@userinfobot](https://t.me/userinfobot)).
 - An editor: `policy edit` opens `$VISUAL`, else `$EDITOR`, else `vi`.
@@ -464,7 +464,7 @@ loginctl show-user "$USER" -p Linger
 ```
 
 - [ ] systemd is 254 or later (Debian 12's 252 is not supported); `bwrap` is installed (`sudo apt install bubblewrap`) and starts a program, exit 0. On Ubuntu 24.04 that needs the AppArmor profile in [getting started](getting-started.md#linux-requirements); on 26.04 it needs none.
-- [ ] The build to test is on your PATH: `cargo install --locked --path .` from a clone at the commit, or better the static binary the release will ship, from a manual run of `release.yml` on that commit (`gh run download <run id> -n release-x86_64-unknown-linux-musl`, or `release-aarch64-unknown-linux-musl` on the Pi). Once released, `install.sh` installs it: it names `Linux on x86_64` or `Linux on arm64`, and prints a warning only on a systemd older than 254.
+- [ ] The build to test is on your PATH. Before a release, that is the static binary the release will ship, from the release pull request's `release` workflow run, as [publishing one](releases.md#publishing-one) says (`gh run download <run id> -n release-x86_64-unknown-linux-musl`, or `release-aarch64-unknown-linux-musl` on the Pi). Once released, `install.sh` installs it: it names `Linux on x86_64` or `Linux on arm64`, and prints a warning only on a systemd older than 254.
 - [ ] Note whether lingering is on: with it off, the user's services stop at your last logout, so step 10's logout leaves the sandboxes stopped until you log in again.
 
 Throughout the guide: paths are under `/home/<you>`, not `/Users/<you>`; `sed -i ''` is `sed -i`; install `curl` if the host has none.

@@ -402,14 +402,19 @@ jobs:
           RELEASE_VERSION: ${{ needs.build.outputs.version }}
           NOTES_FILE: notes/release-notes.md
         run: |
-          # The notes the notes job picked; without them, stop before any
-          # release exists.
+          # The notes the notes job picked. Without them, stop before creating
+          # or publishing anything: a draft an earlier attempt left stays a
+          # draft, with whatever notes it has, since nothing here can check
+          # them. Rerunning all the jobs picks the notes again.
           if [[ ! -f "$NOTES_FILE" || ! -s "$NOTES_FILE" ]]; then
-            echo "No release notes at $NOTES_FILE; refusing to create release $RELEASE_TAG." >&2
+            echo "No release notes at $NOTES_FILE; refusing to create or publish release $RELEASE_TAG." >&2
+            echo "A draft of it, if any, stays a draft. Rerun all jobs so the notes job picks the notes again." >&2
             exit 1
           fi
+          # A prerelease has a suffix after `-`; build metadata after `+`
+          # does not make one.
           prerelease=false
-          if [[ "$RELEASE_VERSION" == *-* ]]; then
+          if [[ "${RELEASE_VERSION%%+*}" == *-* ]]; then
             prerelease=true
           fi
           # Create the release only when GitHub says there is none; any other
@@ -443,8 +448,12 @@ jobs:
             cmp "dist/$asset" "download/$asset"
             cmp "dist/$asset.sha256" "download/$asset.sha256"
           done
+          # Publish with the picked notes in the same edit, so a draft an
+          # earlier attempt left, with other notes, goes public with these.
           if [[ "$prerelease" == true ]]; then
-            gh release edit "$RELEASE_TAG" --draft=false --prerelease --latest=false
+            gh release edit "$RELEASE_TAG" --notes-file "$NOTES_FILE" \
+              --draft=false --prerelease --latest=false
           else
-            gh release edit "$RELEASE_TAG" --draft=false --prerelease=false --latest
+            gh release edit "$RELEASE_TAG" --notes-file "$NOTES_FILE" \
+              --draft=false --prerelease=false --latest
           fi

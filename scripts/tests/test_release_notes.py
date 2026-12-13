@@ -29,7 +29,13 @@ NOTES = {
     "0.6.0": "# enclos 0.6.0\n\nThe notes for 0.6.0.\n",
     "0.7.0": "# enclos 0.7.0\n\nThe stable 0.7.0.\n",
     "0.7.0-rc.1": "# enclos 0.7.0-rc.1\n\nA candidate.\n",
+    "0.7.0+build.1": "# enclos 0.7.0+build.1\n\nA stable build with metadata.\n",
+    "0.7.0+build-2": "# enclos 0.7.0+build-2\n\nA dash in the build metadata.\n",
+    "0.7.0-rc.2+build.5": "# enclos 0.7.0-rc.2+build.5\n\nA candidate with metadata.\n",
 }
+
+# What a draft left by an earlier attempt says, other than the notes file.
+OTHER_NOTES = "## What's Changed\n\nGenerated, or edited by hand.\n"
 
 
 # A reader for the few shapes of release.yml these tests need: a job, a step
@@ -153,6 +159,20 @@ class ScriptTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.out().read_text(encoding="utf-8"), NOTES["0.7.0-rc.1"])
 
+    def test_build_metadata_names_its_own_notes(self):
+        for version in ["0.7.0+build.1", "0.7.0+build-2", "0.7.0-rc.2+build.5"]:
+            with self.subTest(version=version):
+                result = self.pick(version, NOTES_OUT)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, f"docs/release-notes/{version}.md\n")
+                self.assertEqual(self.out().read_text(encoding="utf-8"), NOTES[version])
+
+    def test_build_metadata_does_not_take_the_plain_versions_notes(self):
+        result = self.pick("0.6.0+build.1", NOTES_OUT)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("docs/release-notes/0.6.0+build.1.md", result.stderr)
+        self.assertFalse(self.out().exists())
+
     def test_refuses_a_tag(self):
         result = self.pick("v0.6.0", NOTES_OUT)
         self.assertEqual(result.returncode, 2)
@@ -160,7 +180,18 @@ class ScriptTests(unittest.TestCase):
         self.assertFalse(self.out().exists())
 
     def test_refuses_what_is_not_a_version(self):
-        for version in ["", "0.6", "../0.6.0", "0.6.0/../0.5.0", "0.6.0 ", "0.6.0\n", "latest"]:
+        for version in [
+            "",
+            "0.6",
+            "../0.6.0",
+            "0.6.0/../0.5.0",
+            "0.6.0 ",
+            "0.6.0\n",
+            "latest",
+            "0.6.0+",
+            "0.6.0+build/../0.5.0",
+            "0.6.0+a+b",
+        ]:
             with self.subTest(version=version):
                 result = self.pick(version, NOTES_OUT)
                 self.assertEqual(result.returncode, 2, result.stderr)
@@ -258,6 +289,7 @@ class WorkflowRunTests(unittest.TestCase):
         self.work.mkdir()
         checkout(self.work)
         self.gh_log = self.tmp / "gh.log"
+        self.gh_release = self.tmp / "release.json"
         self._stub_cargo()
         self._stub_gh()
         if shutil.which("shasum") is None:
@@ -273,6 +305,8 @@ class WorkflowRunTests(unittest.TestCase):
         self._write_bin("cargo", '#!/usr/bin/env bash\ncat "$CARGO_METADATA"\n')
 
     def _stub_gh(self):
+        # The release, if any, lives in GH_RELEASE as {"draft": ..., "body": ...}:
+        # create and edit change it as GitHub would, view reads it.
         self._write_bin(
             "gh",
             f"#!{sys.executable} -I\n"
@@ -282,12 +316,34 @@ class WorkflowRunTests(unittest.TestCase):
                 args = sys.argv[1:]
                 with open(os.environ["GH_LOG"], "a", encoding="utf-8") as log:
                     log.write(json.dumps(args) + "\\n")
+                state = os.environ["GH_RELEASE"]
+                def load():
+                    with open(state, encoding="utf-8") as f:
+                        return json.load(f)
+                def save(release):
+                    with open(state, "w", encoding="utf-8") as f:
+                        json.dump(release, f)
+                def notes_file():
+                    with open(args[args.index("--notes-file") + 1], encoding="utf-8") as f:
+                        return f.read()
                 if args[:2] == ["release", "view"]:
-                    print("release not found", file=sys.stderr)
-                    sys.exit(1)
+                    if os.environ.get("GH_VIEW_ERROR"):
+                        print(os.environ["GH_VIEW_ERROR"], file=sys.stderr)
+                        sys.exit(1)
+                    if not os.path.exists(state):
+                        print("release not found", file=sys.stderr)
+                        sys.exit(1)
+                    print("true" if load()["draft"] else "false")
                 if args[:2] == ["release", "create"]:
-                    notes = args[args.index("--notes-file") + 1]
-                    shutil.copy(notes, os.environ["GH_NOTES_COPY"])
+                    shutil.copy(args[args.index("--notes-file") + 1], os.environ["GH_NOTES_COPY"])
+                    save({"draft": "--draft" in args, "body": notes_file()})
+                if args[:2] == ["release", "edit"]:
+                    release = load()
+                    if "--notes-file" in args:
+                        release["body"] = notes_file()
+                    if "--draft=false" in args:
+                        release["draft"] = False
+                    save(release)
                 if args[:2] == ["release", "download"]:
                     target = args[args.index("--dir") + 1]
                     os.makedirs(target, exist_ok=True)
@@ -304,6 +360,7 @@ class WorkflowRunTests(unittest.TestCase):
             "HOME": str(self.tmp),
             "GH_LOG": str(self.gh_log),
             "GH_NOTES_COPY": str(self.tmp / "created-notes.md"),
+            "GH_RELEASE": str(self.gh_release),
         }
         env.update(extra)
         return env
@@ -353,7 +410,7 @@ class WorkflowRunTests(unittest.TestCase):
         notes_step = step(job("notes"), "Pick the release notes")
         return bash(run_of(notes_step), self.work, self.env(RELEASE_VERSION=version))
 
-    def publish(self, tag, version):
+    def publish(self, tag, version, **extra):
         dist = self.work / "dist"
         dist.mkdir(exist_ok=True)
         for asset in workflow_assets().split():
@@ -377,6 +434,7 @@ class WorkflowRunTests(unittest.TestCase):
                 RELEASE_VERSION=version,
                 NOTES_FILE=env["NOTES_FILE"],
                 ASSETS=workflow_assets(),
+                **extra,
             ),
         )
 
@@ -394,6 +452,28 @@ class WorkflowRunTests(unittest.TestCase):
         creates = [call for call in self.gh_calls() if call[:2] == ["release", "create"]]
         self.assertEqual(len(creates), 1, self.gh_calls())
         return creates[0]
+
+    def existing(self, draft, body):
+        """A release an earlier attempt left."""
+        self.gh_release.write_text(json.dumps({"draft": draft, "body": body}), encoding="utf-8")
+
+    def github_release(self):
+        return json.loads(self.gh_release.read_text(encoding="utf-8"))
+
+    def changes(self):
+        """The gh calls that change a release: anything but view and download."""
+        return [
+            call
+            for call in self.gh_calls()
+            if call[:2] not in (["release", "view"], ["release", "download"])
+        ]
+
+    def published_as(self, tag, prerelease):
+        flags = ["--prerelease", "--latest=false"] if prerelease else ["--prerelease=false", "--latest"]
+        self.assertEqual(
+            self.gh_calls()[-1],
+            ["release", "edit", tag, "--notes-file", NOTES_OUT, "--draft=false", *flags],
+        )
 
     def test_the_tag_must_match_the_enclos_version(self):
         result, version = self.check_tag("push", "v0.6.0", "0.6.0")
@@ -430,10 +510,8 @@ class WorkflowRunTests(unittest.TestCase):
         self.assertEqual(
             (self.tmp / "created-notes.md").read_text(encoding="utf-8"), NOTES["0.6.0"]
         )
-        self.assertEqual(
-            self.gh_calls()[-1],
-            ["release", "edit", "v0.6.0", "--draft=false", "--prerelease=false", "--latest"],
-        )
+        self.published_as("v0.6.0", prerelease=False)
+        self.assertEqual(self.github_release(), {"draft": False, "body": NOTES["0.6.0"]})
 
     def test_a_prerelease_is_created_with_its_own_notes(self):
         self.release("v0.7.0-rc.1")
@@ -442,10 +520,79 @@ class WorkflowRunTests(unittest.TestCase):
         self.assertEqual(
             (self.tmp / "created-notes.md").read_text(encoding="utf-8"), NOTES["0.7.0-rc.1"]
         )
+        self.published_as("v0.7.0-rc.1", prerelease=True)
+        self.assertEqual(self.github_release(), {"draft": False, "body": NOTES["0.7.0-rc.1"]})
+
+    def test_build_metadata_is_released_with_its_own_notes(self):
+        # Stable: the build metadata, even with a dash, is no prerelease suffix.
+        for tag, prerelease in [
+            ("v0.7.0+build.1", False),
+            ("v0.7.0+build-2", False),
+            ("v0.7.0-rc.2+build.5", True),
+        ]:
+            with self.subTest(tag=tag):
+                self.gh_log.unlink(missing_ok=True)
+                self.gh_release.unlink(missing_ok=True)
+                version = self.release(tag)
+                self.assertEqual(version, tag.removeprefix("v"))
+                create = self.created()
+                self.assertIn(f"--prerelease={str(prerelease).lower()}", create)
+                self.published_as(tag, prerelease=prerelease)
+                self.assertEqual(self.github_release(), {"draft": False, "body": NOTES[version]})
+
+    def test_a_draft_left_with_other_notes_is_published_with_the_versioned_notes(self):
+        self.existing(draft=True, body=OTHER_NOTES)
+        self.release("v0.6.0")
         self.assertEqual(
-            self.gh_calls()[-1],
-            ["release", "edit", "v0.7.0-rc.1", "--draft=false", "--prerelease", "--latest=false"],
+            [call for call in self.gh_calls() if call[:2] == ["release", "create"]], []
         )
+        self.assertIn(["release", "view", "v0.6.0", "--json", "isDraft", "--jq", ".isDraft"], self.gh_calls())
+        self.published_as("v0.6.0", prerelease=False)
+        self.assertEqual(self.github_release(), {"draft": False, "body": NOTES["0.6.0"]})
+
+    def test_a_prerelease_draft_left_with_other_notes_takes_its_own(self):
+        self.existing(draft=True, body=OTHER_NOTES)
+        self.release("v0.7.0-rc.1")
+        self.published_as("v0.7.0-rc.1", prerelease=True)
+        self.assertEqual(self.github_release(), {"draft": False, "body": NOTES["0.7.0-rc.1"]})
+
+    def test_a_draft_without_the_notes_artifact_stays_a_draft(self):
+        # The notes artifact is gone: nothing can check the draft's notes,
+        # so nothing is uploaded, edited or published.
+        self.existing(draft=True, body=OTHER_NOTES)
+        result = self.publish("v0.6.0", "0.6.0")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("No release notes", result.stderr)
+        self.assertIn("stays a draft", result.stderr)
+        self.assertIn("Rerun all jobs", result.stderr)
+        self.assertEqual(self.changes(), [])
+        self.assertEqual(self.github_release(), {"draft": True, "body": OTHER_NOTES})
+
+    def test_a_draft_without_the_notes_artifact_is_published_once_rerun(self):
+        # Rerunning all jobs: the notes job picks the file again, and
+        # publish applies it to the draft.
+        self.existing(draft=True, body=OTHER_NOTES)
+        self.assertEqual(self.publish("v0.6.0", "0.6.0").returncode, 1)
+        self.release("v0.6.0")
+        self.published_as("v0.6.0", prerelease=False)
+        self.assertEqual(self.github_release(), {"draft": False, "body": NOTES["0.6.0"]})
+
+    def test_a_published_release_is_left_alone(self):
+        self.existing(draft=False, body=OTHER_NOTES)
+        self.assertEqual(self.pick_notes("0.6.0").returncode, 0)
+        result = self.publish("v0.6.0", "0.6.0")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("already published", result.stderr)
+        self.assertEqual(self.changes(), [])
+        self.assertEqual(self.github_release(), {"draft": False, "body": OTHER_NOTES})
+
+    def test_a_failed_lookup_changes_nothing(self):
+        self.assertEqual(self.pick_notes("0.6.0").returncode, 0)
+        result = self.publish("v0.6.0", "0.6.0", GH_VIEW_ERROR="HTTP 502: Bad Gateway")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Could not look up release v0.6.0", result.stderr)
+        self.assertEqual(self.changes(), [])
+        self.assertFalse(self.gh_release.exists())
 
     def test_a_tag_without_notes_never_reaches_publish(self):
         checked, version = self.check_tag("push", "v0.8.0", "0.8.0")

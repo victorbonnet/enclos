@@ -14,13 +14,14 @@ set -euo pipefail
 version="$1"
 out="$2"
 
-# A version as Cargo writes one, so it names a file in docs/release-notes
-# and nothing else.
+# A version as Cargo writes one, with its prerelease suffix and build
+# metadata if any (`0.7.0-rc.1+build.5`), so it names a file in
+# docs/release-notes and nothing else.
 if [[ "$version" == v* ]]; then
   echo "$0: $version is a tag; give its version, without the v" >&2
   exit 2
 fi
-if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
   echo "$0: $version is not a release version" >&2
   exit 2
 fi
