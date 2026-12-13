@@ -53,7 +53,9 @@ All of a sandbox's agents are paused together; there is no per-agent state (ADR 
 
 ### Membership, coverage and the reason a sandbox is not paused
 
-A member is decided when the pause runs. A sandbox with runtime services installed is stopped and marked paused. One with none (already stopped, created, or failed) is *covered but not paused*: left exactly as it was, named so, and a later resume says it left it as it was. When no record is in force, a subset pause writes a record **only when it stopped something** (or was asked for the whole host), so a subset over sandboxes that all lack services writes no record and leaves the host's word unchanged; when a record is already in force, a subset pause grows membership to include newly named stopped sandboxes (with empty `labels`) and clears `released` on previously released members. A sandbox *created* while a host-wide pause is in force has no row and is covered, because `pause_all` is never cleared by a later pause.
+A member is decided when the pause runs. A sandbox with runtime services installed is stopped and marked paused. One with none (already stopped, created, or failed) is *covered but not paused*: left exactly as it was, named so, and a later resume says it left it as it was. When no record is in force, a subset pause over sandboxes that all lack services ordinarily writes no record and leaves the host's word unchanged. The update case below is the exception. When a record is already in force, a subset pause grows membership to include newly named stopped sandboxes (with empty `labels`) and clears `released` on previously released members. A sandbox *created* while a host-wide pause is in force has no row and is covered, because `pause_all` is never cleared by a later pause.
+
+When a pause covers a sandbox during a [runtime update](0074-a-sandboxs-runtime-is-updated-on-request-and-restarts-at-once.md), record its coverage even if no runtime services are installed or running at that instant. If the pause has no runtime services to stop there, its member row has empty `labels` and records coverage only.
 
 A sandbox that is not paused carries exactly one of five words, `why`, in `pause.state` and in the CLI's JSON: `not_covered`, `released`, `nothing_to_pause`, `would_not_stop`, `would_not_start`. `released` persists after a resume (its row stays, with `released` set) until the record ends, so the reason survives a reconnect.
 
@@ -62,7 +64,7 @@ A sandbox that is not paused carries exactly one of five words, `why`, in `pause
 | From | Event | To | What is written, in what order |
 | --- | --- | --- | --- |
 | host: not in force | `sandbox pause --all` | in force, `pause_all` | (1) the audit entry opens; (2) the `host_pause` row (with a new `revision`) and all member rows are written together in **one transaction** **before** any service is removed, so a database failure rolls back wholly and a crash leaves a pause that is *named* rather than a stop nobody can undo |
-| host: not in force | `sandbox pause <name>...` | in force if a named sandbox had services, else unchanged | as above; the named sandboxes with no services become members with empty `labels` |
+| host: not in force | `sandbox pause <name>...` | in force if a named sandbox had services or is being updated, else unchanged | as above; the named sandboxes with no services become members with empty `labels` |
 | host: in force | `sandbox pause` again | membership grows; `pause_all` set when `--all` | never shrinks; a released member paused again has `released` cleared |
 | member: covered | a service will not stop | member named, host Partly paused | the row stays; the audit entry closes `failed` naming it |
 | member: covered | `sandbox resume <name>` | `released` written **before** the install; out of coverage once its services are back | a failure leaves it owed and covered |
@@ -146,7 +148,7 @@ The CLI is the local user, as every command. The phone is the host's person on a
 | I10 | A pause never writes into a sandbox home and never runs a runtime command | slice A (the engine calls only the service manager and the state) |
 | I11 | An older device gets no new `type`; a device that declares `pause` and is not the host's person gets no control | slice A (bridge tests; the app side is slice C) |
 | I12 | A pause asked when nothing runs is recorded and reported, not refused | slice A |
-| I13 | A subset pause over sandboxes that all lack services writes no record and leaves the host word unchanged | slice A |
+| I13 | A subset pause over sandboxes that all lack services writes no record and leaves the host word unchanged, subject to the update case above | slice A |
 | I14 | A named, already-stopped sandbox in a mixed subset pause is covered and not paused | slice A (the refusal half is the guarantee slice) |
 | I15 | The host never reads Paused while something of it runs | slice A |
 | I16 | A released member is not covered and its reason survives a reconnect | slice A (record and derivation); the connectable half is the guarantee slice |
