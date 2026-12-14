@@ -5072,14 +5072,21 @@ struct Observed {
 /// ran missing all the same, and an update would take it for a stopped
 /// sandbox and finish without them. Only a whole `sandbox start` or a
 /// `sandbox stop` that succeeds clears that.
-fn refuse_partly_started(name: &SandboxName, state: &SandboxState, installed: bool) -> Result<()> {
+///
+/// The refusal's "nothing was changed" covers only the sandbox's logical
+/// state and the runtime update.
+pub(super) fn refuse_partly_started(
+    name: &SandboxName,
+    state: &SandboxState,
+    installed: bool,
+) -> Result<()> {
     let SandboxState::Failed { reason } = state else {
         return Ok(());
     };
     if awaits_repair(state) {
         return Err(Error::Session {
             what: format!(
-                "sandbox {name} is recorded failed ({reason}), so it was not updated and nothing was changed: services it ran are not all back, and an update would take it for a stopped sandbox and not put them back. Run `enclos sandbox start {name}` to put its services back as a whole, or `enclos sandbox stop {name}` to remove them, then run `enclos runtime update {name}` again."
+                "sandbox {name} is recorded failed ({reason}), so it was not updated and nothing was changed in the sandbox's logical state or runtime update: services it ran are not all back, and an update would take it for a stopped sandbox and not put them back. Run `enclos sandbox start {name}` to put its services back as a whole, or `enclos sandbox stop {name}` to remove them, then run `enclos runtime update {name}` again."
             ),
         });
     }
@@ -5088,7 +5095,7 @@ fn refuse_partly_started(name: &SandboxName, state: &SandboxState, installed: bo
     }
     Err(Error::Session {
         what: format!(
-            "sandbox {name} is recorded failed ({reason}) with services of it installed, so it was not updated and nothing was changed: an update would remove them and, as it starts again only the services of a sandbox recorded running, would not install them again. Run `enclos sandbox start {name}` to put its services back as a whole, or `enclos sandbox stop {name}` to remove them, then run `enclos runtime update {name}` again."
+            "sandbox {name} is recorded failed ({reason}) with services of it installed, so it was not updated and nothing was changed in the sandbox's logical state or runtime update: an update would remove them and, as it starts again only the services of a sandbox recorded running, would not install them again. Run `enclos sandbox start {name}` to put its services back as a whole, or `enclos sandbox stop {name}` to remove them, then run `enclos runtime update {name}` again."
         ),
     })
 }

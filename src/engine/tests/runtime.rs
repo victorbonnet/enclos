@@ -15495,3 +15495,38 @@ fn an_exec_begun_after_the_update_looked_again_waits_for_step_six() {
         SandboxState::Running
     );
 }
+
+/// Both refusals of a sandbox partly started limit "nothing was changed"
+/// to the sandbox's logical state or runtime update, and keep their way
+/// back as it was.
+#[test]
+fn a_partly_started_refusal_says_what_it_left_unchanged() {
+    use crate::engine::runtime::refuse_partly_started;
+    use crate::engine::service::not_all_put_back;
+    use crate::model::sandbox::SandboxState;
+    let name: SandboxName = "home".parse().unwrap();
+    let scoped = "so it was not updated and nothing was changed in the sandbox's logical state or runtime update: ";
+    let way_back = "Run `enclos sandbox start home` to put its services back as a whole, or `enclos sandbox stop home` to remove them, then run `enclos runtime update home` again.";
+    let awaiting = not_all_put_back("x was not installed again");
+    let failed = SandboxState::Failed {
+        reason: "start failed: could not install x (refused x)".to_owned(),
+    };
+    let refused = [
+        (&awaiting, false, "is recorded failed ("),
+        (&awaiting, true, "is recorded failed ("),
+        (&failed, true, ") with services of it installed, "),
+    ];
+    for (state, installed, says) in refused {
+        let err = refuse_partly_started(&name, state, installed)
+            .unwrap_err()
+            .to_string();
+        assert!(err.starts_with("sandbox home "), "{err}");
+        assert!(err.contains(says), "{err}");
+        assert!(err.contains(scoped), "{err}");
+        assert!(!err.contains("nothing was changed:"), "{err}");
+        assert!(err.ends_with(way_back), "{err}");
+    }
+    assert!(refuse_partly_started(&name, &failed, false).is_ok());
+    assert!(refuse_partly_started(&name, &SandboxState::Stopped, true).is_ok());
+    assert!(refuse_partly_started(&name, &SandboxState::Running, true).is_ok());
+}
