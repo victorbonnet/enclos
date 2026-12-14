@@ -1964,6 +1964,15 @@ source = "litellm@526c065f4a526ef895efe6b35a29e7f5e416d1af"
 
 [[models]]
 model_provider = "openai"
+id = "gpt-6.3-astra"
+input = 8.0
+output = 40.0
+cache_read = 0.4
+cache_write = 10.0
+source = "litellm@1a7adc5966bb77edb81f08a53ac3cd500a530134"
+
+[[models]]
+model_provider = "openai"
 id = "gpt-audio"
 input = 2.5
 output = 10.0
