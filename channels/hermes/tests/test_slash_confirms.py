@@ -176,8 +176,45 @@ class Confirmations(unittest.IsolatedAsyncioTestCase):
         update = self.updates()[-1]
         self.assertEqual((update["answer"], update["of"]), ({"kind": "text", "text": " Tak "}, request["id"]))
 
-    def test_unrecognized_text_fails_closed(self):
-        self.assertIsNone(slash_confirms.typed_choice("not-a-choice", slash_confirms.CHOICES))
+    def test_legacy_parser_is_used_when_modern_parser_is_missing(self):
+        approval = types.ModuleType("approval")
+        legacy_confirm = types.ModuleType("approval.slash_confirm")
+        setattr(approval, "slash_confirm", legacy_confirm)
+        event_module = types.ModuleType("gateway.platforms.event")
+        event_module.MessageEvent = lambda text: types.SimpleNamespace(get_command=lambda: "approve")
+        gateway = types.ModuleType("gateway")
+        gateway.__path__ = []
+        platforms = types.ModuleType("gateway.platforms")
+        platforms.__path__ = []
+        inbound = types.ModuleType("gateway.run_inbound")
+
+        class LegacyMixin:
+            _SLASH_CONFIRM_CMD_CHOICES = {"approve": "once"}
+
+            @staticmethod
+            def _slash_confirm_text_choices(_self):
+                return {"yes": "always"}
+
+        inbound.GatewayInboundMixin = LegacyMixin
+        modules = {"approval": approval, "approval.slash_confirm": legacy_confirm,
+                   "gateway": gateway, "gateway.platforms": platforms,
+                   "gateway.platforms.event": event_module, "gateway.run_inbound": inbound}
+        with patch.dict(sys.modules, modules):
+            self.assertEqual(slash_confirms.typed_choice("/approve", slash_confirms.CHOICES), "once")
+            event_module.MessageEvent = lambda text: types.SimpleNamespace(get_command=lambda: None)
+            self.assertEqual(slash_confirms.typed_choice("yes", slash_confirms.CHOICES), "always")
+
+    def test_modern_parser_errors_fail_closed_even_for_valid_text(self):
+        approval = types.ModuleType("approval")
+        modern_confirm = types.ModuleType("approval.slash_confirm")
+        modern_confirm.typed_choice = Mock(side_effect=RuntimeError("reader unavailable"))
+        setattr(approval, "slash_confirm", modern_confirm)
+        event_module = types.ModuleType("gateway.platforms.event")
+        event_module.MessageEvent = lambda text: types.SimpleNamespace(get_command=lambda: None)
+        with (patch.dict(sys.modules, {"approval": approval, "approval.slash_confirm": modern_confirm,
+                                       "gateway.platforms.event": event_module}),
+              self.assertLogs(slash_confirms.logger, "WARNING")):
+            self.assertIsNone(slash_confirms.typed_choice("yes", slash_confirms.CHOICES))
 
     async def test_a_reply_typed_in_the_composer_closes_the_card_as_the_agents_report(self):
         card = await self.confirm()
