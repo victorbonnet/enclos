@@ -13,7 +13,7 @@ import types
 import unittest
 import uuid
 from pathlib import Path
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, Mock, call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from enclos import protocol, questions, slash_confirms
@@ -65,19 +65,11 @@ class SlashConfirm:
         return result if isinstance(result, str) else None
 
 
-def inbound(commands=None, words=None):
-    """Hermes's `gateway.run_inbound`, with its reading of a typed reply to a confirmation."""
-    module = types.ModuleType("gateway.run_inbound")
-
-    class GatewayInboundMixin:
-        _SLASH_CONFIRM_CMD_CHOICES = commands if commands is not None else {
-            "approve": "once", "yes": "once", "always": "always", "cancel": "cancel"}
-
-        def _slash_confirm_text_choices(self):
-            return words if words is not None else {"yes": "once", "approve once": "once", "always": "always",
-                                                    "nevermind": "cancel", "tak": "once"}
-    module.GatewayInboundMixin = GatewayInboundMixin
-    return {"gateway": types.ModuleType("gateway"), "gateway.run_inbound": module}
+def parsed_replies():
+    """Supply parsed choices for manager-only tests."""
+    answers = {"yes": "once", "always": "always", "tak": "once"}
+    return patch.object(slash_confirms, "typed_choice",
+                        side_effect=lambda text, choices: answers.get(text.strip().lower()))
 
 
 class Confirmations(unittest.IsolatedAsyncioTestCase):
@@ -173,7 +165,7 @@ class Confirmations(unittest.IsolatedAsyncioTestCase):
 
     async def test_typed_text_is_read_as_hermes_reads_a_reply_or_refused(self):
         card = await self.confirm()
-        with patch.dict(sys.modules, inbound()):
+        with parsed_replies():
             request = await self.answer(card, {"kind": "text", "text": "maybe later"})
             self.assertEqual(self.write.await_args.args[0]["code"], "bad_message")
             self.assertEqual(self.write.await_args.args[0]["of"], request["id"])
@@ -184,18 +176,68 @@ class Confirmations(unittest.IsolatedAsyncioTestCase):
         update = self.updates()[-1]
         self.assertEqual((update["answer"], update["of"]), ({"kind": "text", "text": " Tak "}, request["id"]))
 
-    def test_hermess_command_spellings_come_before_its_words(self):
-        offered = slash_confirms.CHOICES
-        with patch.dict(sys.modules, inbound()):
-            self.assertEqual(slash_confirms.typed_choice("/approve", offered), "once")
-            self.assertEqual(slash_confirms.typed_choice("/ALWAYS@bot", offered), "always")
-            self.assertEqual(slash_confirms.typed_choice("!always", offered), "always")
-            self.assertEqual(slash_confirms.typed_choice("Nevermind", offered), "cancel")
-            self.assertIsNone(slash_confirms.typed_choice("perhaps", offered))
-            self.assertIsNone(slash_confirms.typed_choice("always", ("once", "cancel")))
-        # Without Hermes's reading, no text answers it.
-        with patch.dict(sys.modules, {"gateway.run_inbound": None}), self.assertLogs(slash_confirms.logger, "WARNING"):
-            self.assertIsNone(slash_confirms.typed_choice("yes", offered))
+    def test_legacy_parser_is_used_when_modern_parser_is_missing(self):
+        approval = types.ModuleType("approval")
+        legacy_confirm = types.ModuleType("approval.slash_confirm")
+        setattr(approval, "slash_confirm", legacy_confirm)
+        event_module = types.ModuleType("gateway.platforms.event")
+        event_module.MessageEvent = lambda text: types.SimpleNamespace(get_command=lambda: "approve")
+        gateway = types.ModuleType("gateway")
+        gateway.__path__ = []
+        platforms = types.ModuleType("gateway.platforms")
+        platforms.__path__ = []
+        inbound = types.ModuleType("gateway.run_inbound")
+
+        class LegacyMixin:
+            _SLASH_CONFIRM_CMD_CHOICES = {"approve": "once"}
+
+            @staticmethod
+            def _slash_confirm_text_choices(_self):
+                return {"yes": "always"}
+
+        inbound.GatewayInboundMixin = LegacyMixin
+        modules = {"approval": approval, "approval.slash_confirm": legacy_confirm,
+                   "gateway": gateway, "gateway.platforms": platforms,
+                   "gateway.platforms.event": event_module, "gateway.run_inbound": inbound}
+        with patch.dict(sys.modules, modules):
+            self.assertEqual(slash_confirms.typed_choice("/approve", slash_confirms.CHOICES), "once")
+            event_module.MessageEvent = lambda text: types.SimpleNamespace(get_command=lambda: None)
+            self.assertEqual(slash_confirms.typed_choice("yes", slash_confirms.CHOICES), "always")
+
+    def test_modern_parser_reads_commands_then_words_without_numbered_choices(self):
+        approval = types.ModuleType("approval")
+        modern_confirm = types.ModuleType("approval.slash_confirm")
+        modern_confirm.typed_choice = Mock(side_effect=["once", "always"])
+        setattr(approval, "slash_confirm", modern_confirm)
+        event_module = types.ModuleType("gateway.platforms.event")
+        event_module.MessageEvent = lambda text: types.SimpleNamespace(get_command=lambda: "approve")
+        with patch.dict(sys.modules, {"approval": approval, "approval.slash_confirm": modern_confirm,
+                                      "gateway.platforms.event": event_module}):
+            self.assertEqual(slash_confirms.typed_choice("/approve", slash_confirms.CHOICES), "once")
+            self.assertEqual(modern_confirm.typed_choice.call_args_list, [call("approve")])
+            modern_confirm.typed_choice.reset_mock()
+            modern_confirm.typed_choice.side_effect = [None, "always"]
+            event_module.MessageEvent = lambda text: types.SimpleNamespace(get_command=lambda: None)
+            self.assertEqual(slash_confirms.typed_choice("yes", slash_confirms.CHOICES), "always")
+            self.assertEqual(modern_confirm.typed_choice.call_args_list, [call(None), call("yes")])
+            modern_confirm.typed_choice.reset_mock()
+            modern_confirm.typed_choice.side_effect = None
+            modern_confirm.typed_choice.return_value = "once"
+            event_module.MessageEvent = lambda text: types.SimpleNamespace(get_command=lambda: "approve")
+            self.assertIsNone(slash_confirms.typed_choice("/approve", ["cancel"]))
+            self.assertEqual(modern_confirm.typed_choice.call_args_list, [call("approve")])
+
+    def test_modern_parser_errors_fail_closed_even_for_valid_text(self):
+        approval = types.ModuleType("approval")
+        modern_confirm = types.ModuleType("approval.slash_confirm")
+        modern_confirm.typed_choice = Mock(side_effect=RuntimeError("reader unavailable"))
+        setattr(approval, "slash_confirm", modern_confirm)
+        event_module = types.ModuleType("gateway.platforms.event")
+        event_module.MessageEvent = lambda text: types.SimpleNamespace(get_command=lambda: None)
+        with (patch.dict(sys.modules, {"approval": approval, "approval.slash_confirm": modern_confirm,
+                                       "gateway.platforms.event": event_module}),
+              self.assertLogs(slash_confirms.logger, "WARNING")):
+            self.assertIsNone(slash_confirms.typed_choice("yes", slash_confirms.CHOICES))
 
     async def test_a_reply_typed_in_the_composer_closes_the_card_as_the_agents_report(self):
         card = await self.confirm()
@@ -212,7 +254,7 @@ class Confirmations(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_reply_the_channel_keeps_from_hermes_while_a_turn_runs_is_answered_as_hermes_would(self):
         card = await self.confirm()
-        with patch.dict(sys.modules, inbound()):
+        with parsed_replies():
             self.assertFalse(await self.manager.answer_typed_confirm("c", ["other", self.scope], "perhaps"))
             self.assertEqual(self.ran, [])
             self.assertTrue(await self.manager.answer_typed_confirm("c", ["other", self.scope], "yes"))
@@ -224,7 +266,7 @@ class Confirmations(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.sent()[-1], "/new: once")
         # With no card (the bridge cannot show one), the same reply answers Hermes directly.
         self.register(confirm_id="2")
-        with patch.dict(sys.modules, inbound()):
+        with parsed_replies():
             self.assertTrue(await self.manager.answer_typed_confirm("c", [self.scope], "always"))
             self.assertFalse(await self.manager.answer_typed_confirm("c", [self.scope], "always"))
         self.assertEqual(self.ran, ["once", "always"])
@@ -511,10 +553,12 @@ class NativeHermesSlashConfirms(unittest.IsolatedAsyncioTestCase):
         await self.answer(card, 0)
         self.assertEqual(self.messages()[-1], "A fresh session.")
 
-    async def test_a_reply_typed_in_the_composer_is_read_by_hermes_and_closes_the_card(self):
+    async def test_hermess_pre_turn_intercept_consumes_a_reply_and_closes_the_card(self):
         card = await self.ask_new()
-        reply = await self.runner._hm_slash_confirm_reply(self.event("yes"), self.scope)
-        self.assertEqual(reply, "A fresh session.")
+        self.runner._peek_session_state = Mock(return_value=None)
+        event = self.event("yes")
+        handled, reply = await self.runner._hm_pre_turn_intercepts(event, event.source, self.scope, False)
+        self.assertEqual((handled, reply), (True, "A fresh session."))
         self.assertEqual(self.ran, ["new"])
         await until(lambda: card.state != "pending")
         self.assertEqual(card.state, "answered")
@@ -534,25 +578,42 @@ class NativeHermesSlashConfirms(unittest.IsolatedAsyncioTestCase):
             self.assertEqual("destructive_slash_confirm: false" in self.config(), written, word)
             self.assertIsNone(self.native.get_pending(self.scope))
 
-    async def test_a_reply_while_a_turn_runs_is_answered_by_the_channel_not_hermes(self):
+    async def test_the_channel_consumes_a_busy_reply_before_dispatch(self):
         card = await self.ask_new()
         self.adapter.gateway_runner = self.runner
         self.adapter._active_sessions[self.scope] = asyncio.Event()
         self.adapter._seen, self.adapter._last_in = collections.OrderedDict(), {}
         self.adapter._interrupts = types.SimpleNamespace(admit=lambda event: None, complete=lambda event: None)
         self.adapter.handle_message = AsyncMock()
-        await self.adapter._on_message(protocol._message("message.in", conversation="c", person="p", text="Yes"))
+        message = protocol._message("message.in", conversation="c", person="p", text="Yes")
+        await self.adapter._on_message(message)
         self.adapter.handle_message.assert_not_awaited()
         self.assertEqual(self.ran, ["new"])
+        self.assertIn(("ack", message["id"]),
+                      [(call.args[0]["type"], call.args[0].get("of"))
+                       for call in self.adapter._write.await_args_list])
         await until(lambda: card.state != "pending")
+        self.assertEqual(card.state, "answered")
         self.assertEqual(self.messages()[-1], "A fresh session.")
 
-    def test_typed_text_is_read_with_hermess_own_words(self):
+    async def test_typed_text_matches_hermess_chat_handler(self):
         offered = slash_confirms.CHOICES
         for text, choice in (("yes", "once"), (" Approve Once ", "once"), ("/always", "always"),
-                             ("remember", "always"), ("nevermind", "cancel"), ("/cancel", "cancel"),
-                             ("maybe", None)):
-            self.assertEqual(slash_confirms.typed_choice(text, offered), choice, text)
+                             ("/ALWAYS@bot details", "always"), ("/approve", "once"),
+                             ("!always", "always"), ("remember", "always"), ("nevermind", "cancel"),
+                             ("/cancel", "cancel"), ("maybe", None), ("1", None), ("/approve/file", None)):
+            with self.subTest(text=text):
+                handler = AsyncMock(return_value="Resolved.")
+                self.native.register(self.scope, "typed", "new", handler)
+                reply = await self.runner._hm_slash_confirm_reply(self.event(text), self.scope)
+                if choice is None:
+                    self.assertIsNone(reply)
+                    handler.assert_not_awaited()
+                else:
+                    self.assertEqual(reply, "Resolved.")
+                    handler.assert_awaited_once_with(choice)
+                self.assertEqual(slash_confirms.typed_choice(text, offered), choice)
+        self.assertIsNone(slash_confirms.typed_choice("always", ("once", "cancel")))
 
     async def test_reload_mcp_asks_with_hermess_own_explanation(self):
         self.runner._execute_mcp_reload = AsyncMock(return_value="Reloaded.")
