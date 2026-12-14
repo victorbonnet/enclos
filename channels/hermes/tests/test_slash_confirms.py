@@ -13,7 +13,7 @@ import types
 import unittest
 import uuid
 from pathlib import Path
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, Mock, call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from enclos import protocol, questions, slash_confirms
@@ -203,6 +203,29 @@ class Confirmations(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(slash_confirms.typed_choice("/approve", slash_confirms.CHOICES), "once")
             event_module.MessageEvent = lambda text: types.SimpleNamespace(get_command=lambda: None)
             self.assertEqual(slash_confirms.typed_choice("yes", slash_confirms.CHOICES), "always")
+
+    def test_modern_parser_reads_commands_then_words_without_numbered_choices(self):
+        approval = types.ModuleType("approval")
+        modern_confirm = types.ModuleType("approval.slash_confirm")
+        modern_confirm.typed_choice = Mock(side_effect=["once", "always"])
+        setattr(approval, "slash_confirm", modern_confirm)
+        event_module = types.ModuleType("gateway.platforms.event")
+        event_module.MessageEvent = lambda text: types.SimpleNamespace(get_command=lambda: "approve")
+        with patch.dict(sys.modules, {"approval": approval, "approval.slash_confirm": modern_confirm,
+                                      "gateway.platforms.event": event_module}):
+            self.assertEqual(slash_confirms.typed_choice("/approve", slash_confirms.CHOICES), "once")
+            self.assertEqual(modern_confirm.typed_choice.call_args_list, [call("approve")])
+            modern_confirm.typed_choice.reset_mock()
+            modern_confirm.typed_choice.side_effect = [None, "always"]
+            event_module.MessageEvent = lambda text: types.SimpleNamespace(get_command=lambda: None)
+            self.assertEqual(slash_confirms.typed_choice("yes", slash_confirms.CHOICES), "always")
+            self.assertEqual(modern_confirm.typed_choice.call_args_list, [call(None), call("yes")])
+            modern_confirm.typed_choice.reset_mock()
+            modern_confirm.typed_choice.side_effect = None
+            modern_confirm.typed_choice.return_value = "once"
+            event_module.MessageEvent = lambda text: types.SimpleNamespace(get_command=lambda: "approve")
+            self.assertIsNone(slash_confirms.typed_choice("/approve", ["cancel"]))
+            self.assertEqual(modern_confirm.typed_choice.call_args_list, [call("approve")])
 
     def test_modern_parser_errors_fail_closed_even_for_valid_text(self):
         approval = types.ModuleType("approval")
