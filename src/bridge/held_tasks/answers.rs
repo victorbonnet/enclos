@@ -69,6 +69,11 @@ impl Hub {
         if !log_answer(store, &device.id, person, &entry) {
             return Err(refuse(ErrorCode::Internal, NOT_READ));
         }
+        let agent_served = self.serves(&request.agent);
+        let order = self
+            .held_sync_order
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned);
         let taken = store
             .answer_held_task(
                 &request.agent,
@@ -86,12 +91,13 @@ impl Hub {
             })?;
         drop(admission);
         let Some(change) = taken else {
+            drop(order);
             log_answer(store, &device.id, person, &format!("{entry} conflict"));
             return Err(refuse(ErrorCode::Conflict, CHANGED));
         };
         log_answer(store, &device.id, person, &format!("{entry} taken"));
         let info = change.card.info.clone();
-        self.publish_held(store, vec![change]);
+        self.publish_held_ordered(store, vec![change], order, agent_served);
         Ok((card.info.conversation, said, info))
     }
 
@@ -113,13 +119,23 @@ impl Hub {
             person,
             &format!("{} {} {kind} not sent", request.agent, request.task),
         );
+        let agent_served = self.serves(&request.agent);
+        let order = self
+            .held_sync_order
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned);
         match store.unanswer_held_task(&request.agent, request.task.as_str(), answer) {
-            Ok(Some(change)) => self.publish_held(store, vec![change]),
-            Ok(None) => {}
-            Err(e) => eprintln!(
-                "enclos app: cannot hold again a held task whose answer was not sent, of {}: {e}",
-                request.agent
-            ),
+            Ok(Some(change)) => {
+                self.publish_held_ordered(store, vec![change], order, agent_served);
+            }
+            Ok(None) => drop(order),
+            Err(e) => {
+                drop(order);
+                eprintln!(
+                    "enclos app: cannot hold again a held task whose answer was not sent, of {}: {e}",
+                    request.agent
+                );
+            }
         }
     }
 }

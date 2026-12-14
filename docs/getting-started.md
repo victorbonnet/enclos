@@ -1,8 +1,8 @@
-# Getting started on a Mac
+# Getting started
 
-This guide runs Hermes agents in a sandbox on your Mac. It creates a sandbox called `lab` with two agents, `main` and `scout`. Pick any name you like for the sandbox; avoid `home`, which makes paths such as `sandboxes/home/home` hard to read.
+This guide runs Hermes agents in a sandbox on macOS or Linux. It creates a sandbox called `lab` with two agents, `main` and `scout`. Pick any name you like for the sandbox; avoid `home`, which makes paths such as `sandboxes/home/home` hard to read.
 
-OpenClaw is on `main` and in no release, so it needs a build from source, and its acceptance is incomplete; for it, follow [OpenClaw on a Mac](openclaw.md), including its native agent selection, protected Gateway credential and provider-login steps.
+OpenClaw requires enclos 0.6.0 or later. Live acceptance is incomplete on macOS and pending on Linux. For setup, follow [OpenClaw on a Mac](openclaw.md), including its native agent selection, protected Gateway credential and provider-login steps.
 
 The words used here:
 
@@ -41,11 +41,15 @@ GitHub's Ubuntu 26.04 runner needs none: its AppArmor has a rule for bubblewrap,
 
 ## Install enclos
 
+This guide covers enclos 0.6.0. The installer follows the [latest published stable release](https://github.com/victorbonnet/enclos/releases/latest).
+
+For an existing 0.5.0 installation, follow the [upgrade steps](release-notes/0.6.0.md#upgrading) before running the installer.
+
 ```bash
 curl -fsSL https://enclos.dev/install.sh | bash
 ```
 
-The installer always takes the latest release from [GitHub Releases](https://github.com/victorbonnet/enclos/releases): it checks the archive's SHA-256 checksum and the binary's version, then installs `enclos` into `~/.local/bin`, replacing an older one in one step. If that folder is not on your PATH, run the `export` line it prints. It never uses sudo, edits your shell startup files or creates sandboxes. On Linux it takes the static build for the kernel's architecture ([releases](releases.md)) and warns, but still installs, when systemd is older than 254. To install elsewhere, pass a prefix: `curl -fsSL https://enclos.dev/install.sh | bash -s -- --prefix "$HOME/tools"`, which installs into `~/tools/bin`. To check where a release was built, run `gh attestation verify` on its archive ([releases](releases.md)).
+The installer takes the latest published stable release from [GitHub Releases](https://github.com/victorbonnet/enclos/releases): it checks the archive's SHA-256 checksum and the binary's version, then installs `enclos` into `~/.local/bin`, replacing an older one in one step. If that folder is not on your PATH, run the `export` line it prints. It never uses sudo, edits your shell startup files or creates sandboxes. On Linux it takes the static build for the kernel's architecture ([releases](releases.md)) and warns, but still installs, when systemd is older than 254. To install elsewhere, pass a prefix: `curl -fsSL https://enclos.dev/install.sh | bash -s -- --prefix "$HOME/tools"`, which installs into `~/tools/bin`. To check where a release was built, run `gh attestation verify` on its archive ([releases](releases.md)).
 
 To build from a clone instead, with Rust installed through [rustup](https://rustup.rs) (it picks the version pinned in `rust-toolchain.toml`):
 
@@ -66,7 +70,15 @@ enclos connect lab -- hermes -p default setup  # Hermes's own setup: your provid
 
 `enclos connect lab -- hermes -p default setup` runs Hermes's own setup wizard inside the sandbox, in your terminal, for its root profile, whose login every agent shares (`-p default` names it, since a bare `hermes` uses whichever profile `hermes profile use` last picked): pick your provider, log in the way Hermes asks, then pick a model. enclos has no login command of its own: whatever a runtime's documentation says to run, put `enclos connect lab --` in front of it. The sandbox cannot open a browser, so when the login shows a URL, open it in your browser on the Mac. Every agent in the sandbox shares this login, and an agent you add starts on the provider and model you pick here: each keeps its own from then on. To change only the built-in agent's provider or model later, run `enclos connect lab -- hermes -p default model`; for another agent, `enclos connect lab -- hermes -p main model`.
 
-The sandbox reaches the public web through its proxy, on ports 80 and 443, so any provider's login and API work, and every connection is logged as long as enclos can write its state. It never reaches your Mac's own services, your local network or cloud metadata addresses. To limit `lab` to the hosts you list, run `enclos policy edit lab`, which opens a copy of its `policy.toml` in your editor (`$VISUAL`, else `$EDITOR`, else `vi`), and set `mode = "allowlist"` under `[network]`; the edit applies when the editor closes. A sandbox can also start that way, with `enclos sandbox create lab --template minimal`: from `enclos runtime install` on, it reaches the hosts the Hermes adapter lists (those its install, login and model calls used in the prototype), `chatgpt.com` and `auth.openai.com` among them for a ChatGPT subscription; another provider is reached only once you allow its hosts with `enclos policy allow`. A change to what the sandbox may write or listen on, made while sessions run in it, waits as its pending policy until `enclos policy apply lab` restarts the sandbox (or run `policy edit` with `--yes` to restart at once); `enclos policy discard lab` drops it. `enclos policy history lab` lists every version of the policy, `enclos policy diff lab` shows what the latest change does, and `enclos policy rollback lab --to <version>` brings an earlier one back. The hosts Hermes needs to install, log in and run stay allowed, and `enclos policy show lab` lists them.
+The sandbox reaches the public web through its proxy, on ports 80 and 443, and logs the connections it decides on as long as enclos can write its state. It never reaches services on your computer, your local network or cloud metadata addresses. To limit `lab` to the hosts you list, run `enclos policy edit lab`, which opens a copy of its `policy.toml` in your editor (`$VISUAL`, else `$EDITOR`, else `vi`), and set `mode = "allowlist"` under `[network]`. The proxy reads the active policy for each new connection, so new connections follow a change once it is active, while a connection already open keeps the decision made when it opened. To start in allowlist mode, create the sandbox with `--template minimal`. For a fresh allowlist sandbox, follow [First install with an allowlist](#first-install-with-an-allowlist). Policy changes may not take effect immediately. Check the active and pending policy before relying on a change. `enclos policy history lab` lists every version of the policy, `enclos policy diff lab` shows what the latest change does, and `enclos policy rollback lab --to <version>` brings an earlier one back. `enclos policy show lab` lists the runtime destinations and the active policy.
+
+### First install with an allowlist
+
+From enclos 0.6.0, the first runtime installer uses the sandbox's active policy. An unmodified `minimal` sandbox starts with an empty allowlist. enclos adds the runtime's destinations once it records the runtime as installed.
+
+1. Review the endpoint file for your version and runtime. [Hermes's endpoint file](../src/runtime/hermes/endpoints.toml) labels the download hosts for its checkout, uv and Python, Node and npm, and browser and media tools. The browser download varies by platform. [OpenClaw's endpoint file](../src/runtime/openclaw/endpoints.toml) lists `nodejs.org` and `registry.npmjs.org` as install hosts observed on macOS. Login and model hosts are also in the files. A plan such as `enclos --dry-run runtime install hermes --sandbox lab` lists missing adapter destinations that would be added on success, including ones the installer may never use.
+2. Before running the installer, grant each required download host with `enclos policy allow <sandbox> <destination>`, for example `enclos policy allow lab github.com` for Hermes. Check that the grants are active with `enclos policy show lab`. A grant applies to the whole sandbox. Broad hosts such as `github.com` and `storage.googleapis.com` can also carry data out.
+3. If the install fails, check the installer output and `enclos net denied lab`. Compare refused destinations with the installer's expected downloads before granting anything else. Explicit grants persist even after a failed install. Review them and remove any you no longer want with `enclos policy edit lab`.
 
 ## Add agents
 
@@ -153,7 +165,7 @@ enclos net log lab           # every connection the sandbox made
 enclos net denied lab        # what the sandbox was refused
 ```
 
-An answer alone does not show where it came from: Hermes may answer from the model, or through the model provider's own web search, in which case the log shows only the provider. The public web needs no grant; another port, or any host in allowlist mode, does. If something you trust was refused, allow it from your Mac; it applies at once, without a restart:
+An answer alone does not show where it came from: Hermes may answer from the model, or through the model provider's own web search, in which case the log shows only the provider. The public web needs no grant; another port, or any host in allowlist mode, does. If something you trust was refused, allow it from your Mac:
 
 ```bash
 enclos policy allow lab api.example.com:8443
@@ -176,7 +188,11 @@ enclos audit verify          # check that nobody edited the audit log
 
 To add a second sandbox, repeat the steps with another name. Each sandbox has its own Hermes install, login, policy and proxy, and cannot read the other's files.
 
-## Stop and remove
+On enclos 0.6.0 or later, to inspect model usage and estimated costs, run `enclos usage lab --since 7d`. Add `--by day` to read daily totals from bridge records. Use `enclos status lab` to check the installed runtime version and any known newer release. Use `enclos prices [model]` to inspect the rates behind the estimates. Run `enclos runtime update lab` when you can interrupt work for a service restart.
+
+## Pause, resume, stop and remove
+
+On enclos 0.6.0 or later, use `enclos sandbox pause lab` to record a pause and stop runtime services, and `enclos sandbox resume lab` to restart the services recorded by the pause. Sessions and proxies stay active. Commands such as `enclos connect`, `enclos exec` and `enclos sandbox start` can restart runtime services during a pause. Use `--all` in place of sandbox names to pause or resume across the host.
 
 ```bash
 enclos sandbox stop lab      # every service, session and process of the sandbox
@@ -212,11 +228,13 @@ enclos refuses a variable the policy does not grant the agent, and a value that 
 
 ## What does not work yet
 
-- **Browser tools:** Chromium does not start inside the sandbox yet, so Hermes's browser tools are unavailable.
+- **Browser tools:** Hermes's browser tools are unavailable on macOS and unverified on Linux. Historical Ubuntu 24.04 runner probes loaded a page in Chromium inside bubblewrap with Chromium's own sandbox disabled. See the [Linux prototype record](../prototype/m3/README.md) for what those probes covered.
 
-The [release notes](release-notes/0.5.0.md#known-gaps) list the known gaps and link to those of earlier releases, which still apply.
+The [0.6.0 release notes](release-notes/0.6.0.md#known-gaps) list the known gaps and link to the limitations from earlier releases.
 
 ## If you used an earlier build
+
+For 0.5.0, use the [0.6.0 upgrade steps](release-notes/0.6.0.md#upgrading). The notes below apply to earlier installations.
 
 A sandbox made from `mcp-only` under 0.1.0 keeps running, but `policy allow`, `runtime install` and `policy refresh` stop with `unknown template`: that template had the same rules as `minimal` and is gone. Run `enclos policy edit <sandbox>` and change `extends` to `minimal`.
 

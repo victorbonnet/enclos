@@ -522,6 +522,12 @@ pub enum Capability {
     /// advertised it in `authenticated.capabilities`).
     #[serde(rename = "pause.subset")]
     PauseSubset,
+    /// A host device that supports the complete held-task snapshot transaction
+    /// (`held_tasks.sync.begin`/`item`/`end`) names this in its `auth.capabilities`,
+    /// and the bridge confirms it in `authenticated.capabilities` only for the
+    /// authenticated host person.
+    #[serde(rename = "held_tasks.sync.v1")]
+    HeldTasksSyncV1,
     #[serde(other)]
     Unknown,
 }
@@ -565,6 +571,7 @@ impl Capability {
         Capability::TaskEvents,
         Capability::Pause,
         Capability::PauseSubset,
+        Capability::HeldTasksSyncV1,
     ];
 }
 
@@ -672,7 +679,8 @@ mod capability_list_tests {
                 | Capability::Voice
                 | Capability::TaskEvents
                 | Capability::Pause
-                | Capability::PauseSubset => true,
+                | Capability::PauseSubset
+                | Capability::HeldTasksSyncV1 => true,
                 Capability::Unknown => false,
             }
         }

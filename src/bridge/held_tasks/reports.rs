@@ -21,10 +21,16 @@ impl Hub {
                 .unwrap_or_else(crate::bridge::poisoned);
             requests.connections.insert(agent.into(), connection.into());
             self.stale_hold_snapshot(&mut requests, agent);
+            // Owed expiries are kept under the ordering lock a
+            // `held_tasks.sync.v1` cut reads them under.
+            let mut order = self
+                .held_sync_order
+                .lock()
+                .unwrap_or_else(crate::bridge::poisoned);
             if reports {
-                requests.expiring.remove(agent);
+                order.expiring.remove(agent);
             } else {
-                requests.expiring.insert(agent.into());
+                order.expiring.insert(agent.into());
             }
         }
         if reports {
@@ -40,16 +46,21 @@ impl Hub {
 
     /// Expires `agent`'s held cards, and stops trying once that worked.
     pub(super) fn expire_held(&self, store: &Store, agent: &str) {
+        let agent_served = self.serves(agent);
+        let mut order = self
+            .held_sync_order
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned);
         match store.expire_held_tasks(agent) {
             Ok(changes) => {
-                self.held_tasks
-                    .lock()
-                    .unwrap_or_else(crate::bridge::poisoned)
-                    .expiring
-                    .remove(agent);
-                self.publish_held(store, changes);
+                // Owed no longer, in the write's own critical section.
+                order.expiring.remove(agent);
+                self.publish_held_ordered(store, changes, order, agent_served);
             }
-            Err(e) => eprintln!("enclos app: {agent}'s held tasks could not expire yet: {e}"),
+            Err(e) => {
+                drop(order);
+                eprintln!("enclos app: {agent}'s held tasks could not expire yet: {e}");
+            }
         }
     }
 
@@ -323,6 +334,11 @@ impl Hub {
                 invalid_episodes: Some(&invalid_episodes),
             });
         }
+        let agent_served = agents.is_some() || self.serves(agent);
+        let order = self
+            .held_sync_order
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned);
         let changes = store
             .project_held_report(
                 agent,
@@ -387,13 +403,14 @@ impl Hub {
         }
         drop(requests);
         drop(fence);
+        let had_changes = !changes.is_empty();
+        self.publish_held_report_ordered(store, changes, source, order, agent_served);
         if refreshed
-            && changes.is_empty()
+            && !had_changes
             && let Some(person) = host
         {
             self.publish_open_items(store, &person);
         }
-        self.publish_held_report(store, changes, source);
         Ok(())
     }
 

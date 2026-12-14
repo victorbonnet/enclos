@@ -1,6 +1,6 @@
 # Operating several agents
 
-Use this checklist on a build of main that supports pause. Check the installed
+Use this checklist on an installed build that supports pause. Check the installed
 version's help before relying on a control. Start with one disposable project.
 
 ## Sandbox boundaries
@@ -32,6 +32,6 @@ Use a separate test assignment per runtime.
 
 1. Set a completion criterion, next checkpoint, permitted actions and stop conditions. Record the initial usage. A prompt alone cannot enforce a spending limit.
 2. Confirm the runtime can report progress to Home after the app closes. Check the [sleeping phone exercise](push-setup.md#sleeping-phone-exercise).
-3. Rehearse `enclos sandbox pause lab` on a test sandbox. Read the result and `enclos sandbox list`. Check what still runs. Pause targets runtime services and leaves existing sessions in place.
+3. Rehearse `enclos sandbox pause lab` on a test sandbox. Read the result and `enclos sandbox list`. Check what still runs. Pause targets runtime services and leaves existing sessions and proxies in place. It does not block other commands: `enclos connect`, `enclos exec` and `enclos sandbox start` can restart runtime services during the pause, without `enclos sandbox resume`.
 4. Use `enclos sandbox resume lab` only when ready. Verify the runtime comes back and no already-completed action repeats. Host-wide pause is `enclos sandbox pause --all`. It affects other projects too.
 5. Increase the number of agents only after checking the previous batch. At 10, 50 and 100 agents, record the number of expected decisions and the number seen after reconnect. Include one offline source, one team wait, and an answered card. Check a sandbox at the 100-task bound and a source above 32 holds separately. A truncated list cannot prove that omitted work finished.

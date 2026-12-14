@@ -26,6 +26,7 @@ LINUX_ASSETS = {
     "aarch64": "enclos-aarch64-unknown-linux-musl.tar.gz",
 }
 RELEASES = "https://github.com/victorbonnet/enclos/releases"
+UPGRADE_GUIDE = "https://github.com/victorbonnet/enclos/blob/main/docs/release-notes/0.6.0.md#upgrading"
 # A Linux host the installer supports: Ubuntu 24.04's systemd.
 SYSTEMD_255 = "systemd 255 (255.4-1ubuntu8)\n+PAM +AUDIT +SELINUX\n"
 LINUX = {"OS": "Linux", "ARCH": "x86_64", "SYSTEMD": SYSTEMD_255}
@@ -178,7 +179,7 @@ class InstallerTests(unittest.TestCase):
         binary.chmod(0o755)
         return binary
 
-    def run_installer(self, *args, settings=None, archive=None, checksum=None, path_first=(), script=None):
+    def run_installer(self, *args, settings=None, layout_env=None, archive=None, checksum=None, path_first=(), script=None):
         """Runs the installer as a file, or piped when `script` gives its text.
 
         The checksum names the archive of the host `settings` describe."""
@@ -195,10 +196,13 @@ class InstallerTests(unittest.TestCase):
             "INSTALL_TEST_LOG": str(self.log),
             "INSTALL_TEST_RELEASE_ARCHIVE": str(archive),
             "INSTALL_TEST_CHECKSUM": str(checksum_file),
+            **(layout_env or {}),
         }
         for key, value in (settings or {}).items():
             env["INSTALL_TEST_" + key] = value
         command = ["/bin/bash", "-s", "--"] if script is not None else ["/bin/bash", str(self.installer)]
+        mac_root = self.home / ".enclos"
+        had_mac_root = mac_root.exists()
         result = subprocess.run(
             [*command, *map(str, args)],
             cwd=self.root,
@@ -211,7 +215,7 @@ class InstallerTests(unittest.TestCase):
         )
         for path, contents in self.startup_files.items():
             self.assertEqual(path.read_text(encoding="utf-8"), contents)
-        self.assertFalse((self.home / ".enclos").exists(), "installer initialized enclos state")
+        self.assertEqual(mac_root.exists(), had_mac_root, "installer changed the macOS state root")
         self.assertEqual(list(self.temp.iterdir()), [], "temporary installer files were not cleaned up")
         return result
 
@@ -226,6 +230,16 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn(message, result.stderr)
         self.assertNotIn("Installed enclos", result.stdout)
+
+    def assert_upgrade_guidance(self, result):
+        self.assertIn("Existing enclos installation detected.", result.stdout)
+        self.assertIn(
+            "Follow the upgrade steps before starting sandboxes or the app bridge:\n"
+            f"  {UPGRADE_GUIDE}\n",
+            result.stdout,
+        )
+        self.assertNotIn("\nNext", result.stdout)
+        self.assertNotIn("enclos init", result.stdout + result.stderr)
 
     def test_installs_the_latest_release_from_a_file_or_a_pipe(self):
         for piped in (False, True):
@@ -248,6 +262,13 @@ class InstallerTests(unittest.TestCase):
                 self.assertIn("Installed enclos in " + str(self.home / ".local") + "/bin.", result.stdout)
                 self.assertIn("export PATH=", result.stdout)
                 self.assertNotIn("Another enclos", result.stdout)
+                self.assertIn(
+                    "\nNext:\n  enclos init\n  enclos sandbox create lab --template assistant\n"
+                    "  enclos runtime install hermes --sandbox lab\n",
+                    result.stdout,
+                )
+                self.assertNotIn("Existing enclos", result.stdout)
+                self.assertNotIn(UPGRADE_GUIDE, result.stdout)
 
     def test_every_download_is_https_only_and_bounded(self):
         self.run_installer()
@@ -272,6 +293,65 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(old.read_bytes(), b"existing installation\n")
         self.assertNotEqual(binary.read_bytes(), b"existing installation\n")
         self.assertEqual(sorted(p.name for p in binary.parent.iterdir()), ["enclos", "old"])
+        self.assert_upgrade_guidance(result)
+
+    def test_existing_state_or_config_without_a_binary_gets_upgrade_guidance(self):
+        custom = self.root / "custom state"
+        xdg_config = self.root / "xdg config"
+        xdg_data = self.root / "xdg data"
+        xdg_env = {"XDG_CONFIG_HOME": str(xdg_config), "XDG_DATA_HOME": str(xdg_data)}
+        for settings, env, root, filename in (
+            (LINUX, {"ENCLOS_HOME": str(custom)}, custom, "state.db"),
+            ({}, {"ENCLOS_HOME": str(custom)}, custom, "config.toml"),
+            (LINUX, {}, self.home / ".config/enclos", "config.toml"),
+            (LINUX, xdg_env, self.home / ".local/share/enclos", "state.db"),
+            (LINUX, xdg_env, xdg_config / "enclos", "config.toml"),
+            (LINUX, xdg_env, xdg_data / "enclos", "state.db"),
+            ({}, xdg_env, self.home / ".enclos", "state.db"),
+        ):
+            with self.subTest(settings=settings, root=root, filename=filename):
+                root.mkdir(parents=True)
+                marker = root / filename
+                marker.write_bytes(b"existing state\n")
+                self.log.unlink(missing_ok=True)
+                result = self.run_installer(settings=settings, layout_env=env)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assert_upgrade_guidance(result)
+                self.assertEqual(self.installed_binary().read_bytes(), fake_enclos())
+                self.assertEqual(self.commands("enclos"), [{"command": "enclos", "args": ["--version"]}])
+                self.assertEqual(list(root.iterdir()), [marker])
+                self.assertEqual(marker.read_bytes(), b"existing state\n")
+                self.installed_binary().unlink()
+                marker.unlink()
+                root.rmdir()
+
+    def test_relative_layout_overrides_do_not_count_as_existing_roots(self):
+        (self.root / "relative/enclos").mkdir(parents=True)
+        result = self.run_installer(settings=LINUX, layout_env={
+            "ENCLOS_HOME": "relative",
+            "XDG_CONFIG_HOME": "relative",
+            "XDG_DATA_HOME": "relative",
+        })
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("\n  enclos init\n", result.stdout)
+        self.assertNotIn("Existing enclos", result.stdout)
+        self.assertNotIn(UPGRADE_GUIDE, result.stdout)
+
+    def test_previous_binary_or_staging_artifact_alone_gets_upgrade_guidance(self):
+        prefix = self.root / "custom prefix"
+        binary = self.installed_binary(prefix)
+        for relative in ("enclos.previous", ".enclos-install.Abc123/enclos"):
+            with self.subTest(artifact=relative):
+                artifact = binary.parent / relative
+                artifact.parent.mkdir(parents=True, exist_ok=True)
+                artifact.write_bytes(b"old executable\n")
+                result = self.run_installer("--prefix", prefix)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assert_upgrade_guidance(result)
+                self.assertEqual(binary.read_bytes(), fake_enclos())
+                self.assertEqual(artifact.read_bytes(), b"old executable\n")
+                binary.unlink()
+                artifact.unlink()
 
     def test_no_release_yet_is_said_and_nothing_is_downloaded(self):
         for url in (RELEASES, RELEASES + "/"):
@@ -371,12 +451,20 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("Another enclos comes first on your PATH: " + str(shadow / "enclos"), result.stdout)
         self.assertIn("cargo uninstall enclos", result.stdout)
+        self.assert_upgrade_guidance(result)
+
+        self.installed_binary().unlink()
+        result = self.run_installer(settings=LINUX, path_first=[shadow])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Another enclos comes first on your PATH: " + str(shadow / "enclos"), result.stdout)
+        self.assert_upgrade_guidance(result)
 
         prefix_bin = self.home / ".local" / "bin"
         result = self.run_installer(path_first=[prefix_bin, shadow])
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertNotIn("Another enclos", result.stdout)
         self.assertNotIn("export PATH=", result.stdout)
+        self.assert_upgrade_guidance(result)
 
     def test_a_rosetta_shell_on_apple_silicon_installs_and_an_intel_mac_does_not(self):
         result = self.run_installer(settings={"ARCH": "x86_64", "ARM64_CAPABLE": "1"})
@@ -425,6 +513,9 @@ class InstallerTests(unittest.TestCase):
                 self.assertIn("Downloading enclos v0.2.0 for Linux on " + name, result.stdout)
                 self.assertIn("Installed enclos in " + str(self.home / ".local") + "/bin.", result.stdout)
                 self.assertIn("enclos sandbox create lab --backend bubblewrap", result.stdout)
+                self.assertIn("\n  enclos init\n  enclos doctor\n", result.stdout)
+                self.assertNotIn("Existing enclos", result.stdout)
+                self.assertNotIn(UPGRADE_GUIDE, result.stdout)
                 self.assertIn("docs/getting-started.md#linux-requirements", result.stdout)
                 self.assertNotIn("Warning", result.stderr)
                 # Linux's own tools: no macOS command is asked anything.

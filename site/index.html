@@ -39,7 +39,7 @@
             <button class="copy-button" id="copy-install" type="button" hidden>Copy</button>
           </div>
           <span id="copy-status" class="sr-only" role="status"></span>
-          <p class="today">Today: Hermes on macOS and Linux. Next: OpenClaw. <span id="release-state"></span></p>
+          <p class="today">Hermes on macOS and Linux. <span id="release-state"></span></p>
         </div>
 
         <figure class="terminal">
@@ -115,7 +115,7 @@ allow_add = ["api.telegram.org"]</code></pre>
         <article class="win">
           <h2>Agent agnostic</h2>
           <p>Built for any agent runtime: the same commands, whatever runs inside.</p>
-          <p class="today">Today: Hermes. Next: OpenClaw. Then Claude Code, Codex, DeepSeek Harness and more.</p>
+          <p class="today">OpenClaw requires <a href="https://github.com/victorbonnet/enclos/blob/main/docs/release-notes/0.6.0.md">enclos 0.6.0</a> or later. Live acceptance is incomplete on macOS and pending on Linux. Claude Code, Codex, DeepSeek Harness and more are planned.</p>
         </article>
         <article class="win">
           <h2>Lightweight sandboxes</h2>
@@ -128,9 +128,9 @@ allow_add = ["api.telegram.org"]</code></pre>
         <div>
           <h2 id="start-heading">Up in a few minutes.</h2>
           <p>You need an Apple silicon Mac on macOS 15 or later, or Linux on x86_64 or arm64 (Ubuntu 24.04 or 26.04, Debian 13, 64-bit Raspberry Pi OS) with systemd 254 or later, bubblewrap and user namespaces. You also need an account with a model provider Hermes supports, and about 2.5 GB free per sandbox.</p>
-          <p>On Linux, install bubblewrap first (<code>sudo apt install bubblewrap</code>); Ubuntu 24.04 also needs an AppArmor rule for it. See the <a href="./getting-started.html#linux">Linux requirements</a>.</p>
+          <p>For an existing 0.5.0 installation, follow the <a href="https://github.com/victorbonnet/enclos/blob/main/docs/release-notes/0.6.0.md#upgrading">upgrade steps</a> before running the installer. On Linux, install bubblewrap first (<code>sudo apt install bubblewrap</code>); Ubuntu 24.04 also needs an AppArmor rule for it. See the <a href="./getting-started.html#linux">Linux requirements</a>.</p>
           <a class="text-link" href="./getting-started.html">Getting started guide <span aria-hidden="true">→</span></a> <a class="text-link" href="./cheatsheet.html">Every command <span aria-hidden="true">→</span></a>
-          <p>Or let Claude Code or Codex do it: the <a href="https://github.com/victorbonnet/enclos/tree/main/plugins/enclos">enclos plugin</a> teaches them every command, and <code>/enclos:setup</code> walks you through.</p>
+          <p>Or let Claude Code or Codex do it: the <a href="https://github.com/victorbonnet/enclos/tree/main/plugins/enclos">enclos plugin</a> teaches them every command, and <code>/enclos:setup</code> in Claude Code or <code>$setup</code> in Codex walks you through.</p>
         </div>
         <div class="terminal">
           <pre><code><span class="command">curl -fsSL https://enclos.dev/install.sh | bash</span>

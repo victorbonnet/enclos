@@ -85,6 +85,21 @@ pub struct HeldTaskChange {
     pub quiet_fallback: bool,
 }
 
+/// Result of taking a strict, consistent `held`+`answered` snapshot for a
+/// `held_tasks.sync.v1` transaction inside one SQLite read transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CompleteHeldTasksSnapshot {
+    /// Every in-scope row was read, classified, and validated with no omissions.
+    Complete(Vec<StoredHeldTask>),
+    /// The caller is not the host's current person (no authoritative transaction).
+    NotHost,
+    /// The device is no longer paired with its authenticated keys.
+    NotAuthorized,
+    /// One or more rows were unreadable, unclassifiable, ambiguous in scope,
+    /// duplicate, or exceeded the transaction item bound. Never emit `complete: true`.
+    Incomplete(String),
+}
+
 const HELD_COLUMNS: &str =
     "SELECT h.agent, h.conversation, h.body, h.state, h.revision, c.owner, h.task, h.answer, r.person,
             h.conditional_answer_revision IS NOT NULL, h.alert_fence
@@ -489,6 +504,104 @@ impl Store {
         )?;
         held.retain(|card| card.visible_to(person));
         Ok(held)
+    }
+
+    /// Strict fail-closed snapshot of every `held` and `answered` card visible
+    /// to the authenticated host `person` on `device`, read in one SQLite
+    /// transaction. Unlike [`Self::synced_held_tasks_for`], any unreadable,
+    /// unclassifiable, orphan/ambiguous-scope, duplicate, or over-limit row
+    /// aborts completeness rather than being silently omitted.
+    pub fn complete_held_tasks_for_host(
+        &self,
+        person: &str,
+        device: &Device,
+    ) -> rusqlite::Result<CompleteHeldTasksSnapshot> {
+        let tx = self.db.unchecked_transaction()?;
+        let host: Option<String> = tx
+            .query_row(
+                "SELECT value FROM settings WHERE name = ?1",
+                params![HOST_PERSON],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if host.as_deref() != Some(person) {
+            return Ok(CompleteHeldTasksSnapshot::NotHost);
+        }
+        let paired: Option<(String, Vec<u8>, Vec<u8>)> = tx
+            .query_row(
+                "SELECT person, noise_key, device_key FROM devices WHERE id = ?1",
+                params![device.id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        if !paired.is_some_and(|(owner, noise_key, device_key)| {
+            owner == person && noise_key == device.noise_key && device_key == device.device_key
+        }) {
+            return Ok(CompleteHeldTasksSnapshot::NotAuthorized);
+        }
+
+        let mut query = tx.prepare(
+            "SELECT h.agent, h.conversation, h.body, h.state, h.revision, c.owner, h.task, h.answer, r.person,
+                    h.conditional_answer_revision IS NOT NULL, h.alert_fence
+             FROM held_tasks h
+             LEFT JOIN conversations c ON c.id = h.conversation
+             LEFT JOIN held_decision_recipients r ON r.agent=h.agent AND r.task=h.task
+             ORDER BY h.rowid",
+        )?;
+        let mut rows = query.query([])?;
+        let mut kept = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        while let Some(row) = rows.next()? {
+            let owner: Option<String> = row.get(5)?;
+            let Some(owner) = owner else {
+                return Ok(CompleteHeldTasksSnapshot::Incomplete(
+                    "a held task row has no conversation owner".into(),
+                ));
+            };
+            if owner != person {
+                continue;
+            }
+            let state_text: String = row.get(3)?;
+            let Some(state) = state_of(&state_text) else {
+                return Ok(CompleteHeldTasksSnapshot::Incomplete(format!(
+                    "a held task row has unclassifiable state {state_text:?}"
+                )));
+            };
+            if !matches!(state, HeldTaskState::Held | HeldTaskState::Answered) {
+                continue;
+            }
+            let card = match read_card(row)? {
+                Ok(card) => card,
+                Err(why) => {
+                    return Ok(CompleteHeldTasksSnapshot::Incomplete(format!(
+                        "an in-scope held task row is unreadable: {why}"
+                    )));
+                }
+            };
+            if !matches!(
+                card.info.state,
+                HeldTaskState::Held | HeldTaskState::Answered
+            ) {
+                return Ok(CompleteHeldTasksSnapshot::Incomplete(
+                    "an in-scope held task row decoded to an out-of-scope state".into(),
+                ));
+            }
+            if !card.visible_to(person) {
+                continue;
+            }
+            if !seen.insert((card.info.agent.clone(), card.info.task.as_str().to_owned())) {
+                return Ok(CompleteHeldTasksSnapshot::Incomplete(
+                    "duplicate held task key in snapshot".into(),
+                ));
+            }
+            if kept.len() >= enclos_protocol::device::MAX_HELD_TASKS_SYNC_ITEMS {
+                return Ok(CompleteHeldTasksSnapshot::Incomplete(
+                    "held task snapshot exceeds item limit".into(),
+                ));
+            }
+            kept.push(card);
+        }
+        Ok(CompleteHeldTasksSnapshot::Complete(kept))
     }
 
     /// Skip unreadable historical cards just as native card sync does;
@@ -2467,5 +2580,165 @@ mod tests {
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].held_task, None);
         assert!(store.held_tasks_for(OWNER).unwrap().is_empty());
+    }
+
+    fn paired_device(store: &Store, id: &str, person: &str, key_byte: u8) -> Device {
+        let device = Device {
+            id: id.into(),
+            name: "phone".into(),
+            person: person.into(),
+            noise_key: vec![key_byte; 32],
+            device_key: vec![key_byte.wrapping_add(1); 65],
+            push_key: vec![3; 32],
+            push_token: None,
+            paired: 1,
+            seen: None,
+            node: None,
+        };
+        store.add_device(&device).unwrap();
+        device
+    }
+
+    #[test]
+    fn complete_held_tasks_for_host_returns_exact_held_and_answered_set() {
+        let (_dir, store, home) = store();
+        store.set_host(OWNER).unwrap();
+        let host_device = paired_device(&store, "d-host", OWNER, 1);
+
+        // Empty set is Complete(vec![]).
+        assert_eq!(
+            store
+                .complete_held_tasks_for_host(OWNER, &host_device)
+                .unwrap(),
+            CompleteHeldTasksSnapshot::Complete(vec![])
+        );
+
+        // Held + answered + released: only held and answered are in-scope.
+        store
+            .report_held_tasks(
+                AGENT,
+                &home,
+                &[
+                    task("t_held", "r1"),
+                    task("t_ans", "r2"),
+                    task("t_rel", "r3"),
+                ],
+            )
+            .unwrap();
+        let ans_rev = store
+            .held_task(AGENT, "t_ans")
+            .unwrap()
+            .unwrap()
+            .info
+            .revision;
+        store
+            .answer_held_task(AGENT, "t_ans", ans_rev, "Yes")
+            .unwrap();
+        store
+            .report_held_tasks(AGENT, &home, &[task("t_held", "r1"), task("t_ans", "r2")])
+            .unwrap();
+
+        let CompleteHeldTasksSnapshot::Complete(cards) = store
+            .complete_held_tasks_for_host(OWNER, &host_device)
+            .unwrap()
+        else {
+            panic!("expected Complete snapshot");
+        };
+        let ids: Vec<(&str, HeldTaskState)> = cards
+            .iter()
+            .map(|c| (c.info.task.as_str(), c.info.state))
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                ("t_held", HeldTaskState::Held),
+                ("t_ans", HeldTaskState::Answered),
+            ]
+        );
+    }
+
+    #[test]
+    fn complete_held_tasks_for_host_fails_closed_on_unreadable_unknown_state_and_orphan_rows() {
+        let (_dir, store, home) = store();
+        store.set_host(OWNER).unwrap();
+        let host_device = paired_device(&store, "d-host", OWNER, 1);
+
+        // Unreadable body in an in-scope row.
+        store
+            .report_held_tasks(AGENT, &home, &[task("t1", "r")])
+            .unwrap();
+        store
+            .db
+            .execute(
+                "UPDATE held_tasks SET body = '{\"corrupt\":true}' WHERE task = 't1'",
+                [],
+            )
+            .unwrap();
+        assert!(matches!(
+            store
+                .complete_held_tasks_for_host(OWNER, &host_device)
+                .unwrap(),
+            CompleteHeldTasksSnapshot::Incomplete(_)
+        ));
+
+        // Unknown/unclassifiable state.
+        store
+            .report_held_tasks(AGENT, &home, &[task("t1", "r")])
+            .unwrap();
+        store
+            .db
+            .execute(
+                "UPDATE held_tasks SET state = 'later' WHERE task = 't1'",
+                [],
+            )
+            .unwrap();
+        assert!(matches!(
+            store
+                .complete_held_tasks_for_host(OWNER, &host_device)
+                .unwrap(),
+            CompleteHeldTasksSnapshot::Incomplete(_)
+        ));
+
+        // Orphan row with no conversation owner (simulating legacy/corrupt DB without FK enforcement).
+        store.db.execute("PRAGMA foreign_keys = OFF", []).unwrap();
+        store.db.execute("DELETE FROM held_tasks", []).unwrap();
+        store
+            .db
+            .execute(
+                "INSERT INTO held_tasks (agent, task, conversation, body, state, revision)
+                 VALUES (?1, 'orphan', 'missing-conv', '{}', 'held', 0)",
+                [AGENT],
+            )
+            .unwrap();
+        assert!(matches!(
+            store
+                .complete_held_tasks_for_host(OWNER, &host_device)
+                .unwrap(),
+            CompleteHeldTasksSnapshot::Incomplete(_)
+        ));
+    }
+
+    #[test]
+    fn complete_held_tasks_for_host_rejects_non_host_and_revoked_device() {
+        let (_dir, store, _home) = store();
+        store.set_host(OWNER).unwrap();
+        let host_device = paired_device(&store, "d-host", OWNER, 1);
+        let guest_device = paired_device(&store, "d-guest", "guest@example.com", 2);
+
+        assert_eq!(
+            store
+                .complete_held_tasks_for_host("guest@example.com", &guest_device)
+                .unwrap(),
+            CompleteHeldTasksSnapshot::NotHost
+        );
+
+        let mut wrong_key = host_device.clone();
+        wrong_key.noise_key = vec![9; 32];
+        assert_eq!(
+            store
+                .complete_held_tasks_for_host(OWNER, &wrong_key)
+                .unwrap(),
+            CompleteHeldTasksSnapshot::NotAuthorized
+        );
     }
 }

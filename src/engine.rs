@@ -77,7 +77,7 @@ pub use probe::TestReport;
 pub use releases::Releases;
 pub use runtime::{
     FreshDefaultSeen, INSTALL_STOP_TIME, InstallEnd, RunningWork, ServicesAfter, UpdateEnd,
-    UpdatePreflight,
+    UpdatePreflight, UpdatePreview,
 };
 pub use sandbox::{SandboxSpec, SandboxView, SessionView, StopReport};
 pub use secrets::{Grant, SecretLeft, SecretSet, SecretView};

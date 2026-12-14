@@ -67,6 +67,28 @@ jobs:
         run: |
           cargo test --release --locked --test cli init_takes_allow_default_only_in_a_debug_build | tee baseline.log
           grep -q 'test result: ok\. 1 passed' baseline.log
+      - name: Repeat the Unix proxy half-close test
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        timeout-minutes: 5
+        shell: bash
+        env:
+          ENCLOS_PROXY_HALF_CLOSE_DIAGNOSTIC: "1"
+        run: |
+          revision=$(git rev-parse HEAD)
+          pr_head='${{ github.event.pull_request.head.sha || github.sha }}'
+          echo "Testing PR head $pr_head from checkout $revision"
+          test_name=proxy::tests::a_client_done_before_it_sent_anything_still_gets_the_servers_answer::unix
+          log="$RUNNER_TEMP/proxy-half-close.log"
+          failed=0
+          for ((iteration=1; iteration<=20; iteration++)); do
+            echo "Proxy half-close iteration $iteration/20 at $revision"
+            if ! cargo test --locked --all-features --lib "$test_name" -- --exact --nocapture 2>&1 | tee "$log" ||
+               ! grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log"; then
+              echo "::error::Proxy half-close iteration $iteration/20 failed at $revision"
+              failed=1
+            fi
+          done
+          exit "$failed"
 
   systemd-units:
     strategy:
