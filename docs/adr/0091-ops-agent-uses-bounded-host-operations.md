@@ -18,7 +18,13 @@ Generic host operations and their protocol contain no runtime-specific setting n
 
 ## Consequences
 
-If accepted, the read-only slice would allow only the approved diagnostic operations. Each later change to host control would need separate approval. The existing policy and protected-path rules govern the broker. A future autonomous repair is host authority exercised on model-origin input and needs independent Security review. Read-only diagnostics can still disclose private content. Fail closed on broker restart or revoked enrollment, bound response sizes and concurrency, and make audit failures explicit. No claim is made for Seatbelt or bubblewrap until each is tested on its own platform.
+- If accepted, the read-only slice would allow only the approved diagnostic operations.
+- Each later change to host control would need separate approval.
+- The existing policy and protected-path rules govern the broker.
+- A future autonomous repair is host authority exercised on model-origin input and needs independent Security review.
+- Read-only diagnostics can still disclose private content.
+- Fail closed on broker restart or revoked enrollment, bound response sizes and concurrency, and make audit failures explicit.
+- No claim is made for Seatbelt or bubblewrap until each is tested on its own platform.
 
 ## Research
 

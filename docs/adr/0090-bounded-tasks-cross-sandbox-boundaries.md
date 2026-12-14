@@ -20,7 +20,10 @@ The generic contract is an optional versioned linked-task capability, with struc
 
 ## Consequences
 
-If accepted, this would create a bounded delegation exception to the design's non-goals. Both host and runtime boundaries need Security review. Bridge and runtime restarts, paired-device removal, host identity rotation, asymmetric revocation and retained logs need a versioned recovery design before implementation. Linux and macOS need separate evidence; no platform is proved by this proposal.
+- If accepted, this would create a bounded delegation exception to the design's non-goals.
+- Both host and runtime boundaries need Security review.
+- Bridge and runtime restarts, paired-device removal, host identity rotation, asymmetric revocation and retained logs need a versioned recovery design before implementation.
+- Linux and macOS need separate evidence; no platform is proved by this proposal.
 
 ## Research
 
