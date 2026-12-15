@@ -407,8 +407,8 @@ class CreatorAuthorization(unittest.TestCase):
             with self.subTest(task=task):
                 said = self.ask(f"project/{task}")["error"]
                 self.assertIn("No new question was sent.", said)
-                self.assertIn("Director can create a separate question and ask on it", said)
-                self.assertIn("hand the complete question to the Director without creating a blocked card", said)
+                self.assertIn("responsible agent can create a separate question and ask on it", said)
+                self.assertIn("hand the complete question to the responsible agent without creating a blocked card", said)
                 self.assertNotIn("not held", said)
                 if task == "foreign":
                     self.assertIn("did not create the target task", said)
@@ -574,7 +574,7 @@ class Hint(unittest.TestCase):
 
     def test_the_hint_routes_worker_refusals_to_the_director(self):
         self.assertIn("initial_status blocked", asks.HINT)
-        self.assertIn("hands the complete question to the Director", asks.HINT)
+        self.assertIn("hands the complete question to the responsible agent", asks.HINT)
         self.assertIn("delivery unconfirmed", asks.HINT)
 
 
@@ -629,6 +629,16 @@ class BoardRun(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(next(folder.glob("*.json")).stat().st_mode), 0o600)
         # Nothing is written to the asks file from the worker.
         self.assertFalse(os.path.exists(self.main._asks.path))
+
+    def test_worker_queue_write_failure_says_nothing_was_sent_and_recovers(self):
+        with mock.patch.object(asks.drops, "put", side_effect=OSError("queue storage unavailable")):
+            said = self.call("enclos_ask_person", GOOD)
+        self.assertIn("No new question was sent.", said["error"])
+        self.assertNotIn("responsible agent", said["error"])
+        self.assertEqual(self.kept(), [])
+        self.assertFalse(os.path.exists(self.main._asks.path))
+        self.assertEqual(self.call("enclos_ask_person", GOOD)["status"], "asked")
+        self.assertEqual(len(self.kept()), 1)
 
     def test_the_connection_applies_it_and_reads_the_held_tasks_again(self):
         self.call("enclos_ask_person", GOOD)
@@ -724,6 +734,7 @@ class BoardRun(unittest.TestCase):
         self.call("enclos_ask_person", GOOD)
         said = self.call("enclos_person_answered", {"task": "t_1"})
         self.assertEqual(said["status"], "answered")
+        self.assertIn("not confirmed", said["message"])
         self.apply()
         self.assertTrue(self.main._asks.attach(self.held["main"])[0]["ask"]["settled"])
 

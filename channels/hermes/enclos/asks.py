@@ -53,11 +53,12 @@ MAX_CHOICE_CHARS = 80
 # in every turn.
 HINT = (
     "Act on stopped kanban tasks you created first. If only the person can decide, call enclos_ask_person "
-    "on the held task you created. A worker whose ask is refused hands the complete question to the Director "
-    "without creating a blocked card. The Director can create a separate question with initial_status blocked "
-    "and ask on it in the same connected turn. Write what was tried, why it stopped and what each choice costs. "
-    "An accepted ask is queued with delivery unconfirmed. The answer comes back as the person's message naming "
-    "the task. If they answer in the conversation instead, call enclos_person_answered."
+    "on the held task you created. A worker whose ask is refused hands the complete question to the responsible "
+    "agent, without creating a blocked card. That agent can create a separate question with initial_status "
+    "blocked and ask on it in its own connected conversation. Write what was tried, why it stopped and what each "
+    "choice costs, in plain words without run numbers, hashes or board terms. An accepted ask is queued with "
+    "delivery unconfirmed. The answer comes back as the person's message naming the task. If they answer in the "
+    "conversation instead, call enclos_person_answered."
 )
 
 
@@ -455,9 +456,9 @@ async def apply_kept(adapter) -> None:
 
 
 _UNVERIFIED = "Could not verify the task's current hold or your authority to ask on it."
-_DIRECTOR_ROUTE = "The Director can create a separate question and ask on it in the Director's own connected conversation."
+_DIRECTOR_ROUTE = "The responsible agent can create a separate question and ask on it in that agent's own connected conversation."
 _CREATOR_ROUTE = "If an agent created the target task, have that agent ask on the original card while it is held."
-_WORKER_ROUTE = "If you are a worker, hand the complete question to the Director without creating a blocked card."
+_WORKER_ROUTE = "If you are a worker, hand the complete question to the responsible agent without creating a blocked card."
 
 
 class _HoldRefusal(ValueError):
@@ -563,11 +564,16 @@ def register(ctx, adapters: list, current_agent: Callable[[], Optional[str]],
                 _put_ask(adapter._asks, entry, wanted)
         except Exception as error:
             logger.info("A held-task question was refused: %s", error)
-            route = [_DIRECTOR_ROUTE, _WORKER_ROUTE]
-            if not isinstance(error, _HoldRefusal) or not error.host_created:
-                route.insert(0, _CREATOR_ROUTE)
-            return json.dumps({"error": " ".join([str(error) or type(error).__name__,
-                                                  "No new question was sent.", *route])})
+            if isinstance(error, _HoldRefusal):
+                route = [_DIRECTOR_ROUTE, _WORKER_ROUTE]
+                if not error.host_created:
+                    route.insert(0, _CREATOR_ROUTE)
+                detail = " ".join([str(error), "No new question was sent.", *route])
+            else:
+                detail = f"{str(error) or type(error).__name__}. No new question was sent."
+                if isinstance(error, ValueError) and "already wait in the local queue" in str(error):
+                    detail += " Retry when the local queue has room."
+            return json.dumps({"error": detail})
         if adapter is not None:
             try:
                 adapter._loop.call_soon_threadsafe(adapter._held.poke)
@@ -588,11 +594,13 @@ def register(ctx, adapters: list, current_agent: Callable[[], Optional[str]],
                 keep(agent, {"op": "answered", "task": task, "since": entry["since"],
                              "hold": entry.get(held_tasks.HOLD)})
                 return json.dumps({"status": "answered", "message": (
-                    "Kept for the app: the task's card stops waiting on the person once your connection to the "
-                    "app passes it on, normally within seconds.")})
+                    "Answer queued for the app; delivery is not confirmed."
+                )})
             _settle(adapter._asks, entry)
             adapter._loop.call_soon_threadsafe(adapter._held.poke)
-            return json.dumps({"status": "answered", "message": "The task's card no longer waits on the person."})
+            return json.dumps({"status": "answered", "message": (
+                "The answer is saved for this hold in the local asks file; delivery is not confirmed."
+            )})
         except Exception as error:
             return json.dumps({"error": str(error) or type(error).__name__})
 
