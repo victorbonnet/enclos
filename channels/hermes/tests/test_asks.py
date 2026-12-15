@@ -432,6 +432,19 @@ class CreatorAuthorization(unittest.TestCase):
                     conn.execute("UPDATE tasks SET status = 'ready' WHERE id = 't_1'")
         self.assertEqual(len(set(revisions)), 1)
 
+    def test_a_past_hold_id_is_not_reused_after_a_terminal_boundary(self):
+        board = self.channel._held.board
+        self.kb.create_blocked("t_1")
+        self.kb.event("t_1", "completed", None, at=1_500)
+        with self.kb.db() as conn, conn:
+            conn.execute("UPDATE tasks SET status = 'blocked' WHERE id = 't_1'")
+        [current] = board.read("main")
+        self.assertIsNone(current[held_tasks.HOLD])
+        said = self.ask("t_1")
+        self.assertIn("valid event ID for the task's current hold", said["error"])
+        self.assertFalse(self.queue.exists())
+        self.assertFalse(Path(self.channel._asks.path).exists())
+
     def test_own_target_in_a_foreign_created_parent_run(self):
         self.kb.create_blocked("parent", created_by="other", assignee="main")
         self.kb.create("target", board="project", payload={"parents": ["parent"]})

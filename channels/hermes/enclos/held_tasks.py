@@ -90,7 +90,6 @@ MAX_SINCE = 2**63 - 1
 _HOLDS = ("blocked", "gave_up")
 # The block kinds that mean the team's own schedule resolves the hold, not the person's decision.
 _TEAM_KINDS = ("capability", "dependency", "transient")
-_BOUNDS = (*_HOLDS, "unblocked", "created")
 # Hermes's loop breaker: a task blocked again for the same kind after an
 # unblock, `BLOCK_RECURRENCE_LIMIT` times, goes to `triage` with this event,
 # not to `blocked`. A `triage` task is held only when this is its latest event
@@ -101,6 +100,7 @@ _BOUNDS = (*_HOLDS, "unblocked", "created")
 _LOOP = "block_loop_detected"
 _TRIAGE_BOUNDS = (_LOOP, "created", "imported", "status", "specified", "unblocked", "promoted",
                   "promoted_manual", "completed", "archived")
+_BOUNDS = (*_HOLDS, *_TRIAGE_BOUNDS)
 # What is read of Hermes's kanban: its functions, the `Task` fields, and the
 # `task_events` columns this module's own queries name.
 _FUNCTIONS = ("list_tasks", "get_task", "unblock_task", "list_boards", "pin_first_board_resolution",
