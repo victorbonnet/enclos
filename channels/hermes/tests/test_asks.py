@@ -1499,10 +1499,8 @@ class BoardRun(unittest.TestCase):
                 self.assert_local_status(self.status(submission), expected)
                 self.assertEqual(self.kept(), [])
 
-    def test_a_terminal_status_whose_mark_fails_stays_queued_until_marked(self):
-        # The terminal status's folder sync succeeded, but the mark that says
-        # so could not be written: the queued ask is kept, and the submission
-        # reads queued until the next pass marks the status and removes it.
+    @staticmethod
+    def _failing_mark():
         original = asks.drops.write
 
         def write(path, record, **kwargs):
@@ -1510,22 +1508,102 @@ class BoardRun(unittest.TestCase):
                 raise OSError("mark failed")
             return original(path, record, **kwargs)
 
+        return write
+
+    def test_a_terminal_status_whose_mark_fails_is_settled_and_refreshed(self):
+        # The terminal status's folder sync succeeded, but the mark that says
+        # so could not be written. The sync already made the status durable:
+        # the outcome stands, the held tasks are read again for an applied
+        # ask in that same pass, and the queued ask is removed.
         for expected in ("applied", "refused"):
             with self.subTest(expected=expected):
                 self.held["main"] = [entry("t_1", 100, hold=7)]
                 submission = self.submit()
                 if expected == "refused":
                     self.held["main"] = [entry("t_1", 100, hold=9)]
-                with mock.patch.object(asks.drops, "write", side_effect=write):
+                pokes = self.pokes
+                with mock.patch.object(asks.drops, "write", side_effect=self._failing_mark()), \
+                        self.assertLogs(asks.logger, level="WARNING") as logs:
                     self.apply()
+                self.assertEqual([r.getMessage() for r in logs.records],
+                                 ["[enclos] A committed local submission status could not be marked so: mark failed"])
+                self.assertEqual(self.pokes - pokes, 1 if expected == "applied" else 0)
+                on_disk = json.loads(self.status_path(submission).read_text())
+                self.assertEqual(on_disk["status"], expected)
+                self.assertNotIn("committed", on_disk)
+                self.assertEqual(self.kept(), [])
+                self.assert_local_status(self.status(submission), expected)
+                if expected == "applied":
+                    listed = self.main._asks.attach(self.held["main"])
+                    self.assertEqual(listed[0]["ask"]["decision"], GOOD["decision"])
+                # Nothing left to settle: the next pass reads nothing again.
+                self.apply()
+                self.assertEqual(self.pokes - pokes, 1 if expected == "applied" else 0)
+
+    def test_a_terminal_status_whose_mark_and_removal_fail_is_refreshed_again_when_marked(self):
+        # The mark failed and so did the queued ask's removal: the
+        # submission reads queued (its status is not marked) until the next
+        # pass marks it, without applying or deciding it again, and that
+        # pass reads the held tasks again for an applied ask too.
+        for expected in ("applied", "refused"):
+            with self.subTest(expected=expected):
+                self.held["main"] = [entry("t_1", 100, hold=7)]
+                submission = self.submit()
+                if expected == "refused":
+                    self.held["main"] = [entry("t_1", 100, hold=9)]
+                pokes = self.pokes
+                with mock.patch.object(asks.drops, "write", side_effect=self._failing_mark()), \
+                        mock.patch.object(asks.drops, "_remove", side_effect=OSError("delete failed")), \
+                        self.assertLogs(asks.logger, level="WARNING"):
+                    self.apply()
+                refreshed = 1 if expected == "applied" else 0
+                self.assertEqual(self.pokes - pokes, refreshed)
                 on_disk = json.loads(self.status_path(submission).read_text())
                 self.assertEqual(on_disk["status"], expected)
                 self.assertNotIn("committed", on_disk)
                 self.assertEqual(len(self.kept()), 1)
                 self.assert_local_status(self.status(submission), "queued")
                 self.restart()
+                with mock.patch.object(self.main._asks, "put", side_effect=AssertionError("duplicate apply")), \
+                        mock.patch.object(asks, "_hold_ended", side_effect=AssertionError("decided again")):
+                    self.apply()
+                self.assertEqual(self.pokes - pokes, 2 * refreshed)
+                marked = json.loads(self.status_path(submission).read_text())
+                self.assertEqual(marked, {**on_disk, "committed": True})
+                self.assert_local_status(self.status(submission), expected)
+                self.assertEqual(self.kept(), [])
+
+    def test_a_status_whose_first_sync_fails_is_deferred_then_refreshed_on_retry(self):
+        # Fail closed: the terminal status was replaced but its folder sync
+        # failed, so the pass defers the submission and reads nothing again.
+        # The next pass commits the kept outcome and, for an applied ask,
+        # reads the held tasks again.
+        folder = self.main._path + ".asks"
+        original = asks.drops.sync_folder
+        for expected in ("applied", "refused"):
+            with self.subTest(expected=expected):
+                self.held["main"] = [entry("t_1", 100, hold=7)]
+                submission = self.submit()
+                if expected == "refused":
+                    self.held["main"] = [entry("t_1", 100, hold=9)]
+                pokes = self.pokes
+                failed: list = []
+
+                def sync_folder(path):
+                    if path == folder and not failed:
+                        failed.append(path)
+                        raise OSError("folder sync failed")
+                    return original(path)
+
+                with mock.patch.object(asks.drops, "sync_folder", side_effect=sync_folder):
+                    self.apply()
+                self.assertEqual(self.pokes, pokes)
+                self.assertEqual(len(self.kept()), 1)
+                self.assert_local_status(self.status(submission), "queued")
+                self.restart()
                 with mock.patch.object(self.main._asks, "put", side_effect=AssertionError("duplicate apply")):
                     self.apply()
+                self.assertEqual(self.pokes - pokes, 1 if expected == "applied" else 0)
                 self.assertIs(json.loads(self.status_path(submission).read_text())["committed"], True)
                 self.assert_local_status(self.status(submission), expected)
                 self.assertEqual(self.kept(), [])
@@ -1533,8 +1611,9 @@ class BoardRun(unittest.TestCase):
     def test_a_mark_whose_own_folder_sync_fails_still_reports_the_committed_result(self):
         # The terminal status's folder sync succeeded; the mark replaced it,
         # but the folder's next sync failed. The mark says only that the
-        # earlier sync succeeded, which it did: the result is reported, and
-        # the queued ask is removed at the next pass.
+        # earlier sync succeeded, which it did: the result is reported, the
+        # queued ask is removed in the same pass, and an applied ask has the
+        # held tasks read again.
         folder = self.main._path + ".asks"
         original = asks.drops.sync_folder
         for expected in ("applied", "refused"):
@@ -1552,18 +1631,16 @@ class BoardRun(unittest.TestCase):
                             raise OSError("folder sync failed")
                     return original(path)
 
-                with mock.patch.object(asks.drops, "sync_folder", side_effect=sync_folder):
+                pokes = self.pokes
+                with mock.patch.object(asks.drops, "sync_folder", side_effect=sync_folder), \
+                        self.assertLogs(asks.logger, level="WARNING"):
                     self.apply()
                 # The first sync was the terminal status's, the second the mark's.
                 self.assertEqual([(s["status"], s.get("committed")) for s in syncs],
                                  [(expected, None), (expected, True)])
-                self.assertEqual(len(self.kept()), 1)
-                self.assert_local_status(self.status(submission), expected)
-                self.restart()
-                with mock.patch.object(self.main._asks, "put", side_effect=AssertionError("duplicate apply")):
-                    self.apply()
-                self.assert_local_status(self.status(submission), expected)
+                self.assertEqual(self.pokes - pokes, 1 if expected == "applied" else 0)
                 self.assertEqual(self.kept(), [])
+                self.assert_local_status(self.status(submission), expected)
 
     def _settle_during_snapshot(self, submission, settle):
         """Patches the store's reads so that `settle` runs once, in the status

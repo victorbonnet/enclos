@@ -566,8 +566,9 @@ def _snapshot(folder: str, submission: str) -> Optional[dict[str, Any]]:
     status is terminal and says it is `committed`: one the connection wrote
     only after the terminal status's folder sync succeeded, so that a queued
     ask whose removal failed hides no committed result. A terminal status
-    without it may not be committed yet (its folder's sync failed, and the
-    next pass commits it again). A deferred status without its queued ask
+    without it may not be committed yet (its folder's sync failed, or its
+    mark and then the queued ask's removal failed, and the next pass commits
+    and marks it again). A deferred status without its queued ask
     has nothing left to retry it: the store is then unavailable, never a
     pending status."""
     queued_name, status_name = submission + drops.SUBMISSION_SUFFIX, submission + ".status"
@@ -689,7 +690,9 @@ async def apply_kept(adapter) -> None:
     """A pass of the agent's connection (`drops.watch`): applies what its
     board runs kept against a reading taken after listing the batch. A failed
     or partial listing defers tracked submissions that have no apply receipt.
-    A terminal status is committed before the drop can be removed."""
+    A terminal status is committed before the drop can be removed. The held
+    tasks are read again after a pass that saved an ask, and after one that
+    finishes a submission whose ask an earlier pass saved."""
     folder = drops.folder(adapter._path, "asks")
     if not os.path.isdir(folder):
         return
@@ -793,11 +796,17 @@ def _commit(path: str, record: dict[str, Any]) -> None:
     """Marks the terminal status `record` at `path`, whose folder sync has
     succeeded, `committed`, so that a reader (`_snapshot`) reports it even
     while its queued ask is still there (its removal failed). Written as
-    durably as the status; a status already marked is left as it is. Raises
-    OSError when the mark cannot be written: the queued ask is then kept,
-    and the next pass marks it again."""
-    if record.get("committed") is not True:
+    durably as the status; a status already marked is left as it is. The
+    mark only covers a failed removal: the sync already made the status
+    durable, so a mark that cannot be written is logged and the outcome
+    stands, and the queued ask is removed all the same. Should that removal
+    fail too, the submission reads queued until the next pass marks it."""
+    if record.get("committed") is True:
+        return
+    try:
         drops.write(path, {**record, "committed": True})
+    except OSError as error:
+        logger.warning("[enclos] A committed local submission status could not be marked so: %s", error)
 
 
 def _apply_submission(asks: Asks, folder: str, submission: str, record: dict[str, Any],
@@ -818,11 +827,13 @@ def _apply_submission(asks: Asks, folder: str, submission: str, record: dict[str
     if previous is not None and previous["status"] in _TERMINAL:
         # Also covers a previous replace that succeeded before directory sync
         # failed, and a queued ask whose removal failed after its commit.
+        # The kept outcome is returned again, so that an ask a pass saved
+        # but could not finish still has the held tasks read again.
         drops.sync_folder(folder)
         _commit(status_path, previous)
         if previous["status"] == "applied":
             asks.forget_receipt(submission)
-        return "done"
+        return previous["status"]
 
     def defer() -> str:
         if previous is None:
