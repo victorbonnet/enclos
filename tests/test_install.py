@@ -27,6 +27,7 @@ LINUX_ASSETS = {
 }
 RELEASES = "https://github.com/victorbonnet/enclos/releases"
 UPGRADE_GUIDE = "https://github.com/victorbonnet/enclos/blob/main/docs/release-notes/0.6.0.md#upgrading"
+ISSUES_NEW = "https://github.com/victorbonnet/enclos/issues/new"
 # A Linux host the installer supports: Ubuntu 24.04's systemd.
 SYSTEMD_255 = "systemd 255 (255.4-1ubuntu8)\n+PAM +AUDIT +SELINUX\n"
 LINUX = {"OS": "Linux", "ARCH": "x86_64", "SYSTEMD": SYSTEMD_255}
@@ -241,6 +242,18 @@ class InstallerTests(unittest.TestCase):
         self.assertNotIn("\nNext", result.stdout)
         self.assertNotIn("enclos init", result.stdout + result.stderr)
 
+    def assert_interrupted_install_guidance(self, result, prefix):
+        self.assert_upgrade_guidance(result)
+        self.assertIn(
+            f"Leftover artifacts from a previous or interrupted install were found in {prefix}/bin and left untouched.\n",
+            result.stdout,
+        )
+        self.assertIn(
+            "If you are unsure whether an earlier install or migration completed, stop, leave all enclos files and running processes untouched, and open an issue for help:\n"
+            f"  {ISSUES_NEW}\n",
+            result.stdout,
+        )
+
     def test_installs_the_latest_release_from_a_file_or_a_pipe(self):
         for piped in (False, True):
             with self.subTest(piped=piped):
@@ -294,6 +307,8 @@ class InstallerTests(unittest.TestCase):
         self.assertNotEqual(binary.read_bytes(), b"existing installation\n")
         self.assertEqual(sorted(p.name for p in binary.parent.iterdir()), ["enclos", "old"])
         self.assert_upgrade_guidance(result)
+        self.assertNotIn("Leftover artifacts", result.stdout)
+        self.assertNotIn(ISSUES_NEW, result.stdout)
 
     def test_existing_state_or_config_without_a_binary_gets_upgrade_guidance(self):
         custom = self.root / "custom state"
@@ -340,18 +355,23 @@ class InstallerTests(unittest.TestCase):
     def test_previous_binary_or_staging_artifact_alone_gets_upgrade_guidance(self):
         prefix = self.root / "custom prefix"
         binary = self.installed_binary(prefix)
-        for relative in ("enclos.previous", ".enclos-install.Abc123/enclos"):
-            with self.subTest(artifact=relative):
-                artifact = binary.parent / relative
-                artifact.parent.mkdir(parents=True, exist_ok=True)
-                artifact.write_bytes(b"old executable\n")
-                result = self.run_installer("--prefix", prefix)
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assert_upgrade_guidance(result)
-                self.assertEqual(binary.read_bytes(), fake_enclos())
-                self.assertEqual(artifact.read_bytes(), b"old executable\n")
-                binary.unlink()
-                artifact.unlink()
+        for with_existing_binary in (False, True):
+            for relative in ("enclos.previous", ".enclos-install.Abc123/enclos"):
+                with self.subTest(artifact=relative, with_existing_binary=with_existing_binary):
+                    if with_existing_binary:
+                        self.seed_existing_binary(prefix)
+                    artifact = binary.parent / relative
+                    artifact.parent.mkdir(parents=True, exist_ok=True)
+                    artifact.write_bytes(b"old executable\n")
+                    result = self.run_installer("--prefix", prefix)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assert_interrupted_install_guidance(result, prefix)
+                    self.assertEqual(binary.read_bytes(), fake_enclos())
+                    self.assertEqual(artifact.read_bytes(), b"old executable\n")
+                    binary.unlink()
+                    artifact.unlink()
+                    if artifact.parent != binary.parent:
+                        artifact.parent.rmdir()
 
     def test_no_release_yet_is_said_and_nothing_is_downloaded(self):
         for url in (RELEASES, RELEASES + "/"):
