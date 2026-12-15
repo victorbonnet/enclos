@@ -8,6 +8,9 @@ use super::{RunState, ServiceError, ServiceLabel, ServiceManager, ServiceStatus,
 #[derive(Default)]
 pub struct FakeServices {
     pub started: RefCell<Vec<ServiceUnit>>,
+    /// The process each `status` of a started label finds, the next first;
+    /// once used up, such a label is loaded and does not run.
+    pub pids: RefCell<std::collections::VecDeque<u32>>,
     pub stopped: RefCell<Vec<ServiceLabel>>,
     /// Starts of labels ending with this fail.
     pub refuse: RefCell<Option<String>>,
@@ -236,7 +239,10 @@ impl ServiceManager for FakeServices {
             return Ok(ServiceStatus::NotLoaded);
         }
         Ok(if self.started.borrow().iter().any(|u| u.label == *label) {
-            ServiceStatus::Loaded
+            match self.pids.borrow_mut().pop_front() {
+                Some(pid) => ServiceStatus::Running { pid },
+                None => ServiceStatus::Loaded,
+            }
         } else {
             ServiceStatus::NotLoaded
         })

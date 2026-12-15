@@ -58,6 +58,8 @@ mod policy;
 mod questions;
 #[path = "routines.rs"]
 mod routines;
+#[path = "runtime_updates.rs"]
+mod runtime_updates;
 #[path = "runtime_usage.rs"]
 mod runtime_usage;
 #[path = "served.rs"]
@@ -296,6 +298,8 @@ struct Hub {
     watch: Option<AgentWatch>,
     provisioning: Option<Host>,
     provisioning_busy: Mutex<HashSet<String>>,
+    /// Runtime updates previewed and running for devices (ADR 0074).
+    runtime_updates: Mutex<runtime_updates::RuntimeUpdates>,
     /// Host pause/resume seam (slice A wire).
     pausing: Option<Arc<dyn Pausing>>,
     /// Single-flight guard for pause/resume operations per bridge.
@@ -894,6 +898,7 @@ impl Hub {
             watch: None,
             provisioning: None,
             provisioning_busy: Mutex::new(HashSet::new()),
+            runtime_updates: Mutex::new(Default::default()),
             pausing: None,
             pausing_busy: AtomicBool::new(false),
             pause_devices: Mutex::new(HashMap::new()),
@@ -4290,6 +4295,26 @@ fn run_session(
                     }))?,
                 }
             }
+            FromDevice::RuntimeUpdatePreview { sandbox } => {
+                if let Err(error) =
+                    hub.begin_update_preview(store, &sandbox, message.id, device, person)
+                {
+                    link.send(ToDevice::Error(error))?;
+                }
+            }
+            FromDevice::RuntimeUpdate { sandbox, preview } => {
+                match hub.begin_update(store, &sandbox, &preview, message.id, device, person) {
+                    Ok(Some(state)) => link.send(ToDevice::RuntimeUpdateState(state))?,
+                    Ok(None) => {}
+                    Err(error) => link.send(ToDevice::Error(error))?,
+                }
+            }
+            FromDevice::RuntimeUpdateStatus { sandbox, operation } => {
+                match hub.update_status(store, &sandbox, operation, message.id, device, person) {
+                    Ok(state) => link.send(ToDevice::RuntimeUpdateState(state))?,
+                    Err(error) => link.send(ToDevice::Error(error))?,
+                }
+            }
             FromDevice::Pause {
                 revision,
                 sandboxes,
@@ -6177,6 +6202,7 @@ mod connection_end_tests {
     mod artefacts_tests;
     mod incoming_tests;
     mod restart_tests;
+    mod runtime_update_tests;
 
     /// A bridge on a free port of the loopback, serving `lab/main`, whose
     /// plugin listens at `<folder>/main.sock`, with the transport's WhoIs

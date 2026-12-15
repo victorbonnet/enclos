@@ -259,10 +259,78 @@ fn refused_after(
         .unwrap_err()
         .to_string();
     assert!(said.contains(expected), "{said}");
+    // The update the person confirmed, held to the preview by its digest.
+    let refused = engine
+        .update_runtime_previewed(&alice(), name, &preview.digest(), None)
+        .unwrap_err();
+    assert!(
+        matches!(refused, Error::UpdatePreviewChanged { .. }),
+        "{refused}"
+    );
     assert_eq!(spawned.get(), 0, "no updater ran");
     assert!(fake.stopped.borrow().is_empty(), "nothing stopped");
     assert_eq!(fake.started.borrow().len(), started, "nothing started");
     assert_eq!(untouched(engine, name), before);
+}
+
+/// An unchanged sandbox reads to the same digest each time, and the update
+/// held to it runs, once: what it left (another stop, another start) is
+/// told by whoever previews again.
+#[test]
+fn an_update_held_to_an_unchanged_preview_runs() {
+    let (_dir, mut engine, _fake, name) = running_hermes("0.23.1");
+    let spawned = no_updater_yet(&mut engine);
+    let digest = engine.preview_runtime_update(&name).unwrap().digest();
+    assert_eq!(digest.len(), 64);
+    assert_eq!(
+        engine.preview_runtime_update(&name).unwrap().digest(),
+        digest
+    );
+    assert!(!engine.update_may_run(&name));
+    let end = done(
+        engine
+            .update_runtime_previewed(&alice(), &name, &digest, None)
+            .unwrap(),
+    );
+    assert!(end.succeeded, "{end:?}");
+    assert_eq!(spawned.get(), 1);
+    assert_eq!(end.services, crate::engine::ServicesAfter::StartedAgain);
+    assert!(!engine.held_down_by_pause(&name).unwrap());
+}
+
+/// A change after the update read the preview's sandbox again and before it
+/// stops anything is refused the same way, with nothing stopped.
+#[test]
+fn a_previewed_update_refuses_a_session_opened_while_it_gets_ready() {
+    let (_dir, mut engine, fake, name) = running_hermes("0.23.1");
+    let spawned = no_updater_yet(&mut engine);
+    let digest = engine.preview_runtime_update(&name).unwrap().digest();
+    let job = Rc::new(spawn_unmarked(std::process::Command::new("/bin/sleep").arg("30")).unwrap());
+    let opened = Rc::new(Cell::new(None));
+    let (kept, held) = (Rc::clone(&opened), Rc::clone(&job));
+    at_each_step(&mut engine, move |engine, at| {
+        if at == UpdateAt::Ready && kept.get().is_none() {
+            kept.set(Some(record_session(
+                engine,
+                &"home".parse().unwrap(),
+                &held,
+            )));
+        }
+    });
+    let refused = engine
+        .update_runtime_previewed(&alice(), &name, &digest, None)
+        .unwrap_err();
+    assert!(
+        matches!(refused, Error::UpdatePreviewChanged { .. }),
+        "{refused}"
+    );
+    assert_eq!(spawned.get(), 0);
+    assert!(fake.stopped.borrow().is_empty());
+    end_session(&engine, opened.get().expect("a session opened"));
+    drop(engine);
+    let mut job = Rc::into_inner(job).expect("the engine's barrier is gone");
+    job.kill().unwrap();
+    job.wait().unwrap();
 }
 
 fn rewrite_record(engine: &Engine, name: &SandboxName, change: impl Fn(&mut SandboxRecord)) {
@@ -579,4 +647,67 @@ fn a_preview_and_its_check_are_refused_while_an_update_claim_is_held_before_laun
         );
     }
     drop(earlier);
+}
+
+/// Refusals that came before anything was stopped say so by their kind: a
+/// policy change that waits when the confirmation is read.
+#[test]
+fn a_previewed_update_that_changed_nothing_says_so() {
+    let (_dir, mut engine, fake, name) = running_hermes("0.23.1");
+    let spawned = no_updater_yet(&mut engine);
+    let digest = engine.preview_runtime_update(&name).unwrap().digest();
+    // An open session under rules the edit changes keeps the edit waiting.
+    let mut job = spawn_unmarked(std::process::Command::new("/bin/sleep").arg("30")).unwrap();
+    let session = record_session(&engine, &name, &job);
+    let mut open = engine.state.sessions(&name, true).unwrap().remove(0);
+    open.compiled = Some("/compiled/at-launch.sb".into());
+    crate::engine::tests::sandbox::put(&engine, &open);
+    let current = engine.layout.read_policy(name.as_str()).unwrap();
+    let edited = format!("{current}\n[resources]\nopen_files = 512\n");
+    let applied = done(
+        engine
+            .policy_edit(&alice(), &name, &current, &edited, Confirm::Ask)
+            .unwrap(),
+    );
+    assert!(matches!(
+        applied.outcome,
+        crate::engine::ChangeOutcome::Pending(_)
+    ));
+    let refused = engine
+        .update_runtime_previewed(&alice(), &name, &digest, None)
+        .unwrap_err();
+    assert!(
+        matches!(&refused, Error::UpdateNotStarted { error } if matches!(**error, Error::PolicyPending { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(spawned.get(), 0);
+    assert!(fake.stopped.borrow().is_empty());
+    end_session(&engine, session);
+    drop(engine);
+    job.kill().unwrap();
+    job.wait().unwrap();
+}
+
+/// Services are said to run only when the same processes are there after
+/// they settled.
+#[test]
+fn services_that_do_not_stay_up_are_not_said_to_run() {
+    let (_dir, engine, fake, name) = running_hermes("0.23.1");
+    let soon = std::time::Duration::from_millis(1);
+    let stays_up = |first: u32, then: u32| {
+        let each = engine.installed_labels(&name).unwrap().len();
+        assert!(each > 0);
+        let mut pids = vec![first; each];
+        pids.extend(vec![then; each]);
+        *fake.pids.borrow_mut() = pids.into();
+        let limit = std::time::Duration::ZERO;
+        engine.services_keep_running(&name, soon, limit).unwrap()
+    };
+    assert!(stays_up(7, 7));
+    assert!(!stays_up(7, 8), "started again in between");
+    fake.pids.borrow_mut().clear();
+    assert!(
+        !engine.services_keep_running(&name, soon, soon).unwrap(),
+        "installed and not running"
+    );
 }
