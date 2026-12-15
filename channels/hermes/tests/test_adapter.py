@@ -113,6 +113,7 @@ def setUpModule():
 
 
 from enclos import held_tasks, protocol, questions, runtime_approvals, task_events  # noqa: E402
+from test_protocol import hermes_like_silence  # noqa: E402
 
 TOKEN = "t" * 64
 
@@ -669,7 +670,7 @@ class AdapterTest(unittest.IsolatedAsyncioTestCase):
         await self.hello(reader, writer)
         before = len(self.adapter._outbox.pending())
         for text in ["[SILENT]", "SILENT", "NO_REPLY", "NO REPLY", "  **[silent**\n", "No-reply.",
-                     "[\N{ZERO WIDTH SPACE}SILENT]"]:
+                     "[\N{ZERO WIDTH SPACE}SILENT]", "[静默]", "沉默。", "【审核】"]:
             with self.subTest(text):
                 result = await self.adapter.send("c-1", text, "m1")
                 self.assertTrue(result.success)
@@ -677,6 +678,32 @@ class AdapterTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(self.adapter._outbox.pending()), before)
         # Words, and Markdown whose letters alone spell a marker, go as written.
         for n, text in enumerate(["Nothing new since 9:00; I stay silent.", "No\n---\nReply"], 1):
+            with self.subTest(text):
+                result = await self.adapter.send("c-1", text, "m1")
+                self.assertIsNotNone(result.message_id)
+                sent = json.loads(await asyncio.wait_for(reader.readline(), 5))
+                self.assertEqual(sent["text"], text)
+                self.assertEqual(len(self.adapter._outbox.pending()), before + n)
+        writer.close()
+
+    async def test_with_hermess_reading_words_on_separate_lines_still_go(self):
+        # Hermes's own reading in place, which takes `No\nReply` for
+        # `NO REPLY`: genuine silences, English and localized, are still not
+        # sent, and `No` and `Reply` on separate lines reach the app as written.
+        native = patch.object(protocol, "_hermes_silence", hermes_like_silence)
+        native.start()
+        self.addCleanup(native.stop)
+        self.assertTrue(hermes_like_silence("No\nReply"))
+        reader, writer = await self.bridge()
+        await self.hello(reader, writer)
+        before = len(self.adapter._outbox.pending())
+        for text in ["[SILENT]", "NO_REPLY", "[\nSILENT\n]", "[静默]", "[审核]"]:
+            with self.subTest(text):
+                result = await self.adapter.send("c-1", text, "m1")
+                self.assertTrue(result.success)
+                self.assertIsNone(result.message_id)
+                self.assertEqual(len(self.adapter._outbox.pending()), before)
+        for n, text in enumerate(["No\nReply", "No\n\nReply", "No\r\nReply"], 1):
             with self.subTest(text):
                 result = await self.adapter.send("c-1", text, "m1")
                 self.assertIsNotNone(result.message_id)
@@ -694,7 +721,8 @@ class AdapterTest(unittest.IsolatedAsyncioTestCase):
         path = os.path.join(self.dir, "report.txt")
         with open(path, "w") as f:
             f.write("synthetic report")
-        for caption, text in [("[SILENT]", ""), ("[\N{ZERO WIDTH SPACE}SILENT]", ""),("No\n---\nReply", "No\n---\nReply")]:
+        for caption, text in [("[SILENT]", ""), ("[\N{ZERO WIDTH SPACE}SILENT]", ""), ("[静默]", ""),
+                              ("No\n---\nReply", "No\n---\nReply")]:
             with self.subTest(caption):
                 result = await self.adapter.send_document("c-1", path, caption=caption)
                 self.assertTrue(result.success)
