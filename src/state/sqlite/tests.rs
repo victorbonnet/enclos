@@ -347,6 +347,20 @@ fn rejects_an_outdated_schema() {
 }
 
 #[test]
+fn outdated_schema_error_gives_safe_stop_guidance() {
+    let (_dir, store) = store();
+    Connection::open(&store.db).unwrap();
+    let err = store.list().unwrap_err();
+    assert!(matches!(err, StateError::OutdatedSchema { found: 0, .. }));
+    let rendered = err.to_string();
+    assert!(!rendered.contains("Run `enclos init` to upgrade it"));
+    assert!(!rendered.contains("Run enclos init to upgrade it"));
+    assert!(rendered.contains("Stop and leave the installation as it is"));
+    assert!(rendered.contains("Do not run `enclos init`"));
+    assert!(rendered.contains("https://github.com/victorbonnet/enclos/issues/new"));
+}
+
+#[test]
 fn rejects_a_newer_schema() {
     let (_dir, store) = store();
     let conn = Connection::open(&store.db).unwrap();
