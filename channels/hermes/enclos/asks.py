@@ -22,6 +22,15 @@ the ask (or the answer) in a folder beside the agent's socket (`drops`).
 The agent's connection applies queued records to the file after checking
 the hold again (`apply_kept`). Neither local admission path confirms delivery.
 
+Hermes workers can pull local submission status using `enclos_ask_status`.
+Queued means admitted locally, deferred means processing must retry, applied
+means the ask was saved for its original hold, and refused means that hold
+ended before the ask was saved. Terminal records are kept for seven days
+and pending records keep their slots until processed.
+This is pull-only and does not establish timely wake, app receipt, phone
+delivery, viewing, or the cause of the original incident. OpenClaw held-task
+support is unavailable.
+
 The same file keeps, for the same hold, what `held_tasks.Manager` must still
 know after a restart: that a list the bridge acknowledged carried it (`shown`).
 A file that cannot be read is never written over: every call reads it first
@@ -36,11 +45,17 @@ import os
 import tempfile
 import threading
 import time
+import uuid
 from typing import Any, Callable, Optional
 
 from . import drops, held_tasks, visible
 
 logger = logging.getLogger(__name__)
+
+_PULL_ONLY = (
+    "Hermes only. Status is pull-only and reports local processing. It does not confirm a timely wake, "
+    "app receipt, phone delivery, or viewing, and is not evidence of the original incident cause."
+)
 
 # The bridge's bounds (`HeldTaskAsk::normalized`), checked here so the agent
 # is told rather than cut.
@@ -119,15 +134,18 @@ class Asks:
         try:
             with os.fdopen(handle, "w", encoding="utf-8") as file:
                 json.dump(data, file)
-            os.chmod(temporary, 0o600)
+                file.flush()
+                os.fsync(file.fileno())
             os.replace(temporary, self.path)
             self._had_file = True
+            drops.sync_folder(folder)
         except BaseException:
             with _quiet():
                 os.unlink(temporary)
             raise
 
-    def put(self, task: str, since: int, ask: dict[str, Any], hold: Optional[int] = None) -> None:
+    def put(self, task: str, since: int, ask: dict[str, Any], hold: Optional[int] = None, *,
+            submission: Optional[str] = None) -> None:
         """Keeps `ask` for `task`'s hold since `since`, whose event is `hold`
         (`held_tasks.HOLD`, None when the board has none), replacing any
         earlier one, stamped `asked` so the same words asked again read as a
@@ -142,8 +160,28 @@ class Asks:
                      and before.get("shown") is True else {})
             data[task] = {"since": since, **_hold(hold), "at": now, "ask": {**ask, "asked": int(now * 1000)},
                           **marks}
+            if submission is not None:
+                # The receipt is saved atomically with the ask and survives
+                # pruning, settling, or replacement of the task's question.
+                data["\n" + submission] = {"task": task, "since": since, **_hold(hold)}
             self._write(data)
             self._wrote(task)
+
+    def receipt(self, submission: str, identity: dict[str, Any]) -> bool:
+        with self._lock:
+            receipt = self._read().get("\n" + submission)
+            if receipt is None:
+                return False
+            if receipt != identity:
+                raise OSError("the held ask receipt does not match the submission")
+            drops.sync_folder(os.path.dirname(self.path) or ".")
+            return True
+
+    def forget_receipt(self, submission: str) -> None:
+        with self._lock:
+            data = self._read()
+            if data.pop("\n" + submission, None) is not None:
+                self._write(data)
 
     def settle(self, task: str, since: int, title: str, reason: str = "", hold: Optional[int] = None,
                alone: bool = False) -> None:
@@ -194,6 +232,9 @@ class Asks:
             matching: dict[str, dict[str, Any]] = {}
             kept: dict[str, Any] = {}
             for task, value in data.items():
+                if task.startswith("\n"):
+                    kept[task] = value
+                    continue
                 entry = current.get(task)
                 if entry is not None and _same_hold(value, entry["since"], entry.get(held_tasks.HOLD),
                                                     entry.get(held_tasks.ALONE, False)):
@@ -363,6 +404,71 @@ def validate(args: dict[str, Any]) -> tuple[str, dict[str, Any]]:
 # a worker asks about one task at a time, and its connection applies them
 # within seconds.
 MAX_KEPT = 50
+MAX_SUBMISSIONS = 500
+STATUS_RETENTION = 7 * 24 * 60 * 60
+_TERMINAL = ("applied", "refused")
+
+
+def _identity(record: dict[str, Any]) -> dict[str, Any]:
+    task = _line(record.get("task"), "the task's id", 256)
+    since, hold = record.get("since"), record.get("hold")
+    if (task != record["task"] or type(since) is not int or not 0 <= since <= held_tasks.MAX_SINCE
+            or not _valid_hold_id(hold) or hold > held_tasks.MAX_SINCE):
+        raise ValueError("invalid submission hold identity")
+    return {"task": task, "since": since, "hold": hold}
+
+
+def _optional_record(path: str) -> Optional[dict[str, Any]]:
+    try:
+        return drops.read(path)
+    except FileNotFoundError:
+        return None
+    except (ValueError, RecursionError) as error:
+        raise OSError("the local submission store contains a malformed record") from error
+
+
+def _status(path: str) -> Optional[dict[str, Any]]:
+    record = _optional_record(path)
+    if record is None:
+        return None
+    try:
+        _identity(record)
+        state = record["status"]
+        if state == "deferred" and "finished" not in record:
+            return record
+        if state in _TERMINAL and type(record.get("finished")) is int and record["finished"] >= 0:
+            return record
+    except (KeyError, ValueError):
+        pass
+    raise OSError("the local submission store contains an invalid status")
+
+
+def _reserve_status(folder: str) -> None:
+    """Reserve one slot at admission, with the drop itself as queued status."""
+    names = os.listdir(folder)
+    suffix = drops.SUBMISSION_SUFFIX
+    pending = {name[:-len(suffix)] for name in names
+               if name.endswith(suffix) and drops.SUBMISSION_ID.fullmatch(name[:-len(suffix)])}
+    cutoff = time.time() - STATUS_RETENTION
+    for name in names:
+        if name.startswith(".drop-"):
+            # A writer killed before rename can leave its temporary file.
+            os.unlink(os.path.join(folder, name))
+            continue
+        if not name.endswith(".status") or not drops.SUBMISSION_ID.fullmatch(name[:-7]):
+            continue
+        submission = name[:-7]
+        path = os.path.join(folder, name)
+        record = _status(path)
+        if record is None:
+            continue
+        if (submission not in pending and record["status"] in _TERMINAL
+                and record["finished"] <= cutoff):
+            os.unlink(path)
+        else:
+            pending.add(submission)
+    if len(pending) >= MAX_SUBMISSIONS:
+        raise OSError("the local submission status store is full")
 
 
 def _put_ask(asks: "Asks", entry: dict[str, Any], ask: dict[str, Any]) -> None:
@@ -414,10 +520,8 @@ _UNSAVED: set[str] = set()
 async def apply_kept(adapter) -> None:
     """A pass of the agent's connection (`drops.watch`): applies what its
     board runs kept against a reading taken after listing the batch. A failed
-    listing defers the batch. On a partial read only fresh matching holds can
-    be applied. Other records wait for a complete read before refusal.
-    Without a board, nothing kept can be checked: it is
-    removed. An ask the asks file cannot save waits for the next pass."""
+    or partial listing defers tracked submissions that have no apply receipt.
+    A terminal status is committed before the drop can be removed."""
     folder = drops.folder(adapter._path, "asks")
     if not os.path.isdir(folder):
         return
@@ -428,21 +532,41 @@ async def apply_kept(adapter) -> None:
         board = adapter._held.board
         held = None
         partial = False
+        waiting: set[str] = set()
 
-        def handle(record: dict[str, Any]) -> bool:
+        def handle(record: dict[str, Any], name: str) -> bool:
             nonlocal held, partial, deferred
-            if board is None:
-                raise ValueError("this Hermes has no kanban board the app can read")
             # drops.take has already fixed the batch before calling this handler.
-            if held is None:
+            if held is None and board is None:
+                held, partial = {}, True
+            elif held is None:
                 try:
                     reading = held_tasks._fresh(board.read, adapter._agent)
-                    partial = not getattr(reading, "current", getattr(board, "current", True))
                     cached = getattr(reading, "cached", ())
+                    partial = bool(cached) or not getattr(reading, "current", getattr(board, "current", True))
                     held = {entry["task"]: entry for entry in reading if entry["task"] not in cached}
-                except Exception as error:
-                    # A listing error is never a refusal of this worker's record.
-                    raise OSError("the task boards could not be read") from error
+                except Exception:
+                    held, partial = {}, True
+            task = record.get("task")
+            if isinstance(task, str) and task in waiting:
+                raise drops.Deferred
+            if name.endswith(drops.SUBMISSION_SUFFIX):
+                submission = name[:-len(drops.SUBMISSION_SUFFIX)]
+                try:
+                    with drops.locked(folder):
+                        if not os.path.lexists(os.path.join(folder, name)):
+                            return True
+                        outcome = _apply_submission(adapter._asks, folder, submission, record, held, partial, board)
+                except OSError:
+                    outcome = "deferred"
+                if outcome == "deferred":
+                    if isinstance(task, str):
+                        waiting.add(task)
+                    deferred = True
+                    raise drops.Deferred
+                if outcome == "applied":
+                    applied.append(record["task"])
+                return True
             try:
                 apply(adapter._asks, record, held)
             except ValueError:
@@ -453,13 +577,13 @@ async def apply_kept(adapter) -> None:
             applied.append(record.get("task"))
             return True
 
-        drops.take(folder, handle, MAX_KEPT, "ask on a held task")
+        drops.take(folder, handle, MAX_KEPT, "ask on a held task", named=True)
 
     name = getattr(adapter, "name", "enclos")
     try:
         await asyncio.to_thread(take)
         if deferred:
-            raise OSError("some task boards are unavailable")
+            raise OSError("the task board or local ask storage is unavailable")
     except OSError as error:
         # The asks file cannot be read or written, which the held tasks say too.
         (logger.debug if name in _UNSAVED else logger.warning)(
@@ -471,6 +595,86 @@ async def apply_kept(adapter) -> None:
         if applied:
             logger.info("[%s] %d asks on held tasks made in a board run were kept", name, len(applied))
             adapter._held.poke()
+
+
+def _hold_ended(board, ref: str) -> bool:
+    """Confirm absence on the native board, which can omit missing databases."""
+    if not isinstance(board, held_tasks.Board):
+        return True  # A complete read from a board implementation reporting all holds.
+    slug, task_id = board._split(ref)
+    try:
+        with contextlib.closing(board.read_only(board._path(slug))) as conn:
+            conn.execute("BEGIN")
+            task = board.kb.get_task(conn, task_id)
+            if task is None:
+                return True
+            if task.status == "triage":
+                _, bound = held_tasks._events(conn, task_id, held_tasks._TRIAGE_BOUNDS)
+                return bound is not None and bound[0] != held_tasks._LOOP
+            # The status export is optional on older Hermeses. If it is
+            # absent or empty, use the known non-hold statuses from the
+            # Hermes protocol; unknown values remain deferred.
+            statuses = getattr(board.kb, "VALID_STATUSES", ()) or (
+                "todo", "scheduled", "ready", "running", "review", "done", "archived")
+            return task.status != "blocked" and task.status in statuses
+    except Exception:
+        return False
+
+
+def _apply_submission(asks: Asks, folder: str, submission: str, record: dict[str, Any],
+                      held: dict[str, dict[str, Any]], partial: bool, board) -> str:
+    try:
+        identity = _identity(record)
+        if (record.get("submission_id") != submission or record.get("op") != "ask"
+                or record.get("status") != "queued" or not isinstance(record.get("ask"), dict)):
+            raise ValueError("invalid queued ask")
+        task, wanted = validate({**record["ask"], "task": identity["task"]})
+    except ValueError as error:
+        # A tracked drop cannot be discarded through the legacy refusal path.
+        raise OSError("the local submission queue contains an invalid ask") from error
+    status_path = os.path.join(folder, submission + ".status")
+    previous = _status(status_path)
+    if previous is not None and _identity(previous) != identity:
+        raise OSError("the local status does not match the queued ask")
+    if previous is not None and previous["status"] in _TERMINAL:
+        # Also covers a previous replace that succeeded before directory sync failed.
+        drops.sync_folder(folder)
+        if previous["status"] == "applied":
+            asks.forget_receipt(submission)
+        return "done"
+
+    def defer() -> str:
+        if previous is None:
+            drops.write(status_path, {**identity, "status": "deferred"})
+        return "deferred"
+
+    entry = held.get(task)
+    try:
+        if asks.receipt(submission, identity):
+            outcome = "applied"
+        elif ((entry is None and partial)
+              or (entry is not None and not _valid_hold_id(entry.get(held_tasks.HOLD)))):
+            return defer()
+        elif entry is not None and _same_hold(identity, entry["since"], entry[held_tasks.HOLD]):
+            asks.put(task, identity["since"], wanted, hold=identity["hold"], submission=submission)
+            outcome = "applied"
+        elif entry is None and not held_tasks._fresh(_hold_ended, board, task):
+            return defer()
+        else:
+            outcome = "refused"
+    except OSError:
+        return defer()
+    try:
+        drops.write(status_path, {**identity, "status": outcome, "finished": int(time.time())})
+    except OSError:
+        # A replace can succeed before directory sync fails. Never replace
+        # that terminal record with a deferred status.
+        if _status(status_path) is None:
+            return defer()
+        raise
+    if outcome == "applied":
+        asks.forget_receipt(submission)
+    return outcome
 
 
 _UNVERIFIED = "Could not verify the task's current hold or your authority to ask on it."
@@ -521,7 +725,7 @@ def _missing_hold(board: held_tasks.Board, profile: str, ref: str) -> _HoldRefus
 def register(ctx, adapters: list, current_agent: Callable[[], Optional[str]],
              socket_path: Callable[[], Optional[str]] = lambda: None,
              board: Callable[[], Any] = held_tasks.native) -> None:
-    """Registers the two tools. `adapters` are the connected channels; a call
+    """Registers the held-task tools. `adapters` are the connected channels; a call
     acts for the one of the agent (Hermes profile) it runs for. Where that
     agent has none in this process (a board run, which Hermes runs in a
     worker process of its own), the call reads the board itself (`board`)
@@ -569,21 +773,29 @@ def register(ctx, adapters: list, current_agent: Callable[[], Optional[str]],
             raise _HoldRefusal(_UNVERIFIED)
         raise held_tasks._fresh(_missing_hold, found, agent, task)
 
-    def keep(agent: str, record: dict[str, Any]) -> None:
+    def keep(agent: str, record: dict[str, Any], submission: Optional[str] = None) -> None:
         """Keeps `record` for the agent's connection, in another process."""
+        folder = drops.folder(drops.agent_socket(socket_path(), agent), "asks")
+        reserve = None if submission is None else lambda: _reserve_status(folder)
         try:
-            drops.put(drops.folder(drops.agent_socket(socket_path(), agent), "asks"), record, MAX_KEPT)
+            drops.put(folder, record, MAX_KEPT, submission=submission, reserve=reserve)
         except drops.Full:
             raise ValueError(f"{MAX_KEPT} asks already wait in the local queue.") from None
 
     def ask(args, **_):
+        queued = {}
         try:
             task, wanted = validate(args)
             agent, adapter = channel()
             entry = held_now(agent, adapter, task)
             if adapter is None:
-                keep(agent, {"op": "ask", "task": task, "since": entry["since"],
-                             "hold": entry.get(held_tasks.HOLD), "ask": wanted})
+                submission = uuid.uuid4().hex
+                record = {"op": "ask", "task": task, "since": entry["since"],
+                          "hold": entry.get(held_tasks.HOLD), "ask": wanted,
+                          "submission_id": submission, "status": "queued"}
+                _identity(record)
+                keep(agent, record, submission)
+                queued = {"submission_id": submission, "submission_status": "queued"}
             else:
                 _put_ask(adapter._asks, entry, wanted)
         except Exception as error:
@@ -605,9 +817,50 @@ def register(ctx, adapters: list, current_agent: Callable[[], Optional[str]],
                 # The store already accepted the ask. A closing loop cannot undo that.
                 logger.warning("Held task %s: question saved, but the channel could not be woken", task)
         logger.info("Held task %s: question accepted locally", task)
-        return json.dumps({"status": "asked", "message": (
+        message = (
             "Question queued; delivery is not confirmed. Wait for the person's answer in your conversation "
-            "with them; do not assume the question reached their device.")})
+            "with them; do not assume the question reached their device."
+        )
+        if queued:
+            message += f" A later turn can call enclos_ask_status with the submission ID. {_PULL_ONLY}"
+        return json.dumps({"status": "asked", "message": message, **queued})
+
+    def status(args, **_):
+        submission = args.get("submission_id")
+        if not isinstance(submission, str) or not drops.SUBMISSION_ID.fullmatch(submission):
+            return json.dumps({"error": "Give a valid submission ID."})
+        agent = current_agent()
+        socket = next((adapter._path for adapter in list(adapters) if adapter._agent == agent), None)
+        if socket is None and agent:
+            configured = socket_path()
+            if configured:
+                socket = drops.agent_socket(configured, agent)
+        record = None
+        try:
+            if agent and socket:
+                folder = drops.folder(socket, "asks")
+                with drops.locked(folder):
+                    pending_path = os.path.join(folder, submission + drops.SUBMISSION_SUFFIX)
+                    record = _status(os.path.join(folder, submission + ".status"))
+                    if record is None:
+                        pending = _optional_record(pending_path)
+                        if pending is not None:
+                            if (pending.get("submission_id") != submission or pending.get("op") != "ask"
+                                    or pending.get("status") != "queued"):
+                                raise ValueError("invalid queued status")
+                            record = pending
+                    if (record is not None and record["status"] in _TERMINAL
+                            and record["finished"] <= time.time() - STATUS_RETENTION
+                            and not os.path.lexists(pending_path)):
+                        record = None
+            if record is not None:
+                return json.dumps({"submission_id": submission, **_identity(record),
+                                   "status": record["status"], "message": _PULL_ONLY})
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError):
+            return json.dumps({"error": "The local submission status store is unavailable."})
+        return json.dumps({"error": "Unknown submission ID."})
 
     def answered(args, **_):
         try:
@@ -634,6 +887,7 @@ def register(ctx, adapters: list, current_agent: Callable[[], Optional[str]],
         schema={"name": "enclos_ask_person",
                 "description": ("Use when a kanban task you created is stopped (blocked, given up, or in triage) and "
                                 "only the person can decide. An accepted question is queued with delivery unconfirmed. "
+                                "A worker submission returns an ID for enclos_ask_status. "
                                 "Write for the person in plain words: no run numbers, hashes or board terms. "
                                 "Their answer comes back as their message naming the task."),
                 "parameters": {"type": "object", "properties": {
@@ -650,6 +904,17 @@ def register(ctx, adapters: list, current_agent: Callable[[], Optional[str]],
                                                 "answer in the person's own words.")},
                     "recommended": {"type": "integer", "description": "The index, from 0, of the choice you recommend."}},
                     "required": ["task", "decision", "blocked"]}})
+    description = (
+        "Read a held-task submission's status for your own profile. Queued means admitted, deferred means "
+        "waiting for retry, applied means the ask was saved for its hold, and refused means that hold ended "
+        f"before the ask was saved. {_PULL_ONLY}"
+    )
+    ctx.register_tool(
+        name="enclos_ask_status", toolset="enclos", handler=status, description=description,
+        schema={"name": "enclos_ask_status", "description": description,
+                "parameters": {"type": "object", "properties": {
+                    "submission_id": {"type": "string", "pattern": "^[0-9a-f]{32}$"}},
+                    "required": ["submission_id"]}})
     ctx.register_tool(
         name="enclos_person_answered", toolset="enclos", handler=answered,
         description="Say the person answered a held task's question in the conversation, so its card stops waiting on them.",
