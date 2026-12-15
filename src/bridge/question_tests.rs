@@ -5543,35 +5543,38 @@ fn withheld_pending_question_does_not_replay_later_history_on_each_live_message(
         }
     }
 
-    let read_messages_until_quiet =
-        |socket: &mut tungstenite::WebSocket<TcpStream>,
-         noise: &mut enclos_protocol::noise::Session| {
-            let mut got = Vec::new();
-            socket
-                .get_ref()
-                .set_read_timeout(Some(Duration::from_millis(250)))
-                .unwrap();
-            loop {
-                match socket.read() {
-                    Ok(Message::Binary(encoded)) => {
-                        let frame = decode_to_device(&noise.decrypt(&encoded).unwrap()).unwrap();
-                        if let ToDevice::Message(m) = frame.body {
-                            got.push(m);
-                        }
+    // Waits for the `expected` messages, however slow the machine, then hears
+    // whether more follow.
+    let read_messages_until_quiet = |socket: &mut tungstenite::WebSocket<TcpStream>,
+                                     noise: &mut enclos_protocol::noise::Session,
+                                     expected: usize| {
+        let mut got = Vec::new();
+        loop {
+            let wait = match got.len() < expected {
+                true => Duration::from_secs(10),
+                false => Duration::from_millis(250),
+            };
+            socket.get_ref().set_read_timeout(Some(wait)).unwrap();
+            match socket.read() {
+                Ok(Message::Binary(encoded)) => {
+                    let frame = decode_to_device(&noise.decrypt(&encoded).unwrap()).unwrap();
+                    if let ToDevice::Message(m) = frame.body {
+                        got.push(m);
                     }
-                    Err(tungstenite::Error::Io(e))
-                        if matches!(
-                            e.kind(),
-                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                        ) =>
-                    {
-                        break;
-                    }
-                    other => panic!("unexpected live read: {other:?}"),
                 }
+                Err(tungstenite::Error::Io(e))
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    break;
+                }
+                other => panic!("unexpected live read: {other:?}"),
             }
-            got
-        };
+        }
+        got
+    };
 
     // Each new live message must be sent once, without replaying earlier messages.
     for (i, label) in ["live-1", "live-2", "live-3"].into_iter().enumerate() {
@@ -5588,7 +5591,7 @@ fn withheld_pending_question_does_not_replay_later_history_on_each_live_message(
             },
         );
         native.ack(&format!("msg-{i}"));
-        let received = read_messages_until_quiet(&mut socket, &mut device_noise);
+        let received = read_messages_until_quiet(&mut socket, &mut device_noise, 1);
         let texts: Vec<&str> = received.iter().map(|m| m.text.as_str()).collect();
         assert_eq!(
             texts,
@@ -5609,7 +5612,7 @@ fn withheld_pending_question_does_not_replay_later_history_on_each_live_message(
         },
     );
     native.ack("settle-live-withheld");
-    let settled = read_messages_until_quiet(&mut socket, &mut device_noise);
+    let settled = read_messages_until_quiet(&mut socket, &mut device_noise, 2);
     assert_eq!(
         settled.len(),
         2,
