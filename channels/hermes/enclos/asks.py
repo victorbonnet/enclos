@@ -18,9 +18,9 @@ ask attached to it when given.
 
 Hermes runs a board task's turn in a worker process of its own, where the
 agent's connection is not: there the tool reads the board itself and keeps
-the ask (or the answer) in a folder beside the agent's socket (`drops`),
-which the agent's connection applies to the file within seconds
-(`apply_kept`), as it would the tool's own call.
+the ask (or the answer) in a folder beside the agent's socket (`drops`).
+The agent's connection applies queued records to the file after checking
+the hold again (`apply_kept`). Neither local admission path confirms delivery.
 
 The same file keeps, for the same hold, what `held_tasks.Manager` must still
 know after a restart: that a list the bridge acknowledged carried it (`shown`).
@@ -29,6 +29,7 @@ and raises.
 """
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
@@ -51,12 +52,12 @@ MAX_CHOICE_CHARS = 80
 # Told to the agent in each turn where held tasks are on: short, since it is
 # in every turn.
 HINT = (
-    "When a kanban task you created stops, act on it yourself first: answer its assignee, resume it or end it. "
-    "Call enclos_ask_person when only the person can decide. A task you create for yourself with "
-    "initial_status blocked reaches them at once with its title alone: ask about it right after. They decide "
-    "from its card alone, so say what was tried, why it stopped and what each choice costs. "
-    "The answer comes back to you as their message naming the task. If they answer in the conversation "
-    "instead, call enclos_person_answered. Write for the person: no run numbers, hashes or board terms."
+    "Act on stopped kanban tasks you created first. If only the person can decide, call enclos_ask_person "
+    "on the held task you created. A worker whose ask is refused hands the complete question to the Director "
+    "without creating a blocked card. The Director can create a separate question with initial_status blocked "
+    "and ask on it in the same connected turn. Write what was tried, why it stopped and what each choice costs. "
+    "An accepted ask is queued with delivery unconfirmed. The answer comes back as the person's message naming "
+    "the task. If they answer in the conversation instead, call enclos_person_answered."
 )
 
 
@@ -453,6 +454,51 @@ async def apply_kept(adapter) -> None:
             adapter._held.poke()
 
 
+_UNVERIFIED = "Could not verify the task's current hold or your authority to ask on it."
+_DIRECTOR_ROUTE = "The Director can create a separate question and ask on it in the Director's own connected conversation."
+_CREATOR_ROUTE = "If an agent created the target task, have that agent ask on the original card while it is held."
+_WORKER_ROUTE = "If you are a worker, hand the complete question to the Director without creating a blocked card."
+
+
+class _HoldRefusal(ValueError):
+    def __init__(self, reason: str, *, host_created: bool = False):
+        super().__init__(reason)
+        self.host_created = host_created
+
+
+def _missing_hold(board: held_tasks.Board, profile: str, ref: str) -> _HoldRefusal:
+    """Diagnose a missing entry for the tool only. This read can never authorize an ask."""
+    if not isinstance(board, held_tasks.Board):
+        return _HoldRefusal(_UNVERIFIED)
+    slug, task_id = board._split(ref)
+    if not task_id or board._ref(slug, task_id) != ref:
+        return _HoldRefusal(_UNVERIFIED)
+    try:
+        with contextlib.closing(board.read_only(board._path(slug))) as conn:
+            conn.execute("BEGIN")
+            task = board.kb.get_task(conn, task_id)
+            if task is None:
+                return _HoldRefusal(_UNVERIFIED)
+            creator = held_tasks._creator(task)
+            if creator != profile:
+                # The refusal does not inspect or report another creator's hold.
+                if creator in ("user", "dashboard"):
+                    return _HoldRefusal("The target task was created from the host.", host_created=True)
+                if creator:
+                    return _HoldRefusal("The calling agent did not create the target task.")
+                return _HoldRefusal(_UNVERIFIED)
+            status = task.status
+            if status == "triage":
+                _, bound = held_tasks._events(conn, task_id, held_tasks._TRIAGE_BOUNDS)
+                if bound is not None and bound[0] != held_tasks._LOOP:
+                    return _HoldRefusal("The task is not held now.")
+            elif status != "blocked" and status in getattr(board.kb, "VALID_STATUSES", ()):
+                return _HoldRefusal("The task is not held now.")
+    except Exception:
+        logger.debug("Could not diagnose the missing held task", exc_info=True)
+    return _HoldRefusal(_UNVERIFIED)
+
+
 def register(ctx, adapters: list, current_agent: Callable[[], Optional[str]],
              socket_path: Callable[[], Optional[str]] = lambda: None,
              board: Callable[[], Any] = held_tasks.native) -> None:
@@ -485,18 +531,25 @@ def register(ctx, adapters: list, current_agent: Callable[[], Optional[str]],
                     boards.append(None)
             found = boards[0]
         if found is None:
-            raise ValueError("This Hermes has no kanban board the app can read.")
-        for entry in held_tasks._fresh(found.read, agent):
-            if entry["task"] == task:
+            raise _HoldRefusal(f"{_UNVERIFIED} This Hermes has no kanban board the app can read.")
+        try:
+            reading = held_tasks._fresh(found.read, agent)
+        except Exception as error:
+            raise _HoldRefusal(_UNVERIFIED) from error
+        cached = getattr(reading, "cached", ())
+        for entry in reading:
+            if entry["task"] == task and task not in cached:
                 return entry
-        raise ValueError(f"Task {task} is not held now, or you did not create it. Nothing was sent.")
+        if task in cached or not getattr(reading, "current", getattr(found, "current", True)):
+            raise _HoldRefusal(_UNVERIFIED)
+        raise held_tasks._fresh(_missing_hold, found, agent, task)
 
     def keep(agent: str, record: dict[str, Any]) -> None:
         """Keeps `record` for the agent's connection, in another process."""
         try:
             drops.put(drops.folder(drops.agent_socket(socket_path(), agent), "asks"), record, MAX_KEPT)
         except drops.Full:
-            raise ValueError(f"{MAX_KEPT} asks already wait to reach the app; try again in a minute.") from None
+            raise ValueError(f"{MAX_KEPT} asks already wait in the local queue.") from None
 
     def ask(args, **_):
         try:
@@ -506,22 +559,25 @@ def register(ctx, adapters: list, current_agent: Callable[[], Optional[str]],
             if adapter is None:
                 keep(agent, {"op": "ask", "task": task, "since": entry["since"],
                              "hold": entry.get(held_tasks.HOLD), "ask": wanted})
-                logger.info("Held task %s: handed to the person from a board run", task)
-                return json.dumps({"status": "asked", "message": (
-                    "Kept for the app: the person sees this on the task's card once your connection to the app "
-                    "passes it on, normally within seconds, and can answer with one tap. Their answer comes back to "
-                    "you as their message naming the task, in your conversation with them, not in this run. Do not "
-                    "repeat the question.")})
-            _put_ask(adapter._asks, entry, wanted)
-            adapter._loop.call_soon_threadsafe(adapter._held.poke)
-            logger.info("Held task %s: handed to the person", task)
-            return json.dumps({"status": "asked", "message": (
-                "The person sees this on the task's card in the enclos app and can answer with one tap. Their "
-                "answer comes back to you as their message naming the task; act on it then. Do not repeat the "
-                "question in the conversation.")})
+            else:
+                _put_ask(adapter._asks, entry, wanted)
         except Exception as error:
-            logger.info("A held task was not handed to the person: %s", error)
-            return json.dumps({"error": str(error) or type(error).__name__})
+            logger.info("A held-task question was refused: %s", error)
+            route = [_DIRECTOR_ROUTE, _WORKER_ROUTE]
+            if not isinstance(error, _HoldRefusal) or not error.host_created:
+                route.insert(0, _CREATOR_ROUTE)
+            return json.dumps({"error": " ".join([str(error) or type(error).__name__,
+                                                  "No new question was sent.", *route])})
+        if adapter is not None:
+            try:
+                adapter._loop.call_soon_threadsafe(adapter._held.poke)
+            except RuntimeError:
+                # The store already accepted the ask. A closing loop cannot undo that.
+                logger.warning("Held task %s: question saved, but the channel could not be woken", task)
+        logger.info("Held task %s: question accepted locally", task)
+        return json.dumps({"status": "asked", "message": (
+            "Question queued; delivery is not confirmed. Wait for the person's answer in your conversation "
+            "with them. Check the existing question before trying again.")})
 
     def answered(args, **_):
         try:
@@ -542,11 +598,12 @@ def register(ctx, adapters: list, current_agent: Callable[[], Optional[str]],
 
     ctx.register_tool(
         name="enclos_ask_person", toolset="enclos", handler=ask,
-        description="Hand a stopped kanban task you created to the person: a question with one-tap choices on its card in the enclos app.",
+        description="Queue a question for the person on a held kanban task you created.",
         schema={"name": "enclos_ask_person",
                 "description": ("Use when a kanban task you created is stopped (blocked, given up, or in triage) and "
-                                "only the person can decide. Write for the person in plain words: no run numbers, "
-                                "hashes or board terms. Their answer comes back as their message naming the task."),
+                                "only the person can decide. An accepted question is queued with delivery unconfirmed. "
+                                "Write for the person in plain words: no run numbers, hashes or board terms. "
+                                "Their answer comes back as their message naming the task."),
                 "parameters": {"type": "object", "properties": {
                     "task": {"type": "string", "description": "The task's id, as the board names it (board/id off the default board)."},
                     "decision": {"type": "string", "description": "The decision as one short question, at most 120 characters."},
