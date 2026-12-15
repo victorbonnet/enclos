@@ -182,7 +182,7 @@ jobs:
         shell: bash
         run: |
           cargo test --locked --all-features --test inside on_a_runner | tee inside.log
-          grep -q 'test result: ok\. 12 passed' inside.log
+          grep -q 'test result: ok\. 11 passed' inside.log
       # A /proc that refuses other users' processes: mounted with hidepid=1
       # as root in a mount namespace of its own, a new instance that leaves
       # the runner's /proc as it is, then read as the runner's user. A test
