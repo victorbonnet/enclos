@@ -866,7 +866,8 @@ class BoardRun(unittest.TestCase):
 
     def test_a_status_wait_has_a_hard_upper_bound_and_is_off_by_default(self):
         submission = self.submit()
-        for asked in (10_000, float("inf")):
+        # An integer too large for a float, which JSON can carry, is capped as well.
+        for asked in (10_000, float("inf"), 10**400):
             with self.subTest(asked=asked):
                 self.slept.clear()
                 result = self.status(submission, wait_seconds=asked)
@@ -881,7 +882,7 @@ class BoardRun(unittest.TestCase):
                 self.assert_local_status(result, "queued")
                 self.assertNotIn("timed_out", result)
                 self.assertNotIn("wait_limit_seconds", result)
-        for bad in (-1, True, "5", float("nan"), [1]):
+        for bad in (-1, True, "5", float("nan"), [1], -10**400):
             with self.subTest(bad=bad):
                 self.assertIn("wait_seconds", self.status(submission, wait_seconds=bad)["error"])
         self.assertEqual(self.slept, [])
@@ -946,11 +947,113 @@ class BoardRun(unittest.TestCase):
         Path(self.folder.name, "other.sock.asks").mkdir()
         self.during = [self.apply]
         self.assertEqual(self.status(submission, wait_seconds=5), {"error": "Unknown submission ID."})
+        # A caller with no profile has no store to check.
         self.agent = None
-        self.assertEqual(self.status(submission, wait_seconds=5), {"error": "Unknown submission ID."})
+        self.assertEqual(self.status(submission, wait_seconds=5),
+                         {"error": "The local submission status store is unavailable."})
         self.assertEqual(self.slept, [])
         self.agent = "main"
         self.assertEqual(self.status(submission)["status"], "queued")
+
+    def test_only_a_store_read_whole_can_say_a_submission_is_unknown(self):
+        unknown = {"error": "Unknown submission ID."}
+        unavailable = {"error": "The local submission status store is unavailable."}
+        submission = self.submit()
+        other = Path(self.folder.name, "other.sock.asks")
+        # A profile whose store was never made: nothing was checked.
+        self.agent = "other"
+        self.assertEqual(self.status(submission), unavailable)
+        self.assertEqual(self.status(submission, wait_seconds=3), unavailable)
+        # A store that is not a folder.
+        other.write_text("")
+        self.assertEqual(self.status(submission), unavailable)
+        # A readable store without the submission.
+        other.unlink()
+        other.mkdir()
+        self.assertEqual(self.status(submission), unknown)
+        self.assertEqual(self.slept, [])
+        # The caller's own store: an ID it does not hold is unknown, and the
+        # store gone is unavailable, its own submission included.
+        self.agent = "main"
+        self.assertEqual(self.status("0" * 32), unknown)
+        own = Path(self.main._path + ".asks")
+        for path in own.iterdir():
+            path.unlink()
+        own.rmdir()
+        self.assertEqual(self.status(submission), unavailable)
+        self.assertEqual(self.status("0" * 32), unavailable)
+
+    def test_a_status_and_a_queued_ask_for_different_holds_are_never_reported(self):
+        unavailable = {"error": "The local submission status store is unavailable."}
+        submission = self.submit()
+        finished = int(time.time())
+        # The queued ask is for t_1 since 100, hold 7; each status below names another hold.
+        for other in ({"hold": 9}, {"since": 101}, {"task": "t_2"}):
+            for state in ("applied", "refused", "deferred"):
+                with self.subTest(other=other, state=state):
+                    record = {"task": "t_1", "since": 100, "hold": 7, **other, "status": state}
+                    if state in asks._TERMINAL:
+                        record["finished"] = finished
+                    asks.drops.write(str(self.status_path(submission)), record)
+                    self.assertEqual(self.status(submission), unavailable)
+                    self.assertEqual(self.status(submission, wait_seconds=3), unavailable)
+                    self.assertEqual(self.slept, [])
+        # The same two records for one hold are read as usual.
+        asks.drops.write(str(self.status_path(submission)),
+                         {"task": "t_1", "since": 100, "hold": 7, "status": "applied", "finished": finished})
+        self.assert_local_status(self.status(submission), "applied")
+        self.assertEqual(len(self.kept()), 1)
+
+    def test_a_status_read_that_stalls_is_abandoned_within_its_bound(self):
+        submission = self.submit()
+        folder = self.main._path + ".asks"
+        stalled = {"error": ("The local submission status store is unavailable: it did not answer in time, so "
+                             "the submission's outcome is unconfirmed.")}
+        original = asks.drops.read
+        reads: list[str] = []
+        stall = threading.Event()  # Set: status reads stall until `released`.
+        released = threading.Event()
+        self.addCleanup(released.set)
+
+        def read(path):
+            if path.endswith(".status"):
+                reads.append(path)
+                if stall.is_set():
+                    released.wait(30)
+                    # What the filesystem answers at last, past every call's bound.
+                    return {"task": "t_1", "since": 100, "hold": 7, "status": "applied",
+                            "finished": int(time.time())}
+            return original(path)
+
+        started = time.monotonic()
+        with mock.patch.object(asks, "STATUS_READ_SECONDS", 0.05), \
+                mock.patch.object(asks.drops, "read", side_effect=read):
+            # The first read finds the ask queued, the next one stalls: the
+            # call ends at its bound, with neither the queued status it read
+            # before nor the applied one the read finds later.
+            self.during = [stall.set]
+            self.assertEqual(self.status(submission, wait_seconds=1), stalled)
+            self.assertEqual(self.slept, [1.0])
+            self.assertEqual(len(reads), 2)
+            running = asks._READING[folder]
+            # Later calls wait for that same read within their own bound
+            # instead of starting another thread (which would also have found
+            # the folder locked by the stalled read and said so).
+            self.assertEqual(self.status(submission), stalled)
+            self.assertEqual(self.status(submission, wait_seconds=0), stalled)
+            self.assertEqual(len(reads), 2)
+            self.assertIs(asks._READING[folder], running)
+            self.assertFalse(running.is_set())
+            # Once the filesystem answers, its late result is dropped and the
+            # store is read again as usual.
+            released.set()
+            self.assertTrue(running.wait(5))
+            stall.clear()
+            self.assertNotIn(folder, asks._READING)
+            self.assert_local_status(self.status(submission), "queued")
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertEqual(self.slept, [1.0])
+        self.assertEqual(len(self.kept()), 1)
 
     def test_a_status_call_never_waits_for_a_locked_store_beyond_its_bound(self):
         submission = self.submit()
