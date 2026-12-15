@@ -181,8 +181,13 @@ class Asks:
         before asks named their hold's event is told by its `since` while no
         other hold of the task began or ended in that second
         (`held_tasks.ALONE`), and then pinned to that hold; while one did, it
-        is neither attached nor forgotten. Raises when the asks cannot be
-        read, and then writes nothing."""
+        is neither attached nor forgotten. So is one that names an event
+        while the task's hold of the same `since` now has none
+        (`held_tasks.HOLD` None): an earlier plugin named a `created` or
+        `unblocked` event as a hold's, which is no longer read as one. It is
+        forgotten once the task is no longer held, or held with an event or
+        another `since`. Raises when the asks cannot be read, and then writes
+        nothing."""
         with self._lock:
             data = self._read()
             current = {entry["task"]: entry for entry in held}
@@ -197,6 +202,13 @@ class Asks:
                 elif entry is not None and "hold" not in value and _same_int(value.get("since"), entry["since"]):
                     # An earlier plugin's, which may be this hold's or an
                     # earlier one of its second: kept, never attached.
+                    kept[task] = value
+                elif (entry is not None and entry.get(held_tasks.HOLD) is None
+                      and _same_int(value.get("since"), entry["since"])):
+                    # Named an event the board no longer reads as this hold's
+                    # (an earlier plugin took a `created` or `unblocked` event
+                    # for it): no event confirms or ends the hold it was
+                    # given for, so kept, never attached.
                     kept[task] = value
                 elif (not prune or (mark is not None and self._written.get(task, 0) > mark)
                       or (isinstance(value.get("at"), (int, float)) and not isinstance(value.get("at"), bool)

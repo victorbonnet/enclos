@@ -208,6 +208,28 @@ class Store(unittest.TestCase):
         self.assertEqual((listed["ask"]["decision"], listed["ask"]["settled"]), ("Task t_1", True))
         self.assertNotIn("asked", listed["ask"])
 
+    def test_an_ask_naming_an_event_no_longer_read_as_its_hold_is_kept_not_attached(self):
+        # Synthetic, as an earlier plugin wrote it: `hold` names the
+        # `unblocked` event (id 4) a blocked status was read from. That hold
+        # now has no event (`HOLD` None).
+        _, ask = asks.validate(GOOD)
+        legacy = {"t_1": {"since": 100, "hold": 4, "at": 1.0, "ask": {**ask, "asked": 5}, "shown": True}}
+        Path(self.path).write_text(json.dumps(legacy))
+        later = time.time() + 1
+        [listed] = self.asks.attach([entry("t_1", 100, hold=None, **{held_tasks.ALONE: True})], read_at=later)
+        self.assertEqual({key for key in listed if key in (held_tasks.SHOWN, "ask")}, set())
+        self.assertEqual(json.loads(Path(self.path).read_text()), legacy)
+        # Recording that hold as shown does not take the legacy record for it.
+        self.asks.record({"t_1": (100, None)})
+        self.assertEqual(json.loads(Path(self.path).read_text()), legacy)
+        # Forgotten once a hold with an event (even of that second), another
+        # `since`, or no hold at all is read.
+        for held in ([entry("t_1", 100, hold=9)], [entry("t_1", 200, hold=None)], []):
+            with self.subTest(held=held):
+                Path(self.path).write_text(json.dumps(legacy))
+                self.assertEqual([("ask" in e) for e in self.asks.attach(held, read_at=later)], [False] * len(held))
+                self.assertEqual(json.loads(Path(self.path).read_text()), {})
+
     def test_what_is_recorded_for_a_hold_rides_it_and_goes_with_it(self):
         # The shown marker is kept with the hold, survives
         # an ask, and are forgotten with the hold; a file that does not read
@@ -431,6 +453,40 @@ class CreatorAuthorization(unittest.TestCase):
                 with self.kb.db() as conn, conn:
                     conn.execute("UPDATE tasks SET status = 'ready' WHERE id = 't_1'")
         self.assertEqual(len(set(revisions)), 1)
+
+    def test_a_stored_ask_naming_an_unblocked_event_survives_a_complete_read_unattached(self):
+        # Synthetic fixture of an earlier plugin's ask: it named the
+        # `unblocked` event a blocked status was read from as the hold's.
+        board, path = self.channel._held.board, Path(self.channel._asks.path)
+        self.kb.create("t_1", at=1_000)
+        self.kb.event("t_1", "unblocked", None, at=1_500)
+        with self.kb.db() as conn, conn:
+            conn.execute("UPDATE tasks SET status = 'blocked' WHERE id = 't_1'")
+            [(unblocked,)] = conn.execute(
+                "SELECT id FROM task_events WHERE task_id = 't_1' AND kind = 'unblocked'").fetchall()
+        _, ask = asks.validate(GOOD)
+        legacy = {"t_1": {"since": 1_500, "hold": unblocked, "at": 1.0, "ask": {**ask, "asked": 5}}}
+        path.write_text(json.dumps(legacy))
+        reading = board.read("main")
+        self.assertTrue(reading.current)
+        [current] = reading
+        self.assertEqual((current["since"], current[held_tasks.HOLD]), (1_500, None))
+        [listed] = self.channel._asks.attach(reading, read_at=time.time() + 1)
+        self.assertNotIn("ask", listed)
+        self.assertEqual(json.loads(path.read_text()), legacy)
+        # Its old event does not make that hold one an ask can be given for.
+        said = self.ask("t_1")
+        self.assertIn("valid event ID for the task's current hold", said["error"])
+        self.assertFalse(self.queue.exists())
+        self.assertEqual(json.loads(path.read_text()), legacy)
+        # A real block, even in the same second, is another hold: forgotten.
+        self.kb.hold("t_1", at=1_500)
+        reading = board.read("main")
+        [current] = reading
+        self.assertGreater(current[held_tasks.HOLD], unblocked)
+        [listed] = self.channel._asks.attach(reading, read_at=time.time() + 1)
+        self.assertNotIn("ask", listed)
+        self.assertEqual(json.loads(path.read_text()), {})
 
     def test_a_past_hold_id_is_not_reused_after_a_non_hold_boundary(self):
         board = self.channel._held.board
