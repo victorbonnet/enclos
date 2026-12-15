@@ -37,9 +37,13 @@ without the store's lock, so a call returns within its wait plus
 `STATUS_READ_SECONDS`, counted from its start, even when the filesystem
 stalls, and the stalled read holds up no admission or connection pass; the
 call then says the store is unavailable and the outcome unconfirmed. A
-terminal status is reported only once its queued ask is removed, which the
-connection does once the status is committed; until then the submission is
-queued. A store it cannot open, whose status and queued ask name different
+terminal status is reported once the connection has committed it: once its
+queued ask is removed, which the connection does only after that, or, while
+the removal fails, once the status says it is `committed`, which the
+connection writes only after the status's folder sync succeeded. Until then
+the submission is queued. A queued ask removed while it is read sends the
+read back to its status, which must then be terminal and for the same hold.
+A store it cannot open, whose status and queued ask name different
 holds, or that keeps a deferred status without its queued ask, is
 unavailable too; an unknown submission ID is reported only for a store it
 read whole.
@@ -533,9 +537,10 @@ def _status(path: str, dir_fd: Optional[int] = None) -> Optional[dict[str, Any]]
     try:
         _identity(record)
         state = record["status"]
-        if state == "deferred" and "finished" not in record:
+        if state == "deferred" and "finished" not in record and "committed" not in record:
             return record
-        if state in _TERMINAL and type(record.get("finished")) is int and record["finished"] >= 0:
+        if (state in _TERMINAL and type(record.get("finished")) is int and record["finished"] >= 0
+                and ("committed" not in record or record["committed"] is True)):
             return record
     except (KeyError, ValueError):
         pass
@@ -553,18 +558,31 @@ def _snapshot(folder: str, submission: str) -> Optional[dict[str, Any]]:
     a submission's queued ask only once its terminal status is committed, so
     the queued ask is read first: a queued ask gone by then left its terminal
     status behind, and one still there is checked against the status read
-    after it. A terminal status beside its queued ask may not be committed
-    yet (its folder's sync failed, and the next pass commits it again), so
-    the queued ask is looked for once more: while it is still there, the
-    submission is reported queued, its outcome unconfirmed. A deferred status
-    without its queued ask has nothing left to retry it: the store is then
-    unavailable, never a pending status."""
+    after it. The queued ask is then looked for once more. Gone by then, the
+    connection settled the submission between the reads, so the status is
+    read again: only a terminal status, for the queued ask's hold, is
+    reported; any other is an unavailable store. Still there, the submission
+    is reported queued (or deferred), its outcome unconfirmed, unless its
+    status is terminal and says it is `committed`: one the connection wrote
+    only after the terminal status's folder sync succeeded, so that a queued
+    ask whose removal failed hides no committed result. A terminal status
+    without it may not be committed yet (its folder's sync failed, and the
+    next pass commits it again). A deferred status without its queued ask
+    has nothing left to retry it: the store is then unavailable, never a
+    pending status."""
+    queued_name, status_name = submission + drops.SUBMISSION_SUFFIX, submission + ".status"
     fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        pending = _optional_record(submission + drops.SUBMISSION_SUFFIX, fd)
-        record = _status(submission + ".status", fd)
+        pending = _optional_record(queued_name, fd)
+        record = _status(status_name, fd)
         # Whether the queued ask is there still, after the status was read.
-        queued = pending is not None and _present(submission + drops.SUBMISSION_SUFFIX, fd)
+        queued = pending is not None and _present(queued_name, fd)
+        if pending is not None and not queued and (record is None or record["status"] not in _TERMINAL):
+            # Settled between the reads: its terminal status was committed
+            # before the queued ask was removed, so it is there now.
+            record = _status(status_name, fd)
+            if record is None or record["status"] not in _TERMINAL:
+                raise OSError("the queued ask disappeared without a final status")
     finally:
         os.close(fd)
     if pending is not None:
@@ -577,10 +595,8 @@ def _snapshot(folder: str, submission: str) -> Optional[dict[str, Any]]:
     if record is not None and record["status"] not in _TERMINAL:
         if not queued:
             raise OSError("the local status has no queued ask left to retry it")
-    elif queued:
+    elif queued and not (record is not None and record.get("committed") is True):
         record = pending
-    elif pending is not None and record is None:
-        raise OSError("the queued ask disappeared before its status was read")
     elif (record is not None and record["finished"] <= time.time() - STATUS_RETENTION
           and pending is None):
         record = None
@@ -773,6 +789,17 @@ def _hold_ended(board, ref: str) -> bool:
         return False
 
 
+def _commit(path: str, record: dict[str, Any]) -> None:
+    """Marks the terminal status `record` at `path`, whose folder sync has
+    succeeded, `committed`, so that a reader (`_snapshot`) reports it even
+    while its queued ask is still there (its removal failed). Written as
+    durably as the status; a status already marked is left as it is. Raises
+    OSError when the mark cannot be written: the queued ask is then kept,
+    and the next pass marks it again."""
+    if record.get("committed") is not True:
+        drops.write(path, {**record, "committed": True})
+
+
 def _apply_submission(asks: Asks, folder: str, submission: str, record: dict[str, Any],
                       held: dict[str, dict[str, Any]], partial: bool, board) -> str:
     try:
@@ -789,8 +816,10 @@ def _apply_submission(asks: Asks, folder: str, submission: str, record: dict[str
     if previous is not None and _identity(previous) != identity:
         raise OSError("the local status does not match the queued ask")
     if previous is not None and previous["status"] in _TERMINAL:
-        # Also covers a previous replace that succeeded before directory sync failed.
+        # Also covers a previous replace that succeeded before directory sync
+        # failed, and a queued ask whose removal failed after its commit.
         drops.sync_folder(folder)
+        _commit(status_path, previous)
         if previous["status"] == "applied":
             asks.forget_receipt(submission)
         return "done"
@@ -816,14 +845,16 @@ def _apply_submission(asks: Asks, folder: str, submission: str, record: dict[str
             outcome = "refused"
     except OSError:
         return defer()
+    terminal = {**identity, "status": outcome, "finished": int(time.time())}
     try:
-        drops.write(status_path, {**identity, "status": outcome, "finished": int(time.time())})
+        drops.write(status_path, terminal)
     except OSError:
         # A replace can succeed before directory sync fails. Never replace
         # that terminal record with a deferred status.
         if _status(status_path) is None:
             return defer()
         raise
+    _commit(status_path, terminal)
     if outcome == "applied":
         asks.forget_receipt(submission)
     return outcome
