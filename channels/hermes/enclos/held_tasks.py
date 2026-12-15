@@ -100,7 +100,7 @@ _TEAM_KINDS = ("capability", "dependency", "transient")
 _LOOP = "block_loop_detected"
 _TRIAGE_BOUNDS = (_LOOP, "created", "imported", "status", "specified", "unblocked", "promoted",
                   "promoted_manual", "completed", "archived")
-_BOUNDS = (*_HOLDS, *_TRIAGE_BOUNDS)
+_BOUNDS = (*_HOLDS, *_TRIAGE_BOUNDS, "scheduled", "reclaimed")
 # What is read of Hermes's kanban: its functions, the `Task` fields, and the
 # `task_events` columns this module's own queries name.
 _FUNCTIONS = ("list_tasks", "get_task", "unblock_task", "list_boards", "pin_first_board_resolution",
