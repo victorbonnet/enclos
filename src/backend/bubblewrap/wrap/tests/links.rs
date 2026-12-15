@@ -3,8 +3,8 @@
 use super::*;
 
 /// `~/cargo -> ~/.cargo` with `write = ["~/cargo"]`: the bind reaches the
-/// real folder, so the entry is masked at the workspace's name for it
-/// (design §14).
+/// real folder, so the entry is placed at the workspace's name for it
+/// (design §14), and masked after the bind where the workspace really is.
 #[test]
 fn a_workspace_through_a_link_has_the_entry_it_reaches_masked_at_its_own_name() {
     let home = Home::new();
@@ -21,13 +21,65 @@ fn a_workspace_through_a_link_has_the_entry_it_reaches_masked_at_its_own_name() 
         },
     );
     let host = read(&home, &c, None).unwrap();
+    let through = home.at("cargo/credentials.toml");
+    assert_eq!(host.in_grants, [(through, Kind::Other)]);
     let args = strings(&arguments(&c, &host, &[]));
-    let through = text(&home.at("cargo/credentials.toml"));
-    let mask = position(&args, &["--ro-bind", "/dev/null", &through]);
-    assert!(mask > position(&args, &["--bind-try", &text(&home.at("cargo"))]));
+    let real = text(&home.at(".cargo"));
+    let credentials = text(&home.at(".cargo/credentials.toml"));
+    let mask = position(&args, &["--ro-bind", "/dev/null", &credentials]);
+    assert!(mask > position(&args, &["--bind-try", &real, &real]));
     // The real folder is the workspace's: its bind replaces it, so it is
     // not listed for the home's mask.
     assert!(!host.entries.contains_key(&home.at(".cargo")), "{host:?}");
+}
+
+/// `~/work -> /elsewhere/work`, an absolute link: bubblewrap resolves a
+/// bind's destination from its own setup root, not the sandbox's, where
+/// the link leads nowhere, so a bind at the workspace's name would stop the
+/// session. The workspace is bound where it leads, with the folders and
+/// masks inside it; the link stays at its own name and reaches the bind.
+#[test]
+fn a_workspace_named_by_an_absolute_link_is_bound_where_it_leads() {
+    let home = Home::new();
+    let real = home.dir.path().join("elsewhere/work");
+    std::fs::create_dir_all(real.join("config")).unwrap();
+    let real = real_path(&real);
+    let alias = home.at("work");
+    symlink(&real, &alias).unwrap();
+    let c = compiled(
+        &home,
+        Lists {
+            in_workspace: vec![alias.join("config/.env")],
+            workspaces: vec![alias.clone()],
+            ..Lists::default()
+        },
+    );
+    let host = read(&home, &c, None).unwrap();
+    let args = strings(&arguments(&c, &host, &[]));
+
+    let bound = position(&args, &["--bind-try", &text(&real), &text(&real)]);
+    let held = text(&real.join("config"));
+    assert!(
+        position(&args, &["--bind", &held, &held]) > bound,
+        "{args:?}"
+    );
+    let env = text(&real.join("config/.env"));
+    assert!(position(&args, &["--tmpfs", &env]) > bound, "{args:?}");
+    position(&args, &["--remount-ro", &env]);
+    position(&args, &["--symlink", &text(&real), &text(&alias)]);
+    // Nothing is placed through the link.
+    assert!(
+        !args
+            .windows(2)
+            .any(|w| w[0] == "--bind-try" && w[1] == text(&alias)),
+        "{args:?}"
+    );
+    assert!(
+        !args
+            .iter()
+            .any(|a| Path::new(a).starts_with(&alias) && Path::new(a) != alias),
+        "{args:?}"
+    );
 }
 
 /// `~/.ssh -> dotfiles/ssh`, as GNU stow sets a home up: the entry as

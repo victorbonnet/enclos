@@ -67,6 +67,30 @@ pub(in crate::backend::bubblewrap) struct Host {
     /// The host's listening sockets under the user's home that the home's
     /// mask would show, each masked after it.
     pub sockets: Vec<PathBuf>,
+    /// Each workspace that is there and that a link leads elsewhere, as
+    /// written and where it really is. It is bound where it leads, with
+    /// what lies inside it: bubblewrap resolves an absolute link in a
+    /// bind's destination from its own setup root, where it leads nowhere
+    /// and the bind fails. The link, at its own name, reaches the bind.
+    pub linked_workspaces: Vec<(PathBuf, PathBuf)>,
+}
+
+impl Host {
+    /// `path` where the sandbox's tree is bound: under a linked workspace,
+    /// where the workspace really is.
+    pub(super) fn bound_at(&self, path: &Path) -> PathBuf {
+        // `join("")` would add a trailing `/`.
+        self.linked_workspaces
+            .iter()
+            .find_map(|(written, real)| {
+                let rest = path.strip_prefix(written).ok()?;
+                Some(match rest.as_os_str().is_empty() {
+                    true => real.clone(),
+                    false => real.join(rest),
+                })
+            })
+            .unwrap_or_else(|| path.to_path_buf())
+    }
 }
 
 fn gone(e: &io::Error) -> bool {
@@ -220,6 +244,12 @@ pub(in crate::backend::bubblewrap) fn read_host(
         in_grants: with_kinds(masks.in_grants)?,
         elsewhere: with_kinds(masks.elsewhere)?,
         sockets: home_sockets,
+        linked_workspaces: grants
+            .present
+            .iter()
+            .filter(|(written, real)| written != real)
+            .cloned()
+            .collect(),
         ..Host::default()
     };
     let roots: Vec<PathBuf> = grants.present.into_iter().map(|(_, real)| real).collect();

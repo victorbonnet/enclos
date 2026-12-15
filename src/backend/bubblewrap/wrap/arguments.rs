@@ -68,7 +68,14 @@ pub(super) fn arguments(
             ],
         );
     }
-    args.extend(bubblewrap.mounts.iter().map(OsString::from));
+    // A workspace's bind is the only one of these that names it, and is
+    // made where it really is when a link leads there (`Host::bound_at`).
+    args.extend(
+        bubblewrap
+            .mounts
+            .iter()
+            .map(|word| host.bound_at(Path::new(word)).into_os_string()),
+    );
     // The file itself, not its folder: what else is staged there, such as
     // another import's archive, stays out of sight.
     for file in reads {
@@ -78,12 +85,14 @@ pub(super) fn arguments(
         );
     }
     for folder in &host.unmovable {
+        let folder = host.bound_at(folder);
         push(
             &mut args,
             &["--bind".as_ref(), folder.as_os_str(), folder.as_os_str()],
         );
     }
     for (path, kind) in &host.in_grants {
+        let path = &host.bound_at(path);
         match kind {
             // A missing one too: the sandbox writes there and could make it.
             Kind::Folder | Kind::Missing => {

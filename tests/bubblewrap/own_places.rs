@@ -135,3 +135,38 @@ fn on_a_runner_a_workspace_that_leads_to_the_sandboxs_own_run_or_proc_is_refused
     let _ = std::fs::remove_file(&alias);
     let _ = std::fs::remove_dir_all(&work);
 }
+
+/// A workspace named by an absolute link to a folder of the user's starts
+/// a session that writes through the link: `wrap` binds it where it leads.
+/// The control: bubblewrap alone, given the bind at the link's name, does
+/// not start, as it resolves an absolute link in a bind's destination from
+/// its own setup root.
+#[test]
+fn on_a_runner_a_workspace_named_by_an_absolute_link_starts_a_session() {
+    if !on_a_runner() {
+        return;
+    }
+    let lab = Lab::new();
+    let alias = home().join("enclos-ci-absolute");
+    let work = home().join("enclos-ci-absolute-work");
+    std::fs::create_dir_all(&work).unwrap();
+    let work = work.canonicalize().unwrap();
+    point(&alias, &work);
+
+    let out = bubblewrap_alone(Some(&alias), "echo RAN");
+    assert!(!out.status.success(), "{out:?}");
+    assert!(!text(&out.stdout).contains("RAN"), "{out:?}");
+
+    let out = lab.grant(&[&alias]);
+    assert!(out.status.success(), "{out:?}");
+    let written = alias.join("written");
+    let out = lab.connect(&format!(
+        "echo through > '{}' && echo WROTE",
+        written.display()
+    ));
+    assert!(text(&out.stdout).contains("WROTE"), "{out:?}");
+    let through = std::fs::read_to_string(work.join("written")).unwrap();
+    assert_eq!(through, "through\n");
+    let _ = std::fs::remove_file(&alias);
+    let _ = std::fs::remove_dir_all(&work);
+}

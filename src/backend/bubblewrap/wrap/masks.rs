@@ -187,7 +187,8 @@ pub(super) fn in_grants_as_written(
 
 /// An entry whose real path a workspace holds, through a link the user
 /// made, is masked at the workspace's own name for it (`~/cargo` ->
-/// `~/.cargo`).
+/// `~/.cargo`), which the arguments carry to where the workspace is bound
+/// (`Host::bound_at`).
 pub(super) fn at_a_workspaces_name(
     entries: &[(PathBuf, PathBuf)],
     grants: &Grants<'_>,
