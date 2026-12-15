@@ -850,6 +850,10 @@ CREATE TABLE IF NOT EXISTS agent_usage_hours (
     PRIMARY KEY (agent, hour)
 );
 CREATE TABLE IF NOT EXISTS agent_usage_reporters (agent TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS runtime_updates (
+    person TEXT NOT NULL, device TEXT NOT NULL, operation TEXT NOT NULL,
+    sandbox TEXT NOT NULL, preview TEXT NOT NULL, at INTEGER NOT NULL,
+    result TEXT, PRIMARY KEY(person, device, operation));
 CREATE TABLE IF NOT EXISTS log (
     at INTEGER NOT NULL,
     device TEXT,

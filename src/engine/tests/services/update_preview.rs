@@ -259,10 +259,78 @@ fn refused_after(
         .unwrap_err()
         .to_string();
     assert!(said.contains(expected), "{said}");
+    // The update the person confirmed, held to the preview by its digest.
+    let refused = engine
+        .update_runtime_previewed(&alice(), name, &preview.digest(), None)
+        .unwrap_err();
+    assert!(
+        matches!(refused, Error::UpdatePreviewChanged { .. }),
+        "{refused}"
+    );
     assert_eq!(spawned.get(), 0, "no updater ran");
     assert!(fake.stopped.borrow().is_empty(), "nothing stopped");
     assert_eq!(fake.started.borrow().len(), started, "nothing started");
     assert_eq!(untouched(engine, name), before);
+}
+
+/// An unchanged sandbox reads to the same digest each time, and the update
+/// held to it runs, once: what it left (another stop, another start) is
+/// told by whoever previews again.
+#[test]
+fn an_update_held_to_an_unchanged_preview_runs() {
+    let (_dir, mut engine, _fake, name) = running_hermes("0.23.1");
+    let spawned = no_updater_yet(&mut engine);
+    let digest = engine.preview_runtime_update(&name).unwrap().digest();
+    assert_eq!(digest.len(), 64);
+    assert_eq!(
+        engine.preview_runtime_update(&name).unwrap().digest(),
+        digest
+    );
+    assert!(!engine.update_may_run(&name));
+    let end = done(
+        engine
+            .update_runtime_previewed(&alice(), &name, &digest, None)
+            .unwrap(),
+    );
+    assert!(end.succeeded, "{end:?}");
+    assert_eq!(spawned.get(), 1);
+    assert_eq!(end.services, crate::engine::ServicesAfter::StartedAgain);
+    assert!(!engine.held_down_by_pause(&name).unwrap());
+}
+
+/// A change after the update read the preview's sandbox again and before it
+/// stops anything is refused the same way, with nothing stopped.
+#[test]
+fn a_previewed_update_refuses_a_session_opened_while_it_gets_ready() {
+    let (_dir, mut engine, fake, name) = running_hermes("0.23.1");
+    let spawned = no_updater_yet(&mut engine);
+    let digest = engine.preview_runtime_update(&name).unwrap().digest();
+    let job = Rc::new(spawn_unmarked(std::process::Command::new("/bin/sleep").arg("30")).unwrap());
+    let opened = Rc::new(Cell::new(None));
+    let (kept, held) = (Rc::clone(&opened), Rc::clone(&job));
+    at_each_step(&mut engine, move |engine, at| {
+        if at == UpdateAt::Ready && kept.get().is_none() {
+            kept.set(Some(record_session(
+                engine,
+                &"home".parse().unwrap(),
+                &held,
+            )));
+        }
+    });
+    let refused = engine
+        .update_runtime_previewed(&alice(), &name, &digest, None)
+        .unwrap_err();
+    assert!(
+        matches!(refused, Error::UpdatePreviewChanged { .. }),
+        "{refused}"
+    );
+    assert_eq!(spawned.get(), 0);
+    assert!(fake.stopped.borrow().is_empty());
+    end_session(&engine, opened.get().expect("a session opened"));
+    drop(engine);
+    let mut job = Rc::into_inner(job).expect("the engine's barrier is gone");
+    job.kill().unwrap();
+    job.wait().unwrap();
 }
 
 fn rewrite_record(engine: &Engine, name: &SandboxName, change: impl Fn(&mut SandboxRecord)) {

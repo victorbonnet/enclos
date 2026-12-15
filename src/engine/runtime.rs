@@ -243,19 +243,56 @@ pub struct UpdateSeen {
     sessions: Vec<crate::model::session::SessionId>,
 }
 
+impl UpdateSeen {
+    /// A digest of this reading of sandbox instance `instance`, the same
+    /// in every process that reads the same: what the mobile app's bridge
+    /// hands the process that runs the update, which reads the sandbox
+    /// again and compares ([`Engine::update_runtime_previewed`]). Each part
+    /// is written with its length, so no two readings share their bytes.
+    fn digest(&self, instance: &str) -> String {
+        use sha2::{Digest, Sha256};
+        let mut sha = Sha256::new();
+        let mut part = |bytes: &[u8]| {
+            sha.update((bytes.len() as u64).to_be_bytes());
+            sha.update(bytes);
+        };
+        part(instance.as_bytes());
+        part(self.kind.as_str().as_bytes());
+        part(&self.policy.to_be_bytes());
+        match &self.state {
+            SandboxState::Created => part(b"created"),
+            SandboxState::Running => part(b"running"),
+            SandboxState::Stopped => part(b"stopped"),
+            SandboxState::Failed { reason } => {
+                part(b"failed");
+                part(reason.as_bytes());
+            }
+        }
+        part(&(self.services.len() as u64).to_be_bytes());
+        for service in &self.services {
+            part(service.as_str().as_bytes());
+        }
+        part(&(self.sessions.len() as u64).to_be_bytes());
+        for session in &self.sessions {
+            part(&session.0.to_be_bytes());
+        }
+        sha.finalize().iter().map(|b| format!("{b:02x}")).collect()
+    }
+}
+
 /// What `runtime update` would say and interrupt in one sandbox, read once
 /// for a host caller to show ([`Engine::preview_runtime_update`]), and
 /// what it was read from: the install that read it (its data folder, as
 /// spelled), the sandbox and its instance, which a sandbox removed and
 /// created again under the same name does not share, and [`UpdateSeen`].
 ///
-/// It is a reading: no update is run from it, and no engine call takes it
-/// to run one. [`Engine::check_runtime_update_preview`] says whether the
-/// sandbox is still as it was read, which a later confirmation would need
-/// and could not rely on alone: the check holds no turn or lock once it
-/// returns, so a start, a stop, a session or a policy change may follow
-/// it. Dropping it is declining. It cannot be made or changed outside the
-/// engine.
+/// It is a reading: nothing is held while the person decides, and dropping
+/// it is declining. An update is held to it by its [`UpdatePreview::digest`]
+/// ([`Engine::update_runtime_previewed`]), which reads the sandbox again.
+/// [`Engine::check_runtime_update_preview`] says whether the sandbox is
+/// still as it was read, and no more than that: the check holds no turn or
+/// lock once it returns, so a start, a stop, a session or a policy change
+/// may follow it. It cannot be made or changed outside the engine.
 ///
 /// Reading a preview and checking one, whatever they answer, change no
 /// sandbox record, policy, service, session, update mark, update log or
@@ -290,6 +327,12 @@ impl UpdatePreview {
     /// are said and not checked again.
     pub fn preflight(&self) -> &UpdatePreflight {
         &self.preflight
+    }
+
+    /// What [`Engine::update_runtime_previewed`] holds an update to: a
+    /// digest of the sandbox as it was read, its instance included.
+    pub fn digest(&self) -> String {
+        self.seen.digest(&self.instance)
     }
 }
 
@@ -1214,6 +1257,65 @@ impl Engine {
         self.update_runtime_shown(by, name, runtime.as_ref(), Confirm::Yes, limit, Some(shown))
     }
 
+    /// [`Engine::update_runtime_confirmed`] for the preview another process
+    /// showed, told by its digest ([`UpdatePreview::digest`]): the mobile
+    /// app's bridge shows the preview and runs the update in a process of
+    /// its own. The sandbox is read again here and refused as
+    /// [`Error::UpdatePreviewChanged`], with nothing changed, unless it
+    /// reads the same; the update then holds itself to this reading in its
+    /// update turn and again before it stops anything.
+    pub fn update_runtime_previewed(
+        &self,
+        by: &Actor,
+        name: &SandboxName,
+        digest: &str,
+        limit: Option<Duration>,
+    ) -> Result<Planned<UpdateEnd>> {
+        let kind = self.runtime_of(name)?;
+        self.update_runtime_previewed_with(by, name, adapter(kind).as_ref(), digest, limit)
+    }
+
+    /// `update_runtime_previewed` against `runtime`, so tests can
+    /// substitute an adapter whose updater is a stand-in.
+    pub(crate) fn update_runtime_previewed_with(
+        &self,
+        by: &Actor,
+        name: &SandboxName,
+        runtime: &dyn RuntimeAdapter,
+        digest: &str,
+        limit: Option<Duration>,
+    ) -> Result<Planned<UpdateEnd>> {
+        let (_, seen, instance) = self.read_update_shown(name)?;
+        if seen.digest(&instance) != digest {
+            return Err(Error::UpdatePreviewChanged {
+                what: format!(
+                    "sandbox {name} changed after the update's preview was read (its runtime, its active policy, its state, its services, its open sessions, or the sandbox itself), so it was not updated and nothing was changed: the answer was to what was shown."
+                ),
+            });
+        }
+        self.update_runtime_shown(by, name, runtime, Confirm::Yes, limit, Some(&seen))
+    }
+
+    /// Whether a runtime update of `name` runs now, or one that began
+    /// earlier is not known to have ended: its next update is refused
+    /// until then. `true` when that cannot be told.
+    pub fn update_may_run(&self, name: &SandboxName) -> bool {
+        self.claim_update(name, false).is_err()
+    }
+
+    /// Whether a host or sandbox pause in force holds the runtime services
+    /// of `name` down (ADR 0079), so that services an update put back do
+    /// not include them.
+    pub fn held_down_by_pause(&self, name: &SandboxName) -> Result<bool> {
+        let Some(host) = self.state.host_pause()? else {
+            return Ok(false);
+        };
+        Ok(match self.state.sandbox_pause(name)? {
+            Some(row) => row.released.is_none(),
+            None => host.pause_all,
+        })
+    }
+
     /// What `enclos runtime update` would say and ask before updating
     /// `name`, read once for a host caller to show ([`UpdatePreview`]).
     /// Refused as [`Engine::update_plan`] is, and refused when the sandbox
@@ -1451,7 +1553,7 @@ impl Engine {
         if let Some(shown) = shown
             && *shown != seen
         {
-            return Err(Error::Session {
+            return Err(Error::UpdatePreviewChanged {
                 what: format!(
                     "sandbox {name} changed after the update's plan was shown (its runtime, its active policy, its state, its services or its open sessions), so it was not updated and nothing was changed: the answer was to what was shown. Run `enclos runtime update {name}` again to see what it interrupts now."
                 ),
@@ -1572,7 +1674,7 @@ impl Engine {
                     same_as_shown,
                 ) {
                     (Err(refused), _) | (_, Err(refused)) => refused,
-                    (Ok(()), _) => Error::Session {
+                    (Ok(()), _) => Error::UpdatePreviewChanged {
                         what: format!(
                             "sandbox {name} changed while the update got ready (another command ran meanwhile), so it was not updated and nothing was changed: no service was stopped and no session ended. Run `enclos runtime update {name}` again."
                         ),

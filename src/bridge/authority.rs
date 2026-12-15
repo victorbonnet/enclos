@@ -54,6 +54,7 @@ impl Hub {
             capabilities.push(enclos_protocol::device::AGENT_FORGET.to_owned());
             if self.provisioning.is_some() {
                 capabilities.push(enclos_protocol::device::SANDBOXES.to_owned());
+                capabilities.push(enclos_protocol::device::RUNTIME_UPDATE.to_owned());
             }
             if self.pausing.is_some() {
                 capabilities.push(enclos_protocol::device::PAUSE.to_owned());

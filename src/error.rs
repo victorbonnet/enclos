@@ -55,6 +55,10 @@ pub enum Error {
     NoFreePorts,
     #[error("{what}")]
     Session { what: String },
+    /// A runtime update refused, with nothing changed, as the sandbox is no
+    /// longer what the person was shown before they confirmed.
+    #[error("{what}")]
+    UpdatePreviewChanged { what: String },
     /// `enclos dashboard` cannot serve, or ended on its own (ADR 0040).
     #[error("{what}")]
     Dashboard { what: String },
@@ -439,6 +443,7 @@ impl Error {
             | Error::SandboxNotStopped { .. }
             | Error::NoFreePorts
             | Error::Session { .. }
+            | Error::UpdatePreviewChanged { .. }
             | Error::Dashboard { .. }
             | Error::Json { .. }
             | Error::Service(_)
