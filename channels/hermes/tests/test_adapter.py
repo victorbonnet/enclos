@@ -656,6 +656,53 @@ class AdapterTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sent["text"], "Done.")
         writer.close()
 
+    async def test_an_intentional_silence_reaches_no_app(self):
+        # The agent's `[SILENT]` or `NO_REPLY` (a cron job with nothing to say)
+        # is no message: not kept, not written, said sent with no id. The
+        # agent's next words go as ever, and are the next line the bridge reads.
+        # Read without Hermes's gateway: the plugin's own markers, among them
+        # one with a zero-width space a model pasted in.
+        no_hermes = patch.object(protocol, "_hermes_silence", False)
+        no_hermes.start()
+        self.addCleanup(no_hermes.stop)
+        reader, writer = await self.bridge()
+        await self.hello(reader, writer)
+        before = len(self.adapter._outbox.pending())
+        for text in ["[SILENT]", "SILENT", "NO_REPLY", "NO REPLY", "  **[silent**\n", "No-reply.",
+                     "[\N{ZERO WIDTH SPACE}SILENT]"]:
+            with self.subTest(text):
+                result = await self.adapter.send("c-1", text, "m1")
+                self.assertTrue(result.success)
+                self.assertIsNone(result.message_id)
+                self.assertEqual(len(self.adapter._outbox.pending()), before)
+        # Words, and Markdown whose letters alone spell a marker, go as written.
+        for n, text in enumerate(["Nothing new since 9:00; I stay silent.", "No\n---\nReply"], 1):
+            with self.subTest(text):
+                result = await self.adapter.send("c-1", text, "m1")
+                self.assertIsNotNone(result.message_id)
+                sent = json.loads(await asyncio.wait_for(reader.readline(), 5))
+                self.assertEqual(sent["text"], text)
+                self.assertEqual(len(self.adapter._outbox.pending()), before + n)
+        writer.close()
+
+    async def test_a_files_silence_caption_goes_without_the_marker(self):
+        no_hermes = patch.object(protocol, "_hermes_silence", False)
+        no_hermes.start()
+        self.addCleanup(no_hermes.stop)
+        reader, writer = await self.bridge()
+        await self.hello(reader, writer)
+        path = os.path.join(self.dir, "report.txt")
+        with open(path, "w") as f:
+            f.write("synthetic report")
+        for caption, text in [("[SILENT]", ""), ("[\N{ZERO WIDTH SPACE}SILENT]", ""),("No\n---\nReply", "No\n---\nReply")]:
+            with self.subTest(caption):
+                result = await self.adapter.send_document("c-1", path, caption=caption)
+                self.assertTrue(result.success)
+                sent = json.loads(await asyncio.wait_for(reader.readline(), 5))
+                self.assertEqual(sent["text"], text)
+                self.assertEqual(len(sent["attachments"]), 1)
+        writer.close()
+
     def kanban_pings(self):
         """A board on which this agent's chat `c-1` is subscribed to a task that
         Hermes's loop breaker routed to triage, and the plugin reading it."""

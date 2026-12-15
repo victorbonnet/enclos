@@ -8,6 +8,7 @@ an unknown `type` is told apart from a known one with bad fields.
 import hmac
 import json
 import re
+import unicodedata
 import uuid
 from typing import Any, Callable
 
@@ -143,6 +144,70 @@ def is_heartbeat(text: str) -> bool:
     stripped = text.strip()
     return any(stripped.startswith(start) and _MINUTES.match(stripped[len(start):].lstrip())
                for start in _heartbeat_starts)
+
+
+# The agent's way to say nothing: a turn whose whole reply is a marker such
+# as `[SILENT]` or `NO_REPLY` (a cron job with nothing to report, a group
+# message not addressed to it). Hermes's gateway drops these before most
+# platforms (`gateway/response_filters.is_intentional_silence_response`);
+# the plugin drops them too, so the app never shows one as a message. Told
+# by the whole text, so a reply that only mentions a marker stays.
+#
+# The plugin's own reading covers the English markers only: Hermes's
+# localized ones (`静默`) and whatever else it learns are silent here only
+# when its function can be imported.
+# The marker itself, once its wrapping is gone: `SILENT`, or `NO` and `REPLY`
+# joined by at most two spaces, underscores or hyphens. Nothing else inside
+# it is dropped, so text that only spells a marker across a line break or a
+# Markdown rule (`No\n---\nReply`) stays text.
+_SILENCE_CORE = re.compile(r"SILENT|NO[ _\-]{0,2}REPLY")
+# What a model wraps a marker in: brackets, markdown emphasis or code, quotes,
+# and a closing full stop.
+_SILENCE_WRAPPING = " \t\r\n[](){}<>*_`~\"'.!:;,"
+_SILENCE_MAX_CHARS = 64
+_hermes_silence: Any = None
+
+
+def _local_silence(text: str) -> bool:
+    # Invisible format characters (zero-width space and joiners, BOM, bidi
+    # marks) are no part of a marker: `[SILENT]` with a zero-width space
+    # after the bracket is `[SILENT]`, as for Hermes.
+    visible = "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
+    if len(visible) > _SILENCE_MAX_CHARS:
+        return False
+    core = visible.strip(_SILENCE_WRAPPING)
+    return bool(core) and _SILENCE_CORE.fullmatch(core.upper()) is not None
+
+
+def _hermes_reading(text: str) -> bool:
+    """Hermes's own verdict on `text`, or False when its gateway function
+    cannot be imported or fails."""
+    global _hermes_silence
+    if _hermes_silence is None:
+        try:
+            from gateway.response_filters import is_intentional_silence_response  # Hermes's; may be absent
+            _hermes_silence = is_intentional_silence_response
+        except Exception:
+            _hermes_silence = False
+    if not _hermes_silence:
+        return False
+    try:
+        return bool(_hermes_silence(text))
+    except Exception:
+        return False
+
+
+def is_silence(text: str | None) -> bool:
+    """Whether `text` is the agent choosing not to reply (`[SILENT]`,
+    `SILENT`, `NO_REPLY`, `NO REPLY`, and damaged forms of them such as
+    `[SILENT`, `**no_reply**`, `NO-REPLY.` or `[SILENT]` with a zero-width
+    space in it). Hermes's own reading is asked first when the gateway has
+    it, so its localized markers are silent too; the plugin's reading of the
+    English markers applies as well, so they stay silent whatever Hermes
+    release runs, or none."""
+    if not isinstance(text, str) or not text.strip():
+        return False
+    return _hermes_reading(text) or _local_silence(text)
 
 
 def is_home_command(text: str) -> bool:

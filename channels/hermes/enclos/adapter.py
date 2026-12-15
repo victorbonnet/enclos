@@ -1167,6 +1167,9 @@ class EnclosAdapter(BasePlatformAdapter):
 
     async def _send_files(self, chat_id: str, paths: list[tuple[str, Optional[str]]], text: str,
                           reply_to: Optional[str]) -> SendResult:
+        # A file whose caption is a silence marker goes without the marker.
+        if protocol.is_silence(text):
+            text = ""
         staged = [(p, n, self._stage(p, n)) for p, n in paths]
         files = [a for _, _, a in staged if a]
         if not files and not text:
@@ -1232,6 +1235,11 @@ class EnclosAdapter(BasePlatformAdapter):
         metadata: Optional[dict[str, Any]] = None,
     ) -> SendResult:
         literal_approval = _APPROVAL_SEND.get() or bool((metadata or {}).get("is_approval_prompt"))
+        if not literal_approval and protocol.is_silence(content):
+            # The agent chose not to reply (`[SILENT]`, `NO_REPLY`): nothing
+            # reaches the app. Said sent, with no id, as the heartbeat is.
+            logger.debug("[%s] An intentional silence for %r was not sent", self.name, chat_id)
+            return SendResult(success=True)
         if not literal_approval and protocol.is_heartbeat(content):
             # Kept back, said sent: the working indicator shows it. No id, so
             # Hermes does not try to edit it and sends the next one here too.
