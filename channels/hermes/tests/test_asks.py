@@ -406,15 +406,15 @@ class CreatorAuthorization(unittest.TestCase):
     def ask(self, task, **context):
         return json.loads(self.ctx.tools["enclos_ask_person"][0]({**GOOD, "task": task}, **context))
 
-    def test_consecutive_holds_with_creation_time_and_no_event_id_are_refused(self):
+    def test_consecutive_holds_with_a_reused_unblock_time_are_refused(self):
         board = self.channel._held.board
         # A writer can change status without recording hold boundaries. A
         # preceding `unblocked` event must not be reused as either new hold's ID.
         self.kb.create("t_1", at=1_000)
         self.kb.event("t_1", "unblocked", None, at=1_500)
         revisions = []
-        for at in (2_000, 3_000):
-            with self.subTest(at=at):
+        for attempt in range(2):
+            with self.subTest(attempt=attempt):
                 with self.kb.db() as conn, conn:
                     conn.execute("UPDATE tasks SET status = 'blocked' WHERE id = 't_1'")
                 reading = board.read("main")
@@ -790,15 +790,25 @@ class BoardRun(unittest.TestCase):
         # hold must not replace the second hold's ask.
         self.call("enclos_ask_person", GOOD)
         self.call("enclos_person_answered", {"task": "t_1"})
-        self.held["main"] = [entry("t_1", 200, **{held_tasks.HOLD: 9})]
+        self.held["main"] = [entry("t_1", 100, hold=9)]
         _, fresh = asks.validate({**GOOD, "decision": "Ship it now?"})
-        self.main._asks.put("t_1", 200, fresh, hold=9)
+        self.main._asks.put("t_1", 100, fresh, hold=9)
         self.apply()
         self.assertEqual(self.kept(), [])
         self.assertEqual(self.pokes, 0)
         listed = self.main._asks.attach(self.held["main"])
         self.assertEqual(listed[0]["ask"]["decision"], "Ship it now?")
         self.assertNotIn("settled", listed[0]["ask"])
+
+    def test_queued_records_without_an_event_id_are_discarded(self):
+        folder = asks.drops.folder(self.main._path, "asks")
+        for op in ("ask", "answered"):
+            asks.drops.put(folder, {"op": op, "task": "t_1", "since": 100, "ask": GOOD}, asks.MAX_KEPT)
+        self.held["main"] = [entry("t_1", 100)]
+        self.apply()
+        self.assertEqual(self.kept(), [])
+        self.assertEqual(self.pokes, 0)
+        self.assertFalse(Path(self.main._asks.path).exists())
 
     def test_the_person_answered_is_applied_the_same_way(self):
         self.call("enclos_ask_person", GOOD)

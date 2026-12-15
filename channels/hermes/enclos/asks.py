@@ -362,6 +362,10 @@ def _settle(asks: "Asks", entry: dict[str, Any]) -> None:
                 hold=entry.get(held_tasks.HOLD), alone=entry.get(held_tasks.ALONE, False))
 
 
+def _valid_hold_id(hold: Any) -> bool:
+    return type(hold) is int and hold > 0
+
+
 def apply(asks: "Asks", record: dict[str, Any], held: dict[str, dict[str, Any]]) -> None:
     """Applies, in the connection's process, an ask or an answer a worker
     process kept (`register`), when the hold it was made for is still one of
@@ -372,10 +376,12 @@ def apply(asks: "Asks", record: dict[str, Any], held: dict[str, dict[str, Any]])
     it would replace what was kept for the hold that stands."""
     op, since, hold = record.get("op"), record.get("since"), record.get("hold")
     task = _line(record.get("task"), "the task's id", 256)
-    if type(since) is not int or not (hold is None or type(hold) is int):
+    if type(since) is not int or not _valid_hold_id(hold):
         raise ValueError("not a hold")
     entry = held.get(task)
-    if entry is None or not _same_int(since, entry["since"]) or not _same_int(hold, entry.get(held_tasks.HOLD)):
+    current_hold = entry.get(held_tasks.HOLD) if entry is not None else None
+    if (entry is None or not _same_int(since, entry["since"])
+            or not _valid_hold_id(current_hold) or hold != current_hold):
         raise ValueError(f"task {task} is no longer held as it was when asked")
     if op == "ask":
         ask = record.get("ask")
@@ -544,7 +550,7 @@ def register(ctx, adapters: list, current_agent: Callable[[], Optional[str]],
                 # fallback when an event time is invalid; neither substitutes
                 # for the ID of an event that actually began this hold.
                 hold = entry.get(held_tasks.HOLD)
-                if type(hold) is not int or hold <= 0:
+                if not _valid_hold_id(hold):
                     raise ValueError("The board did not provide a valid event ID for the task's current hold")
                 return entry
         if task in cached or not getattr(reading, "current", getattr(found, "current", True)):
