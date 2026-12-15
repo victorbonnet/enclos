@@ -175,7 +175,7 @@ class DevWorkflowTests(unittest.TestCase):
                 args = sys.argv[1:]
                 with open(os.environ["GH_LOG"], "a", encoding="utf-8") as log:
                     log.write(json.dumps(args) + "\\n")
-                if args[0] == "api" and "/compare/" in args[1]:
+                if args[0] == "api" and "/compare/" in args[2]:
                     commits = open(os.environ["GH_COMMITS"], encoding="utf-8").read()
                     sys.exit(subprocess.run(["jq", "-r", args[args.index("--jq") + 1]],
                                             input=commits, text=True).returncode)
@@ -209,13 +209,14 @@ class DevWorkflowTests(unittest.TestCase):
         )
         stub.chmod(0o755)
 
-    def add(self, tag, days=0, draft=False, prerelease=True):
+    def add(self, tag, days=0, draft=False, prerelease=True, author="github-actions[bot]"):
         at = datetime.now(timezone.utc) - timedelta(days=days)
         self.releases.append(
             {
                 "tag_name": tag,
                 "draft": draft,
                 "prerelease": prerelease,
+                "author": {"login": author},
                 "created_at": at.strftime("%Y-%m-%dT%H:%M:%SZ"),
                 "published_at": None if draft else at.strftime("%Y-%m-%dT%H:%M:%SZ"),
             }
@@ -264,18 +265,18 @@ class DevWorkflowTests(unittest.TestCase):
 
     def test_the_first_dev_build_is_published(self):
         self.add("v0.6.0", prerelease=False)
-        self.assertEqual(self.newest("406"), "previous=0\npublish=true\n")
+        self.assertEqual(self.newest("406"), "publish=true\n")
 
     def test_only_a_higher_number_than_the_newest_is_published(self):
         for tag in ["v9999.0.0", "dev-99", "dev-406", "dev-oops"]:
             self.add(tag)
         # A draft is an attempt that failed, not a build that is out.
         self.add("dev-500", draft=True)
-        self.assertEqual(self.newest("407"), "previous=406\npublish=true\n")
+        self.assertEqual(self.newest("407"), "publish=true\n")
         self.assertEqual(self.newest("406"), "")
         self.assertEqual(self.newest("405"), "")
 
-    def publish(self, previous="0", draft="", main="same"):
+    def publish(self, draft="", main="same"):
         (self.tmp / "dist").mkdir()
         for asset in workflow_assets(DEV).split():
             (self.tmp / "dist" / asset).write_text(asset, encoding="utf-8")
@@ -288,7 +289,6 @@ class DevWorkflowTests(unittest.TestCase):
             COMMIT="c" * 40,
             NUMBER="407",
             VERSION="0.6.0",
-            PREVIOUS=previous,
         )
         return result
 
@@ -297,7 +297,8 @@ class DevWorkflowTests(unittest.TestCase):
         (self.tmp / "commits.json").write_text(
             json.dumps({"commits": [{"commit": {"message": m}} for m in titles]}), encoding="utf-8"
         )
-        result = self.publish(previous="405")
+        self.add("dev-405")
+        result = self.publish()
         self.assertEqual(result.returncode, 0, result.stderr)
         [create] = self.calls("create")
         self.assertEqual(create[2], "dev-407")
@@ -374,6 +375,31 @@ class DevWorkflowTests(unittest.TestCase):
         self.add("dev-102", days=3, draft=True)
         self.add("v0.7.0", days=3, draft=True)
         self.assertEqual(self.pruned(), ["dev-100"])
+
+    def test_what_a_person_made_stays_whatever_its_name(self):
+        self.add("dev-5", days=40, draft=True, prerelease=False)
+        self.add("dev-4", days=40, draft=True, author="someone")
+        self.add("dev-3", days=40, author="someone")
+        self.add("dev-6")
+        self.assertEqual(self.pruned(), [])
+
+    def test_many_changes_are_counted_past_the_last_500(self):
+        commits = [{"commit": {"message": f"change {n}"}} for n in range(1, 513)]
+        (self.tmp / "commits.json").write_text(json.dumps({"commits": commits}), encoding="utf-8")
+        self.add("dev-405")
+        result = self.publish()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        notes = (self.tmp / "notes.md").read_text(encoding="utf-8")
+        self.assertIn("\n\n- 12 earlier changes, not listed\n- `change 13`\n", notes)
+        self.assertTrue(notes.endswith("- `change 512`\n"))
+        [compare] = [c for c in map(json.loads, self.log.read_text(encoding="utf-8").splitlines())
+                     if any("/compare/" in a for a in c)]
+        self.assertIn("--paginate", compare)
+
+    def test_publishing_and_pruning_wait_for_each_other(self):
+        for name in ["publish", "prune"]:
+            text = "\n".join(job(name, DEV))
+            self.assertIn("      group: publish-dev\n      queue: max\n", text)
 
     def test_one_another_run_removed_does_not_stop_the_rest(self):
         for n in range(97, 101):

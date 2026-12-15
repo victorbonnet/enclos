@@ -85,6 +85,11 @@ jobs:
   publish:
     needs: [archives, notes]
     if: github.event_name == 'push'
+    # One release at a time, whatever its tag, and none dropped from the
+    # queue: each is compared with the latest before it takes its place.
+    concurrency:
+      group: publish-release
+      queue: max
     runs-on: ubuntu-24.04
     permissions:
       contents: write # create the release and upload its assets
@@ -150,6 +155,23 @@ jobs:
           if [[ "${RELEASE_VERSION%%+*}" == *-* ]]; then
             prerelease=true
           fi
+          # Whether this release may take the latest's place, which
+          # `install.sh` installs: its commit must come after the latest's. The
+          # archives' own check may be days old, when only this job is rerun.
+          after_latest() {
+            local latest order
+            if ! latest="$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name 2>&1)"; then
+              [[ "$latest" == *"HTTP 404"* ]] && return 0 # no release yet
+              echo "Could not look up the latest release: $latest" >&2
+              exit 1
+            fi
+            order="$(gh api "repos/$GH_REPO/compare/$latest...$RELEASE_TAG" --jq .status)" || exit 1
+            if [[ "$order" != ahead ]]; then
+              echo "$RELEASE_TAG does not come after $latest, the latest release ($order); refusing to publish it." >&2
+              return 1
+            fi
+          }
+          if [[ "$prerelease" == false ]]; then after_latest || exit 1; fi
           # Create the release only when GitHub says there is none; any other
           # failure to look it up stops here.
           if state="$(gh release view "$RELEASE_TAG" --json isDraft --jq '.isDraft' 2>&1)"; then

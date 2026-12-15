@@ -44,6 +44,11 @@ jobs:
   # checking out the repository.
   publish:
     needs: archives
+    # One at a time, and none dropped from the queue: whether a later build is
+    # out, and what changed since the last one, hold until this one is out.
+    concurrency:
+      group: publish-dev
+      queue: max
     runs-on: ubuntu-24.04
     permissions:
       contents: write # create the prerelease and upload its assets
@@ -91,7 +96,7 @@ jobs:
             echo "::warning::Dev build $newest is out already; $NUMBER is not published."
             exit 0
           fi
-          printf 'previous=%s\npublish=true\n' "$newest" >> "$GITHUB_OUTPUT"
+          echo "publish=true" >> "$GITHUB_OUTPUT"
 
       - name: Attest where each archive was built
         if: steps.newest.outputs.publish == 'true'
@@ -107,7 +112,6 @@ jobs:
           COMMIT: ${{ github.sha }}
           NUMBER: ${{ needs.archives.outputs.number }}
           VERSION: ${{ needs.archives.outputs.version }}
-          PREVIOUS: ${{ steps.newest.outputs.previous }}
         run: |
           tag="dev-$NUMBER"
           # The tree of the workflow files at a ref.
@@ -120,8 +124,9 @@ jobs:
           # not those of `main` now, and no permission here can allow it
           # (https://docs.github.com/en/rest/releases/releases).
           why=""
+          newest=0
           overtaken() {
-            local newest ours theirs
+            local ours theirs
             gh api --paginate "repos/$GH_REPO/releases?per_page=100" > pages.json || exit 1
             newest="$(jq -s '[.[][] | select(.draft | not) | .tag_name
               | capture("^dev-(?<n>[1-9][0-9]*)$") | .n | tonumber] | max // 0' pages.json)" || exit 1
@@ -145,10 +150,14 @@ jobs:
             printf 'A build of `main` at %s, after enclos %s. CI passed on it; nobody tested it by hand.\n' \
               "$COMMIT" "$VERSION"
             # Titles of merged changes, as code: text from outside.
-            if (( PREVIOUS > 0 )); then
-              printf '\nSince Dev build %s:\n\n' "$PREVIOUS"
-              gh api "repos/$GH_REPO/compare/dev-$PREVIOUS...$COMMIT" --jq '.commits[]
-                | "- `" + (.commit.message | split("\n")[0] | gsub("`"; "'\''")) + "`"'
+            if (( newest > 0 )); then
+              printf '\nSince Dev build %s:\n\n' "$newest"
+              gh api --paginate "repos/$GH_REPO/compare/dev-$newest...$COMMIT?per_page=100" --jq '.commits[]
+                | "- `" + (.commit.message | split("\n")[0] | gsub("`"; "'\''") | .[:200]) + "`"' > titles.txt
+              # Oldest first. GitHub takes notes of 125,000 characters at most.
+              left=$(( $(wc -l < titles.txt) - 500 ))
+              if (( left > 0 )); then printf -- '- %s earlier changes, not listed\n' "$left"; fi
+              tail -n 500 titles.txt
             fi
           } > notes.md
           # Create the draft only when GitHub says there is none; any other
@@ -192,6 +201,10 @@ jobs:
   # it. A release is never touched.
   prune:
     needs: publish
+    # Never beside a job that still fills a draft.
+    concurrency:
+      group: publish-dev
+      queue: max
     runs-on: ubuntu-24.04
     permissions:
       contents: write # delete old Dev builds and their tags
@@ -206,6 +219,7 @@ jobs:
         run: |
           gh api --paginate "repos/$GH_REPO/releases?per_page=100" > pages.json
           jq -rs '[.[][] | select(.prerelease and (.draft | not))
+              | select(.author.login == "github-actions[bot]")
               | select(.tag_name | test("^dev-[1-9][0-9]*$"))]
             | sort_by(.tag_name[4:] | tonumber) | .[:-1][]
             | select((.published_at | fromdateiso8601) < now - 30 * 86400)
@@ -213,6 +227,8 @@ jobs:
           jq -rs '([.[][] | select(.draft | not) | .tag_name
               | capture("^dev-(?<n>[1-9][0-9]*)$") | .n | tonumber] | max // 0) as $newest
             | .[][] | select(.draft and (.tag_name | test("^dev-[1-9][0-9]*$")))
+            # One a person made is theirs, whatever its name.
+            | select(.prerelease and .author.login == "github-actions[bot]")
             | select((.tag_name[4:] | tonumber) < $newest)
             | select((.created_at | fromdateiso8601) < now - 86400)
             | .tag_name' pages.json > drafts.txt

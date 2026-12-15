@@ -328,6 +328,13 @@ class WorkflowRunTests(unittest.TestCase):
                 def notes_file():
                     with open(args[args.index("--notes-file") + 1], encoding="utf-8") as f:
                         return f.read()
+                if args[0] == "api" and args[1].endswith("/releases/latest"):
+                    if os.environ.get("GH_LATEST_ERROR"):
+                        print(os.environ["GH_LATEST_ERROR"], file=sys.stderr)
+                        sys.exit(1)
+                    print("v0.5.0")
+                if args[0] == "api" and "/compare/v0.5.0..." in args[1]:
+                    print(os.environ.get("GH_ORDER", "ahead"))
                 if args[:2] == ["release", "view"]:
                     if os.environ.get("GH_VIEW_ERROR"):
                         print(os.environ["GH_VIEW_ERROR"], file=sys.stderr)
@@ -472,7 +479,7 @@ class WorkflowRunTests(unittest.TestCase):
         return [
             call
             for call in self.gh_calls()
-            if call[:2] not in (["release", "view"], ["release", "download"])
+            if call[0] != "api" and call[:2] not in (["release", "view"], ["release", "download"])
         ]
 
     def published_as(self, tag, prerelease):
@@ -524,6 +531,29 @@ class WorkflowRunTests(unittest.TestCase):
         )
         self.published_as("v0.6.0", prerelease=False)
         self.assertEqual(self.github_release(), {"draft": False, "body": NOTES["0.6.0"]})
+
+    def test_a_release_before_the_latest_is_refused(self):
+        # As when an older release's publish job alone is rerun.
+        self.assertEqual(self.pick_notes("0.6.0").returncode, 0)
+        for order in ["behind", "identical", "diverged"]:
+            with self.subTest(order=order):
+                self.existing(draft=True, body="")
+                result = self.publish("v0.6.0", "0.6.0", GH_ORDER=order)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("does not come after v0.5.0", result.stderr)
+                self.assertEqual(self.changes(), [])
+
+    def test_the_first_release_has_none_to_follow_and_a_failed_look_up_stops(self):
+        self.assertEqual(self.pick_notes("0.6.0").returncode, 0)
+        failed = self.publish("v0.6.0", "0.6.0", GH_LATEST_ERROR="gh: oops (HTTP 502)")
+        self.assertEqual(failed.returncode, 1)
+        self.assertIn("Could not look up the latest release", failed.stderr)
+        self.assertEqual(self.changes(), [])
+        first = self.publish("v0.6.0", "0.6.0", GH_LATEST_ERROR="gh: Not Found (HTTP 404)")
+        self.assertEqual(first.returncode, 0, first.stderr)
+
+    def test_releases_are_published_one_at_a_time(self):
+        self.assertIn("      group: publish-release\n      queue: max\n", "\n".join(job("publish")))
 
     def test_a_prerelease_is_created_with_its_own_notes(self):
         self.release("v0.7.0-rc.1")

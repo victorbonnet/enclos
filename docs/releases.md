@@ -41,6 +41,7 @@ The tag runs [`release.yml`](../.github/workflows/release.yml). Three of its job
 
 - checks that it received every archive and checksum, and each archive against its checksum;
 - records a signed [build provenance attestation](https://docs.github.com/actions/security-for-github-actions/using-artifact-attestations) for each archive;
+- runs for one release at a time, and refuses a version that would become the latest unless its commit comes after the latest release's, so that rerunning an older release's publish alone cannot put it back in front of `install.sh`;
 - checks again that it received the notes, and stops before creating or publishing anything when they are missing or empty;
 - uploads every asset to a draft release, downloads and compares them, then publishes it with the notes the notes job picked, set in the same edit that publishes it. It creates the release only when GitHub says there is none, titled with the tag and with those notes, and stops on any other error.
 
@@ -60,8 +61,8 @@ The **build number** is how many commits `main` has up to the one built. It orde
 
 - **ci-passed** waits for the `ci` run on that commit, as for a release. When it did not pass, the rest is skipped and no Dev build is made; rerun `ci`, then this workflow.
 - **build** and **try** are a release's own, in `archives.yml`.
-- **publish** checks the archives, and publishes nothing, with a warning, in two cases: a Dev build with the same or a higher number is out, which contains this commit; or the workflow files on `main` changed since this commit, as GitHub then [refuses a release](https://docs.github.com/en/rest/releases/releases) there to a workflow's own token, and the next commit's build contains this one. Otherwise it attests each archive, uploads to a draft, downloads and compares, then publishes. The notes list the titles of the changes since the Dev build before.
-- **prune** removes Dev builds older than 30 days, with their tags, and drafts over a day old once a later build is out. The newest stays, and releases are never touched.
+- **publish**, for one build at a time, checks the archives, and publishes nothing, with a warning, in two cases: a Dev build with the same or a higher number is out, which contains this commit; or the workflow files on `main` changed since this commit, as GitHub then [refuses a release](https://docs.github.com/en/rest/releases/releases) there to a workflow's own token, and the next commit's build contains this one. Otherwise it attests each archive, uploads to a draft, downloads and compares, then publishes. The notes list the titles of the changes since the Dev build before, the last 500 at most.
+- **prune** removes Dev builds older than 30 days, with their tags, and drafts over a day old once a later build is out. The newest stays, and neither a release nor anything a person made is touched.
 
 Three things follow for `main`:
 
