@@ -365,10 +365,12 @@ fn serve(engine: &Engine, port: u16, transport: Transport) -> Result<u8> {
     })?;
     enclos::engine::end_when_told()
         .map_err(|e| failed(format!("cannot listen for signals: {e}")))?;
+    let turn = engine.serve_alone(port, &transport.to_string())?;
     // Before the tokens and the transport's settings are read, which can
     // take long: what calls meanwhile waits to be accepted.
     let listener = std::net::TcpListener::bind(("127.0.0.1", port))
         .map_err(|e| failed(format!("the bridge cannot listen on 127.0.0.1:{port}: {e}")))?;
+    turn.listening()?;
     // Read again while the bridge runs, as enclos's state changes.
     let watch = AgentWatch::start(AgentSource::of_state(engine.app_layout())).map_err(failed)?;
     // A port open to the internet is said by the bridge as it closes.
@@ -400,6 +402,7 @@ fn serve(engine: &Engine, port: u16, transport: Transport) -> Result<u8> {
             "cannot locate enclos for runtime installation: {e}"
         ))
     })?;
+    turn.ready()?;
     server::serve(
         transport,
         listener,

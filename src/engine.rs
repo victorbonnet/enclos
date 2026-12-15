@@ -53,7 +53,7 @@ pub use agent_rm::{AgentRemoved, FilesKept, Leftover};
 pub use agents::{Added, AgentAdded, AgentCheck, AgentDiff};
 pub use app::{AppAgent, AppAgents, AppEndpoint};
 pub use approvals::{AccessPlan, normalized};
-pub use bridge_service::{BridgeService, BridgeStarted};
+pub use bridge_service::{BridgeService, BridgeStarted, BridgeTurn};
 pub use configure::{ChannelRequest, ChannelSet, Configured, Setting};
 pub(crate) use dashboard::TaskBoardUpstream;
 pub use dashboard::{DashboardEnd, DashboardOpen};
