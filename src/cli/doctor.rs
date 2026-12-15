@@ -195,6 +195,7 @@ fn json(doctor: &Doctor) -> serde_json::Value {
     };
     let mut report = json!({
         "problems": doctor.has_problems(),
+        "enclos": enclos::build::json(),
         "backends": backends,
         "records": sandboxes,
     });

@@ -152,7 +152,7 @@ fn mode(path: &Path) -> u32 {
 #[test]
 fn version_prints_name_and_version() {
     let home = Home::new();
-    let expected = format!("enclos {}\n", env!("CARGO_PKG_VERSION"));
+    let expected = format!("enclos {}\n", enclos::build::version());
     for flag in ["--version", "-V"] {
         assert_eq!(home.run(&[flag]).ok().stdout(), expected);
     }
@@ -5203,7 +5203,7 @@ fn help_and_version_are_text_when_piped() {
     assert_eq!(out.code(), 0);
     assert_eq!(
         out.stdout(),
-        format!("enclos {}\n", env!("CARGO_PKG_VERSION"))
+        format!("enclos {}\n", enclos::build::version())
     );
     let out = home.run_piped(&["--help"]);
     assert_eq!(out.code(), 0);

@@ -24,17 +24,18 @@ The Linux binaries are static, linked against musl rather than the host's glibc,
 4. Merge, and wait for CI to pass on `main`.
 5. Push a tag named `v` and that version, such as `v0.1.0` for `0.1.0`, on the merged commit.
 
-The tag runs [`release.yml`](../.github/workflows/release.yml) in five jobs. **ci-passed** first: the `ci` workflow must have passed on the tagged commit on `main`. It waits for a run still going, and for ten minutes for a run not yet listed (a tag pushed together with its commit can be checked before that run exists). It refuses the tag when the run failed or was cancelled, or when there is still none; rerun `ci` on that commit, then rerun the release. A run on `main` is never cancelled by a later push.
+The tag runs [`release.yml`](../.github/workflows/release.yml). Three of its jobs are in two workflows it shares with [Dev builds](#dev-builds): **ci-passed** in [`ci-passed.yml`](../.github/workflows/ci-passed.yml), **build** and **try** in [`archives.yml`](../.github/workflows/archives.yml). **ci-passed** comes first: the `ci` workflow must have passed on the tagged commit on `main`. It waits for a run still going, and for ten minutes for a run not yet listed (a tag pushed together with its commit can be checked before that run exists). It refuses the tag when the run failed or was cancelled, or when there is still none; rerun `ci` on that commit, then rerun the release. A run on `main` is never cancelled by a later push.
 
 **build**, once for each archive, with read access only, so dependency build scripts never see a token that can publish:
 
 - refuses a tag that does not match the version in `Cargo.toml`;
+- marks the build with its track, its [build number](#dev-builds) and its commit, with [`scripts/build-mark.sh`](../scripts/build-mark.sh), which refuses a shallow checkout, a commit that is not on `main`, and a number not higher than that of every other release; the packed binary's `enclos --json doctor` must give the same mark. A dry run's archives carry none, since their commit is not on `main`: that is the one difference between a candidate and its release;
 - builds with the lockfile and the toolchain pinned in `rust-toolchain.toml`, natively on each architecture: on a macOS 26 runner with deployment target 15.0 (so the binary runs on macOS 15 and later), and checks that the binary is arm64; on GitHub's `ubuntu-24.04` and `ubuntu-24.04-arm` runners for the musl targets, with `musl-gcc` for the bundled SQLite, and checks that the binary is static (no program interpreter, no shared library) and for its architecture; and checks that each prints `enclos <version>`;
 - packs it with [`scripts/package-release.sh`](../scripts/package-release.sh), the same script the installer tests use, then unpacks and runs the result; on Linux, the packed binary's `enclos doctor` must find bubblewrap running on the runner.
 
 **try**, for the Linux archives, on hosts that did not build them: Ubuntu 26.04, and Debian 13 in a container on each architecture. Each runs `enclos --version` and `enclos doctor`, which must find bubblewrap running. A container shares the runner's kernel, so it shows Debian 13's userland only.
 
-**notes**, once build has passed, with read access only: checks out the tagged commit without keeping its token, and picks `docs/release-notes/<version>.md` there with [`scripts/release-notes.sh`](../scripts/release-notes.sh), for the version build checked against the tag. A missing or empty file fails this job, so publish never runs and no release is created.
+**notes**, once build and try have passed, with read access only: checks out the tagged commit without keeping its token, and picks `docs/release-notes/<version>.md` there with [`scripts/release-notes.sh`](../scripts/release-notes.sh), for the version build checked against the tag. A missing or empty file fails this job, so publish never runs and no release is created.
 
 **publish**, which builds nothing and checks out nothing, once build, try and notes have passed:
 
@@ -47,7 +48,26 @@ A version with a suffix, such as `0.2.0-rc.1`, is published as a prerelease and 
 
 If a step fails, the release stays a draft. Rerunning the workflow replaces that draft's assets and publishes it with the notes from the tagged commit, replacing whatever notes the draft had, including any edited on GitHub; it refuses to touch a published release. GitHub allows a rerun only up to 30 days after the run first started ([re-running workflows](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs)); the run's artifacts follow the repository's retention setting, so they can expire before then or outlive it. When publish has no notes artifact, its step that downloads the notes fails before it checks, creates or edits anything, and the draft stays a draft with its notes unchecked. Within the 30 days, rerun all jobs, so the notes job picks the notes again; that rebuilds the archives too, and the draft gets the new ones. Past the 30 days, stop: change nothing (leave the draft, its assets and the tag as they are, and publish nothing by hand) and ask the owner how to proceed. A manual run of the workflow does not help, since it never publishes.
 
-A pull request that changes `release.yml`, the packaging or notes script, the toolchain or the dependencies runs build, try and notes as a dry run, for the version in `Cargo.toml`, and so can a manual run of the workflow: ci-passed checks nothing and nothing is published. Its archives are the candidates for the manual end-to-end test. CI's `musl` job runs the test suite against the musl build on both architectures on every change.
+A pull request that changes `release.yml` or a workflow it shares, the packaging, mark or notes script, the toolchain or the dependencies runs build, try and notes as a dry run, for the version in `Cargo.toml`, and so can a manual run of the workflow: ci-passed checks nothing and nothing is published. Its archives are the candidates for the manual end-to-end test. CI's `musl` job runs the test suite against the musl build on both architectures on every change.
+
+## Dev builds
+
+Every commit of `main` that passed CI is also published, with the two exceptions below, as a Dev build ([ADR 0092](adr/0092-a-host-follows-one-update-track-and-never-goes-back.md), proposed): a GitHub prerelease of its own, tagged `dev-<build number>`, with the same three archives as a release. No one has tested it by hand. It never becomes the latest release, so `install.sh` never installs it, and enclos does not offer it yet.
+
+The **build number** is how many commits `main` has up to the one built. It orders releases and Dev builds together: a release contains every Dev build with its number or a lower one. `enclos --version` of a Dev build gives its number and commit, such as `enclos 0.6.0 (Dev build 412, 1a2b3c4d)`, where `0.6.0` is the version in `Cargo.toml`, the last release's until the next is prepared. A release gives its version alone. `enclos --json status` and `enclos --json doctor` give both as `enclos.build`, which is null for a build made elsewhere, such as with cargo.
+
+[`dev.yml`](../.github/workflows/dev.yml) runs on each push to `main`:
+
+- **ci-passed** waits for the `ci` run on that commit, as for a release. When it did not pass, the rest is skipped and no Dev build is made; rerun `ci`, then this workflow.
+- **build** and **try** are a release's own, in `archives.yml`.
+- **publish** checks the archives, and publishes nothing, with a warning, in two cases: a Dev build with the same or a higher number is out, which contains this commit; or the workflow files on `main` changed since this commit, as GitHub then [refuses a release](https://docs.github.com/en/rest/releases/releases) there to a workflow's own token, and the next commit's build contains this one. Otherwise it attests each archive, uploads to a draft, downloads and compares, then publishes. The notes list the titles of the changes since the Dev build before.
+- **prune** removes Dev builds older than 30 days, with their tags, and drafts over a day old once a later build is out. The newest stays, and releases are never touched.
+
+Three things follow for `main`:
+
+- **A merged migration is a shipped one.** Never edit it, only add another: a host may run a Dev build that has it already.
+- Squash merges only, and never rewrite its history: either would break the order of build numbers.
+- A failed publish leaves a draft. Rerun the workflow to finish it, unless a later build is out.
 
 ## Checking one
 
@@ -57,7 +77,7 @@ The checksum sits in the same release as the archive, so it detects a corrupted 
 gh attestation verify enclos-aarch64-apple-darwin.tar.gz --repo victorbonnet/enclos
 ```
 
-The same works for each Linux archive.
+The same works for each Linux archive, and for a Dev build's.
 
 The macOS binary is not signed with an Apple Developer ID or notarized. `curl` does not mark what it downloads for Gatekeeper, so the installed binary runs without a prompt; a browser download would be blocked.
 

@@ -1,0 +1,230 @@
+name: dev
+
+# Publishes every commit of `main` that passed CI as a Dev build (ADR 0092,
+# docs/releases.md): a GitHub prerelease of its own, `dev-<build number>`.
+on:
+  push:
+    branches: [main]
+
+permissions: {}
+
+# Each commit has a run of its own, never cancelled by a later one.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.run_id }}
+  cancel-in-progress: false
+
+env:
+  # Every archive of a Dev build, each with its `.sha256` beside it.
+  ASSETS: >-
+    enclos-aarch64-apple-darwin.tar.gz
+    enclos-x86_64-unknown-linux-musl.tar.gz
+    enclos-aarch64-unknown-linux-musl.tar.gz
+
+jobs:
+  # A commit CI refused has no Dev build, and its failed `ci` run says why:
+  # the jobs below are skipped.
+  ci-passed:
+    permissions:
+      actions: read
+    uses: ./.github/workflows/ci-passed.yml
+    with:
+      must: false
+
+  archives:
+    needs: ci-passed
+    if: needs.ci-passed.outputs.passed == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/archives.yml
+    with:
+      track: dev
+      publish: true
+
+  # Signs and publishes what `archives` made, without building anything or
+  # checking out the repository.
+  publish:
+    needs: archives
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write # create the prerelease and upload its assets
+      id-token: write # sign the provenance attestation
+      attestations: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist
+
+      - name: Check the downloaded assets
+        run: |
+          cd dist
+          expected="$(for asset in $ASSETS; do printf '%s\n' "$asset" "$asset.sha256"; done | sort)"
+          found="$(ls | sort)"
+          if [[ "$found" != "$expected" ]]; then
+            printf 'Expected these assets:\n%s\nGot:\n%s\n' "$expected" "$found" >&2
+            exit 1
+          fi
+          for asset in $ASSETS; do
+            shasum -a 256 -c "$asset.sha256"
+          done
+
+      # A commit's build can end after a later commit's: the later one holds
+      # everything in it, so the earlier is not published. The same check
+      # stops a build number made wrong. It is made again before publishing.
+      - name: Whether a later Dev build is out
+        id: newest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          NUMBER: ${{ needs.archives.outputs.number }}
+        run: |
+          [[ "$NUMBER" =~ ^[1-9][0-9]*$ ]]
+          gh api --paginate "repos/$GH_REPO/releases?per_page=100" > pages.json
+          newest="$(jq -s '[.[][] | select(.draft | not) | .tag_name
+            | capture("^dev-(?<n>[1-9][0-9]*)$") | .n | tonumber] | max // 0' pages.json)"
+          echo "The newest Dev build is $newest; this one is $NUMBER."
+          if (( newest >= NUMBER )); then
+            echo "::warning::Dev build $newest is out already; $NUMBER is not published."
+            exit 0
+          fi
+          printf 'previous=%s\npublish=true\n' "$newest" >> "$GITHUB_OUTPUT"
+
+      - name: Attest where each archive was built
+        if: steps.newest.outputs.publish == 'true'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*.tar.gz
+
+      - name: Upload, verify, then publish the Dev build
+        if: steps.newest.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          COMMIT: ${{ github.sha }}
+          NUMBER: ${{ needs.archives.outputs.number }}
+          VERSION: ${{ needs.archives.outputs.version }}
+          PREVIOUS: ${{ steps.newest.outputs.previous }}
+        run: |
+          tag="dev-$NUMBER"
+          # The tree of the workflow files at a ref.
+          workflows() {
+            gh api "repos/$GH_REPO/contents/.github?ref=$1" \
+              --jq '.[] | select(.name == "workflows") | .sha'
+          }
+          # Whether this build cannot be published any more, and why. GitHub
+          # refuses this token a release at a commit whose workflow files are
+          # not those of `main` now, and no permission here can allow it
+          # (https://docs.github.com/en/rest/releases/releases).
+          why=""
+          overtaken() {
+            local newest ours theirs
+            gh api --paginate "repos/$GH_REPO/releases?per_page=100" > pages.json || exit 1
+            newest="$(jq -s '[.[][] | select(.draft | not) | .tag_name
+              | capture("^dev-(?<n>[1-9][0-9]*)$") | .n | tonumber] | max // 0' pages.json)" || exit 1
+            if (( newest >= NUMBER )); then
+              why="Dev build $newest is out already"
+              return 0
+            fi
+            ours="$(workflows "$COMMIT")" || exit 1
+            theirs="$(workflows main)" || exit 1
+            if [[ -z "$ours" || "$ours" != "$theirs" ]]; then
+              why="main has changed its workflows since, so GitHub refuses it"
+              return 0
+            fi
+            return 1
+          }
+          if overtaken; then
+            echo "::warning::$why; $NUMBER is not published."
+            exit 0
+          fi
+          {
+            printf 'A build of `main` at %s, after enclos %s. CI passed on it; nobody tested it by hand.\n' \
+              "$COMMIT" "$VERSION"
+            # Titles of merged changes, as code: text from outside.
+            if (( PREVIOUS > 0 )); then
+              printf '\nSince Dev build %s:\n\n' "$PREVIOUS"
+              gh api "repos/$GH_REPO/compare/dev-$PREVIOUS...$COMMIT" --jq '.commits[]
+                | "- `" + (.commit.message | split("\n")[0] | gsub("`"; "'\''")) + "`"'
+            fi
+          } > notes.md
+          # Create the draft only when GitHub says there is none; any other
+          # failure to look it up stops here.
+          if state="$(gh release view "$tag" --json isDraft --jq '.isDraft' 2>&1)"; then
+            if [[ "$state" != true ]]; then
+              echo "Dev build $tag is already published; refusing to replace its assets." >&2
+              exit 1
+            fi
+          elif [[ "$state" == *"release not found"* ]]; then
+            gh release create "$tag" --target "$COMMIT" --draft --prerelease \
+              --latest=false --title "Dev build $NUMBER" --notes-file notes.md
+          else
+            echo "Could not look up $tag: $state" >&2
+            exit 1
+          fi
+          files=()
+          patterns=()
+          for asset in $ASSETS; do
+            files+=("dist/$asset" "dist/$asset.sha256")
+            patterns+=(--pattern "$asset" --pattern "$asset.sha256")
+          done
+          gh release upload "$tag" "${files[@]}" --clobber
+          mkdir -p download
+          gh release download "$tag" --dir download "${patterns[@]}"
+          for asset in $ASSETS; do
+            cmp "dist/$asset" "download/$asset"
+            cmp "dist/$asset.sha256" "download/$asset.sha256"
+          done
+          if overtaken; then
+            echo "::warning::$why; $NUMBER is not published."
+            gh release delete "$tag" --yes
+            exit 0
+          fi
+          gh release edit "$tag" --target "$COMMIT" --notes-file notes.md \
+            --draft=false --prerelease --latest=false
+
+  # Dev builds are offered newest only, so one older than 30 days goes, with
+  # its tag; the newest stays, however old. So does a draft a failed publish
+  # left a day ago or more, once a later build is out, as nothing finishes
+  # it. A release is never touched.
+  prune:
+    needs: publish
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write # delete old Dev builds and their tags
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Remove old Dev builds and drafts
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh api --paginate "repos/$GH_REPO/releases?per_page=100" > pages.json
+          jq -rs '[.[][] | select(.prerelease and (.draft | not))
+              | select(.tag_name | test("^dev-[1-9][0-9]*$"))]
+            | sort_by(.tag_name[4:] | tonumber) | .[:-1][]
+            | select((.published_at | fromdateiso8601) < now - 30 * 86400)
+            | .tag_name' pages.json > old.txt
+          jq -rs '([.[][] | select(.draft | not) | .tag_name
+              | capture("^dev-(?<n>[1-9][0-9]*)$") | .n | tonumber] | max // 0) as $newest
+            | .[][] | select(.draft and (.tag_name | test("^dev-[1-9][0-9]*$")))
+            | select((.tag_name[4:] | tonumber) < $newest)
+            | select((.created_at | fromdateiso8601) < now - 86400)
+            | .tag_name' pages.json > drafts.txt
+          # Another run may have removed it since the list was read.
+          remove() {
+            local said
+            echo "Removing $1"
+            if ! said="$(gh release delete "$@" --yes 2>&1)"; then
+              echo "$said"
+              [[ "$said" == *"release not found"* ]]
+            fi
+          }
+          while read -r tag; do remove "$tag" --cleanup-tag; done < old.txt
+          # A draft has no tag yet.
+          while read -r tag; do remove "$tag"; done < drafts.txt
