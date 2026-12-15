@@ -8,6 +8,7 @@ an unknown `type` is told apart from a known one with bad fields.
 import hmac
 import json
 import re
+import unicodedata
 import uuid
 from typing import Any, Callable
 
@@ -143,6 +144,89 @@ def is_heartbeat(text: str) -> bool:
     stripped = text.strip()
     return any(stripped.startswith(start) and _MINUTES.match(stripped[len(start):].lstrip())
                for start in _heartbeat_starts)
+
+
+# The agent's way to say nothing: a turn whose whole reply is a marker such
+# as `[SILENT]` or `NO_REPLY` (a cron job with nothing to report, a group
+# message not addressed to it). Hermes's gateway drops these before most
+# platforms (`gateway/response_filters.is_intentional_silence_response`);
+# the plugin drops them too, so the app never shows one as a message. Told
+# by the whole text, so a reply that only mentions a marker stays.
+#
+# The plugin's own reading carries Hermes's whole marker set
+# (`LIVE_GATEWAY_SILENT_MARKERS`): the English markers, the translated
+# sentinel (`静默`, `沉默`) a lane that does not think in English writes, and
+# the `审核` label a cron lane drifted to. Markers a later Hermes adds are
+# silent here only when its function can be imported.
+# The marker itself, once its wrapping is gone: `SILENT`, `NO` and `REPLY`
+# joined by at most two spaces, underscores or hyphens, or one of the Chinese
+# markers. Nothing else inside it is dropped, so text that only spells a
+# marker across a line break or a Markdown rule (`No\nReply`,
+# `No\n---\nReply`) stays text.
+_SILENCE_CORE = re.compile(r"SILENT|NO[ _\-]{0,2}REPLY|静默|沉默|审核")
+# What a model wraps a marker in, besides white space and punctuation
+# (brackets, fullwidth `【】`, emphasis, quotes, a closing `.` or `。`):
+# angle brackets, a strikethrough tilde and code backticks.
+_SILENCE_WRAPPING_SYMBOLS = "<>~`"
+_SILENCE_MAX_CHARS = 64
+_hermes_silence: Any = None
+
+
+def _is_silence_wrapping(ch: str) -> bool:
+    return ch.isspace() or ch in _SILENCE_WRAPPING_SYMBOLS or unicodedata.category(ch).startswith("P")
+
+
+def _local_silence(text: str) -> bool:
+    # Invisible format characters (zero-width space and joiners, BOM, bidi
+    # marks) are no part of a marker: `[SILENT]` with a zero-width space
+    # after the bracket is `[SILENT]`, as for Hermes.
+    visible = "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
+    if len(visible) > _SILENCE_MAX_CHARS:
+        return False
+    start, end = 0, len(visible)
+    while start < end and _is_silence_wrapping(visible[start]):
+        start += 1
+    while end > start and _is_silence_wrapping(visible[end - 1]):
+        end -= 1
+    core = visible[start:end]
+    return bool(core) and _SILENCE_CORE.fullmatch(core.upper()) is not None
+
+
+def _hermes_reading(text: str) -> bool:
+    """Hermes's own verdict on `text`, or False when its gateway function
+    cannot be imported or fails."""
+    global _hermes_silence
+    if _hermes_silence is None:
+        try:
+            from gateway.response_filters import is_intentional_silence_response  # Hermes's; may be absent
+            _hermes_silence = is_intentional_silence_response
+        except Exception:
+            _hermes_silence = False
+    if not _hermes_silence:
+        return False
+    try:
+        return bool(_hermes_silence(text))
+    except Exception:
+        return False
+
+
+def is_silence(text: str | None) -> bool:
+    """Whether `text` is the agent choosing not to reply (`[SILENT]`,
+    `SILENT`, `NO_REPLY`, `NO REPLY`, `[静默]`, `沉默`, `[审核]`, and damaged
+    forms of them such as `[SILENT`, `**no_reply**`, `NO-REPLY.`, `【静默】`
+    or `[SILENT]` with a zero-width space in it). The plugin's own reading
+    decides first, so these stay silent whatever Hermes release runs, or
+    none. Hermes's reading is asked next, for markers a later release adds,
+    and only for a reply on one line: it turns every run of white space into
+    one space before comparing, so for it `No\\nReply` is `NO REPLY`, and a
+    reply whose words sit on separate lines is the agent's words."""
+    if not isinstance(text, str) or not text.strip():
+        return False
+    if _local_silence(text):
+        return True
+    if len(text.strip().splitlines()) > 1:
+        return False
+    return _hermes_reading(text)
 
 
 def is_home_command(text: str) -> bool:
