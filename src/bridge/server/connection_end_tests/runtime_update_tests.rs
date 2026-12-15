@@ -210,6 +210,11 @@ fn a_preview_gone_or_of_another_device_starts_nothing() {
         );
     }
     assert_eq!(test.arguments(), "");
+    // Asked later, the refusal is still known.
+    assert_eq!(
+        test.ask_status("s-1", "u-1").progress.reason,
+        Some(UpdateReason::PreviewExpired)
+    );
     // Nothing is left taken: the sandbox takes an update.
     test.previewed("p-1", Duration::ZERO);
     test.confirm("u-4", "p-1");
@@ -346,21 +351,45 @@ fn each_end_is_told_as_the_host_observed_it() {
         (late.state, late.reason),
         (UpdateState::Failed, Some(UpdateReason::TimedOut))
     );
-    let cancelled = with(r#""cancelled":false"#, r#""cancelled":true"#);
+    let cancelled = Updating::ended(
+        &UPDATED
+            .replace(r#""succeeded":true"#, r#""succeeded":false"#)
+            .replace(r#""cancelled":false"#, r#""cancelled":true"#),
+    );
     assert_eq!(cancelled.state, UpdateState::Cancelled);
+    // A stop after the updater succeeded: the runtime was updated.
+    let stopped_late = with(
+        r#""services_state":"running","cancelled":false"#,
+        r#""services_state":"none","cancelled":true"#,
+    );
+    assert_eq!(
+        (stopped_late.state, stopped_late.services),
+        (UpdateState::Finished, Some(UpdateServices::None))
+    );
     let another = with(r#""sandbox":"lab""#, r#""sandbox":"other""#);
     assert_eq!(another.state, UpdateState::Unknown);
 
     let changed = Updating::ended(
-        r#"{"sandbox":"lab","updated":false,"preview_changed":true,"error":{"message":"changed"}}"#,
+        r#"{"sandbox":"lab","updated":false,"ended":"preview_changed","error":{"message":"changed"}}"#,
     );
     assert_eq!(
         (changed.state, changed.reason),
         (UpdateState::Refused, Some(UpdateReason::PreviewChanged))
     );
-    let refused = Updating::ended(r#"{"error":{"message":"a policy change waits"}}"#);
+    let refused = Updating::ended(
+        r#"{"sandbox":"lab","updated":false,"ended":"not_started","error":{"message":"a policy change waits"}}"#,
+    );
     assert_eq!(
         (refused.state, refused.reason),
+        (UpdateState::Refused, Some(UpdateReason::NotStarted))
+    );
+    let stopped = Updating::ended(
+        r#"{"sandbox":"lab","updated":false,"ended":"cancelled","error":{"message":"a stop"}}"#,
+    );
+    assert_eq!(stopped.state, UpdateState::Cancelled);
+    let faulted = Updating::ended(r#"{"error":{"message":"services not stopped"}}"#);
+    assert_eq!(
+        (faulted.state, faulted.reason),
         (UpdateState::Failed, Some(UpdateReason::NotCompleted))
     );
     assert_eq!(
@@ -401,6 +430,10 @@ fn a_preview_says_what_the_update_interrupts_and_holds_it() {
     ask(&mut test.device, "v-0");
     let refused = test.error();
     assert_eq!(refused.code, ErrorCode::OperationFailed, "no runtime yet");
+    assert_eq!(
+        refused.message,
+        "Sandbox lab cannot be updated now. On the host, `enclos app log` says why."
+    );
 
     let store = crate::state::sqlite::SqliteStateStore::new(
         test.layout.state_db(),
@@ -440,4 +473,41 @@ fn a_preview_says_what_the_update_interrupts_and_holds_it() {
         "the token stays with the bridge"
     );
     drop(test.folder);
+}
+
+/// A receipt that cannot be written: nothing starts, the sandbox is let go
+/// and the preview stays good.
+#[test]
+fn an_update_whose_receipt_is_not_written_does_not_start() {
+    let mut test = Updating::printing(UPDATED);
+    test.release();
+    test.previewed("p-1", Duration::ZERO);
+    let store = Store::open(&test.bridge.store).unwrap();
+    store
+        .db
+        .execute_batch(
+            "CREATE TRIGGER refuse BEFORE INSERT ON runtime_updates BEGIN SELECT RAISE(ABORT, 'full'); END",
+        )
+        .unwrap();
+    test.confirm("u-1", "p-1");
+    assert_eq!(test.error().code, ErrorCode::Internal);
+    assert_eq!(test.arguments(), "");
+    store.db.execute_batch("DROP TRIGGER refuse").unwrap();
+    test.confirm("u-2", "p-1");
+    assert_eq!(test.state().progress.state, UpdateState::Running);
+    assert_eq!(test.state().progress.state, UpdateState::Finished);
+}
+
+/// An `enclos` that cannot be run started nothing, and says so.
+#[test]
+fn an_update_whose_process_does_not_start_is_refused() {
+    let mut test = Updating::printing(UPDATED);
+    test.previewed("p-1", Duration::ZERO);
+    std::fs::remove_file(test.folder.path().join("fake-enclos")).unwrap();
+    test.confirm("u-1", "p-1");
+    assert_eq!(test.state().progress.state, UpdateState::Running);
+    assert_eq!(
+        test.state().progress,
+        RuntimeUpdateProgress::only(UpdateState::Refused, Some(UpdateReason::NotStarted))
+    );
 }

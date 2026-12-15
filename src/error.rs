@@ -59,6 +59,14 @@ pub enum Error {
     /// longer what the person was shown before they confirmed.
     #[error("{what}")]
     UpdatePreviewChanged { what: String },
+    /// A runtime update confirmed from a preview that ended before it
+    /// changed anything, for what `error` says.
+    #[error("{error}")]
+    UpdateNotStarted { error: Box<Error> },
+    /// A runtime update that a `sandbox stop` cancelled before its updater
+    /// ran: the sandbox stays as that stop left it.
+    #[error("{what}")]
+    UpdateCancelled { what: String },
     /// `enclos dashboard` cannot serve, or ended on its own (ADR 0040).
     #[error("{what}")]
     Dashboard { what: String },
@@ -444,6 +452,8 @@ impl Error {
             | Error::NoFreePorts
             | Error::Session { .. }
             | Error::UpdatePreviewChanged { .. }
+            | Error::UpdateNotStarted { .. }
+            | Error::UpdateCancelled { .. }
             | Error::Dashboard { .. }
             | Error::Json { .. }
             | Error::Service(_)

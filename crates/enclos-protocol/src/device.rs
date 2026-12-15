@@ -1252,6 +1252,8 @@ pub enum UpdateReason {
     PreviewChanged,
     /// The bridge no longer holds the preview.
     PreviewExpired,
+    /// The host could not start it, with nothing changed.
+    NotStarted,
     UpdaterFailed,
     /// The updater was stopped at the host's time limit.
     TimedOut,
@@ -1265,10 +1267,12 @@ pub enum UpdateReason {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UpdateServices {
+    /// The host's service manager was seen to keep each running for a few
+    /// seconds, which does not say that the runtime answers.
     Running,
     /// A pause in force keeps the runtime's services down.
     Paused,
-    /// The sandbox has none installed, as before the update.
+    /// The sandbox has none installed now.
     None,
     #[serde(other)]
     Unknown,

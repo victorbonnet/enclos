@@ -39,7 +39,7 @@ use crate::policy::file::PolicyFile;
 use crate::runtime::{
     FreshDefaults, FreshSettings, HomePath, RuntimeAdapter, SandboxCommand, adapter,
 };
-use crate::service::{RunState, ServiceError, ServiceLabel};
+use crate::service::{RunState, ServiceError, ServiceLabel, ServiceStatus};
 use crate::state::{StateLock, StateStore};
 
 /// How `runtime install` ended.
@@ -224,11 +224,23 @@ impl ServicesAfter {
     }
 }
 
+/// `error` of an update that a preview was confirmed for and that ended
+/// with nothing changed, told apart from one that may have changed
+/// something; what already says so stays.
+fn not_started(error: Error) -> Error {
+    match error {
+        Error::UpdatePreviewChanged { .. } | Error::UpdateCancelled { .. } => error,
+        error => Error::UpdateNotStarted {
+            error: Box::new(error),
+        },
+    }
+}
+
 /// What `runtime update` read of the sandbox when it showed its plan
 /// ([`Engine::update_plan`]): the runtime and the active policy version the
 /// plan names, the state, the services installed (a namespace holder
 /// alone included) and the sessions open, which say what the update
-/// interrupts. A confirmed update given it
+/// interrupts, all of one sandbox instance. A confirmed update given it
 /// ([`Engine::update_runtime_confirmed`]) reads them again in its update
 /// turn and changes nothing unless they are the same, so the person
 /// authorizes the interruption they were shown and no other. Sessions are
@@ -236,6 +248,8 @@ impl ServicesAfter {
 /// in between that leave the same state are seen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateSeen {
+    /// The sandbox's instance: one removed and created again is another.
+    instance: String,
     kind: RuntimeKind,
     policy: u32,
     state: SandboxState,
@@ -244,19 +258,19 @@ pub struct UpdateSeen {
 }
 
 impl UpdateSeen {
-    /// A digest of this reading of sandbox instance `instance`, the same
+    /// A digest of this reading, the same
     /// in every process that reads the same: what the mobile app's bridge
     /// hands the process that runs the update, which reads the sandbox
     /// again and compares ([`Engine::update_runtime_previewed`]). Each part
     /// is written with its length, so no two readings share their bytes.
-    fn digest(&self, instance: &str) -> String {
+    fn digest(&self) -> String {
         use sha2::{Digest, Sha256};
         let mut sha = Sha256::new();
         let mut part = |bytes: &[u8]| {
             sha.update((bytes.len() as u64).to_be_bytes());
             sha.update(bytes);
         };
-        part(instance.as_bytes());
+        part(self.instance.as_bytes());
         part(self.kind.as_str().as_bytes());
         part(&self.policy.to_be_bytes());
         match &self.state {
@@ -332,7 +346,7 @@ impl UpdatePreview {
     /// What [`Engine::update_runtime_previewed`] holds an update to: a
     /// digest of the sandbox as it was read, its instance included.
     pub fn digest(&self) -> String {
-        self.seen.digest(&self.instance)
+        self.seen.digest()
     }
 }
 
@@ -1191,7 +1205,8 @@ impl Engine {
         kind: RuntimeKind,
         policy: u32,
     ) -> Result<(Observed, UpdateSeen)> {
-        let state = self.record(name)?.state;
+        let record = self.record(name)?;
+        let state = record.state;
         let mut services = self.installed_labels(name)?;
         services.sort_by(|a, b| a.as_str().cmp(b.as_str()));
         let holder = self.label(name, Unit::Holder)?;
@@ -1208,6 +1223,7 @@ impl Engine {
             .collect();
         sessions.sort_by_key(|id| id.0);
         let seen = UpdateSeen {
+            instance: record.instance_id,
             kind,
             policy,
             state: state.clone(),
@@ -1285,15 +1301,54 @@ impl Engine {
         digest: &str,
         limit: Option<Duration>,
     ) -> Result<Planned<UpdateEnd>> {
-        let (_, seen, instance) = self.read_update_shown(name)?;
-        if seen.digest(&instance) != digest {
+        // Refused as this reading is: nothing was asked of the sandbox yet.
+        let (_, seen, _) = self.read_update_shown(name).map_err(not_started)?;
+        if seen.digest() != digest {
             return Err(Error::UpdatePreviewChanged {
                 what: format!(
                     "sandbox {name} changed after the update's preview was read (its runtime, its active policy, its state, its services, its open sessions, or the sandbox itself), so it was not updated and nothing was changed: the answer was to what was shown."
                 ),
             });
         }
-        self.update_runtime_shown(by, name, runtime, Confirm::Yes, limit, Some(&seen))
+        let (ended, untouched) =
+            self.update_runtime_told(by, name, runtime, Confirm::Yes, limit, Some(&seen));
+        ended.map_err(|error| match untouched {
+            true => not_started(error),
+            false => error,
+        })
+    }
+
+    /// Whether every service of `name` runs and keeps running: the service
+    /// manager says each runs, as the same process for `settle`, before
+    /// `limit` has passed. One that starts, fails and is started again does
+    /// not. It says nothing of whether the runtime answers.
+    pub fn services_keep_running(
+        &self,
+        name: &SandboxName,
+        settle: Duration,
+        limit: Duration,
+    ) -> Result<bool> {
+        let running = || -> Result<Option<Vec<(ServiceLabel, u32)>>> {
+            let mut pids = Vec::new();
+            for label in self.installed_labels(name)? {
+                match self.services.status(&label)? {
+                    ServiceStatus::Running { pid } => pids.push((label, pid)),
+                    _ => return Ok(None),
+                }
+            }
+            Ok((!pids.is_empty()).then_some(pids))
+        };
+        let until = Instant::now() + limit;
+        loop {
+            let first = running()?;
+            std::thread::sleep(settle);
+            if first.is_some() && running()? == first {
+                return Ok(true);
+            }
+            if Instant::now() >= until {
+                return Ok(false);
+            }
+        }
     }
 
     /// Whether a runtime update of `name` runs now, or one that began
@@ -1482,6 +1537,22 @@ impl Engine {
         limit: Option<Duration>,
         shown: Option<&UpdateSeen>,
     ) -> Result<Planned<UpdateEnd>> {
+        self.update_runtime_told(by, name, runtime, confirm, limit, shown)
+            .0
+    }
+
+    /// [`Engine::update_runtime_shown`], and whether one that failed is
+    /// known to have left the sandbox as it was: it ended before its step
+    /// 6, and what was paused beside it, if anything, was put back.
+    fn update_runtime_told(
+        &self,
+        by: &Actor,
+        name: &SandboxName,
+        runtime: &dyn RuntimeAdapter,
+        confirm: Confirm,
+        limit: Option<Duration>,
+        shown: Option<&UpdateSeen>,
+    ) -> (Result<Planned<UpdateEnd>>, bool) {
         // An update that fails before its step 6, its updater never run,
         // puts back what an agent's command paused while it held its claim
         // and left to it, and lets that claim go in the same lifecycle turn
@@ -1493,11 +1564,16 @@ impl Engine {
             self.update_runtime_claimed(by, name, runtime, confirm, limit, shown, &mut claim);
         let ended = match (ended, claim.take()) {
             (Err(error), Some(claim)) if !claim.stopping() => {
-                Err(self.put_back_paused(by, name, claim, error))
+                match self.put_back_paused(by, name, claim) {
+                    Ok(()) => (Err(error), true),
+                    Err(why) => (Err(super::pause::paused_not_back(name, error, &why)), false),
+                }
             }
+            // Refused before it claimed the update, or let go of it later.
+            (ended, None) => (ended, false),
             (ended, claim) => {
                 drop(claim);
-                ended
+                (ended, false)
             }
         };
         self.update_at(UpdateAt::Ended);
@@ -1655,7 +1731,7 @@ impl Engine {
             };
             Ok((again, same_as_shown))
         });
-        let cancelled = || Error::Session {
+        let cancelled = || Error::UpdateCancelled {
             what: format!(
                 "a `sandbox stop` of sandbox {name} cancelled its runtime update before anything was stopped, so it was not updated: the sandbox stays as that stop left it."
             ),
@@ -2236,7 +2312,7 @@ impl Engine {
                 Some(note) => said.push_str(&format!("; {note}.")),
                 None => said.push_str(": the sandbox stays as that stop left it."),
             }
-            return Err(Error::Session { what: said });
+            return Err(Error::UpdateCancelled { what: said });
         };
 
         // Step 8: record the version the runtime then reports, only when the

@@ -652,23 +652,21 @@ fn update(
         // A dry run changes nothing whatever was previewed.
         (Some(digest), _, limit) if confirm != Confirm::DryRun => {
             match engine.update_runtime_previewed(by, &sandbox, digest, limit) {
-                // Told apart in the document: the bridge asks the person
-                // to look at a new preview, and nothing else.
-                Err(error)
-                    if json
-                        && matches!(error, enclos::error::Error::UpdatePreviewChanged { .. }) =>
-                {
-                    return Ok(output::conclude(
-                        json!({
-                            "sandbox": sandbox.to_string(),
-                            "updated": false,
-                            "preview_changed": true,
-                        }),
-                        exit::ERROR,
-                        || error.to_string(),
-                    ));
-                }
-                updated => updated?,
+                Ok(updated) => updated,
+                Err(error) => match update_refused(&error) {
+                    Some(how) if json => {
+                        return Ok(output::conclude(
+                            json!({
+                                "sandbox": sandbox.to_string(),
+                                "updated": false,
+                                "ended": how,
+                            }),
+                            exit::ERROR,
+                            || error.to_string(),
+                        ));
+                    }
+                    _ => return Err(error),
+                },
             }
         }
         (_, Some(seen), limit) => engine.update_runtime_confirmed(by, &sandbox, seen, limit)?,
@@ -692,7 +690,12 @@ fn update(
     let failure_message = || update_error_message(&end, shown, &sandbox, &log_shown);
     if output::json() {
         return Ok(output::conclude(
-            update_document(&end, &sandbox, services_state(engine, &end, &sandbox)),
+            update_document(
+                &end,
+                &sandbox,
+                // Looked at for the bridge alone, as it takes a moment.
+                previewed.map(|_| services_state(engine, &end, &sandbox)),
+            ),
             update_code(&end),
             failure_message,
         ));
@@ -837,15 +840,39 @@ fn update_code(end: &UpdateEnd) -> u8 {
     }
 }
 
-/// The services after the update in one word, for a program: `running`,
-/// `paused` when a pause in force keeps the runtime's down, `none` when the
-/// sandbox has none installed, and `unknown`.
+/// How an update held to a preview ended, in one word for the bridge, when
+/// it changed nothing or a stop cancelled it before its updater ran: never
+/// read from the message. `None` for any other failure.
+fn update_refused(error: &enclos::error::Error) -> Option<&'static str> {
+    use enclos::error::Error;
+    match error {
+        Error::UpdatePreviewChanged { .. } => Some("preview_changed"),
+        Error::UpdateNotStarted { .. } => Some("not_started"),
+        Error::UpdateCancelled { .. } => Some("cancelled"),
+        _ => None,
+    }
+}
+
+/// How long each service must run as the same process to be said to run,
+/// and how long they are waited for.
+const SERVICES_SETTLE: Duration = Duration::from_secs(5);
+const SERVICES_WAIT: Duration = Duration::from_secs(30);
+
+/// The services after the update in one word, for a program: `running` when
+/// the service manager was seen to keep them running, `paused` when a pause
+/// in force keeps the runtime's down, `none` when the sandbox has none
+/// installed, and `unknown`, one that does not stay up among them.
 fn services_state(engine: &Engine, end: &UpdateEnd, sandbox: &SandboxName) -> &'static str {
     match end.services {
         ServicesAfter::StartedAgain | ServicesAfter::StartedMeanwhile => {
             match engine.held_down_by_pause(sandbox) {
-                Ok(false) => "running",
                 Ok(true) => "paused",
+                Ok(false) => {
+                    match engine.services_keep_running(sandbox, SERVICES_SETTLE, SERVICES_WAIT) {
+                        Ok(true) => "running",
+                        Ok(false) | Err(_) => "unknown",
+                    }
+                }
                 Err(_) => "unknown",
             }
         }
@@ -860,7 +887,7 @@ fn services_state(engine: &Engine, end: &UpdateEnd, sandbox: &SandboxName) -> &'
 fn update_document(
     end: &UpdateEnd,
     sandbox: &SandboxName,
-    services_state: &str,
+    services_state: Option<&str>,
 ) -> serde_json::Value {
     let running_work = match &end.running_work {
         RunningWork::Count { count: n, agents } => json!({
@@ -1235,7 +1262,7 @@ mod tests {
         assert_eq!(update_code(&end), exit::ERROR);
         let message = update_error_message(&end, "Hermes", &sandbox, log_shown);
         let document = output::with_error(
-            update_document(&end, &sandbox, "running"),
+            update_document(&end, &sandbox, None),
             update_code(&end),
             || message.clone(),
         );
@@ -1273,7 +1300,7 @@ mod tests {
         end.unrecorded = None;
         assert_eq!(update_code(&end), exit::OK);
         assert_eq!(
-            update_document(&end, &sandbox, "running")["audit_unrecorded"],
+            update_document(&end, &sandbox, None)["audit_unrecorded"],
             json!(null)
         );
     }
@@ -1293,7 +1320,7 @@ mod tests {
         assert_eq!(update_code(&end), exit::ERROR);
         let message = update_error_message(&end, "Hermes", &sandbox, log_shown);
         let document = output::with_error(
-            update_document(&end, &sandbox, "running"),
+            update_document(&end, &sandbox, None),
             update_code(&end),
             || message.clone(),
         );
@@ -1324,10 +1351,7 @@ mod tests {
             said.contains("Also, a `sandbox stop` of sandbox lab cancelled the update"),
             "{said}"
         );
-        assert_eq!(
-            update_document(&end, &sandbox, "running")["cancelled"],
-            true
-        );
+        assert_eq!(update_document(&end, &sandbox, None)["cancelled"], true);
 
         // Only the final entry lost: the log is named all the same.
         let end = update_unrecorded(true, ServicesAfter::StartedAgain);

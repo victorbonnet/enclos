@@ -64,14 +64,69 @@ impl RuntimeUpdates {
         });
     }
 
-    /// The digest of the preview `token` names, taken: for `device` of
-    /// `person` and `sandbox` alone.
-    fn take(&mut self, token: &str, device: &str, person: &str, sandbox: &str) -> Option<String> {
+    /// The digest of the preview `token` names, for `device` of `person`
+    /// and `sandbox` alone.
+    fn digest(&mut self, token: &str, device: &str, person: &str, sandbox: &str) -> Option<String> {
         self.previews.retain(|p| p.at.elapsed() < PREVIEW_KEPT);
-        let at = self.previews.iter().position(|p| {
+        let held = self.previews.iter().find(|p| {
             p.token == token && p.device == device && p.person == person && p.sandbox == sandbox
         })?;
-        Some(self.previews.remove(at).digest)
+        Some(held.digest.clone())
+    }
+
+    /// A preview is good for one update.
+    fn used(&mut self, token: &str) {
+        self.previews.retain(|p| p.token != token);
+    }
+}
+
+/// A sandbox taken for one request, and the update it runs, if any: both
+/// let go when dropped, however the request ends, a panic included.
+struct Taken {
+    hub: Arc<Hub>,
+    sandbox: SandboxName,
+    running: Option<(String, String)>,
+}
+
+impl Taken {
+    /// Takes `sandbox` for one operation asked from a device, an install or
+    /// a creation included.
+    fn new(hub: &Arc<Hub>, sandbox: &SandboxName, of: &MessageId) -> Result<Taken, ErrorBody> {
+        let mut busy = hub
+            .provisioning_busy
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned);
+        match busy.insert(sandbox.to_string()) {
+            true => Ok(Taken {
+                hub: Arc::clone(hub),
+                sandbox: sandbox.clone(),
+                running: None,
+            }),
+            false => Err(refusal(
+                of,
+                ErrorCode::Busy,
+                format!("an operation is already running in sandbox {sandbox}"),
+            )),
+        }
+    }
+
+    fn runs(&mut self, device: &Device, operation: &MessageId) {
+        let key = (device.id.clone(), operation.to_string());
+        self.hub.updates().running.insert(key.clone());
+        self.running = Some(key);
+    }
+}
+
+impl Drop for Taken {
+    fn drop(&mut self) {
+        if let Some(key) = self.running.take() {
+            self.hub.updates().running.remove(&key);
+        }
+        self.hub
+            .provisioning_busy
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned)
+            .remove(self.sandbox.as_str());
     }
 }
 
@@ -131,14 +186,14 @@ impl Store {
         device: &str,
         operation: &MessageId,
         progress: &RuntimeUpdateProgress,
-    ) -> Result<(), String> {
-        let result = serde_json::to_string(progress).map_err(|e| e.to_string())?;
+    ) -> rusqlite::Result<()> {
+        let result = serde_json::to_string(progress)
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
         self.db
             .execute(
                 "UPDATE runtime_updates SET result = ?4 WHERE person = ?1 AND device = ?2 AND operation = ?3",
                 [person, device, operation.as_str(), &result],
-            )
-            .map_err(|e| e.to_string())?;
+            )?;
         Ok(())
     }
 }
@@ -181,30 +236,6 @@ impl Hub {
             .map_err(|e| refusal(of, ErrorCode::BadMessage, e.to_string()))
     }
 
-    /// Takes the sandbox for one operation asked from a device, an install
-    /// or a creation included.
-    fn occupy(&self, sandbox: &SandboxName, of: &MessageId) -> Result<(), ErrorBody> {
-        let mut busy = self
-            .provisioning_busy
-            .lock()
-            .unwrap_or_else(crate::bridge::poisoned);
-        match busy.insert(sandbox.to_string()) {
-            true => Ok(()),
-            false => Err(refusal(
-                of,
-                ErrorCode::Busy,
-                format!("an operation is already running in sandbox {sandbox}"),
-            )),
-        }
-    }
-
-    fn vacate(&self, sandbox: &SandboxName) {
-        self.provisioning_busy
-            .lock()
-            .unwrap_or_else(crate::bridge::poisoned)
-            .remove(sandbox.as_str());
-    }
-
     /// Sends `device` what it asked, if it may still have it: who the host's
     /// person is, or the device's pairing, may have changed meanwhile.
     fn answer_updater(&self, device: &Device, person: &str, message: ToDevice) {
@@ -232,12 +263,14 @@ impl Hub {
             eprintln!("enclos app: no id for a runtime update's preview: {e}");
             refusal(&of, ErrorCode::Internal, "Try again later.")
         })?;
-        self.occupy(&name, &of)?;
+        let taken = Taken::new(self, &name, &of)?;
         let (hub, device, person) = (Arc::clone(self), device.clone(), person.to_owned());
-        std::thread::spawn(move || {
+        let asked = of.clone();
+        let spawned = std::thread::Builder::new().spawn(move || {
             let host = hub.provisioning.as_ref().expect("checked when asked");
             let read = host.preview_update(&name);
-            hub.vacate(&name);
+            // Let go before answering: the confirmation may follow at once.
+            drop(taken);
             let answer = match read {
                 Ok(read) => {
                     hub.updates().hold(Previewed {
@@ -259,11 +292,27 @@ impl Hub {
                         policy_missing: read.policy_missing,
                     })
                 }
-                Err(why) => operation_failed(of, &why),
+                Err(no) => {
+                    if let Ok(store) = hub.store() {
+                        let _ = store.log(
+                            Some(&device.id),
+                            Some(&person),
+                            "runtime.update.preview failed",
+                            Some(&format!("{name}: {}", no.why)),
+                        );
+                    }
+                    operation_failed(of, &no.said)
+                }
             };
             hub.answer_updater(&device, &person, answer);
         });
-        Ok(())
+        match spawned {
+            Ok(_) => Ok(()),
+            Err(why) => {
+                eprintln!("enclos app: no thread for a runtime update's preview: {why}");
+                Err(refusal(&asked, ErrorCode::Internal, "Try again later."))
+            }
+        }
     }
 
     /// Starts the update `preview` showed, once its receipt is written: the
@@ -309,32 +358,35 @@ impl Hub {
             }
             return Ok(Some(stands(of.clone(), of, &name, running, Some(receipt))));
         }
-        // Taken before the preview is, so a busy sandbox does not use it up.
-        self.occupy(&name, &of)?;
-        let taken = self
+        let mut taken = Taken::new(self, &name, &of)?;
+        let held = self
             .updates()
-            .take(preview, &device.id, person, name.as_str());
-        let Some(digest) = taken else {
-            self.vacate(&name);
+            .digest(preview, &device.id, person, name.as_str());
+        store
+            .add_update_receipt(person, &device.id, &of, name.as_str(), preview)
+            .map_err(unsaved)?;
+        let Some(digest) = held else {
+            // Recorded too, so a lost answer is not told as unknown later.
+            let progress = RuntimeUpdateProgress::only(
+                UpdateState::Refused,
+                Some(UpdateReason::PreviewExpired),
+            );
+            store
+                .end_update_receipt(person, &device.id, &of, &progress)
+                .and_then(|()| transaction.commit())
+                .map_err(unsaved)?;
             return Ok(Some(RuntimeUpdateState {
                 of: of.clone(),
                 operation: of,
                 sandbox: name.to_string(),
-                progress: RuntimeUpdateProgress::only(
-                    UpdateState::Refused,
-                    Some(UpdateReason::PreviewExpired),
-                ),
+                progress,
             }));
         };
-        let written = store
-            .add_update_receipt(person, &device.id, &of, name.as_str(), preview)
-            .and_then(|()| transaction.commit());
-        if let Err(why) = written {
-            self.vacate(&name);
-            return Err(unsaved(why));
-        }
-        let key = (device.id.clone(), of.to_string());
-        self.updates().running.insert(key.clone());
+        // Before the receipt can be read: one with no result and not
+        // running is told as unknown.
+        taken.runs(device, &of);
+        transaction.commit().map_err(unsaved)?;
+        self.updates().used(preview);
         let state = |progress| {
             ToDevice::RuntimeUpdateState(RuntimeUpdateState {
                 of: of.clone(),
@@ -343,14 +395,16 @@ impl Hub {
                 progress,
             })
         };
+        let (asked_by, asked_from) = (person, device.id.as_str());
         self.deliver_device(
             &device.id,
             state(RuntimeUpdateProgress::only(UpdateState::Running, None)),
         );
         let (hub, device, person) = (Arc::clone(self), device.clone(), person.to_owned());
         let by = authority::device_actor(&person, &device.id, Some(of.as_str()));
-        let (of, name) = (of.clone(), name.clone());
-        std::thread::spawn(move || {
+        let worker = (of.clone(), name.clone());
+        let spawned = std::thread::Builder::new().spawn(move || {
+            let (of, name) = worker;
             let log = |event: &str, why: Option<&str>| {
                 if let Ok(store) = hub.store() {
                     let reason = match why {
@@ -368,9 +422,11 @@ impl Hub {
             log("started", None);
             let host = hub.provisioning.as_ref().expect("checked when asked");
             let (progress, why) = host.update(&name, &digest, &by);
-            let kept = hub
-                .store()
-                .and_then(|store| store.end_update_receipt(&person, &device.id, &of, &progress));
+            let kept = hub.store().and_then(|store| {
+                store
+                    .end_update_receipt(&person, &device.id, &of, &progress)
+                    .map_err(|e| e.to_string())
+            });
             if let Err(why) = kept {
                 eprintln!(
                     "enclos app: how a runtime update ended could not be recorded, so a device that asks later is told it is unknown: {why}"
@@ -387,8 +443,7 @@ impl Hub {
                 why.as_deref(),
             );
             // Let go before answering: a next request may follow at once.
-            hub.updates().running.remove(&key);
-            hub.vacate(&name);
+            drop(taken);
             hub.answer_updater(
                 &device,
                 &person,
@@ -405,6 +460,20 @@ impl Hub {
                 hub.deliver_fitting(&person, ToDevice::SandboxesList { sandboxes });
             }
         });
+        if let Err(why) = spawned {
+            eprintln!("enclos app: no thread for a runtime update, which did not start: {why}");
+            let progress =
+                RuntimeUpdateProgress::only(UpdateState::Refused, Some(UpdateReason::NotStarted));
+            store
+                .end_update_receipt(asked_by, asked_from, &of, &progress)
+                .map_err(unsaved)?;
+            return Ok(Some(RuntimeUpdateState {
+                of: of.clone(),
+                operation: of,
+                sandbox: name.to_string(),
+                progress,
+            }));
+        }
         Ok(None)
     }
 

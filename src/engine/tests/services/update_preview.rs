@@ -648,3 +648,66 @@ fn a_preview_and_its_check_are_refused_while_an_update_claim_is_held_before_laun
     }
     drop(earlier);
 }
+
+/// Refusals that came before anything was stopped say so by their kind: a
+/// policy change that waits when the confirmation is read.
+#[test]
+fn a_previewed_update_that_changed_nothing_says_so() {
+    let (_dir, mut engine, fake, name) = running_hermes("0.23.1");
+    let spawned = no_updater_yet(&mut engine);
+    let digest = engine.preview_runtime_update(&name).unwrap().digest();
+    // An open session under rules the edit changes keeps the edit waiting.
+    let mut job = spawn_unmarked(std::process::Command::new("/bin/sleep").arg("30")).unwrap();
+    let session = record_session(&engine, &name, &job);
+    let mut open = engine.state.sessions(&name, true).unwrap().remove(0);
+    open.compiled = Some("/compiled/at-launch.sb".into());
+    crate::engine::tests::sandbox::put(&engine, &open);
+    let current = engine.layout.read_policy(name.as_str()).unwrap();
+    let edited = format!("{current}\n[resources]\nopen_files = 512\n");
+    let applied = done(
+        engine
+            .policy_edit(&alice(), &name, &current, &edited, Confirm::Ask)
+            .unwrap(),
+    );
+    assert!(matches!(
+        applied.outcome,
+        crate::engine::ChangeOutcome::Pending(_)
+    ));
+    let refused = engine
+        .update_runtime_previewed(&alice(), &name, &digest, None)
+        .unwrap_err();
+    assert!(
+        matches!(&refused, Error::UpdateNotStarted { error } if matches!(**error, Error::PolicyPending { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(spawned.get(), 0);
+    assert!(fake.stopped.borrow().is_empty());
+    end_session(&engine, session);
+    drop(engine);
+    job.kill().unwrap();
+    job.wait().unwrap();
+}
+
+/// Services are said to run only when the same processes are there after
+/// they settled.
+#[test]
+fn services_that_do_not_stay_up_are_not_said_to_run() {
+    let (_dir, engine, fake, name) = running_hermes("0.23.1");
+    let soon = std::time::Duration::from_millis(1);
+    let stays_up = |first: u32, then: u32| {
+        let each = engine.installed_labels(&name).unwrap().len();
+        assert!(each > 0);
+        let mut pids = vec![first; each];
+        pids.extend(vec![then; each]);
+        *fake.pids.borrow_mut() = pids.into();
+        let limit = std::time::Duration::ZERO;
+        engine.services_keep_running(&name, soon, limit).unwrap()
+    };
+    assert!(stays_up(7, 7));
+    assert!(!stays_up(7, 8), "started again in between");
+    fake.pids.borrow_mut().clear();
+    assert!(
+        !engine.services_keep_running(&name, soon, soon).unwrap(),
+        "installed and not running"
+    );
+}
