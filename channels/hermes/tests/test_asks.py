@@ -1003,10 +1003,11 @@ class BoardRun(unittest.TestCase):
                     self.assertEqual(self.status(submission), unavailable)
                     self.assertEqual(self.status(submission, wait_seconds=3), unavailable)
                     self.assertEqual(self.slept, [])
-        # The same two records for one hold are read as usual.
+        # The same two records for one hold are read as usual: a terminal
+        # status beside its queued ask is not final yet, so still queued.
         asks.drops.write(str(self.status_path(submission)),
                          {"task": "t_1", "since": 100, "hold": 7, "status": "applied", "finished": finished})
-        self.assert_local_status(self.status(submission), "applied")
+        self.assert_local_status(self.status(submission), "queued")
         self.assertEqual(len(self.kept()), 1)
         # A queued ask that names another submission is not this one's.
         pending = Path(self.main._path + ".asks", submission + asks.drops.SUBMISSION_SUFFIX)
@@ -1158,12 +1159,13 @@ class BoardRun(unittest.TestCase):
 
     def test_the_status_reads_the_store_of_the_profile_in_the_call_s_context(self):
         # Hermes names the call's profile in a context variable, which a
-        # thread the plugin starts does not see.
+        # thread the plugin starts does not see unless the call's context is
+        # carried over to it.
         profile = contextvars.ContextVar("profile", default="other")
-        asked_from: list[int] = []
+        asked_from: list[tuple[int, str]] = []
 
         def current_agent():
-            asked_from.append(threading.get_ident())
+            asked_from.append((threading.get_ident(), profile.get()))
             return profile.get()
 
         def sleep(seconds):
@@ -1188,7 +1190,10 @@ class BoardRun(unittest.TestCase):
         # Outside that context Hermes names another profile, whose store
         # holds no such submission: never read as the first one's.
         self.assertEqual(status(), {"error": "Unknown submission ID."})
-        self.assertEqual(set(asked_from), {threading.get_ident()})
+        # The profile is looked up once per call, never in the tool's own
+        # thread (its filesystem reads are bounded), yet in the call's context.
+        self.assertEqual([name for _, name in asked_from], ["main", "main", "other"])
+        self.assertNotIn(threading.get_ident(), {ident for ident, _ in asked_from})
 
     def test_a_call_naming_no_valid_profile_reads_no_store(self):
         submission = self.submit()
@@ -1211,6 +1216,182 @@ class BoardRun(unittest.TestCase):
         self.assertEqual(asks._READING, {})
         self.agent = "main"
         self.assert_local_status(self.status(submission), "queued")
+
+    def test_a_stalled_profile_lookup_is_abandoned_within_the_call_s_bound(self):
+        # Hermes's lookup (`profile_name_for_home`) resolves the home's path,
+        # a filesystem read that can stall like any other.
+        submission = self.submit()
+        profile = contextvars.ContextVar("profile", default="other")
+        stalled = {"error": ("The local submission status store is unavailable: it did not answer in time, so "
+                             "the submission's outcome is unconfirmed.")}
+        entered = threading.Event()  # Set once the lookup is blocked.
+        released = threading.Event()
+        self.addCleanup(released.set)
+        stall = [True]
+        lookups: list[tuple[int, str]] = []
+
+        def current_agent():
+            lookups.append((threading.get_ident(), profile.get()))
+            if stall[0]:
+                entered.set()
+                released.wait(30)
+            return profile.get()
+
+        ctx = Context()
+        # The real clock and sleep: the bound is kept in real time.
+        asks.register(ctx, [], current_agent, lambda: os.path.join(self.folder.name, "first.sock"),
+                      lambda: Board(self.held))
+
+        def status(**more):
+            return json.loads(ctx.tools["enclos_ask_status"][0]({"submission_id": submission, **more}))
+
+        token = profile.set("main")
+        try:
+            with mock.patch.object(asks, "STATUS_READ_SECONDS", 0.05), \
+                    mock.patch.object(asks.drops, "read", wraps=asks.drops.read) as read:
+                started = time.monotonic()
+                self.assertEqual(status(wait_seconds=0.1), stalled)
+                self.assertLess(time.monotonic() - started, 5)
+                # The call returned while the lookup is still blocked, and read no store.
+                self.assertTrue(entered.is_set())
+                lane = asks._READING[asks._PROFILE_LANE]
+                self.assertFalse(lane.is_set())
+                self.assertEqual(read.call_count, 0)
+                # Later calls wait for that one lookup within their own bound
+                # instead of starting another thread: one stalled lookup
+                # strands one thread, never one per call.
+                self.assertEqual(status(), stalled)
+                self.assertEqual(status(wait_seconds=0), stalled)
+                self.assertEqual(len(lookups), 1)
+                self.assertIs(asks._READING[asks._PROFILE_LANE], lane)
+                self.assertEqual(read.call_count, 0)
+                # Once it answers, its late result is dropped: the next call
+                # looks the profile up again, in its own context.
+                stall[0] = False
+                released.set()
+                self.assertTrue(lane.wait(5))
+                self.assertNotIn(asks._PROFILE_LANE, asks._READING)
+                self.assert_local_status(status(), "queued")
+        finally:
+            profile.reset(token)
+        self.assertEqual([name for _, name in lookups], ["main", "main"])
+        self.assertNotIn(threading.get_ident(), {ident for ident, _ in lookups})
+
+    def test_the_profile_lookup_counts_against_the_call_s_whole_bound(self):
+        submission = self.submit()
+        stalled = {"error": ("The local submission status store is unavailable: it did not answer in time, so "
+                             "the submission's outcome is unconfirmed.")}
+        spent = [0.0]
+
+        def current_agent():
+            # A lookup the call's clock sees take `spent` seconds.
+            self.now += spent[0]
+            return "main"
+
+        def sleep(seconds):
+            self.slept.append(seconds)
+            self.now += seconds
+
+        ctx = Context()
+        asks.register(ctx, [], current_agent, lambda: os.path.join(self.folder.name, "first.sock"),
+                      lambda: Board(self.held), clock=lambda: self.now, sleep=sleep)
+
+        def status(**more):
+            return json.loads(ctx.tools["enclos_ask_status"][0]({"submission_id": submission, **more}))
+
+        # A lookup that took part of the wait leaves only the rest of it.
+        spent[0] = 4.5
+        start = self.now
+        result = status(wait_seconds=5)
+        self.assert_local_status(result, "queued")
+        self.assertIs(result["timed_out"], True)
+        self.assertEqual(self.slept, [0.5])
+        self.assertEqual(self.now - start, 5.0)
+        # One that took the whole bound leaves no time to read the store.
+        self.slept.clear()
+        spent[0] = 5 + asks.STATUS_READ_SECONDS
+        with mock.patch.object(asks.drops, "read", wraps=asks.drops.read) as read:
+            self.assertEqual(status(wait_seconds=5), stalled)
+            self.assertEqual(read.call_count, 0)
+        self.assertEqual(self.slept, [])
+
+    def test_a_terminal_status_is_reported_only_once_its_queued_ask_is_removed(self):
+        # The connection replaces the status with its terminal one and then
+        # syncs the folder (`drops.write`); a sync that fails leaves the
+        # terminal record in place but uncommitted, and the queued ask kept
+        # for the next pass. Until that pass removes the queued ask, the
+        # submission is still queued, never applied or refused.
+        folder = self.main._path + ".asks"
+        original = asks.drops.sync_folder
+        for expected in ("applied", "refused"):
+            with self.subTest(expected=expected):
+                self.held["main"] = [entry("t_1", 100, hold=7)]
+                submission = self.submit()
+                if expected == "refused":
+                    self.held["main"] = [entry("t_1", 100, hold=9)]
+                paused: list = []
+
+                def sync_folder(path):
+                    if path == folder and not paused:
+                        # Paused right after the replace, before the folder is synced.
+                        on_disk = json.loads(self.status_path(submission).read_text())
+                        paused.append((on_disk["status"], self.status(submission)))
+                        raise OSError("folder sync failed")
+                    return original(path)
+
+                with mock.patch.object(asks.drops, "sync_folder", side_effect=sync_folder):
+                    self.apply()
+                [(on_disk, said)] = paused
+                self.assertEqual(on_disk, expected)
+                self.assert_local_status(said, "queued")
+                # The terminal record is still on disk beside the queued ask:
+                # still queued, outcome unconfirmed.
+                self.assertEqual(json.loads(self.status_path(submission).read_text())["status"], expected)
+                self.assertEqual(len(self.kept()), 1)
+                self.assert_local_status(self.status(submission), "queued")
+                # The next pass commits it and removes the queued ask, which a wait sees.
+                self.slept.clear()
+                self.during = [self.apply]
+                self.assert_local_status(self.status(submission, wait_seconds=5), expected,
+                                         hold=7)
+                self.assertEqual(self.slept, [asks.STATUS_POLL_SECONDS])
+                self.assertEqual(self.kept(), [])
+
+    def test_a_deferred_status_whose_queued_ask_is_gone_is_unavailable(self):
+        unavailable = {"error": "The local submission status store is unavailable."}
+        submission = self.submit()
+        with mock.patch.object(self.main._asks, "_write", side_effect=OSError("ask write failed")):
+            self.apply()
+        self.assert_local_status(self.status(submission), "deferred")
+        pending = Path(self.main._path + ".asks", submission + asks.drops.SUBMISSION_SUFFIX)
+        # The queued ask goes during a wait: nothing is left to retry it.
+        self.during = [pending.unlink]
+        self.assertEqual(self.status(submission, wait_seconds=5), unavailable)
+        self.assertEqual(self.slept, [asks.STATUS_POLL_SECONDS])
+        # Read again later, the orphaned status is never reported as pending.
+        self.assertEqual(self.status(submission), unavailable)
+        self.assertEqual(self.status(submission, wait_seconds=5), unavailable)
+        self.apply()
+        self.assertEqual(self.status(submission), unavailable)
+        self.assertEqual(self.slept, [asks.STATUS_POLL_SECONDS])
+        # A queued ask that goes during a wait, with no status at all, is unavailable as well.
+        other = self.submit()
+        pending = Path(self.main._path + ".asks", other + asks.drops.SUBMISSION_SUFFIX)
+        self.slept.clear()
+        self.during = [pending.unlink]
+        self.assertEqual(self.status(other, wait_seconds=5), unavailable)
+        self.assertEqual(self.slept, [asks.STATUS_POLL_SECONDS])
+
+    def test_a_queued_ask_disappearing_during_a_snapshot_is_unavailable(self):
+        submission = self.submit()
+        pending = Path(self.folder.name, "main.sock.asks", submission + asks.drops.SUBMISSION_SUFFIX)
+
+        def disappears(name, dir_fd):
+            pending.unlink()
+            return False
+
+        with mock.patch.object(asks, "_present", side_effect=disappears):
+            self.assertEqual(self.status(submission), {"error": asks._STORE_UNAVAILABLE})
 
     def test_pull_status_is_scoped_to_the_profile_and_works_without_a_socket(self):
         submission = self.submit()
@@ -1286,7 +1467,10 @@ class BoardRun(unittest.TestCase):
                     self.held["main"] = [entry("t_1", 100, hold=9)]
                 with mock.patch.object(asks.drops, "_remove", side_effect=OSError("delete failed")):
                     self.apply()
-                self.assertEqual(self.status(submission)["status"], expected)
+                # The terminal status is kept, but its queued ask is too: not
+                # reported until the connection has removed the queued ask.
+                self.assertEqual(json.loads(self.status_path(submission).read_text())["status"], expected)
+                self.assertEqual(self.status(submission)["status"], "queued")
                 self.assertEqual(len(self.kept()), 1)
                 self.restart()
                 with mock.patch.object(self.main._asks, "put", side_effect=AssertionError("duplicate apply")):

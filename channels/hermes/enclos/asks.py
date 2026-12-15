@@ -29,15 +29,20 @@ ended before the ask was saved. Terminal records are kept for seven days
 and pending records keep their slots until processed. A worker may wait
 for a terminal result for at most `MAX_STATUS_WAIT` seconds (`wait_seconds`,
 none by default); it is told the still-pending status when the wait runs out.
-The calling profile, and so its store, is found once in the tool's own
-thread, from Hermes's context for the call; a call naming no valid profile
-reads no store. Each read runs in a thread of its own without the store's
-lock, so a call returns within its wait plus `STATUS_READ_SECONDS` even when
-the filesystem stalls, and the stalled read holds up no admission or
-connection pass; the call then says the store is unavailable and the outcome
-unconfirmed. A store it cannot open, or whose status and queued ask name
-different holds, is unavailable too; an unknown submission ID is reported
-only for a store it read whole.
+The calling profile, and so its store, is found once per call from
+Hermes's context for the call, carried over to a thread of its own, since
+Hermes reads the filesystem to name it; a call naming no valid profile
+reads no store. Each read of the store runs in a thread of its own too,
+without the store's lock, so a call returns within its wait plus
+`STATUS_READ_SECONDS`, counted from its start, even when the filesystem
+stalls, and the stalled read holds up no admission or connection pass; the
+call then says the store is unavailable and the outcome unconfirmed. A
+terminal status is reported only once its queued ask is removed, which the
+connection does once the status is committed; until then the submission is
+queued. A store it cannot open, whose status and queued ask name different
+holds, or that keeps a deferred status without its queued ask, is
+unavailable too; an unknown submission ID is reported only for a store it
+read whole.
 The status is the plugin's local processing result, never the person's
 answer. This is pull-only and does not establish timely wake, app receipt,
 phone delivery, viewing, or the cause of the original incident. OpenClaw
@@ -51,6 +56,7 @@ and raises.
 
 import asyncio
 import contextlib
+import contextvars
 import json
 import logging
 import os
@@ -425,9 +431,10 @@ _TERMINAL = ("applied", "refused")
 # `STATUS_POLL_SECONDS`. A call that asks for longer waits this long.
 MAX_STATUS_WAIT = 15.0
 STATUS_POLL_SECONDS = 1.0
-# A read of the store runs in a thread of its own, so that a filesystem that
-# stalls cannot hold the call: the call gives up on it at the end of its wait
-# plus this long, and so returns within `wait_seconds + STATUS_READ_SECONDS`.
+# The profile's lookup and each read of the store run in a thread of their
+# own, so that a filesystem that stalls cannot hold the call: the call gives
+# up on them at the end of its wait plus this long, counted from its start,
+# and so returns within `wait_seconds + STATUS_READ_SECONDS`.
 STATUS_READ_SECONDS = 1.0
 # What a status is, said beside it, so that no one reads it as the person's answer.
 LOCAL_STATUS = "local_processing_status"
@@ -435,26 +442,35 @@ _LOCAL_ONLY = "This is the plugin's local processing status, not the person's an
 _STORE_UNAVAILABLE = "The local submission status store is unavailable."
 _STORE_STALLED = ("The local submission status store is unavailable: it did not answer in time, so the "
                   "submission's outcome is unconfirmed.")
-# The store reads still running, one at most per store folder, each with the
-# event it sets when it ends. A read that stalled past its call's bound keeps
-# its thread (Python cannot stop one, nor the system call it is blocked in)
-# and its slot until the filesystem answers; until then later calls for that
-# store wait for it within their own bound instead of starting another
-# thread, so a stalled store strands one thread per process, never more. A
-# read never takes the store's lock (`_snapshot`), so one stalled holds up no
-# admission and no pass of the connection.
+# The store reads still running, one at most per store folder, and the
+# calling profile's lookup, one at most per process (`_PROFILE_LANE`), each
+# with the event it sets when it ends. A read that stalled past its call's
+# bound keeps its thread (Python cannot stop one, nor the system call it is
+# blocked in) and its slot until the filesystem answers; until then later
+# calls for that store, or any call's lookup, wait for it within their own
+# bound instead of starting another thread, so a stalled store or lookup
+# strands one thread per process, never more. A read never takes the
+# store's lock (`_snapshot`), so one stalled holds up no admission and no
+# pass of the connection.
 _READING: dict[str, threading.Event] = {}
 _READING_LOCK = threading.Lock()
+# The slot of the calling profile's lookup, which Hermes answers by
+# resolving the profile's home on the filesystem: shared by every profile,
+# as which profile a call is for is what it finds. A NUL never names a folder.
+_PROFILE_LANE = "\0profile"
 # A Hermes profile's name (`hermes_constants.PROFILE_ID_RE`): what names its
 # socket, so nothing else can name a store.
 _PROFILE = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 
 
-def _read_within(folder: str, read: Callable[[], Any], timeout: float) -> Any:
-    """`read()`'s result, read in a thread of its own; raises TimeoutError when
-    it, or an earlier read of `folder` still running, has not finished within
-    `timeout` seconds, and what `read` raised otherwise."""
-    end = time.monotonic() + max(timeout, 0.0)
+def _read_within(folder: str, read: Callable[[], Any], timeout: float, name: str = "enclos-ask-status") -> Any:
+    """`read()`'s result, read in a thread of its own (named `name`); raises
+    TimeoutError when it, or an earlier read of `folder` still running, has
+    not finished within `timeout` seconds, at once when no time is left, and
+    what `read` raised otherwise."""
+    if not timeout > 0:
+        raise TimeoutError("no time is left within the call's bound")
+    end = time.monotonic() + timeout
     outcome: dict[str, Any] = {}
     while True:
         with _READING_LOCK:
@@ -477,7 +493,7 @@ def _read_within(folder: str, read: Callable[[], Any], timeout: float) -> Any:
             done.set()
 
     try:
-        threading.Thread(target=run, name="enclos-ask-status", daemon=True).start()
+        threading.Thread(target=run, name=name, daemon=True).start()
     except RuntimeError as error:
         with _READING_LOCK:
             del _READING[folder]
@@ -533,30 +549,50 @@ def _snapshot(folder: str, submission: str) -> Optional[dict[str, Any]]:
     ValueError when the store (the folder itself included) cannot be read or
     holds a status and a queued ask of the submission for different holds.
 
-    Each record is replaced whole (`drops.write`), and the connection writes
-    a submission's terminal status before it removes its queued ask, so the
-    queued ask is read first: a queued ask gone by then left its terminal
+    Each record is replaced whole (`drops.write`), and the connection removes
+    a submission's queued ask only once its terminal status is committed, so
+    the queued ask is read first: a queued ask gone by then left its terminal
     status behind, and one still there is checked against the status read
-    after it."""
+    after it. A terminal status beside its queued ask may not be committed
+    yet (its folder's sync failed, and the next pass commits it again), so
+    the queued ask is looked for once more: while it is still there, the
+    submission is reported queued, its outcome unconfirmed. A deferred status
+    without its queued ask has nothing left to retry it: the store is then
+    unavailable, never a pending status."""
     fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         pending = _optional_record(submission + drops.SUBMISSION_SUFFIX, fd)
         record = _status(submission + ".status", fd)
+        # Whether the queued ask is there still, after the status was read.
+        queued = pending is not None and _present(submission + drops.SUBMISSION_SUFFIX, fd)
     finally:
         os.close(fd)
     if pending is not None:
         if (pending.get("submission_id") != submission or pending.get("op") != "ask"
                 or pending.get("status") != "queued"):
             raise ValueError("invalid queued status")
-        if record is None:
-            record = pending
-        elif _identity(pending) != _identity(record):
+        if record is not None and _identity(pending) != _identity(record):
             # As its consumer does, trust neither of two records that disagree.
             raise ValueError("the local status does not match the queued ask")
-    if (record is not None and record["status"] in _TERMINAL
-            and record["finished"] <= time.time() - STATUS_RETENTION and pending is None):
+    if record is not None and record["status"] not in _TERMINAL:
+        if not queued:
+            raise OSError("the local status has no queued ask left to retry it")
+    elif queued:
+        record = pending
+    elif pending is not None and record is None:
+        raise OSError("the queued ask disappeared before its status was read")
+    elif (record is not None and record["finished"] <= time.time() - STATUS_RETENTION
+          and pending is None):
         record = None
     return record
+
+
+def _present(name: str, dir_fd: int) -> bool:
+    try:
+        os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    return True
 
 
 def _reserve_status(folder: str) -> None:
@@ -947,9 +983,10 @@ def register(ctx, adapters: list, current_agent: Callable[[], Optional[str]],
 
     def submissions() -> Optional[str]:
         """The calling profile's submissions folder, None when the call names
-        no valid profile or that profile has no socket. Called in the tool's
-        own thread: Hermes names the profile in the call's context, which a
-        thread of the plugin's own would not have. Never another profile's."""
+        no valid profile or that profile has no socket. Hermes names the
+        profile in the call's context, which a thread of the plugin's own
+        does not have: run in a copy of the tool's context (`status`). Never
+        another profile's."""
         agent = current_agent()
         if not isinstance(agent, str) or not _PROFILE.fullmatch(agent):
             return None
@@ -971,17 +1008,25 @@ def register(ctx, adapters: list, current_agent: Callable[[], Optional[str]],
             return json.dumps({"error": f"wait_seconds is a number of seconds from 0 to {MAX_STATUS_WAIT:g}."})
         # Capped before conversion: an integer too large for a float is capped too.
         wait = MAX_STATUS_WAIT if wait > MAX_STATUS_WAIT else float(wait)
-        # Found once, here and before any read: the whole wait reads the
-        # calling profile's own store, and a call naming no valid profile
-        # (or one without a socket) has no store to check.
+        # The call's bound starts here, before the profile is found.
+        deadline = clock() + wait
+        bound = deadline + STATUS_READ_SECONDS
+        # Found once, before any read: the whole wait reads the calling
+        # profile's own store, and a call naming no valid profile (or one
+        # without a socket) has no store to check. Hermes finds the profile
+        # by resolving its home on the filesystem, so the lookup runs, in a
+        # copy of this call's context (which names the profile), in a thread
+        # of its own within the call's bound (`_read_within`).
+        caller = contextvars.copy_context()
         try:
-            folder = submissions()
+            folder = _read_within(_PROFILE_LANE, lambda: caller.run(submissions), bound - clock(),
+                                  name="enclos-ask-profile")
+        except TimeoutError:
+            return json.dumps({"error": _STORE_STALLED})
         except Exception:
             folder = None
         if folder is None:
             return json.dumps({"error": _STORE_UNAVAILABLE})
-        deadline = clock() + wait
-        bound = deadline + STATUS_READ_SECONDS
         seen: Optional[dict[str, Any]] = None
         while True:
             try:
