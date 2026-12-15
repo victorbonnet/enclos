@@ -462,6 +462,7 @@ def _read_within(folder: str, read: Callable[[], Any], timeout: float) -> Any:
         except BaseException as error:  # Handed to the caller, which may already have left.
             outcome["error"] = error
         finally:
+            outcome["completed_at"] = time.monotonic()
             with _READING_LOCK:
                 del _READING[folder]
             done.set()
@@ -474,6 +475,8 @@ def _read_within(folder: str, read: Callable[[], Any], timeout: float) -> Any:
         done.set()
         raise OSError("no thread is left to read the local submission store") from error
     if not done.wait(max(end - time.monotonic(), 0.0)):
+        raise TimeoutError("the local submission store did not answer in time")
+    if outcome.get("completed_at", end) > end:
         raise TimeoutError("the local submission store did not answer in time")
     if "error" in outcome:
         raise outcome["error"]
@@ -949,13 +952,16 @@ def register(ctx, adapters: list, current_agent: Callable[[], Optional[str]],
         # Capped before conversion: an integer too large for a float is capped too.
         wait = MAX_STATUS_WAIT if wait > MAX_STATUS_WAIT else float(wait)
         # Found once: the whole wait reads the calling profile's own store.
-        folder = submissions()
+        deadline = clock() + wait
+        # Profile resolution can touch the filesystem too; bound it just like a store read.
+        bound = deadline + STATUS_READ_SECONDS
+        try:
+            folder = _read_within("<profile-resolution>", submissions, bound - clock())
+        except (OSError, ValueError, TimeoutError):
+            return json.dumps({"error": _STORE_STALLED})
         if folder is None:
             # Without its profile's socket the caller has no store to check.
             return json.dumps({"error": _STORE_UNAVAILABLE})
-        deadline = clock() + wait
-        # Each read gets what remains of the wait plus `STATUS_READ_SECONDS`.
-        bound = deadline + STATUS_READ_SECONDS
         seen: Optional[dict[str, Any]] = None
         while True:
             try:
