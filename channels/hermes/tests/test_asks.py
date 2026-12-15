@@ -14,7 +14,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from enclos import asks, held_tasks  # noqa: E402
-from test_held_tasks import FakeKanban  # noqa: E402
+from test_held_tasks import FakeKanban, StatusesHidden  # noqa: E402
 
 
 def entry(task="t_1", since=100, **more):
@@ -428,6 +428,30 @@ class CreatorAuthorization(unittest.TestCase):
 
     def ask(self, task, **context):
         return json.loads(self.ctx.tools["enclos_ask_person"][0]({**GOOD, "task": task}, **context))
+
+    def test_a_board_without_valid_statuses_refuses_only_a_confirmed_ended_hold(self):
+        board = self.channel._held.board
+        board.kb = StatusesHidden(self.kb)
+        board.kb.hidden = True
+        self.assertFalse(hasattr(board.kb, "VALID_STATUSES"))
+        self.kb.create_blocked("t_1", board="project")
+        submission = self.ask("project/t_1")["submission_id"]
+
+        def status():
+            return json.loads(self.ctx.tools["enclos_ask_status"][0]({"submission_id": submission}))["status"]
+
+        with self.kb.db("project") as conn, conn:
+            conn.execute("UPDATE tasks SET status = 'unknown' WHERE id = 't_1'")
+        asyncio.run(asks.apply_kept(self.channel))
+        self.assertEqual(status(), "deferred")
+        self.assertEqual(len(list(self.queue.glob("*.json"))), 1)
+
+        self.kb.move("t_1", "scheduled", "unblocked", board="project")
+        asyncio.run(asks.apply_kept(self.channel))
+        self.assertEqual(status(), "refused")
+        self.assertEqual(list(self.queue.glob("*.json")), [])
+        self.assertFalse(Path(self.channel._asks.path).exists())
+        self.assertEqual(self.kb.opened, [])
 
     def test_a_missing_database_does_not_prove_the_hold_ended(self):
         self.kb.create_blocked("t_1", board="project")

@@ -611,7 +611,12 @@ def _hold_ended(board, ref: str) -> bool:
             if task.status == "triage":
                 _, bound = held_tasks._events(conn, task_id, held_tasks._TRIAGE_BOUNDS)
                 return bound is not None and bound[0] != held_tasks._LOOP
-            return task.status != "blocked" and task.status in getattr(board.kb, "VALID_STATUSES", ())
+            # The status export is optional on older Hermeses. If it is
+            # absent or empty, use the known non-hold statuses from the
+            # Hermes protocol; unknown values remain deferred.
+            statuses = getattr(board.kb, "VALID_STATUSES", ()) or (
+                "todo", "scheduled", "ready", "running", "review", "done", "archived")
+            return task.status != "blocked" and task.status in statuses
     except Exception:
         return False
 
