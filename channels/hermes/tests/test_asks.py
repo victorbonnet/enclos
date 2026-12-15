@@ -208,6 +208,28 @@ class Store(unittest.TestCase):
         self.assertEqual((listed["ask"]["decision"], listed["ask"]["settled"]), ("Task t_1", True))
         self.assertNotIn("asked", listed["ask"])
 
+    def test_an_ask_naming_an_event_no_longer_read_as_its_hold_is_kept_not_attached(self):
+        # Synthetic, as an earlier plugin wrote it: `hold` names the
+        # `unblocked` event (id 4) a blocked status was read from. That hold
+        # now has no event (`HOLD` None).
+        _, ask = asks.validate(GOOD)
+        legacy = {"t_1": {"since": 100, "hold": 4, "at": 1.0, "ask": {**ask, "asked": 5}, "shown": True}}
+        Path(self.path).write_text(json.dumps(legacy))
+        later = time.time() + 1
+        [listed] = self.asks.attach([entry("t_1", 100, hold=None, **{held_tasks.ALONE: True})], read_at=later)
+        self.assertEqual({key for key in listed if key in (held_tasks.SHOWN, "ask")}, set())
+        self.assertEqual(json.loads(Path(self.path).read_text()), legacy)
+        # Recording that hold as shown does not take the legacy record for it.
+        self.asks.record({"t_1": (100, None)})
+        self.assertEqual(json.loads(Path(self.path).read_text()), legacy)
+        # Forgotten once a hold with an event (even of that second), another
+        # `since`, or no hold at all is read.
+        for held in ([entry("t_1", 100, hold=9)], [entry("t_1", 200, hold=None)], []):
+            with self.subTest(held=held):
+                Path(self.path).write_text(json.dumps(legacy))
+                self.assertEqual([("ask" in e) for e in self.asks.attach(held, read_at=later)], [False] * len(held))
+                self.assertEqual(json.loads(Path(self.path).read_text()), {})
+
     def test_what_is_recorded_for_a_hold_rides_it_and_goes_with_it(self):
         # The shown marker is kept with the hold, survives
         # an ask, and are forgotten with the hold; a file that does not read
@@ -283,7 +305,7 @@ class Context:
 class Tools(unittest.TestCase):
     def setUp(self):
         self.folder = tempfile.TemporaryDirectory()
-        held = {"main": [entry("t_1", 100)], "other": [entry("t_9", 100)]}
+        held = {"main": [entry("t_1", 100, hold=7)], "other": [entry("t_9", 100)]}
         self.main = Channel("main", held, self.folder.name)
         self.other = Channel("other", held, self.folder.name)
         self.agent = "main"
@@ -306,9 +328,28 @@ class Tools(unittest.TestCase):
         self.assertEqual(said["status"], "asked")
         self.assertIn("Question queued; delivery is not confirmed.", said["message"])
         self.assertEqual(self.main._loop.called, [self.main._held.poke])
-        listed = self.main._asks.attach([entry("t_1", 100)])
+        self.assertEqual(json.loads(Path(self.main._asks.path).read_text())["t_1"]["hold"], 7)
+        listed = self.main._asks.attach([entry("t_1", 100, hold=7)])
         self.assertEqual(listed[0]["ask"]["decision"], GOOD["decision"])
         self.assertEqual(self.other._loop.called, [])
+
+    def test_an_ask_without_a_valid_hold_event_id_is_refused_before_saving(self):
+        readings = [entry()] + [entry(hold=hold) for hold in (None, True, 0, -1, "7", 7.0)]
+        for current in readings:
+            with self.subTest(current=current):
+                self.main._held.board.held["main"] = [current]
+                said = self.call("enclos_ask_person", GOOD)
+                self.assertIn("valid event ID for the task's current hold", said["error"])
+                self.assertIn("No new question was sent.", said["error"])
+                self.assertFalse(Path(self.main._asks.path).exists())
+                self.assertEqual(self.main._loop.called, [])
+
+    def test_an_answer_without_a_hold_event_id_is_refused_before_saving(self):
+        self.main._held.board.held["main"] = [entry()]
+        said = self.call("enclos_person_answered", {"task": "t_1"})
+        self.assertIn("valid event ID for the task's current hold", said["error"])
+        self.assertFalse(Path(self.main._asks.path).exists())
+        self.assertEqual(self.main._loop.called, [])
 
     def test_a_task_not_held_or_another_agent_s_is_refused_and_nothing_kept(self):
         for task in ("t_2", "t_9"):
@@ -321,9 +362,10 @@ class Tools(unittest.TestCase):
     def test_an_ask_for_a_hold_left_with_the_agent_is_kept(self):
         # A task the agent created blocked, or one Hermes wakes it for, is read
         # but not listed until it asks: the tool finds it all the same.
-        self.main._held.board.held["main"] = [entry("t_1", 100, **{held_tasks.WOKEN: True})]
+        current = entry("t_1", 100, hold=7, **{held_tasks.WOKEN: True})
+        self.main._held.board.held["main"] = [current]
         self.assertEqual(self.call("enclos_ask_person", GOOD)["status"], "asked")
-        listed = self.main._asks.attach([entry("t_1", 100, **{held_tasks.WOKEN: True})])
+        listed = self.main._asks.attach([current])
         self.assertEqual(listed[0]["ask"]["decision"], GOOD["decision"])
 
     def test_an_ask_that_cannot_be_saved_tells_the_agent_and_keeps_nothing(self):
@@ -360,13 +402,13 @@ class Tools(unittest.TestCase):
                 said = self.call("enclos_ask_person", GOOD)
         self.assertEqual(said["status"], "asked")
         self.assertIn("delivery is not confirmed", said["message"])
-        self.assertEqual(self.main._asks.attach([entry()])[0]["ask"]["decision"], GOOD["decision"])
+        self.assertEqual(self.main._asks.attach([entry(hold=7)])[0]["ask"]["decision"], GOOD["decision"])
 
     def test_the_person_answered_in_the_conversation(self):
         self.call("enclos_ask_person", GOOD)
         said = self.call("enclos_person_answered", {"task": "t_1"})
         self.assertEqual(said["status"], "answered")
-        self.assertTrue(self.main._asks.attach([entry("t_1", 100)])[0]["ask"]["settled"])
+        self.assertTrue(self.main._asks.attach([entry("t_1", 100, hold=7)])[0]["ask"]["settled"])
 
 
 class CreatorAuthorization(unittest.TestCase):
@@ -386,13 +428,96 @@ class CreatorAuthorization(unittest.TestCase):
     def ask(self, task, **context):
         return json.loads(self.ctx.tools["enclos_ask_person"][0]({**GOOD, "task": task}, **context))
 
+    def test_consecutive_holds_with_a_reused_unblock_time_are_refused(self):
+        board = self.channel._held.board
+        # A writer can change status without recording hold boundaries. A
+        # preceding `unblocked` event must not be reused as either new hold's ID.
+        self.kb.create("t_1", at=1_000)
+        self.kb.event("t_1", "unblocked", None, at=1_500)
+        revisions = []
+        for attempt in range(2):
+            with self.subTest(attempt=attempt):
+                with self.kb.db() as conn, conn:
+                    conn.execute("UPDATE tasks SET status = 'blocked' WHERE id = 't_1'")
+                reading = board.read("main")
+                self.assertTrue(reading.current)
+                [current] = reading
+                self.assertEqual(current["since"], 1_500)
+                self.assertIsNone(current[held_tasks.HOLD])
+                revisions.append(current["revision"])
+                said = self.ask("t_1")
+                self.assertIn("valid event ID for the task's current hold", said["error"])
+                self.assertIn("No new question was sent.", said["error"])
+                self.assertFalse(self.queue.exists())
+                self.assertFalse(Path(self.channel._asks.path).exists())
+                with self.kb.db() as conn, conn:
+                    conn.execute("UPDATE tasks SET status = 'ready' WHERE id = 't_1'")
+        self.assertEqual(len(set(revisions)), 1)
+
+    def test_a_stored_ask_naming_an_unblocked_event_survives_a_complete_read_unattached(self):
+        # Synthetic fixture of an earlier plugin's ask: it named the
+        # `unblocked` event a blocked status was read from as the hold's.
+        board, path = self.channel._held.board, Path(self.channel._asks.path)
+        self.kb.create("t_1", at=1_000)
+        self.kb.event("t_1", "unblocked", None, at=1_500)
+        with self.kb.db() as conn, conn:
+            conn.execute("UPDATE tasks SET status = 'blocked' WHERE id = 't_1'")
+            [(unblocked,)] = conn.execute(
+                "SELECT id FROM task_events WHERE task_id = 't_1' AND kind = 'unblocked'").fetchall()
+        _, ask = asks.validate(GOOD)
+        legacy = {"t_1": {"since": 1_500, "hold": unblocked, "at": 1.0, "ask": {**ask, "asked": 5}}}
+        path.write_text(json.dumps(legacy))
+        reading = board.read("main")
+        self.assertTrue(reading.current)
+        [current] = reading
+        self.assertEqual((current["since"], current[held_tasks.HOLD]), (1_500, None))
+        [listed] = self.channel._asks.attach(reading, read_at=time.time() + 1)
+        self.assertNotIn("ask", listed)
+        self.assertEqual(json.loads(path.read_text()), legacy)
+        # Its old event does not make that hold one an ask can be given for.
+        said = self.ask("t_1")
+        self.assertIn("valid event ID for the task's current hold", said["error"])
+        self.assertFalse(self.queue.exists())
+        self.assertEqual(json.loads(path.read_text()), legacy)
+        # A real block, even in the same second, is another hold: forgotten.
+        self.kb.hold("t_1", at=1_500)
+        reading = board.read("main")
+        [current] = reading
+        self.assertGreater(current[held_tasks.HOLD], unblocked)
+        [listed] = self.channel._asks.attach(reading, read_at=time.time() + 1)
+        self.assertNotIn("ask", listed)
+        self.assertEqual(json.loads(path.read_text()), {})
+
+    def test_a_past_hold_id_is_not_reused_after_a_non_hold_boundary(self):
+        board = self.channel._held.board
+        for index, boundary in enumerate(("completed", "scheduled", "reclaimed")):
+            task = f"t_{index}"
+            with self.subTest(boundary=boundary):
+                self.kb.create_blocked(task)
+                self.kb.event(task, boundary, None, at=1_500)
+                with self.kb.db() as conn, conn:
+                    conn.execute("UPDATE tasks SET status = 'blocked' WHERE id = ?", (task,))
+                [current] = [row for row in board.read("main") if row["task"] == task]
+                self.assertIsNone(current[held_tasks.HOLD])
+                said = self.ask(task)
+                self.assertIn("valid event ID for the task's current hold", said["error"])
+                self.assertFalse(self.queue.exists())
+                self.assertFalse(Path(self.channel._asks.path).exists())
+
     def test_own_target_in_a_foreign_created_parent_run(self):
         self.kb.create_blocked("parent", created_by="other", assignee="main")
         self.kb.create("target", board="project", payload={"parents": ["parent"]})
-        self.kb.block("target", board="project")
+        # An unusable event time falls back to task creation time even when
+        # the board can identify the hold by its event.
+        self.kb.block("target", at=-1, board="project")
+        [current] = self.channel._held.board.read("main")
+        self.assertEqual(current["since"], 1_000)
+        self.assertGreater(current[held_tasks.HOLD], 0)
         self.assertEqual(self.ask("project/target", task_id="parent")["status"], "asked")
         [record] = self.queue.glob("*.json")
-        self.assertEqual(json.loads(record.read_text())["task"], "project/target")
+        kept = json.loads(record.read_text())
+        self.assertEqual((kept["task"], kept["since"], kept["hold"]),
+                         ("project/target", 1_000, current[held_tasks.HOLD]))
         self.assertFalse(Path(self.channel._asks.path).exists())
         self.assertEqual(self.kb.opened, [])
 
@@ -641,10 +766,11 @@ class BoardRun(unittest.TestCase):
         self.assertEqual(len(self.kept()), 1)
 
     def test_the_connection_applies_it_and_reads_the_held_tasks_again(self):
-        self.call("enclos_ask_person", GOOD)
+        self.assertEqual(self.call("enclos_ask_person", GOOD)["status"], "asked")
         self.apply()
         self.assertEqual(self.kept(), [])
         self.assertEqual(self.pokes, 1)
+        self.assertEqual(json.loads(Path(self.main._asks.path).read_text())["t_1"]["hold"], 7)
         listed = self.main._asks.attach(self.held["main"])
         self.assertEqual(listed[0]["ask"]["decision"], GOOD["decision"])
         self.assertEqual(listed[0]["ask"]["recommended"], 0)
@@ -720,15 +846,25 @@ class BoardRun(unittest.TestCase):
         # hold must not replace the second hold's ask.
         self.call("enclos_ask_person", GOOD)
         self.call("enclos_person_answered", {"task": "t_1"})
-        self.held["main"] = [entry("t_1", 200, **{held_tasks.HOLD: 9})]
+        self.held["main"] = [entry("t_1", 100, hold=9)]
         _, fresh = asks.validate({**GOOD, "decision": "Ship it now?"})
-        self.main._asks.put("t_1", 200, fresh, hold=9)
+        self.main._asks.put("t_1", 100, fresh, hold=9)
         self.apply()
         self.assertEqual(self.kept(), [])
         self.assertEqual(self.pokes, 0)
         listed = self.main._asks.attach(self.held["main"])
         self.assertEqual(listed[0]["ask"]["decision"], "Ship it now?")
         self.assertNotIn("settled", listed[0]["ask"])
+
+    def test_queued_records_without_an_event_id_are_discarded(self):
+        folder = asks.drops.folder(self.main._path, "asks")
+        for op in ("ask", "answered"):
+            asks.drops.put(folder, {"op": op, "task": "t_1", "since": 100, "ask": GOOD}, asks.MAX_KEPT)
+        self.held["main"] = [entry("t_1", 100)]
+        self.apply()
+        self.assertEqual(self.kept(), [])
+        self.assertEqual(self.pokes, 0)
+        self.assertFalse(Path(self.main._asks.path).exists())
 
     def test_the_person_answered_is_applied_the_same_way(self):
         self.call("enclos_ask_person", GOOD)

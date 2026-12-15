@@ -181,8 +181,13 @@ class Asks:
         before asks named their hold's event is told by its `since` while no
         other hold of the task began or ended in that second
         (`held_tasks.ALONE`), and then pinned to that hold; while one did, it
-        is neither attached nor forgotten. Raises when the asks cannot be
-        read, and then writes nothing."""
+        is neither attached nor forgotten. So is one that names an event
+        while the task's hold of the same `since` now has none
+        (`held_tasks.HOLD` None): an earlier plugin named a `created` or
+        `unblocked` event as a hold's, which is no longer read as one. It is
+        forgotten once the task is no longer held, or held with an event or
+        another `since`. Raises when the asks cannot be read, and then writes
+        nothing."""
         with self._lock:
             data = self._read()
             current = {entry["task"]: entry for entry in held}
@@ -197,6 +202,13 @@ class Asks:
                 elif entry is not None and "hold" not in value and _same_int(value.get("since"), entry["since"]):
                     # An earlier plugin's, which may be this hold's or an
                     # earlier one of its second: kept, never attached.
+                    kept[task] = value
+                elif (entry is not None and entry.get(held_tasks.HOLD) is None
+                      and _same_int(value.get("since"), entry["since"])):
+                    # Named an event the board no longer reads as this hold's
+                    # (an earlier plugin took a `created` or `unblocked` event
+                    # for it): no event confirms or ends the hold it was
+                    # given for, so kept, never attached.
                     kept[task] = value
                 elif (not prune or (mark is not None and self._written.get(task, 0) > mark)
                       or (isinstance(value.get("at"), (int, float)) and not isinstance(value.get("at"), bool)
@@ -362,6 +374,10 @@ def _settle(asks: "Asks", entry: dict[str, Any]) -> None:
                 hold=entry.get(held_tasks.HOLD), alone=entry.get(held_tasks.ALONE, False))
 
 
+def _valid_hold_id(hold: Any) -> bool:
+    return type(hold) is int and hold > 0
+
+
 def apply(asks: "Asks", record: dict[str, Any], held: dict[str, dict[str, Any]]) -> None:
     """Applies, in the connection's process, an ask or an answer a worker
     process kept (`register`), when the hold it was made for is still one of
@@ -372,10 +388,12 @@ def apply(asks: "Asks", record: dict[str, Any], held: dict[str, dict[str, Any]])
     it would replace what was kept for the hold that stands."""
     op, since, hold = record.get("op"), record.get("since"), record.get("hold")
     task = _line(record.get("task"), "the task's id", 256)
-    if type(since) is not int or not (hold is None or type(hold) is int):
+    if type(since) is not int or not _valid_hold_id(hold):
         raise ValueError("not a hold")
     entry = held.get(task)
-    if entry is None or not _same_int(since, entry["since"]) or not _same_int(hold, entry.get(held_tasks.HOLD)):
+    current_hold = entry.get(held_tasks.HOLD) if entry is not None else None
+    if (entry is None or not _same_int(since, entry["since"])
+            or not _valid_hold_id(current_hold) or hold != current_hold):
         raise ValueError(f"task {task} is no longer held as it was when asked")
     if op == "ask":
         ask = record.get("ask")
@@ -540,6 +558,12 @@ def register(ctx, adapters: list, current_agent: Callable[[], Optional[str]],
         cached = getattr(reading, "cached", ())
         for entry in reading:
             if entry["task"] == task and task not in cached:
+                # `since` may be task creation time (no boundary event) or a
+                # fallback when an event time is invalid; neither substitutes
+                # for the ID of an event that actually began this hold.
+                hold = entry.get(held_tasks.HOLD)
+                if not _valid_hold_id(hold):
+                    raise ValueError("The board did not provide a valid event ID for the task's current hold")
                 return entry
         if task in cached or not getattr(reading, "current", getattr(found, "current", True)):
             raise _HoldRefusal(_UNVERIFIED)
