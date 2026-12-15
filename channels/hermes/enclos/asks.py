@@ -583,7 +583,7 @@ def register(ctx, adapters: list, current_agent: Callable[[], Optional[str]],
         logger.info("Held task %s: question accepted locally", task)
         return json.dumps({"status": "asked", "message": (
             "Question queued; delivery is not confirmed. Wait for the person's answer in your conversation "
-            "with them. Check the existing question before trying again.")})
+            "with them; do not assume the question reached their device.")})
 
     def answered(args, **_):
         try:
