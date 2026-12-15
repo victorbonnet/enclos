@@ -6,7 +6,8 @@ use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use super::{
-    HandStop, RunState, ServiceError, ServiceLabel, ServiceManager, ServiceStatus, ServiceUnit,
+    HandStop, Owner, RunState, ServiceError, ServiceLabel, ServiceManager, ServiceStatus,
+    ServiceUnit,
 };
 
 pub struct Systemd {
@@ -207,7 +208,8 @@ fn exec_word(text: &str) -> String {
 /// stopping what it runs, and KILL to what stays in the unit's cgroup when it
 /// exits or after the unit's stop timeout: the proxy, or `enclos launch`
 /// itself. A runtime service's program runs in a scope of its own (design
-/// §8), so it is `launch`'s to stop. An error when the log's path holds a
+/// §8), so it is `launch`'s to stop. The install's own unit, the bridge,
+/// leaves what it started running ([`Owner::Install`]). An error when the log's path holds a
 /// control character, which `append:` cannot quote.
 pub fn unit_file(unit: &ServiceUnit) -> Result<String, ServiceError> {
     let log = unit.log.display().to_string();
@@ -228,7 +230,7 @@ pub fn unit_file(unit: &ServiceUnit) -> Result<String, ServiceError> {
         .map(|(k, v)| format!("Environment={}\n", quoted(&format!("{k}={v}"))))
         .collect();
     Ok(format!(
-        "# Written by enclos; `enclos sandbox stop` removes it.
+        "# Written by enclos; `{removed_by}` removes it.
 [Unit]
 Description=enclos service {label}
 StartLimitIntervalSec=0
@@ -240,7 +242,7 @@ RestartForceExitStatus=SIGHUP SIGINT SIGPIPE SIGTERM
 RestartSec=1
 RestartSteps=4
 RestartMaxDelaySec=10
-KillMode=mixed
+KillMode={kill}
 TimeoutStopSec={timeout}
 StandardOutput=append:{log}
 StandardError=append:{log}
@@ -249,6 +251,13 @@ StandardError=append:{log}
 WantedBy=default.target
 ",
         label = unit.label,
+        removed_by = unit.owner.removed_by(),
+        // `process` leaves what the bridge started in the unit's cgroup to
+        // go on, also across a restart of the bridge.
+        kill = match unit.owner {
+            Owner::Sandbox => "mixed",
+            Owner::Install => "process",
+        },
         exec = exec.join(" "),
         // 0 would mean no timeout at all.
         timeout = unit.stop_timeout.as_secs().max(1),
@@ -448,6 +457,7 @@ mod tests {
             log: "/home/alice/.enclos/sandboxes/home/logs/proxy.log".into(),
             env: vec![("ENCLOS_HOME".into(), "/home/alice/.enclos".into())],
             stop_timeout: Duration::from_secs(95),
+            owner: Owner::Sandbox,
         }
     }
 
@@ -477,6 +487,21 @@ StandardError=append:/home/alice/.enclos/sandboxes/home/logs/proxy.log
 WantedBy=default.target
 "#
         );
+    }
+
+    /// The bridge's stop leaves what it started: a runtime update a device
+    /// asked for ends on its own.
+    #[test]
+    fn the_installs_own_unit_stops_its_program_alone_and_names_its_command() {
+        let text = unit_file(&ServiceUnit {
+            label: label("enclos.12345678.bridge"),
+            owner: Owner::Install,
+            ..proxy()
+        })
+        .unwrap();
+        assert!(text.starts_with("# Written by enclos; `enclos app stop` removes it.\n"));
+        assert!(text.contains("\nKillMode=process\n"), "{text}");
+        assert!(!text.contains("KillMode=mixed"), "{text}");
     }
 
     #[test]
@@ -869,6 +894,7 @@ WantedBy=default.target
         systemd: Systemd,
         label: ServiceLabel,
         log: PathBuf,
+        owner: Owner,
         _dir: tempfile::TempDir,
     }
 
@@ -879,6 +905,16 @@ WantedBy=default.target
 
         /// `program -c script`, for a `program` that is not `/bin/sh`.
         fn program(case: &str, program: PathBuf, script: &str, stop_timeout: Duration) -> Started {
+            Started::of(Owner::Sandbox, case, program, script, stop_timeout)
+        }
+
+        fn of(
+            owner: Owner,
+            case: &str,
+            program: PathBuf,
+            script: &str,
+            stop_timeout: Duration,
+        ) -> Started {
             let layout = crate::layout::Layout::from_env().unwrap();
             let systemd = Systemd::for_user(layout.units_dir());
             systemd.available().unwrap();
@@ -887,6 +923,7 @@ WantedBy=default.target
                 systemd,
                 label: label(&format!("enclos.ci{}.{case}.test", std::process::id())),
                 log: dir.path().join("service.log"),
+                owner,
                 _dir: dir,
             };
             started.start(program, script, stop_timeout);
@@ -902,6 +939,7 @@ WantedBy=default.target
                     log: self.log.clone(),
                     env: Vec::new(),
                     stop_timeout,
+                    owner: self.owner,
                 })
                 .unwrap();
         }
@@ -1037,6 +1075,30 @@ WantedBy=default.target
             std::slice::from_ref(&service.label)
         );
         service.stop_leaves_nothing_installed();
+    }
+
+    /// What the bridge started in a process group of its own goes on when
+    /// the bridge's unit stops, and is killed with a sandbox's unit.
+    #[test]
+    fn on_a_runner_only_the_installs_own_unit_leaves_what_it_started() {
+        if !on_a_runner() {
+            return;
+        }
+        for (owner, case, left) in [
+            (Owner::Install, "leaves", true),
+            (Owner::Sandbox, "takes", false),
+        ] {
+            let script = "set -m; sleep 300 & echo $!; wait";
+            let service = Started::of(owner, case, "/bin/bash".into(), script, STOP_TIMEOUT);
+            service.wait_for_lines(1);
+            let child: u32 = service.lines()[0].parse().unwrap();
+            service.stop_leaves_nothing_installed();
+            assert_eq!(!gone(child), left, "{owner:?}");
+            if left {
+                let pid = rustix::process::Pid::from_raw(child as i32).unwrap();
+                rustix::process::kill_process(pid, rustix::process::Signal::KILL).unwrap();
+            }
+        }
     }
 
     /// Whether process `pid` is gone within a moment: the manager reaps it.

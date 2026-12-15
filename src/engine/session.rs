@@ -9,7 +9,7 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 use std::process::{Child, ExitStatus};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -1325,7 +1325,42 @@ impl UpdateLog {
     }
 }
 
-struct KeepWaiting(Vec<(Signal, Arc<AtomicBool>, signal_hook::SigId)>);
+pub(super) struct KeepWaiting(Vec<(Signal, Arc<AtomicBool>, signal_hook::SigId)>);
+
+/// How many [`KeepWaiting`] this process holds.
+static KEPT_WAITING: AtomicUsize = AtomicUsize::new(0);
+/// How long a session told to end by [`end_when_told`]'s signal may take.
+const SESSION_END_WAIT: Duration = Duration::from_secs(8);
+
+/// Makes this process end on TERM, and on Ctrl-C in a terminal, for as long
+/// as it runs: the handlers of a session it waited for stay installed and do
+/// nothing ([`KeepWaiting`]), so a program that goes on after one, as the
+/// bridge does after reading usage, would ignore both. A session it waits
+/// for, which hears the signal too, gets a moment to end and be recorded.
+pub fn end_when_told() -> std::io::Result<()> {
+    use std::io::IsTerminal as _;
+    // Elsewhere INT may be ignored on purpose, as by a shell for a job it
+    // runs in the background.
+    let int = std::io::stdin().is_terminal().then_some(SIGINT);
+    let mut signals = signal_hook::iterator::Signals::new([SIGTERM].into_iter().chain(int))?;
+    std::thread::Builder::new()
+        .name("signals".into())
+        .spawn(move || {
+            for number in signals.forever() {
+                let told = Instant::now();
+                let waits = || KEPT_WAITING.load(Ordering::Relaxed) > 0;
+                if waits() {
+                    while waits() && told.elapsed() < SESSION_END_WAIT {
+                        std::thread::sleep(EXIT_POLL);
+                    }
+                    // Its end is recorded after it is waited for.
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+                let _ = signal_hook::low_level::emulate_default_handler(number);
+            }
+        })?;
+    Ok(())
+}
 
 /// Ends this process when dropped, as the signal it holds would by
 /// default ([`Engine::run_exec_in_sandbox_then_signalled`]).
@@ -1354,7 +1389,7 @@ impl Drop for ThenEnd {
 }
 
 impl KeepWaiting {
-    fn new() -> Result<Self> {
+    pub(super) fn new() -> Result<Self> {
         let caught = [
             (SIGINT, Signal::Int),
             (SIGQUIT, Signal::Quit),
@@ -1371,6 +1406,7 @@ impl KeepWaiting {
             })?;
             handled.push((signal, flag, id));
         }
+        KEPT_WAITING.fetch_add(1, Ordering::Relaxed);
         Ok(KeepWaiting(handled))
     }
 
@@ -1389,5 +1425,6 @@ impl Drop for KeepWaiting {
         for (_, _, id) in self.0.drain(..) {
             signal_hook::low_level::unregister(id);
         }
+        KEPT_WAITING.fetch_sub(1, Ordering::Relaxed);
     }
 }

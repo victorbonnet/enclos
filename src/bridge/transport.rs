@@ -326,6 +326,16 @@ fn only_root_changes(path: &Path) -> bool {
     at.is_file()
 }
 
+/// `command <args>`. The Mac app's program is both the app and the command,
+/// and tells which is meant from variables a terminal sets (`TERM`, `SHLVL`),
+/// which a service has none of: without this one, which Tailscale documents
+/// for scripts, it fails to open the app instead of answering.
+fn tailscale_command(command: &Path, args: &[&str]) -> std::process::Command {
+    let mut command = std::process::Command::new(command);
+    command.args(args).env("TAILSCALE_BE_CLI", "1");
+    command
+}
+
 /// `tailscale <args>`, from the first of [`tailscale_commands`] that
 /// answers with success; else why none did.
 fn tailscale(args: &[&str]) -> Result<Vec<u8>, String> {
@@ -333,7 +343,7 @@ fn tailscale(args: &[&str]) -> Result<Vec<u8>, String> {
     for command in tailscale_commands() {
         let asked = format!("`{} {}`", command.display(), args.join(" "));
         match crate::lifecycle::bounded::output_within(
-            std::process::Command::new(command).args(args),
+            &mut tailscale_command(command, args),
             TAILSCALE_WAIT,
         ) {
             Ok(out) if out.status.success() => return Ok(out.stdout),
@@ -439,6 +449,19 @@ mod tests {
         assert_eq!(
             Transport::Tailscale.expose_hint(47100),
             "tailscale serve --bg 47100"
+        );
+    }
+
+    /// Run by the service manager, the bridge has no terminal's variables,
+    /// and the Mac app's program would take it for a person opening the app.
+    #[test]
+    fn the_mac_apps_program_is_told_to_be_the_command() {
+        let command = tailscale_command(Path::new(TAILSCALE_MAC_APP), &["status"]);
+        assert!(
+            command
+                .get_envs()
+                .any(|(name, value)| name == "TAILSCALE_BE_CLI"
+                    && value == Some(std::ffi::OsStr::new("1")))
         );
     }
 

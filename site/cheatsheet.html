@@ -100,6 +100,7 @@
       <h2 id="app">Mobile app</h2>
       <p>The bridge serves the enclos app’s paired devices on this host’s loopback; Tailscale puts it on your network.</p>
       <dl class="commands cheatsheet">
+        <div><dt><code>enclos app start</code></dt><dd>Run the bridge in the background, also at each login; <code>enclos app stop</code> removes it</dd></div>
         <div><dt><code>enclos app serve</code></dt><dd>Run the bridge in this terminal; <code>--port</code> defaults to 47100</dd></div>
         <div><dt><code>enclos app pair</code></dt><dd>Show a QR code for the app to scan, then confirm the device that used it</dd></div>
         <div><dt><code>enclos app devices</code></dt><dd>Every paired device</dd></div>

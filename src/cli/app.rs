@@ -22,6 +22,7 @@ use enclos::engine::{Engine, printable_line};
 use enclos::error::{Error, Result, exit};
 use enclos::ids::{new_id, random_bytes};
 use enclos::model::audit::Actor;
+use enclos::model::plan::{Confirm, Plan};
 use enclos_protocol::device::ConversationMessage;
 use enclos_protocol::pairing::PairLink;
 use enclos_protocol::plugin::{FromBridge, FromPlugin, OutKind};
@@ -56,16 +57,22 @@ enum AppVerb {
         #[arg(long)]
         conversation: Option<String>,
     },
-    /// Run the bridge in this terminal: it serves paired devices on the
-    /// host's loopback, for its transport to put on your network.
+    /// Run the bridge in the background, as a service: now, at each login,
+    /// and again if it fails. One that runs as a service already is
+    /// replaced, with the port and transport given here.
+    Start {
+        #[command(flatten)]
+        listen: Listen,
+    },
+    /// Stop the bridge that runs as a service, and remove the service. A
+    /// bridge in a terminal is left alone.
+    Stop,
+    /// Run the bridge in this terminal, until Ctrl-C: it serves paired
+    /// devices on the host's loopback, for its transport to put on your
+    /// network. `app start` runs it in the background instead.
     Serve {
-        /// The loopback port to listen on.
-        #[arg(long, default_value_t = enclos::model::sandbox::BRIDGE_PORT)]
-        port: u16,
-        /// How devices reach the bridge, and who it says each caller is;
-        /// `tailscale`, through `tailscale serve`, is the only one for now.
-        #[arg(long, default_value = "tailscale")]
-        transport: Transport,
+        #[command(flatten)]
+        listen: Listen,
     },
     /// Pair a device: prints a QR code for the enclos app to scan, then
     /// asks you to confirm the device that used it.
@@ -86,8 +93,8 @@ enum AppVerb {
     /// the first device paired. With a person, make it them instead; they
     /// must have a paired device, and get every Home with what it holds.
     Host { person: Option<String> },
-    /// Who can reach the agents, from which devices, and when each was
-    /// last seen.
+    /// Whether the bridge runs as a service, who can reach the agents, from
+    /// which devices, and when each was last seen.
     Status,
     /// The bridge's log: connections, disconnections and refusals.
     Log {
@@ -101,6 +108,18 @@ enum AppVerb {
         #[command(subcommand)]
         verb: PushVerb,
     },
+}
+
+/// Where the bridge listens.
+#[derive(Args)]
+struct Listen {
+    /// The loopback port to listen on.
+    #[arg(long, default_value_t = enclos::model::sandbox::BRIDGE_PORT)]
+    port: u16,
+    /// How devices reach the bridge, and who it says each caller is;
+    /// `tailscale`, through `tailscale serve`, is the only one for now.
+    #[arg(long, default_value = "tailscale")]
+    transport: Transport,
 }
 
 #[derive(Subcommand)]
@@ -119,13 +138,30 @@ enum PushVerb {
     Off,
 }
 
-pub fn run(engine: &Engine, by: &Actor, args: AppArgs) -> Result<u8> {
+pub fn run(engine: &Engine, by: &Actor, confirm: Confirm, args: AppArgs) -> Result<u8> {
     match args.verb {
         AppVerb::Chat {
             target,
             conversation,
         } => chat(engine, by, target, conversation),
-        AppVerb::Serve { port, transport } => serve(engine, port, transport),
+        AppVerb::Start { listen } if confirm == Confirm::DryRun => {
+            planned(engine, |there, label| {
+                let does = match there {
+                    true => "replace the bridge's service",
+                    false => "install the bridge as a service",
+                };
+                format!("{does}, {label}, listening on 127.0.0.1:{}", listen.port)
+            })
+        }
+        AppVerb::Stop if confirm == Confirm::DryRun => {
+            planned(engine, |there, label| match there {
+                true => format!("stop the bridge's service, {label}, and remove it"),
+                false => "change nothing: the bridge is not a service".to_owned(),
+            })
+        }
+        AppVerb::Start { listen } => start(engine, by, listen),
+        AppVerb::Stop => stop(engine, by),
+        AppVerb::Serve { listen } => serve(engine, listen.port, listen.transport),
         AppVerb::Pair { url, transport } => pair(engine, by, url, transport),
         AppVerb::Devices => devices(engine, false),
         AppVerb::Status => devices(engine, true),
@@ -226,6 +262,99 @@ fn open_store(engine: &Engine) -> Result<Store> {
         .map_err(|e| failed(format!("cannot open the bridge's database: {e}")))
 }
 
+/// Shows what `app start` or `app stop` would do, given whether the service
+/// is installed and its label.
+fn planned(engine: &Engine, change: impl Fn(bool, &str) -> String) -> Result<u8> {
+    let there = engine.bridge_service()? != enclos::engine::BridgeService::NotInstalled;
+    output::show_plan(&Plan {
+        changes: vec![change(there, engine.bridge_label()?.as_str())],
+        ..Plan::default()
+    });
+    Ok(exit::OK)
+}
+
+fn start(engine: &Engine, by: &Actor, listen: Listen) -> Result<u8> {
+    let Listen { port, transport } = listen;
+    let started = engine.start_bridge(by, port, &transport.to_string())?;
+    for note in engine.bridge_notes() {
+        eprintln!("enclos: {note}");
+    }
+    if output::json() {
+        output::emit(&json!({
+            "started": true,
+            "replaced": started.replaced,
+            "service": started.label.as_str(),
+            "port": port,
+            "log": started.log.display().to_string(),
+        }));
+        return Ok(exit::OK);
+    }
+    println!(
+        "The bridge runs in the background on 127.0.0.1:{port}, and starts again at each login. {}",
+        reach(transport, port)
+    );
+    println!(
+        "Pair a device with `enclos app pair`. Stop it with `enclos app stop`. Its log: {}",
+        started.log.display()
+    );
+    Ok(exit::OK)
+}
+
+fn stop(engine: &Engine, by: &Actor) -> Result<u8> {
+    let removed = engine.stop_bridge(by)?;
+    match output::json() {
+        true => output::emit(&json!({"stopped": removed})),
+        false if removed => {
+            println!("The bridge is stopped, and no longer starts at login.")
+        }
+        false => println!(
+            "The bridge does not run as a service. One in a terminal (`enclos app serve`) stops with Ctrl-C."
+        ),
+    }
+    Ok(exit::OK)
+}
+
+/// The bridge as a service, for `app status`: its word for `--json`, and
+/// its line.
+fn service_state(engine: &Engine) -> (&'static str, String) {
+    use enclos::engine::BridgeService;
+    match engine.bridge_service() {
+        Ok(BridgeService::Running { pid }) => (
+            "running",
+            format!("Bridge: runs in the background (process {pid})."),
+        ),
+        Ok(BridgeService::NotRunning) => (
+            "not_running",
+            format!(
+                "Bridge: its service is installed and does not run now. `enclos app start` starts it again; {} says what happened.",
+                engine.bridge_log().display()
+            ),
+        ),
+        Ok(BridgeService::NotInstalled) => (
+            "not_installed",
+            "Bridge: not a service; `enclos app start` runs it in the background. One may run in a terminal.".to_owned(),
+        ),
+        Err(e) => (
+            "unknown",
+            format!("Bridge: cannot tell whether it runs as a service: {e}"),
+        ),
+    }
+}
+
+/// What the transport's own settings say of `port`, not what enclos hopes.
+fn reach(transport: Transport, port: u16) -> String {
+    match transport.exposure(port) {
+        Exposure::Network => format!("{transport} serves it to your network."),
+        Exposure::NotServed | Exposure::Unknown(_) => format!(
+            "Put it on your network with:\n  {}",
+            transport.expose_hint(port)
+        ),
+        Exposure::Internet(_) | Exposure::Unnamed(_) => {
+            format!("{transport} opens it to callers the bridge refuses, as its log says.")
+        }
+    }
+}
+
 fn serve(engine: &Engine, port: u16, transport: Transport) -> Result<u8> {
     let key = bridge_keypair(&engine.app_key_path())
         .map_err(|e| failed(format!("cannot read or make the bridge's key: {e}")))?;
@@ -234,20 +363,16 @@ fn serve(engine: &Engine, port: u16, transport: Transport) -> Result<u8> {
             "cannot read or make the bridge's key for runtime approvals: {e}"
         ))
     })?;
+    enclos::engine::end_when_told()
+        .map_err(|e| failed(format!("cannot listen for signals: {e}")))?;
+    // Before the tokens and the transport's settings are read, which can
+    // take long: what calls meanwhile waits to be accepted.
+    let listener = std::net::TcpListener::bind(("127.0.0.1", port))
+        .map_err(|e| failed(format!("the bridge cannot listen on 127.0.0.1:{port}: {e}")))?;
     // Read again while the bridge runs, as enclos's state changes.
     let watch = AgentWatch::start(AgentSource::of_state(engine.app_layout())).map_err(failed)?;
-    // What the transport's own settings say of the port, not what enclos
-    // hopes: a port open to the internet is said by the bridge as it closes.
-    let reach = match transport.exposure(port) {
-        Exposure::Network => format!("{transport} serves it to your network."),
-        Exposure::NotServed | Exposure::Unknown(_) => format!(
-            "Put it on your network with:\n  {}",
-            transport.expose_hint(port)
-        ),
-        Exposure::Internet(_) | Exposure::Unnamed(_) => {
-            format!("{transport} opens it to callers the bridge refuses, as it says below.")
-        }
-    };
+    // A port open to the internet is said by the bridge as it closes.
+    let reach = reach(transport, port);
     eprintln!(
         "The bridge serves {} agent(s) on 127.0.0.1:{port}, through {transport}, and follows the agents given or losing an app channel while it runs. {reach}\nPair a device with `enclos app pair`. Ctrl-C to stop.",
         watch.agents().len(),
@@ -257,13 +382,10 @@ fn serve(engine: &Engine, port: u16, transport: Transport) -> Result<u8> {
     }
     // The name each push carries, which the preview is bound to: the one
     // `app pair` gives the host when it reads the address from the transport.
-    let host = transport
-        .address()
-        .map(|address| link_host(&address))
-        .unwrap_or_else(|| FALLBACK_HOST.to_owned());
+    let host = push_host(engine, transport);
     if host == FALLBACK_HOST {
         eprintln!(
-            "Pushes call this host `{FALLBACK_HOST}`: the bridge's address could not be read from {transport} as it started. Previews still open on paired devices."
+            "Pushes call this host `{FALLBACK_HOST}`: the bridge's address could not be read from {transport} as it started, nor before. Previews still open on paired devices."
         );
     }
     match push_state(engine) {
@@ -280,7 +402,7 @@ fn serve(engine: &Engine, port: u16, transport: Transport) -> Result<u8> {
     })?;
     server::serve(
         transport,
-        port,
+        listener,
         engine.app_store_path(),
         engine.app_layout(),
         key.private.to_vec(),
@@ -293,7 +415,7 @@ fn serve(engine: &Engine, port: u16, transport: Transport) -> Result<u8> {
             host,
         },
     )
-    .map_err(|e| failed(format!("the bridge cannot listen on 127.0.0.1:{port}: {e}")))?;
+    .map_err(|e| failed(format!("the bridge cannot serve 127.0.0.1:{port}: {e}")))?;
     Ok(exit::OK)
 }
 
@@ -315,6 +437,21 @@ fn terminal_qr(drawn: &str) -> String {
 /// The host name a pairing link carries when the bridge's address starts
 /// with none a link can hold.
 const FALLBACK_HOST: &str = "host";
+
+/// The host's name from the transport's address, else the one last read: a
+/// bridge started at login can come before its transport answers.
+fn push_host(engine: &Engine, transport: Transport) -> String {
+    let read = transport
+        .address()
+        .map(|address| link_host(&address))
+        .filter(|host| host != FALLBACK_HOST);
+    let store = Store::open(&engine.app_store_path());
+    if let (Some(host), Ok(store)) = (&read, &store) {
+        let _ = store.keep_host_name(host);
+    }
+    read.or_else(|| store.ok()?.host_name().ok()?)
+        .unwrap_or_else(|| FALLBACK_HOST.to_owned())
+}
 
 /// The host name a pairing link carries for the bridge at `url`: the first
 /// label of its address, without the port or path that may follow, when it
@@ -372,7 +509,7 @@ fn pair(engine: &Engine, by: &Actor, url: Option<String>, transport: Transport) 
     );
     println!("Scan it with the enclos app, or open this link on the phone:\n  {page}");
     println!("or enter this one in the app: {link}");
-    println!("It works once, for 5 minutes, while `enclos app serve` runs.");
+    println!("It works once, for 5 minutes, while the bridge runs (`enclos app start`).");
     let request = loop {
         if let Some(request) = store
             .pairing_request(&code)
@@ -463,7 +600,7 @@ fn pair(engine: &Engine, by: &Actor, url: Option<String>, transport: Transport) 
                 }
             }
             Err(failed(
-                "accepted, but the bridge did not answer the device: is `enclos app serve` running?"
+                "accepted, but the bridge did not answer the device: is the bridge running (`enclos app status`)?"
                     .to_owned(),
             ))
         },
@@ -583,6 +720,7 @@ fn devices(engine: &Engine, status: bool) -> Result<u8> {
     let store = open_store(engine)?;
     let devices = store.devices().map_err(|e| failed(e.to_string()))?;
     let push = status.then(|| push_state(engine));
+    let service = status.then(|| service_state(engine));
     // Each device's push, for `app status`: none for `app devices`.
     let pushes = match status {
         true => devices
@@ -608,6 +746,9 @@ fn devices(engine: &Engine, status: bool) -> Result<u8> {
                 device
             }).collect::<Vec<_>>(),
         });
+        if let Some((state, _)) = &service {
+            out["bridge"] = json!({"service": state});
+        }
         match &push {
             Some(Ok(Some(project))) => out["push"] = json!({"on": true, "project": project}),
             Some(Ok(None)) => out["push"] = json!({"on": false}),
@@ -616,6 +757,9 @@ fn devices(engine: &Engine, status: bool) -> Result<u8> {
         }
         output::emit(&out);
         return Ok(exit::OK);
+    }
+    if let Some((_, line)) = &service {
+        println!("{line}");
     }
     match &push {
         Some(Ok(Some(project))) => println!("Push: on, through FCM for project {project}."),

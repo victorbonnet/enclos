@@ -167,11 +167,11 @@ Agents of one sandbox share its files, so a secret granted to one agent is kept 
 
 ## The mobile app
 
-In development: present only when `enclos app --help` works. The enclos app (Android first) talks to every agent from a phone, through the **bridge**, which `enclos app serve` runs on this host in the foreground, reached over the user's tailnet with Tailscale.
+In development: present only when `enclos app --help` works. The enclos app (Android first) talks to every agent from a phone, through the **bridge**, which `enclos app start` runs on this host in the background, reached over the user's tailnet with Tailscale.
 
 1. Each agent the app should reach gets the app channel: `enclos runtime configure lab/main --channel app`, then `enclos sandbox restart lab` if it runs.
 2. The bridge listens on the host's loopback (port 47100 by default). Tailscale puts it on the tailnet: `tailscale serve --bg 47100`. That changes what the user's tailnet can reach, so ask before running it.
-3. `enclos app serve` runs the bridge in the foreground: run it in the background, or give it to the user.
+3. `enclos app start` runs the bridge as a service: now, at each login and again after a failure. Run it again to change the port, or after installing a new enclos; `enclos app stop` removes it. It refuses a port a bridge in a terminal (`enclos app serve`) holds: the user stops that one with Ctrl-C.
 4. Pairing is the user's: `enclos app pair` prints a QR code for the app to scan, then names the device and asks them to confirm it at the terminal.
 5. Then: `enclos app devices`, `enclos app status` (who can reach the agents, from which device, last seen), `enclos app log -n 100` (connections and refusals), `enclos app unpair <device>`.
 

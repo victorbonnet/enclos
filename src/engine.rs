@@ -9,6 +9,7 @@ mod agent_rm;
 mod agents;
 mod app;
 mod approvals;
+mod bridge_service;
 mod compile;
 mod configure;
 mod dashboard;
@@ -52,6 +53,7 @@ pub use agent_rm::{AgentRemoved, FilesKept, Leftover};
 pub use agents::{Added, AgentAdded, AgentCheck, AgentDiff};
 pub use app::{AppAgent, AppAgents, AppEndpoint};
 pub use approvals::{AccessPlan, normalized};
+pub use bridge_service::{BridgeService, BridgeStarted};
 pub use configure::{ChannelRequest, ChannelSet, Configured, Setting};
 pub(crate) use dashboard::TaskBoardUpstream;
 pub use dashboard::{DashboardEnd, DashboardOpen};
@@ -82,7 +84,7 @@ pub use runtime::{
 pub use sandbox::{SandboxSpec, SandboxView, SessionView, StopReport};
 pub use secrets::{Grant, SecretLeft, SecretSet, SecretView};
 pub use service::{PROXY_WAIT, SandboxStarted, Unit};
-pub use session::{Left, SessionEnd};
+pub use session::{Left, SessionEnd, end_when_told};
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) use staging::home_files_script;
 use staging::{Curl, Downloader};

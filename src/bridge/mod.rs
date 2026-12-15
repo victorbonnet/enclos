@@ -19,7 +19,7 @@ pub mod transport;
 pub mod portable;
 
 /// What the bridge says before it stops on a poisoned lock.
-pub(crate) const POISONED: &str = "enclos app: a thread of the bridge panicked while it held a lock, so what the bridge keeps in memory may be half changed. The bridge stops rather than serve from it. Start it again with `enclos app serve`; the panic is in the lines above.";
+pub(crate) const POISONED: &str = "enclos app: a thread of the bridge panicked while it held a lock, so what the bridge keeps in memory may be half changed. The bridge stops rather than serve from it. One that runs as a service is started again on its own; one in a terminal, with `enclos app serve`. The panic is in the lines above.";
 
 /// The exit status of a bridge stopped on a poisoned lock: `EX_SOFTWARE`,
 /// an internal error, for a service manager to tell from a refusal to start.

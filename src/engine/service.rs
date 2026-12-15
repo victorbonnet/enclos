@@ -17,7 +17,7 @@ use crate::model::session::SessionKind;
 use crate::model::unenforced::NotEnforced;
 use crate::runtime::{RuntimeService, ServiceName, adapter};
 use crate::service::{
-    LABEL_PREFIX, RunState, ServiceError, ServiceLabel, ServiceStatus, ServiceUnit,
+    LABEL_PREFIX, Owner, RunState, ServiceError, ServiceLabel, ServiceStatus, ServiceUnit,
 };
 use crate::state::StateLock;
 
@@ -644,6 +644,7 @@ impl Engine {
                 .chain(stores.iter().cloned())
                 .collect(),
             stop_timeout: STOP_TIMEOUT,
+            owner: Owner::Sandbox,
         })
     }
 

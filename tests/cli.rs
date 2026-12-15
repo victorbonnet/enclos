@@ -3719,12 +3719,11 @@ fn app_push_key_keeps_a_copy_for_the_user_alone_audited_and_push_off_removes_it(
     home.init(1);
     let kept = home.root.join("app-push-key.json");
     let out = home.run(&["app", "status"]);
+    let text = out.ok().stdout();
+    assert!(text.starts_with("Bridge: "), "{text}");
     assert!(
-        out.ok()
-            .stdout()
-            .starts_with("Push: off. Give the bridge a key"),
-        "{}",
-        out.stdout()
+        text.contains("\nPush: off. Give the bridge a key"),
+        "{text}"
     );
 
     // Not a key: refused before anything is written or audited.
@@ -3769,7 +3768,7 @@ fn app_push_key_keeps_a_copy_for_the_user_alone_audited_and_push_off_removes_it(
     assert!(
         out.ok()
             .stdout()
-            .starts_with("Push: on, through FCM for project enclos-test."),
+            .contains("\nPush: on, through FCM for project enclos-test."),
         "{}",
         out.stdout()
     );
@@ -3802,7 +3801,7 @@ fn app_push_key_keeps_a_copy_for_the_user_alone_audited_and_push_off_removes_it(
     std::fs::write(&kept, "{}").unwrap();
     let out = home.run(&["app", "status"]);
     assert!(
-        out.ok().stdout().starts_with("Push: off: "),
+        out.ok().stdout().contains("\nPush: off: "),
         "{}",
         out.stdout()
     );
