@@ -540,6 +540,12 @@ def register(ctx, adapters: list, current_agent: Callable[[], Optional[str]],
         cached = getattr(reading, "cached", ())
         for entry in reading:
             if entry["task"] == task and task not in cached:
+                # `since` may be task creation time (no boundary event) or a
+                # fallback when an event time is invalid; neither substitutes
+                # for the ID of an event that actually began this hold.
+                hold = entry.get(held_tasks.HOLD)
+                if type(hold) is not int or hold <= 0:
+                    raise ValueError("The board did not provide a valid event ID for the task's current hold")
                 return entry
         if task in cached or not getattr(reading, "current", getattr(found, "current", True)):
             raise _HoldRefusal(_UNVERIFIED)

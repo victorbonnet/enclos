@@ -482,6 +482,11 @@ class Board:
             self._tell(f"task:{ref!r}", "Held task %r is not reported to the app: %s", ref, why)
             return None
         kind, payload, at, hold = bound if bound else ("", {}, None, None)
+        # A blocked status alone is not proof that the latest boundary event
+        # began this hold: outside writers may change status without a `blocked`
+        # event, leaving `created` or `unblocked` as a reused, ambiguous ID.
+        if kind not in (*_HOLDS, _LOOP):
+            hold = None
         reason = _reason(kind, payload) if kind in (*_HOLDS, _LOOP) else ""
         since = _epoch(at) if bound else None
         if since is None:
