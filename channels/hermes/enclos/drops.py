@@ -130,8 +130,11 @@ class Deferred(Exception):
     """Keep this record for another pass and continue with independent records."""
 
 
-def read(path: str) -> dict[str, Any]:
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+def read(path: str, *, dir_fd: int | None = None) -> dict[str, Any]:
+    """One record, read whole and bounded; `path` relative to `dir_fd` when given.
+    A record is only ever replaced whole (`write`), so a read without the
+    folder's lock sees one complete version of it or none."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
     with os.fdopen(fd, "rb") as f:
         raw = f.read(MAX_BYTES + 1)
     if len(raw) > MAX_BYTES:

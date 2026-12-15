@@ -2,7 +2,7 @@
 checks, the asks kept per hold, the two tools, and the list that carries them."""
 
 import asyncio
-import contextlib
+import contextvars
 import json
 import os
 import stat
@@ -971,6 +971,11 @@ class BoardRun(unittest.TestCase):
         other.unlink()
         other.mkdir()
         self.assertEqual(self.status(submission), unknown)
+        # A store that links to another profile's is not followed.
+        other.rmdir()
+        other.symlink_to(self.main._path + ".asks", target_is_directory=True)
+        self.assertEqual(self.status(submission), unavailable)
+        other.unlink()
         self.assertEqual(self.slept, [])
         # The caller's own store: an ID it does not hold is unknown, and the
         # store gone is unavailable, its own submission included.
@@ -1003,6 +1008,10 @@ class BoardRun(unittest.TestCase):
                          {"task": "t_1", "since": 100, "hold": 7, "status": "applied", "finished": finished})
         self.assert_local_status(self.status(submission), "applied")
         self.assertEqual(len(self.kept()), 1)
+        # A queued ask that names another submission is not this one's.
+        pending = Path(self.main._path + ".asks", submission + asks.drops.SUBMISSION_SUFFIX)
+        asks.drops.write(str(pending), {**json.loads(pending.read_text()), "submission_id": "0" * 32})
+        self.assertEqual(self.status(submission), unavailable)
 
     def test_a_status_read_that_stalls_is_abandoned_within_its_bound(self):
         submission = self.submit()
@@ -1015,7 +1024,7 @@ class BoardRun(unittest.TestCase):
         released = threading.Event()
         self.addCleanup(released.set)
 
-        def read(path):
+        def read(path, *, dir_fd=None):
             if path.endswith(".status"):
                 reads.append(path)
                 if stall.is_set():
@@ -1023,7 +1032,7 @@ class BoardRun(unittest.TestCase):
                     # What the filesystem answers at last, past every call's bound.
                     return {"task": "t_1", "since": 100, "hold": 7, "status": "applied",
                             "finished": int(time.time())}
-            return original(path)
+            return original(path, dir_fd=dir_fd)
 
         started = time.monotonic()
         with mock.patch.object(asks, "STATUS_READ_SECONDS", 0.05), \
@@ -1037,8 +1046,7 @@ class BoardRun(unittest.TestCase):
             self.assertEqual(len(reads), 2)
             running = asks._READING[folder]
             # Later calls wait for that same read within their own bound
-            # instead of starting another thread (which would also have found
-            # the folder locked by the stalled read and said so).
+            # instead of starting another thread.
             self.assertEqual(self.status(submission), stalled)
             self.assertEqual(self.status(submission, wait_seconds=0), stalled)
             self.assertEqual(len(reads), 2)
@@ -1055,37 +1063,154 @@ class BoardRun(unittest.TestCase):
         self.assertEqual(self.slept, [1.0])
         self.assertEqual(len(self.kept()), 1)
 
-    def test_a_status_call_never_waits_for_a_locked_store_beyond_its_bound(self):
+    def test_a_stalled_status_read_holds_up_no_admission_or_connection_pass(self):
+        first = self.submit()
+        folder = self.main._path + ".asks"
+        stalled = {"error": ("The local submission status store is unavailable: it did not answer in time, so "
+                             "the submission's outcome is unconfirmed.")}
+        original = asks.drops.read
+        entered = threading.Event()  # Set once the status reader is blocked in a read.
+        released = threading.Event()
+        self.addCleanup(released.set)
+
+        def read(path, *, dir_fd=None):
+            # Only the status tool's reader stalls; admissions and the
+            # connection read through the same function unhindered.
+            if threading.current_thread().name == "enclos-ask-status":
+                entered.set()
+                released.wait(30)
+            return original(path, dir_fd=dir_fd)
+
+        with mock.patch.object(asks, "STATUS_READ_SECONDS", 0.05), \
+                mock.patch.object(asks.drops, "read", side_effect=read):
+            self.assertEqual(self.status(first), stalled)
+            self.assertTrue(entered.is_set())
+            running = asks._READING[folder]
+            self.assertFalse(running.is_set())
+            # The read is still blocked, and the store's lock is free.
+            with asks.drops.locked(folder, wait=False):
+                pass
+            # An admission and a pass of the connection go on as usual. They
+            # run in a thread so that one waiting on the store would fail this
+            # test instead of hanging it.
+            admitted: list[str] = []
+
+            def admit_and_apply():
+                admitted.append(self.submit())
+                self.apply()
+
+            worker = threading.Thread(target=admit_and_apply, daemon=True)
+            worker.start()
+            worker.join(timeout=5)
+            self.assertFalse(worker.is_alive(), "an admission or the connection waited for the stalled read")
+            [second] = admitted
+            self.assertEqual(self.kept(), [])
+            for submission in (first, second):
+                self.assertEqual(json.loads(self.status_path(submission).read_text())["status"], "applied")
+            # Calls meanwhile wait on that one read, and start no other.
+            self.assertEqual(self.status(second), stalled)
+            self.assertIs(asks._READING[folder], running)
+            released.set()
+            self.assertTrue(running.wait(5))
+        self.assertNotIn(folder, asks._READING)
+        self.assert_local_status(self.status(first), "applied")
+        self.assert_local_status(self.status(second), "applied")
+
+    def test_a_status_call_reads_a_locked_store_without_its_lock(self):
         submission = self.submit()
         folder = self.main._path + ".asks"
-        unavailable = {"error": "The local submission status store is unavailable."}
         with asks.drops.locked(folder):
             # Another open of the folder holds its lock, as a consumer or an
-            # admission would. The call runs in a thread so that a lookup that
+            # admission would. The call runs in a thread so that a read that
             # waited for the lock would fail this test instead of hanging it.
             said = []
             reader = threading.Thread(target=lambda: said.append(self.status(submission)), daemon=True)
             reader.start()
             reader.join(timeout=5)
             self.assertFalse(reader.is_alive(), "the status call waited for the folder lock")
-            self.assertEqual(said, [unavailable])
-            self.assertEqual(self.slept, [])
-            # A wait retries the lock within its bound only, then says the same.
+            self.assert_local_status(said[0], "queued")
             start = self.now
-            self.assertEqual(self.status(submission, wait_seconds=2.5), unavailable)
+            result = self.status(submission, wait_seconds=2.5)
+            self.assert_local_status(result, "queued")
+            self.assertIs(result["timed_out"], True)
             self.assertEqual(self.slept, [1.0, 1.0, 0.5])
             self.assertEqual(self.now - start, 2.5)
-            with self.assertRaises(BlockingIOError):
-                with asks.drops.locked(folder, wait=False):
-                    pass
-        # A lock released during the wait is read as usual.
-        self.slept.clear()
-        held = contextlib.ExitStack()
-        self.addCleanup(held.close)
-        held.enter_context(asks.drops.locked(folder))
-        self.during = [held.close, self.apply]
-        self.assert_local_status(self.status(submission, wait_seconds=5), "applied")
-        self.assertEqual(self.slept, [asks.STATUS_POLL_SECONDS] * 2)
+
+    def test_a_status_read_racing_the_connection_sees_its_terminal_status(self):
+        submission = self.submit()
+        original = asks.drops.read
+
+        def read(path, *, dir_fd=None):
+            record = original(path, dir_fd=dir_fd)
+            if (threading.current_thread().name == "enclos-ask-status"
+                    and path.endswith(asks.drops.SUBMISSION_SUFFIX)):
+                # Between the reader's read of the queued ask and of the
+                # status, the connection applies the ask, writes its status
+                # and removes the queued ask (which a reader holding the
+                # store's lock would have kept it from doing).
+                self.apply()
+            return record
+
+        with mock.patch.object(asks, "STATUS_READ_SECONDS", 30.0), \
+                mock.patch.object(asks.drops, "read", side_effect=read):
+            self.assert_local_status(self.status(submission), "applied")
+        self.assertEqual(self.kept(), [])
+
+    def test_the_status_reads_the_store_of_the_profile_in_the_call_s_context(self):
+        # Hermes names the call's profile in a context variable, which a
+        # thread the plugin starts does not see.
+        profile = contextvars.ContextVar("profile", default="other")
+        asked_from: list[int] = []
+
+        def current_agent():
+            asked_from.append(threading.get_ident())
+            return profile.get()
+
+        def sleep(seconds):
+            self.now += seconds
+            self.apply()
+
+        ctx = Context()
+        asks.register(ctx, [], current_agent, lambda: os.path.join(self.folder.name, "first.sock"),
+                      lambda: Board(self.held), clock=lambda: self.now, sleep=sleep)
+        Path(self.folder.name, "other.sock.asks").mkdir()
+        submission = self.submit()
+
+        def status(**more):
+            return json.loads(ctx.tools["enclos_ask_status"][0]({"submission_id": submission, **more}))
+
+        token = profile.set("main")
+        try:
+            self.assert_local_status(status(), "queued")
+            self.assert_local_status(status(wait_seconds=5), "applied")
+        finally:
+            profile.reset(token)
+        # Outside that context Hermes names another profile, whose store
+        # holds no such submission: never read as the first one's.
+        self.assertEqual(status(), {"error": "Unknown submission ID."})
+        self.assertEqual(set(asked_from), {threading.get_ident()})
+
+    def test_a_call_naming_no_valid_profile_reads_no_store(self):
+        submission = self.submit()
+        unavailable = {"error": "The local submission status store is unavailable."}
+
+        def unnamed():
+            raise RuntimeError("Hermes named no home for the call")
+
+        ctx = Context()
+        asks.register(ctx, [self.main], unnamed, lambda: os.path.join(self.folder.name, "first.sock"))
+        with mock.patch.object(asks.drops, "read", wraps=asks.drops.read) as read:
+            for name in (None, "", "Main", "../main", "main/x", "main\n", "-main", "m" * 65, 7, b"main"):
+                with self.subTest(name=name):
+                    self.agent = name
+                    self.assertEqual(self.status(submission, wait_seconds=5), unavailable)
+            self.assertEqual(json.loads(ctx.tools["enclos_ask_status"][0]({"submission_id": submission})),
+                             unavailable)
+            self.assertEqual(read.call_count, 0)
+        self.assertEqual(self.slept, [])
+        self.assertEqual(asks._READING, {})
+        self.agent = "main"
+        self.assert_local_status(self.status(submission), "queued")
 
     def test_pull_status_is_scoped_to_the_profile_and_works_without_a_socket(self):
         submission = self.submit()

@@ -28,13 +28,16 @@ means the ask was saved for its original hold, and refused means that hold
 ended before the ask was saved. Terminal records are kept for seven days
 and pending records keep their slots until processed. A worker may wait
 for a terminal result for at most `MAX_STATUS_WAIT` seconds (`wait_seconds`,
-none by default); it is told the still-pending status when the wait runs out,
-and that the store is unavailable when its lock stayed taken until then. Each
-read runs in a thread of its own, so a call returns within its wait plus
-`STATUS_READ_SECONDS` even when the filesystem stalls; it then says the store
-is unavailable and the outcome unconfirmed. A store it cannot open, or whose
-status and queued ask name different holds, is unavailable too; an unknown
-submission ID is reported only for a store it read whole.
+none by default); it is told the still-pending status when the wait runs out.
+The calling profile, and so its store, is found once in the tool's own
+thread, from Hermes's context for the call; a call naming no valid profile
+reads no store. Each read runs in a thread of its own without the store's
+lock, so a call returns within its wait plus `STATUS_READ_SECONDS` even when
+the filesystem stalls, and the stalled read holds up no admission or
+connection pass; the call then says the store is unavailable and the outcome
+unconfirmed. A store it cannot open, or whose status and queued ask name
+different holds, is unavailable too; an unknown submission ID is reported
+only for a store it read whole.
 The status is the plugin's local processing result, never the person's
 answer. This is pull-only and does not establish timely wake, app receipt,
 phone delivery, viewing, or the cause of the original incident. OpenClaw
@@ -51,6 +54,7 @@ import contextlib
 import json
 import logging
 import os
+import re
 import tempfile
 import threading
 import time
@@ -433,12 +437,17 @@ _STORE_STALLED = ("The local submission status store is unavailable: it did not 
                   "submission's outcome is unconfirmed.")
 # The store reads still running, one at most per store folder, each with the
 # event it sets when it ends. A read that stalled past its call's bound keeps
-# its thread (Python cannot stop one) and its slot until the filesystem
-# answers; until then later calls for that store wait for it within their own
-# bound instead of starting another thread, so a stalled store strands one
-# thread per process, never more.
+# its thread (Python cannot stop one, nor the system call it is blocked in)
+# and its slot until the filesystem answers; until then later calls for that
+# store wait for it within their own bound instead of starting another
+# thread, so a stalled store strands one thread per process, never more. A
+# read never takes the store's lock (`_snapshot`), so one stalled holds up no
+# admission and no pass of the connection.
 _READING: dict[str, threading.Event] = {}
 _READING_LOCK = threading.Lock()
+# A Hermes profile's name (`hermes_constants.PROFILE_ID_RE`): what names its
+# socket, so nothing else can name a store.
+_PROFILE = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 
 
 def _read_within(folder: str, read: Callable[[], Any], timeout: float) -> Any:
@@ -492,17 +501,17 @@ def _identity(record: dict[str, Any]) -> dict[str, Any]:
     return {"task": task, "since": since, "hold": hold}
 
 
-def _optional_record(path: str) -> Optional[dict[str, Any]]:
+def _optional_record(path: str, dir_fd: Optional[int] = None) -> Optional[dict[str, Any]]:
     try:
-        return drops.read(path)
+        return drops.read(path, dir_fd=dir_fd)
     except FileNotFoundError:
         return None
     except (ValueError, RecursionError) as error:
         raise OSError("the local submission store contains a malformed record") from error
 
 
-def _status(path: str) -> Optional[dict[str, Any]]:
-    record = _optional_record(path)
+def _status(path: str, dir_fd: Optional[int] = None) -> Optional[dict[str, Any]]:
+    record = _optional_record(path, dir_fd)
     if record is None:
         return None
     try:
@@ -515,6 +524,39 @@ def _status(path: str) -> Optional[dict[str, Any]]:
     except (KeyError, ValueError):
         pass
     raise OSError("the local submission store contains an invalid status")
+
+
+def _snapshot(folder: str, submission: str) -> Optional[dict[str, Any]]:
+    """The submission's record in `folder`, read without the folder's lock, so
+    that a read the filesystem stalls never holds up admissions or the
+    connection. None when the store, read whole, has none; OSError or
+    ValueError when the store (the folder itself included) cannot be read or
+    holds a status and a queued ask of the submission for different holds.
+
+    Each record is replaced whole (`drops.write`), and the connection writes
+    a submission's terminal status before it removes its queued ask, so the
+    queued ask is read first: a queued ask gone by then left its terminal
+    status behind, and one still there is checked against the status read
+    after it."""
+    fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        pending = _optional_record(submission + drops.SUBMISSION_SUFFIX, fd)
+        record = _status(submission + ".status", fd)
+    finally:
+        os.close(fd)
+    if pending is not None:
+        if (pending.get("submission_id") != submission or pending.get("op") != "ask"
+                or pending.get("status") != "queued"):
+            raise ValueError("invalid queued status")
+        if record is None:
+            record = pending
+        elif _identity(pending) != _identity(record):
+            # As its consumer does, trust neither of two records that disagree.
+            raise ValueError("the local status does not match the queued ask")
+    if (record is not None and record["status"] in _TERMINAL
+            and record["finished"] <= time.time() - STATUS_RETENTION and pending is None):
+        record = None
+    return record
 
 
 def _reserve_status(folder: str) -> None:
@@ -904,9 +946,12 @@ def register(ctx, adapters: list, current_agent: Callable[[], Optional[str]],
         return json.dumps({"status": "asked", "message": message, **queued})
 
     def submissions() -> Optional[str]:
-        """The calling profile's submissions folder, None when it has no socket."""
+        """The calling profile's submissions folder, None when the call names
+        no valid profile or that profile has no socket. Called in the tool's
+        own thread: Hermes names the profile in the call's context, which a
+        thread of the plugin's own would not have. Never another profile's."""
         agent = current_agent()
-        if not agent:
+        if not isinstance(agent, str) or not _PROFILE.fullmatch(agent):
             return None
         socket = next((adapter._path for adapter in list(adapters) if adapter._agent == agent), None)
         if socket is None:
@@ -914,31 +959,6 @@ def register(ctx, adapters: list, current_agent: Callable[[], Optional[str]],
             if configured:
                 socket = drops.agent_socket(configured, agent)
         return drops.folder(socket, "asks") if socket else None
-
-    def lookup(folder: str, submission: str) -> Optional[dict[str, Any]]:
-        """The submission's record in `folder`, None when the store, read
-        whole, has none; raises BlockingIOError at once when another holder
-        has the folder locked, and OSError or ValueError when the store (the
-        folder itself included) cannot be read or holds a status and a queued
-        ask of the submission for different holds."""
-        # Never waits for the lock: the caller's deadline bounds the whole call.
-        with drops.locked(folder, wait=False):
-            pending_path = os.path.join(folder, submission + drops.SUBMISSION_SUFFIX)
-            record = _status(os.path.join(folder, submission + ".status"))
-            pending = _optional_record(pending_path)
-            if pending is not None:
-                if (pending.get("submission_id") != submission or pending.get("op") != "ask"
-                        or pending.get("status") != "queued"):
-                    raise ValueError("invalid queued status")
-                if record is None:
-                    record = pending
-                elif _identity(pending) != _identity(record):
-                    # As its consumer does, trust neither of two records that disagree.
-                    raise ValueError("the local status does not match the queued ask")
-            if (record is not None and record["status"] in _TERMINAL
-                    and record["finished"] <= time.time() - STATUS_RETENTION and pending is None):
-                record = None
-        return record
 
     def status(args, **_):
         submission = args.get("submission_id")
@@ -951,21 +971,21 @@ def register(ctx, adapters: list, current_agent: Callable[[], Optional[str]],
             return json.dumps({"error": f"wait_seconds is a number of seconds from 0 to {MAX_STATUS_WAIT:g}."})
         # Capped before conversion: an integer too large for a float is capped too.
         wait = MAX_STATUS_WAIT if wait > MAX_STATUS_WAIT else float(wait)
-        # Found once: the whole wait reads the calling profile's own store.
-        deadline = clock() + wait
-        # Profile resolution can touch the filesystem too; bound it just like a store read.
-        bound = deadline + STATUS_READ_SECONDS
+        # Found once, here and before any read: the whole wait reads the
+        # calling profile's own store, and a call naming no valid profile
+        # (or one without a socket) has no store to check.
         try:
-            folder = _read_within("<profile-resolution>", submissions, bound - clock())
-        except (OSError, ValueError, TimeoutError):
-            return json.dumps({"error": _STORE_STALLED})
+            folder = submissions()
+        except Exception:
+            folder = None
         if folder is None:
-            # Without its profile's socket the caller has no store to check.
             return json.dumps({"error": _STORE_UNAVAILABLE})
+        deadline = clock() + wait
+        bound = deadline + STATUS_READ_SECONDS
         seen: Optional[dict[str, Any]] = None
         while True:
             try:
-                record = _read_within(folder, lambda: lookup(folder, submission), bound - clock())
+                record = _read_within(folder, lambda: _snapshot(folder, submission), bound - clock())
                 if record is None:
                     if seen is not None:
                         raise OSError("the submission's local status disappeared")
@@ -974,15 +994,6 @@ def register(ctx, adapters: list, current_agent: Callable[[], Optional[str]],
                 if seen is not None and identity != seen:
                     raise OSError("the submission's hold identity changed")
                 seen = identity
-            except BlockingIOError:
-                # The folder is locked by its consumer or an admission: read
-                # again while the wait lasts, and say the store is unavailable
-                # once it is over (at once without a wait).
-                remaining = deadline - clock()
-                if remaining <= 0:
-                    return json.dumps({"error": _STORE_UNAVAILABLE})
-                sleep(min(STATUS_POLL_SECONDS, remaining))
-                continue
             except TimeoutError:
                 # The filesystem stalled: whatever the read finds later is
                 # never reported, terminal or not.
