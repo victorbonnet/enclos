@@ -56,11 +56,13 @@ def agent_socket(socket: str, agent: str) -> str:
 
 
 @contextlib.contextmanager
-def locked(path: str):
-    """Serialize admissions and consumers that share this folder."""
+def locked(path: str, *, wait: bool = True):
+    """Serialize admissions and consumers that share this folder. With
+    `wait=False` a folder another holder has locked raises BlockingIOError
+    at once instead of waiting for it."""
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        fcntl.flock(fd, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
         yield fd
     finally:
         os.close(fd)

@@ -2,11 +2,13 @@
 checks, the asks kept per hold, the two tools, and the list that carries them."""
 
 import asyncio
+import contextlib
 import json
 import os
 import stat
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -759,8 +761,21 @@ class BoardRun(unittest.TestCase):
             self.boards += 1
             return Board(self.held)
 
+        # A clock and a sleep the tests drive: a status wait never sleeps for
+        # real. Each sleep advances the clock, then runs what `during` holds next.
+        self.now = 1000.0
+        self.slept: list[float] = []
+        self.during: list = []
+
+        def sleep(seconds):
+            self.slept.append(seconds)
+            self.now += seconds
+            if self.during:
+                self.during.pop(0)()
+
         # The worker's settings may name the sandbox's first agent's socket.
-        asks.register(self.ctx, [], lambda: self.agent, lambda: os.path.join(self.folder.name, "first.sock"), board)
+        asks.register(self.ctx, [], lambda: self.agent, lambda: os.path.join(self.folder.name, "first.sock"), board,
+                      clock=lambda: self.now, sleep=sleep)
         # The agent's connection, in the gateway.
         self.main = Channel("main", self.held, self.folder.name)
         self.main.name = "enclos"
@@ -786,11 +801,188 @@ class BoardRun(unittest.TestCase):
         self.assertEqual(said["submission_status"], "queued")
         return said["submission_id"]
 
-    def status(self, submission):
-        return self.call("enclos_ask_status", {"submission_id": submission})
+    def status(self, submission, **more):
+        return self.call("enclos_ask_status", {"submission_id": submission, **more})
 
     def restart(self):
         self.main._asks = asks.Asks(self.main._asks.path)
+
+    def status_path(self, submission):
+        return Path(self.main._path + ".asks", submission + ".status")
+
+    def assert_local_status(self, result, state, hold=7, since=100):
+        self.assertEqual((result["status"], result["task"], result["since"], result["hold"]),
+                         (state, "t_1", since, hold))
+        self.assertEqual(result["kind"], asks.LOCAL_STATUS)
+        self.assertIn("not the person's answer", result["message"])
+        self.assertIn("pull-only", result["message"])
+        self.assertNotIn("answer", {key for key in result if key != "message"})
+
+    def test_a_status_wait_ends_as_soon_as_the_ask_is_applied(self):
+        submission = self.submit()
+        self.during = [lambda: None, self.apply]
+        result = self.status(submission, wait_seconds=10)
+        self.assert_local_status(result, "applied")
+        self.assertNotIn("timed_out", result)
+        self.assertEqual(result["wait_limit_seconds"], 10)
+        self.assertEqual(self.slept, [asks.STATUS_POLL_SECONDS] * 2)
+        # The status is about the plugin's processing; the question itself is
+        # attached to its hold, and no answer is made up for it.
+        [listed] = self.main._asks.attach(self.held["main"])
+        self.assertNotIn("settled", listed["ask"])
+
+    def test_a_status_wait_ends_when_the_hold_ended_and_the_ask_is_refused(self):
+        submission = self.submit()
+
+        def replaced():
+            self.held["main"] = [entry("t_1", 100, hold=9)]
+            self.apply()
+
+        self.during = [replaced]
+        result = self.status(submission, wait_seconds=5)
+        self.assert_local_status(result, "refused", hold=7)
+        self.assertNotIn("timed_out", result)
+        self.assertNotIn("ask", self.main._asks.attach(self.held["main"])[0])
+
+    def test_a_status_wait_that_runs_out_says_still_pending_and_unconfirmed(self):
+        for state in ("queued", "deferred"):
+            with self.subTest(state=state):
+                self.slept.clear()
+                submission = self.submit()
+                if state == "deferred":
+                    with mock.patch.object(self.main._asks, "_write", side_effect=OSError("ask write failed")):
+                        self.apply()
+                start = self.now
+                result = self.status(submission, wait_seconds=2.5)
+                self.assert_local_status(result, state)
+                self.assertIs(result["timed_out"], True)
+                self.assertIn("unconfirmed", result["message"])
+                self.assertEqual(self.slept, [1.0, 1.0, 0.5])
+                self.assertEqual(self.now - start, 2.5)
+                self.assertEqual(len(self.kept()), 1)
+                self.restart()
+                self.apply()
+                self.assertEqual(self.status(submission)["status"], "applied")
+
+    def test_a_status_wait_has_a_hard_upper_bound_and_is_off_by_default(self):
+        submission = self.submit()
+        for asked in (10_000, float("inf")):
+            with self.subTest(asked=asked):
+                self.slept.clear()
+                result = self.status(submission, wait_seconds=asked)
+                self.assertEqual(sum(self.slept), asks.MAX_STATUS_WAIT)
+                self.assertTrue(all(seconds <= asks.STATUS_POLL_SECONDS for seconds in self.slept))
+                self.assertEqual(result["wait_limit_seconds"], asks.MAX_STATUS_WAIT)
+                self.assertIs(result["timed_out"], True)
+        self.slept.clear()
+        for args in ({}, {"wait_seconds": None}, {"wait_seconds": 0}):
+            with self.subTest(args=args):
+                result = self.status(submission, **args)
+                self.assert_local_status(result, "queued")
+                self.assertNotIn("timed_out", result)
+                self.assertNotIn("wait_limit_seconds", result)
+        for bad in (-1, True, "5", float("nan"), [1]):
+            with self.subTest(bad=bad):
+                self.assertIn("wait_seconds", self.status(submission, wait_seconds=bad)["error"])
+        self.assertEqual(self.slept, [])
+        schema = self.ctx.tools["enclos_ask_status"][1]
+        self.assertEqual(schema["parameters"]["properties"]["wait_seconds"]["maximum"], asks.MAX_STATUS_WAIT)
+        self.assertEqual(schema["parameters"]["required"], ["submission_id"])
+        self.assertIn("OpenClaw", schema["description"])
+        self.assertIn("never the person's answer", schema["description"])
+
+    def test_a_status_wait_says_unavailable_when_the_store_breaks_or_goes(self):
+        def corrupt(submission):
+            self.status_path(submission).write_text("not JSON")
+
+        def gone(submission=None):
+            folder = Path(self.main._path + ".asks")
+            if folder.exists():
+                for path in folder.iterdir():
+                    path.unlink()
+                folder.rmdir()
+
+        def other_hold(submission):
+            # A record of this submission for another hold is never reported.
+            asks.drops.write(str(self.status_path(submission)),
+                             {"task": "t_1", "since": 100, "hold": 9, "status": "deferred"})
+
+        for breaks in (corrupt, gone, other_hold):
+            with self.subTest(breaks=breaks.__name__):
+                # Each starts from an empty store: a broken record refuses admission.
+                gone()
+                self.slept.clear()
+                submission = self.submit()
+                self.during = [lambda: breaks(submission)]
+                result = self.status(submission, wait_seconds=5)
+                self.assertEqual(result, {"error": "The local submission status store is unavailable."})
+                self.assertEqual(self.slept, [asks.STATUS_POLL_SECONDS])
+        # A store that cannot be read at the start is unavailable at once, without waiting.
+        gone()
+        self.slept.clear()
+        submission = self.submit()
+        corrupt(submission)
+        self.assertEqual(self.status(submission, wait_seconds=5)["error"],
+                         "The local submission status store is unavailable.")
+        self.assertEqual(self.slept, [])
+
+    def test_a_status_wait_reports_each_submission_for_its_own_hold(self):
+        first = self.submit()
+        self.held["main"] = [entry("t_1", 100, hold=9)]
+        self.apply()
+        second = self.submit()
+        self.during = [self.apply]
+        self.assert_local_status(self.status(second, wait_seconds=5), "applied", hold=9)
+        # The replacement hold's applied ask never turns the first into applied.
+        self.assert_local_status(self.status(first, wait_seconds=5), "refused", hold=7)
+        [listed] = self.main._asks.attach(self.held["main"])
+        self.assertEqual(listed["ask"]["decision"], GOOD["decision"])
+        self.assertEqual(json.loads(Path(self.main._asks.path).read_text())["t_1"]["hold"], 9)
+        self.assertEqual(self.slept, [asks.STATUS_POLL_SECONDS])
+
+    def test_a_status_wait_never_reads_another_profile_s_submissions(self):
+        submission = self.submit()
+        self.agent = "other"
+        Path(self.folder.name, "other.sock.asks").mkdir()
+        self.during = [self.apply]
+        self.assertEqual(self.status(submission, wait_seconds=5), {"error": "Unknown submission ID."})
+        self.agent = None
+        self.assertEqual(self.status(submission, wait_seconds=5), {"error": "Unknown submission ID."})
+        self.assertEqual(self.slept, [])
+        self.agent = "main"
+        self.assertEqual(self.status(submission)["status"], "queued")
+
+    def test_a_status_call_never_waits_for_a_locked_store_beyond_its_bound(self):
+        submission = self.submit()
+        folder = self.main._path + ".asks"
+        unavailable = {"error": "The local submission status store is unavailable."}
+        with asks.drops.locked(folder):
+            # Another open of the folder holds its lock, as a consumer or an
+            # admission would. The call runs in a thread so that a lookup that
+            # waited for the lock would fail this test instead of hanging it.
+            said = []
+            reader = threading.Thread(target=lambda: said.append(self.status(submission)), daemon=True)
+            reader.start()
+            reader.join(timeout=5)
+            self.assertFalse(reader.is_alive(), "the status call waited for the folder lock")
+            self.assertEqual(said, [unavailable])
+            self.assertEqual(self.slept, [])
+            # A wait retries the lock within its bound only, then says the same.
+            start = self.now
+            self.assertEqual(self.status(submission, wait_seconds=2.5), unavailable)
+            self.assertEqual(self.slept, [1.0, 1.0, 0.5])
+            self.assertEqual(self.now - start, 2.5)
+            with self.assertRaises(BlockingIOError):
+                with asks.drops.locked(folder, wait=False):
+                    pass
+        # A lock released during the wait is read as usual.
+        self.slept.clear()
+        held = contextlib.ExitStack()
+        self.addCleanup(held.close)
+        held.enter_context(asks.drops.locked(folder))
+        self.during = [held.close, self.apply]
+        self.assert_local_status(self.status(submission, wait_seconds=5), "applied")
+        self.assertEqual(self.slept, [asks.STATUS_POLL_SECONDS] * 2)
 
     def test_pull_status_is_scoped_to_the_profile_and_works_without_a_socket(self):
         submission = self.submit()

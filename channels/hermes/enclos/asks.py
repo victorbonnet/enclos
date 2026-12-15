@@ -26,10 +26,14 @@ Hermes workers can pull local submission status using `enclos_ask_status`.
 Queued means admitted locally, deferred means processing must retry, applied
 means the ask was saved for its original hold, and refused means that hold
 ended before the ask was saved. Terminal records are kept for seven days
-and pending records keep their slots until processed.
-This is pull-only and does not establish timely wake, app receipt, phone
-delivery, viewing, or the cause of the original incident. OpenClaw held-task
-support is unavailable.
+and pending records keep their slots until processed. A worker may wait
+for a terminal result for at most `MAX_STATUS_WAIT` seconds (`wait_seconds`,
+none by default); it is told the still-pending status when the wait runs out,
+and that the store is unavailable when its lock stayed taken until then.
+The status is the plugin's local processing result, never the person's
+answer. This is pull-only and does not establish timely wake, app receipt,
+phone delivery, viewing, or the cause of the original incident. OpenClaw
+held-task support is unavailable.
 
 The same file keeps, for the same hold, what `held_tasks.Manager` must still
 know after a restart: that a list the bridge acknowledged carried it (`shown`).
@@ -407,6 +411,15 @@ MAX_KEPT = 50
 MAX_SUBMISSIONS = 500
 STATUS_RETENTION = 7 * 24 * 60 * 60
 _TERMINAL = ("applied", "refused")
+# How long `enclos_ask_status` may wait for a terminal result: at most three
+# passes of the agent's connection (`drops.SECONDS`), read again every
+# `STATUS_POLL_SECONDS`. A call that asks for longer waits this long.
+MAX_STATUS_WAIT = 15.0
+STATUS_POLL_SECONDS = 1.0
+# What a status is, said beside it, so that no one reads it as the person's answer.
+LOCAL_STATUS = "local_processing_status"
+_LOCAL_ONLY = "This is the plugin's local processing status, not the person's answer."
+_STORE_UNAVAILABLE = "The local submission status store is unavailable."
 
 
 def _identity(record: dict[str, Any]) -> dict[str, Any]:
@@ -724,13 +737,16 @@ def _missing_hold(board: held_tasks.Board, profile: str, ref: str) -> _HoldRefus
 
 def register(ctx, adapters: list, current_agent: Callable[[], Optional[str]],
              socket_path: Callable[[], Optional[str]] = lambda: None,
-             board: Callable[[], Any] = held_tasks.native) -> None:
+             board: Callable[[], Any] = held_tasks.native, *,
+             clock: Callable[[], float] = time.monotonic,
+             sleep: Callable[[float], None] = time.sleep) -> None:
     """Registers the held-task tools. `adapters` are the connected channels; a call
     acts for the one of the agent (Hermes profile) it runs for. Where that
     agent has none in this process (a board run, which Hermes runs in a
     worker process of its own), the call reads the board itself (`board`)
     and keeps what it would have saved beside the agent's socket
-    (`socket_path`, `drops`), for its connection to apply (`apply_kept`)."""
+    (`socket_path`, `drops`), for its connection to apply (`apply_kept`).
+    `clock` and `sleep` time `enclos_ask_status`'s bounded wait."""
     boards: list[Any] = []
 
     def channel():
@@ -822,45 +838,97 @@ def register(ctx, adapters: list, current_agent: Callable[[], Optional[str]],
             "with them; do not assume the question reached their device."
         )
         if queued:
-            message += f" A later turn can call enclos_ask_status with the submission ID. {_PULL_ONLY}"
+            message += (" Call enclos_ask_status with the submission ID, now with wait_seconds (at most "
+                        f"{MAX_STATUS_WAIT:g}) or in a later turn. {_PULL_ONLY}")
         return json.dumps({"status": "asked", "message": message, **queued})
+
+    def submissions() -> Optional[str]:
+        """The calling profile's submissions folder, None when it has no socket."""
+        agent = current_agent()
+        if not agent:
+            return None
+        socket = next((adapter._path for adapter in list(adapters) if adapter._agent == agent), None)
+        if socket is None:
+            configured = socket_path()
+            if configured:
+                socket = drops.agent_socket(configured, agent)
+        return drops.folder(socket, "asks") if socket else None
+
+    def lookup(folder: str, submission: str) -> Optional[dict[str, Any]]:
+        """The submission's record in `folder`, None when it has none; raises
+        BlockingIOError at once when another holder has the folder locked, and
+        OSError or ValueError when the store cannot be read."""
+        try:
+            # Never waits for the lock: the caller's deadline bounds the whole call.
+            with drops.locked(folder, wait=False):
+                pending_path = os.path.join(folder, submission + drops.SUBMISSION_SUFFIX)
+                record = _status(os.path.join(folder, submission + ".status"))
+                if record is None:
+                    pending = _optional_record(pending_path)
+                    if pending is not None:
+                        if (pending.get("submission_id") != submission or pending.get("op") != "ask"
+                                or pending.get("status") != "queued"):
+                            raise ValueError("invalid queued status")
+                        record = pending
+                if (record is not None and record["status"] in _TERMINAL
+                        and record["finished"] <= time.time() - STATUS_RETENTION
+                        and not os.path.lexists(pending_path)):
+                    record = None
+        except FileNotFoundError:
+            return None
+        return record
 
     def status(args, **_):
         submission = args.get("submission_id")
         if not isinstance(submission, str) or not drops.SUBMISSION_ID.fullmatch(submission):
             return json.dumps({"error": "Give a valid submission ID."})
-        agent = current_agent()
-        socket = next((adapter._path for adapter in list(adapters) if adapter._agent == agent), None)
-        if socket is None and agent:
-            configured = socket_path()
-            if configured:
-                socket = drops.agent_socket(configured, agent)
-        record = None
-        try:
-            if agent and socket:
-                folder = drops.folder(socket, "asks")
-                with drops.locked(folder):
-                    pending_path = os.path.join(folder, submission + drops.SUBMISSION_SUFFIX)
-                    record = _status(os.path.join(folder, submission + ".status"))
-                    if record is None:
-                        pending = _optional_record(pending_path)
-                        if pending is not None:
-                            if (pending.get("submission_id") != submission or pending.get("op") != "ask"
-                                    or pending.get("status") != "queued"):
-                                raise ValueError("invalid queued status")
-                            record = pending
-                    if (record is not None and record["status"] in _TERMINAL
-                            and record["finished"] <= time.time() - STATUS_RETENTION
-                            and not os.path.lexists(pending_path)):
-                        record = None
-            if record is not None:
-                return json.dumps({"submission_id": submission, **_identity(record),
-                                   "status": record["status"], "message": _PULL_ONLY})
-        except FileNotFoundError:
-            pass
-        except (OSError, ValueError):
-            return json.dumps({"error": "The local submission status store is unavailable."})
-        return json.dumps({"error": "Unknown submission ID."})
+        wait = args.get("wait_seconds")
+        if wait is None:
+            wait = 0
+        if isinstance(wait, bool) or not isinstance(wait, (int, float)) or not wait >= 0:
+            return json.dumps({"error": f"wait_seconds is a number of seconds from 0 to {MAX_STATUS_WAIT:g}."})
+        wait = min(float(wait), MAX_STATUS_WAIT)
+        # Found once: the whole wait reads the calling profile's own store.
+        folder = submissions()
+        deadline = clock() + wait
+        seen: Optional[dict[str, Any]] = None
+        while True:
+            try:
+                record = None if folder is None else lookup(folder, submission)
+                if record is None:
+                    if seen is not None:
+                        raise OSError("the submission's local status disappeared")
+                    return json.dumps({"error": "Unknown submission ID."})
+                identity = _identity(record)
+                if seen is not None and identity != seen:
+                    raise OSError("the submission's hold identity changed")
+                seen = identity
+            except BlockingIOError:
+                # The folder is locked by its consumer or an admission: read
+                # again while the wait lasts, and say the store is unavailable
+                # once it is over (at once without a wait).
+                remaining = deadline - clock()
+                if remaining <= 0:
+                    return json.dumps({"error": _STORE_UNAVAILABLE})
+                sleep(min(STATUS_POLL_SECONDS, remaining))
+                continue
+            except (OSError, ValueError):
+                return json.dumps({"error": _STORE_UNAVAILABLE})
+            state = record["status"]
+            remaining = deadline - clock()
+            if state in _TERMINAL or remaining <= 0:
+                break
+            sleep(min(STATUS_POLL_SECONDS, remaining))
+        result = {"submission_id": submission, **seen, "status": state, "kind": LOCAL_STATUS,
+                  "message": f"{_LOCAL_ONLY} {_PULL_ONLY}"}
+        if wait > 0:
+            result["wait_limit_seconds"] = wait
+            if state not in _TERMINAL:
+                result["timed_out"] = True
+                result["message"] = (
+                    f"No final local result within {wait:g} seconds: the submission is still {state}, its "
+                    f"outcome unconfirmed. Call again later. {_LOCAL_ONLY} {_PULL_ONLY}")
+        return json.dumps(result)
 
     def answered(args, **_):
         try:
@@ -905,15 +973,20 @@ def register(ctx, adapters: list, current_agent: Callable[[], Optional[str]],
                     "recommended": {"type": "integer", "description": "The index, from 0, of the choice you recommend."}},
                     "required": ["task", "decision", "blocked"]}})
     description = (
-        "Read a held-task submission's status for your own profile. Queued means admitted, deferred means "
-        "waiting for retry, applied means the ask was saved for its hold, and refused means that hold ended "
-        f"before the ask was saved. {_PULL_ONLY}"
+        "Read a held-task submission's local processing status for your own profile. Queued means admitted, "
+        "deferred means waiting for retry, applied means the ask was saved for its hold, and refused means that "
+        f"hold ended before the ask was saved. With wait_seconds (at most {MAX_STATUS_WAIT:g}), wait that long "
+        "for applied or refused; a wait that runs out returns the pending status with timed_out. The status is "
+        f"never the person's answer, which comes back as their message. OpenClaw has no such tool. {_PULL_ONLY}"
     )
     ctx.register_tool(
         name="enclos_ask_status", toolset="enclos", handler=status, description=description,
         schema={"name": "enclos_ask_status", "description": description,
                 "parameters": {"type": "object", "properties": {
-                    "submission_id": {"type": "string", "pattern": "^[0-9a-f]{32}$"}},
+                    "submission_id": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
+                    "wait_seconds": {"type": "number", "minimum": 0, "maximum": MAX_STATUS_WAIT,
+                                     "description": ("Seconds to wait for applied or refused, at most "
+                                                     f"{MAX_STATUS_WAIT:g}. Omit or 0 to read once.")}},
                     "required": ["submission_id"]}})
     ctx.register_tool(
         name="enclos_person_answered", toolset="enclos", handler=answered,
