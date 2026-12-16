@@ -11,6 +11,26 @@ use super::hello::{self, FirstBytes};
 use super::stream::Stream;
 use crate::model::net::{NameSeen, Reason};
 
+/// Runs `$call`, a step of a relay on `$stream` (a read, a write or a
+/// shutdown). Test builds also record its start and end in the [`probe`]
+/// trace installed on the thread, if any; other builds only run it.
+#[cfg(test)]
+macro_rules! traced {
+    ($role:expr, $op:expr, $stream:expr, $call:expr) => {{
+        let started = probe::start($role, probe::side_of($stream), $op);
+        let result = $call;
+        probe::end(started, &result);
+        result
+    }};
+}
+
+#[cfg(not(test))]
+macro_rules! traced {
+    ($role:expr, $op:expr, $stream:expr, $call:expr) => {
+        $call
+    };
+}
+
 /// What a relay moved, whether the proxy ended it for the idle limit, and
 /// what the server name check made of the tunnel.
 pub(super) struct Relayed {
@@ -157,9 +177,13 @@ pub(super) fn relay(
     room: Option<u64>,
     check: Option<NameCheck>,
 ) -> Relayed {
+    #[cfg(test)]
+    let trace = probe::Relay::begin(client, upstream);
     let activity = Activity::new();
     thread::scope(|s| {
         let up = thread::Builder::new().spawn_scoped(s, || {
+            #[cfg(test)]
+            let _trace = trace.enter();
             // Whether the client's bytes go on up, and whether the client
             // was done before the check could see anything.
             let (checked, mut moved, go_on, done) = match check {
@@ -191,15 +215,26 @@ pub(super) fn relay(
             // The server is told the client is done, and may still answer,
             // unless the proxy ends the tunnel.
             let refused = !(go_on || done);
-            let _ = upstream.shutdown(if activity.went_idle() || refused {
+            let how = if activity.went_idle() || refused {
                 Shutdown::Both
             } else {
                 Shutdown::Write
-            });
+            };
+            let _ = traced!(
+                "relay:up",
+                probe::shutdown_op(how),
+                upstream,
+                upstream.shutdown(how)
+            );
             if refused {
                 // Ends the copy down too: nothing of this tunnel goes on. An
                 // idle one is ended below, once a plain-HTTP client was told.
-                let _ = client.shutdown(Shutdown::Both);
+                let _ = traced!(
+                    "relay:up",
+                    "shutdown(Both)",
+                    client,
+                    client.shutdown(Shutdown::Both)
+                );
             }
             (moved, checked)
         });
@@ -215,8 +250,26 @@ pub(super) fn relay(
         {
             let _ = (&*client).write_all(answer.as_bytes());
         }
+        // Test builds only: the half-closed client probe's candidate also
+        // tells the client the relay is done writing before closing it.
+        #[cfg(test)]
+        if trace.candidate() {
+            let _ = traced!(
+                "relay",
+                "shutdown(Write)",
+                client,
+                client.shutdown(Shutdown::Write)
+            );
+        }
         // Ends the client side too, which also ends the copy reading it.
-        let _ = client.shutdown(Shutdown::Both);
+        let _ = traced!(
+            "relay",
+            "shutdown(Both)",
+            client,
+            client.shutdown(Shutdown::Both)
+        );
+        #[cfg(test)]
+        let joining = probe::start("relay", probe::Side::Neither, "join(up)");
         let (up, checked) = match up {
             Err(_) => (0, None),
             Ok(up) => up.join().unwrap_or_else(|_| {
@@ -224,12 +277,17 @@ pub(super) fn relay(
                 (0, None)
             }),
         };
-        Relayed {
+        #[cfg(test)]
+        probe::end(joining, &up);
+        let relayed = Relayed {
             up,
             down,
             went_idle: activity.went_idle(),
             checked,
-        }
+        };
+        #[cfg(test)]
+        trace.end(&relayed);
+        relayed
     })
 }
 
@@ -309,11 +367,28 @@ fn check_name(
         let left = deadline.saturating_sub(began.elapsed());
         if quiet >= limit || left.is_zero() {
             activity.close_idle();
+            #[cfg(test)]
+            probe::note(
+                "check_name",
+                probe::side_of(client),
+                "idle",
+                format!("quiet={quiet:?} left={left:?}"),
+            );
             return stopped;
         }
         // As `copy` waits: at most until the connection would turn idle, and
         // never past the check's own deadline.
-        if let Err(e) = client.set_read_timeout(Some((limit - quiet).min(left)))
+        let waits = client.set_read_timeout(Some((limit - quiet).min(left)));
+        #[cfg(test)]
+        if let Err(e) = &waits {
+            probe::note(
+                "check_name",
+                probe::side_of(client),
+                "set_read_timeout",
+                format!("{e:?}"),
+            );
+        }
+        if let Err(e) = waits
             && e.kind() != io::ErrorKind::InvalidInput
         {
             eprintln!("enclos proxy: cannot wait on the client of a tunnel to {host}: {e}");
@@ -323,7 +398,7 @@ fn check_name(
         let room = hello::MAX_HELLO
             .saturating_sub(held.len())
             .clamp(1, buf.len());
-        match client.read(&mut buf[..room]) {
+        match traced!("check_name", "read", client, client.read(&mut buf[..room])) {
             Ok(0) if held.is_empty() => return Held::ClientDone,
             Ok(0) => return stopped,
             Ok(read) => {
@@ -370,6 +445,13 @@ fn copy(
         let quiet = activity.quiet();
         if quiet >= limit {
             activity.close_idle();
+            #[cfg(test)]
+            probe::note(
+                "copy",
+                probe::side_of(from),
+                "idle",
+                format!("quiet={quiet:?}"),
+            );
             return moved;
         }
         // Waits at most until the connection would turn idle; if the other
@@ -377,12 +459,22 @@ fn copy(
         // macOS refuses the option once the connection is closed both ways
         // (EINVAL), while what it received can still be read, and a read
         // then cannot wait: stopping here would lose a server's answer.
-        if let Err(e) = from.set_read_timeout(Some(limit - quiet))
+        let waits = from.set_read_timeout(Some(limit - quiet));
+        #[cfg(test)]
+        if let Err(e) = &waits {
+            probe::note(
+                "copy",
+                probe::side_of(from),
+                "set_read_timeout",
+                format!("{e:?}"),
+            );
+        }
+        if let Err(e) = waits
             && e.kind() != io::ErrorKind::InvalidInput
         {
             return moved;
         }
-        match from.read(&mut buf) {
+        match traced!("copy", "read", from, from.read(&mut buf)) {
             Ok(0) => return moved,
             Ok(read) => {
                 let n = match &mut room {
@@ -404,7 +496,7 @@ fn copy(
                     }
                 }
                 if n < read && !told {
-                    let _ = to.shutdown(Shutdown::Write);
+                    let _ = traced!("copy", "shutdown(Write)", to, to.shutdown(Shutdown::Write));
                     told = true;
                 }
             }
@@ -424,7 +516,7 @@ fn write_counted(
     moved: &mut u64,
 ) -> io::Result<()> {
     while !buf.is_empty() {
-        match to.write(buf) {
+        match traced!("write_counted", "write", to, to.write(buf)) {
             Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
             Ok(n) => {
                 *moved += n as u64;
@@ -444,6 +536,300 @@ fn timed_out(e: &io::Error) -> bool {
         e.kind(),
         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
     )
+}
+
+/// Test builds only: a trace of what a relay does, step by step, and the
+/// switch for the half-closed client probe's candidate
+/// (`proxy::tests::halfclose_probe`). A relay is traced only when the
+/// thread that calls it installed a trace with [`probe::install`]; the
+/// relay passes it on to its copy up. Every other relay, in production and
+/// in every other test, runs as it is.
+#[cfg(test)]
+pub(super) mod probe {
+    use std::cell::RefCell;
+    use std::fmt::Debug;
+    use std::net::Shutdown;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use super::{Relayed, Stream};
+
+    /// How the relay closes its client at its end.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(in crate::proxy) enum Variant {
+        /// As production: shut down both ways.
+        Baseline,
+        /// Shut down for writing, then both ways.
+        Candidate,
+    }
+
+    /// The connection a step is on: the relay's client or its upstream,
+    /// whichever end of it acts, or neither.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(in crate::proxy) enum Side {
+        Client,
+        Upstream,
+        Neither,
+    }
+
+    impl Side {
+        fn name(self) -> &'static str {
+            match self {
+                Side::Client => "client",
+                Side::Upstream => "upstream",
+                Side::Neither => "-",
+            }
+        }
+    }
+
+    /// One step: when, who took it (a part of the relay, or the test's
+    /// `app`, `server` or `probe`), on which connection, and what. A step
+    /// with no `result` is a start; one with a result is an end, and an end
+    /// the relay traced also says how long the step took.
+    struct Step {
+        at: Duration,
+        role: &'static str,
+        side: Side,
+        op: &'static str,
+        took: Option<Duration>,
+        result: Option<String>,
+    }
+
+    /// The steps of one probe iteration, timed from its start.
+    pub(in crate::proxy) struct Trace {
+        t0: Instant,
+        /// The addresses of the relay's client and upstream streams, which
+        /// say which connection a step is on.
+        sides: Mutex<Option<(usize, usize)>>,
+        steps: Mutex<Vec<Step>>,
+    }
+
+    impl Trace {
+        pub(in crate::proxy) fn new(t0: Instant) -> Trace {
+            Trace {
+                t0,
+                sides: Mutex::new(None),
+                steps: Mutex::new(Vec::with_capacity(64)),
+            }
+        }
+
+        /// Notes a step; `result` is none at its start.
+        pub(in crate::proxy) fn note(
+            &self,
+            role: &'static str,
+            side: Side,
+            op: &'static str,
+            result: Option<String>,
+        ) {
+            self.push(role, side, op, None, result);
+        }
+
+        fn push(
+            &self,
+            role: &'static str,
+            side: Side,
+            op: &'static str,
+            took: Option<Duration>,
+            result: Option<String>,
+        ) {
+            // Timed under the lock, so the steps are in time order.
+            let mut steps = self.steps.lock().unwrap();
+            steps.push(Step {
+                at: self.t0.elapsed(),
+                role,
+                side,
+                op,
+                took,
+                result,
+            });
+        }
+
+        fn side_of(&self, stream: &Stream) -> Side {
+            let at = address(stream);
+            match *self.sides.lock().unwrap() {
+                Some((client, _)) if client == at => Side::Client,
+                Some((_, upstream)) if upstream == at => Side::Upstream,
+                _ => Side::Neither,
+            }
+        }
+
+        /// Every step, one a line.
+        pub(in crate::proxy) fn dump(&self) -> String {
+            let steps = self.steps.lock().unwrap();
+            let lines: Vec<String> = steps
+                .iter()
+                .map(|s| {
+                    let phase = match (&s.result, s.took) {
+                        (None, _) => "start".to_owned(),
+                        (Some(r), None) => format!("end {r}"),
+                        (Some(r), Some(took)) => format!("end +{}us {r}", took.as_micros()),
+                    };
+                    format!(
+                        "    {:>9}us {:<13} {:<8} {:<16} {phase}",
+                        s.at.as_micros(),
+                        s.role,
+                        s.side.name(),
+                        s.op,
+                    )
+                })
+                .collect();
+            lines.join("\n")
+        }
+
+        /// Whether `role` took a step `op` on `side`.
+        #[cfg(not(target_os = "macos"))]
+        pub(in crate::proxy) fn has(&self, role: &str, side: Side, op: &str) -> bool {
+            let steps = self.steps.lock().unwrap();
+            steps
+                .iter()
+                .any(|s| s.role == role && s.side == side && s.op == op)
+        }
+    }
+
+    fn address(stream: &Stream) -> usize {
+        stream as *const Stream as usize
+    }
+
+    /// A trace installed on a thread, and the variant its relay runs.
+    #[derive(Clone)]
+    struct Probe {
+        trace: Arc<Trace>,
+        variant: Variant,
+    }
+
+    thread_local! {
+        static CURRENT: RefCell<Option<Probe>> = const { RefCell::new(None) };
+    }
+
+    fn current() -> Option<Probe> {
+        CURRENT.with(|c| c.borrow().clone())
+    }
+
+    /// While held, relays this thread calls are traced in its trace and run
+    /// its variant.
+    pub(in crate::proxy) struct Installed {
+        previous: Option<Probe>,
+    }
+
+    impl Drop for Installed {
+        fn drop(&mut self) {
+            let previous = self.previous.take();
+            CURRENT.with(|c| *c.borrow_mut() = previous);
+        }
+    }
+
+    fn put(probe: Option<Probe>) -> Installed {
+        let previous = CURRENT.with(|c| std::mem::replace(&mut *c.borrow_mut(), probe));
+        Installed { previous }
+    }
+
+    /// Traces the relays this thread calls in `trace`, running `variant`,
+    /// until the result is dropped.
+    pub(in crate::proxy) fn install(trace: Arc<Trace>, variant: Variant) -> Installed {
+        put(Some(Probe { trace, variant }))
+    }
+
+    /// The probe of one relay call, if its thread installed one.
+    pub(super) struct Relay(Option<Probe>);
+
+    impl Relay {
+        /// Notes the relay's start, and which stream is which connection.
+        pub(super) fn begin(client: &Stream, upstream: &Stream) -> Relay {
+            let probe = current();
+            if let Some(p) = &probe {
+                *p.trace.sides.lock().unwrap() = Some((address(client), address(upstream)));
+                p.trace.note("relay", Side::Neither, "relay", None);
+            }
+            Relay(probe)
+        }
+
+        /// Installs the relay's probe on the thread of its copy up.
+        pub(super) fn enter(&self) -> Installed {
+            put(self.0.clone())
+        }
+
+        /// Whether the relay runs the candidate's end.
+        pub(super) fn candidate(&self) -> bool {
+            self.0
+                .as_ref()
+                .is_some_and(|p| p.variant == Variant::Candidate)
+        }
+
+        /// Notes the relay's end and what it returns.
+        pub(super) fn end(&self, relayed: &Relayed) {
+            if let Some(p) = &self.0 {
+                let checked = relayed
+                    .checked
+                    .as_ref()
+                    .map(|c| format!("{:?}/{:?}", c.seen, c.refused));
+                p.trace.note(
+                    "relay",
+                    Side::Neither,
+                    "relay",
+                    Some(format!(
+                        "up={} down={} went_idle={} checked={checked:?} variant={:?}",
+                        relayed.up, relayed.down, relayed.went_idle, p.variant
+                    )),
+                );
+            }
+        }
+    }
+
+    /// The connection `stream` is in the relay this thread traces.
+    pub(super) fn side_of(stream: &Stream) -> Side {
+        current().map_or(Side::Neither, |p| p.trace.side_of(stream))
+    }
+
+    /// A step started, to be ended with [`end`].
+    pub(super) struct Started {
+        trace: Arc<Trace>,
+        role: &'static str,
+        side: Side,
+        op: &'static str,
+        began: Instant,
+    }
+
+    /// Notes the start of a step, when the thread traces.
+    pub(super) fn start(role: &'static str, side: Side, op: &'static str) -> Option<Started> {
+        let p = current()?;
+        p.trace.note(role, side, op, None);
+        Some(Started {
+            trace: p.trace,
+            role,
+            side,
+            op,
+            began: Instant::now(),
+        })
+    }
+
+    /// Notes the end of a step, how long it took and its result.
+    pub(super) fn end<T: Debug>(started: Option<Started>, result: &T) {
+        if let Some(s) = started {
+            let took = s.began.elapsed();
+            s.trace.push(
+                s.role,
+                s.side,
+                s.op,
+                Some(took),
+                Some(format!("{result:?}")),
+            );
+        }
+    }
+
+    /// Notes a step that has no start, such as going idle.
+    pub(super) fn note(role: &'static str, side: Side, op: &'static str, result: String) {
+        if let Some(p) = current() {
+            p.trace.note(role, side, op, Some(result));
+        }
+    }
+
+    pub(super) fn shutdown_op(how: Shutdown) -> &'static str {
+        match how {
+            Shutdown::Read => "shutdown(Read)",
+            Shutdown::Write => "shutdown(Write)",
+            Shutdown::Both => "shutdown(Both)",
+        }
+    }
 }
 
 #[cfg(test)]

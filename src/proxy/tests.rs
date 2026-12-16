@@ -2005,3 +2005,804 @@ fn diagnostic_provenance_keeps_private_probe_blocked_but_out_of_approvals() {
         "a real request to the same address stays visible"
     );
 }
+
+/// Temporary, bounded diagnostic stress probe for the macOS half-closed Unix
+/// proxy incident, second round. It keeps the first probe's stress (#534): a
+/// half-closed `UnixStream` client, a loopback `TcpStream` upstream whose
+/// server writes a banner and closes, and a `NameCheck`, over the same delay
+/// and gap combinations. The relay it runs is the real `tunnel::relay`,
+/// with its own `check_name` and `copy`, traced by `tunnel::probe`, in two
+/// variants: `Baseline` is the production relay as it is, and `Candidate`
+/// is the same relay with the probe's test-only switch on, which also shuts
+/// the client down for writing before shutting it down both ways at the
+/// relay's end. Every read, write and shutdown of the relay, and the app's
+/// and the server's, is logged at its start and end, with its time from the
+/// iteration's start, how long it took, its result and the connection it is
+/// on. An iteration is clean only if the app reads exactly the banner and
+/// then end of file, and the relay returns within `RELAY_WINDOW`; the log of
+/// any other is printed. Each round's counts go straight to standard error,
+/// which the test harness does not capture. Production builds are
+/// unchanged: the tracing and the switch exist only under `cfg(test)`.
+mod halfclose_probe {
+    use std::io::{self, Read, Write};
+    use std::net::{Ipv4Addr, Shutdown, TcpStream};
+    use std::os::unix::net::UnixStream;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use super::super::tunnel::probe::{self, Side, Trace, Variant};
+    use super::super::tunnel::{self, NameCheck};
+    use super::{Stream, tcp_listener};
+
+    const BANNER: &[u8] = b"220 banner\r\n";
+    const DELAYS: [Duration; 4] = [
+        Duration::ZERO,
+        Duration::from_micros(200),
+        Duration::from_millis(2),
+        Duration::from_millis(20),
+    ];
+    const GAPS_US: [u64; 7] = [0, 5, 15, 30, 60, 120, 250];
+    const CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(4);
+    const RELAY_IDLE_LIMIT: Duration = Duration::from_secs(8);
+    /// The relay completed on time if it returned within this of the
+    /// iteration's start: after the app's read timeout, before the relay's
+    /// idle limit, so a relay that ends only by going idle is late.
+    const RELAY_WINDOW: Duration = Duration::from_secs(5);
+    /// How long from the iteration's start the probe waits for the server's
+    /// and the relay's results. A relay still running then is counted stuck
+    /// and left running; a server still running stops its worker.
+    const GIVE_UP: Duration = Duration::from_secs(12);
+    /// Iterations that were not clean after which a round stops, and the
+    /// most it reports.
+    const MAX_BAD_REPORTS: u64 = 16;
+
+    /// Whether the app's read failed only because its timeout passed.
+    fn timed_out(e: &io::Error) -> bool {
+        matches!(
+            e.kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+        )
+    }
+
+    struct ServerJob {
+        delay: Duration,
+        gap_us: u64,
+        t0: Instant,
+        done: Arc<AtomicBool>,
+        trace: Arc<Trace>,
+    }
+
+    struct ServerTrace {
+        accept_ok: bool,
+        accept_at: Duration,
+        write_res: Option<Result<(), String>>,
+        write_end_at: Duration,
+        drop_at: Duration,
+    }
+
+    struct RelayTrace {
+        start_at: Duration,
+        end_at: Duration,
+        up: u64,
+        down: u64,
+        went_idle: bool,
+        checked: Option<String>,
+    }
+
+    /// How the app's `read_to_end` ended.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum AppRead {
+        /// End of file.
+        Eof,
+        /// The app's read timeout passed first.
+        Timeout,
+        /// Another I/O error.
+        Error,
+    }
+
+    /// When the relay returned, from the iteration's start.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum RelayEnd {
+        /// Within [`RELAY_WINDOW`].
+        InWindow,
+        /// After [`RELAY_WINDOW`], before [`GIVE_UP`].
+        Late,
+        /// Not by [`GIVE_UP`]: left running.
+        Stuck,
+    }
+
+    /// One round's iterations by outcome. The app counts and the relay
+    /// counts each add up to `completed`.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    struct Counts {
+        completed: u64,
+        clean: u64,
+        /// End of file after exactly the banner.
+        app_banner: u64,
+        /// End of file after anything else.
+        app_short: u64,
+        app_timeout: u64,
+        app_error: u64,
+        relay_in_window: u64,
+        relay_late: u64,
+        relay_stuck: u64,
+        /// The app read exactly the banner and end of file, but the relay
+        /// did not return within the window.
+        banner_relay_not_in_window: u64,
+        /// The server's result did not come by [`GIVE_UP`]; its worker
+        /// stopped.
+        server_stuck: u64,
+    }
+
+    impl Counts {
+        /// Counts one iteration and says whether it was clean.
+        fn record(&mut self, app: AppRead, banner: bool, relay: RelayEnd, server: bool) -> bool {
+            self.completed += 1;
+            match app {
+                AppRead::Eof if banner => self.app_banner += 1,
+                AppRead::Eof => self.app_short += 1,
+                AppRead::Timeout => self.app_timeout += 1,
+                AppRead::Error => self.app_error += 1,
+            }
+            match relay {
+                RelayEnd::InWindow => self.relay_in_window += 1,
+                RelayEnd::Late => self.relay_late += 1,
+                RelayEnd::Stuck => self.relay_stuck += 1,
+            }
+            let got_banner = app == AppRead::Eof && banner;
+            if got_banner && relay != RelayEnd::InWindow {
+                self.banner_relay_not_in_window += 1;
+            }
+            if !server {
+                self.server_stuck += 1;
+            }
+            let clean = got_banner && relay == RelayEnd::InWindow && server;
+            if clean {
+                self.clean += 1;
+            }
+            clean
+        }
+
+        fn not_clean(&self) -> u64 {
+            self.completed - self.clean
+        }
+
+        fn add(&mut self, other: &Counts) {
+            self.completed += other.completed;
+            self.clean += other.clean;
+            self.app_banner += other.app_banner;
+            self.app_short += other.app_short;
+            self.app_timeout += other.app_timeout;
+            self.app_error += other.app_error;
+            self.relay_in_window += other.relay_in_window;
+            self.relay_late += other.relay_late;
+            self.relay_stuck += other.relay_stuck;
+            self.banner_relay_not_in_window += other.banner_relay_not_in_window;
+            self.server_stuck += other.server_stuck;
+        }
+
+        fn summary(&self) -> String {
+            format!(
+                "not clean {}/{} completed (clean {}); \
+                 app: banner+EOF {} short EOF {} timeout {} other error {}; \
+                 relay within {RELAY_WINDOW:?}: yes {} late {} stuck {}; \
+                 banner+EOF but relay not within window {}; server stuck {}",
+                self.not_clean(),
+                self.completed,
+                self.clean,
+                self.app_banner,
+                self.app_short,
+                self.app_timeout,
+                self.app_error,
+                self.relay_in_window,
+                self.relay_late,
+                self.relay_stuck,
+                self.banner_relay_not_in_window,
+                self.server_stuck,
+            )
+        }
+    }
+
+    struct ProbeStats {
+        variant: Variant,
+        counts: Counts,
+        elapsed: Duration,
+        bad_lines: Vec<String>,
+    }
+
+    impl ProbeStats {
+        fn summary(&self) -> String {
+            format!(
+                "{:?}: {} in {:?}",
+                self.variant,
+                self.counts.summary(),
+                self.elapsed
+            )
+        }
+    }
+
+    /// Writes `text` straight to standard error. libtest captures
+    /// `eprintln!` and drops it when the test passes; a direct write to the
+    /// process's standard error reaches the job log either way.
+    fn say(text: &str) {
+        let mut err = io::stderr().lock();
+        let _ = writeln!(err, "{text}");
+        let _ = err.flush();
+    }
+
+    /// The server of one worker: for each job, accepts the relay's upstream
+    /// connection, writes the banner after the job's delay, and closes after
+    /// its gap.
+    fn serve(
+        listener: std::net::TcpListener,
+        jobs: mpsc::Receiver<ServerJob>,
+        traces: mpsc::Sender<ServerTrace>,
+    ) {
+        while let Ok(job) = jobs.recv() {
+            job.trace.note("server", Side::Upstream, "accept", None);
+            let accepted = listener.accept();
+            let accept_at = job.t0.elapsed();
+            job.trace.note(
+                "server",
+                Side::Upstream,
+                "accept",
+                Some(format!("{:?}", accepted.as_ref().map(|_| ()))),
+            );
+            let (accept_ok, write_res, write_end_at, drop_at) = match accepted {
+                Ok((mut conn, _)) => {
+                    if !job.delay.is_zero() {
+                        thread::sleep(job.delay);
+                    }
+                    job.trace.note("server", Side::Upstream, "write", None);
+                    let w = conn.write_all(BANNER).map_err(|e| format!("{e:?}"));
+                    let write_end_at = job.t0.elapsed();
+                    job.trace
+                        .note("server", Side::Upstream, "write", Some(format!("{w:?}")));
+                    let gap_start = Instant::now();
+                    while gap_start.elapsed() < Duration::from_micros(job.gap_us) {
+                        std::hint::spin_loop();
+                    }
+                    job.trace.note("server", Side::Upstream, "close", None);
+                    drop(conn);
+                    let drop_at = job.t0.elapsed();
+                    job.trace
+                        .note("server", Side::Upstream, "close", Some("done".into()));
+                    (true, Some(w), write_end_at, drop_at)
+                }
+                Err(e) => {
+                    let now = job.t0.elapsed();
+                    (false, Some(Err(format!("accept: {e:?}"))), now, now)
+                }
+            };
+            job.done.store(true, Ordering::SeqCst);
+            let _ = traces.send(ServerTrace {
+                accept_ok,
+                accept_at,
+                write_res,
+                write_end_at,
+                drop_at,
+            });
+        }
+    }
+
+    /// One round: `workers` threads run up to `max_iters` iterations of
+    /// `variant` between them, until `time_budget` passes or
+    /// [`MAX_BAD_REPORTS`] iterations were not clean. Every wait on an
+    /// iteration ends by [`GIVE_UP`] after its start, so a stalled relay or
+    /// server is counted and reported rather than holding up the round.
+    fn run_probe(
+        variant: Variant,
+        workers: usize,
+        max_iters: u64,
+        time_budget: Duration,
+    ) -> ProbeStats {
+        let started = Instant::now();
+        let next = AtomicU64::new(0);
+        let counts = Mutex::new(Counts::default());
+        let bad_lines: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+        thread::scope(|s| {
+            for _ in 0..workers {
+                s.spawn(|| {
+                    let listener = tcp_listener(Ipv4Addr::LOCALHOST);
+                    let addr = listener.local_addr().unwrap();
+                    let (job_tx, job_rx) = mpsc::channel::<ServerJob>();
+                    let (trace_tx, trace_rx) = mpsc::channel::<ServerTrace>();
+                    let server_thread = thread::spawn(move || serve(listener, job_rx, trace_tx));
+                    let mut server_ok = true;
+
+                    while server_ok {
+                        if started.elapsed() >= time_budget {
+                            break;
+                        }
+                        if counts.lock().unwrap().not_clean() >= MAX_BAD_REPORTS {
+                            break;
+                        }
+                        let id = next.fetch_add(1, Ordering::SeqCst);
+                        if id >= max_iters {
+                            break;
+                        }
+
+                        let delay = DELAYS[(id % DELAYS.len() as u64) as usize];
+                        let gap_us = GAPS_US[(id % GAPS_US.len() as u64) as usize];
+                        let t0 = Instant::now();
+                        let trace = Arc::new(Trace::new(t0));
+                        let up = TcpStream::connect(addr).unwrap();
+                        let connect_at = t0.elapsed();
+                        let (mut app, cl) = UnixStream::pair().unwrap();
+                        app.set_read_timeout(Some(CLIENT_READ_TIMEOUT)).unwrap();
+
+                        let server_done = Arc::new(AtomicBool::new(false));
+                        let relay_done = Arc::new(AtomicBool::new(false));
+                        job_tx
+                            .send(ServerJob {
+                                delay,
+                                gap_us,
+                                t0,
+                                done: Arc::clone(&server_done),
+                                trace: Arc::clone(&trace),
+                            })
+                            .unwrap();
+
+                        let relay_done_bg = Arc::clone(&relay_done);
+                        let relay_log = Arc::clone(&trace);
+                        let (relay_tx, relay_rx) = mpsc::channel::<RelayTrace>();
+                        let relay_thread = thread::spawn(move || {
+                            let cl_stream = Stream::Unix(cl);
+                            let up_stream = Stream::Tcp(up);
+                            let start_at = t0.elapsed();
+                            // The real relay, traced, with the variant's end.
+                            let installed = probe::install(Arc::clone(&relay_log), variant);
+                            let relayed = tunnel::relay(
+                                &cl_stream,
+                                &up_stream,
+                                RELAY_IDLE_LIMIT,
+                                None,
+                                None,
+                                Some(NameCheck {
+                                    host: "mail.example.com".to_owned(),
+                                    held: Vec::new(),
+                                }),
+                            );
+                            drop(installed);
+                            let end_at = t0.elapsed();
+                            relay_log.note("probe", Side::Client, "close", None);
+                            drop(cl_stream);
+                            relay_log.note("probe", Side::Client, "close", Some("done".into()));
+                            relay_log.note("probe", Side::Upstream, "close", None);
+                            drop(up_stream);
+                            relay_log.note("probe", Side::Upstream, "close", Some("done".into()));
+                            relay_done_bg.store(true, Ordering::SeqCst);
+                            let _ = relay_tx.send(RelayTrace {
+                                start_at,
+                                end_at,
+                                up: relayed.up,
+                                down: relayed.down,
+                                went_idle: relayed.went_idle,
+                                checked: relayed
+                                    .checked
+                                    .map(|c| format!("{:?}/{:?}", c.seen, c.refused)),
+                            });
+                        });
+
+                        trace.note("app", Side::Client, "shutdown(Write)", None);
+                        let shutdown_res = app.shutdown(Shutdown::Write);
+                        let shutdown_at = t0.elapsed();
+                        trace.note(
+                            "app",
+                            Side::Client,
+                            "shutdown(Write)",
+                            Some(format!("{shutdown_res:?}")),
+                        );
+                        let mut got = Vec::new();
+                        trace.note("app", Side::Client, "read_to_end", None);
+                        let read_res = app.read_to_end(&mut got);
+                        let read_end_at = t0.elapsed();
+                        trace.note(
+                            "app",
+                            Side::Client,
+                            "read_to_end",
+                            Some(format!("{read_res:?} bytes={}", got.len())),
+                        );
+                        let srv_done_at_read = server_done.load(Ordering::SeqCst);
+                        let relay_done_at_read = relay_done.load(Ordering::SeqCst);
+
+                        let app_read = match &read_res {
+                            Ok(_) => AppRead::Eof,
+                            Err(e) if timed_out(e) => AppRead::Timeout,
+                            Err(_) => AppRead::Error,
+                        };
+
+                        // Both waits end by GIVE_UP after t0.
+                        let left = || GIVE_UP.saturating_sub(t0.elapsed());
+                        let server_trace = trace_rx.recv_timeout(left()).ok();
+                        server_ok = server_trace.is_some();
+                        let relay_trace = match relay_rx.recv_timeout(left()) {
+                            Ok(r) => Some(r),
+                            Err(mpsc::RecvTimeoutError::Timeout) => None,
+                            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                                match relay_thread.join() {
+                                    Err(panic) => std::panic::resume_unwind(panic),
+                                    Ok(()) => unreachable!("the relay thread sends before it ends"),
+                                }
+                            }
+                        };
+                        let relay_end = match &relay_trace {
+                            Some(r) if r.end_at <= RELAY_WINDOW => RelayEnd::InWindow,
+                            Some(_) => RelayEnd::Late,
+                            None => RelayEnd::Stuck,
+                        };
+                        if relay_trace.is_some() {
+                            relay_thread.join().unwrap();
+                        }
+                        // Otherwise the relay thread is left running.
+
+                        let clean = counts.lock().unwrap().record(
+                            app_read,
+                            got == BANNER,
+                            relay_end,
+                            server_ok,
+                        );
+                        if !clean {
+                            let server = match &server_trace {
+                                Some(t) => format!(
+                                    "accept={}@{:?} write={:?}@{:?} drop@{:?}",
+                                    t.accept_ok,
+                                    t.accept_at,
+                                    t.write_res,
+                                    t.write_end_at,
+                                    t.drop_at,
+                                ),
+                                None => format!("no result by {GIVE_UP:?}; worker stops"),
+                            };
+                            let relay = match &relay_trace {
+                                Some(r) => format!(
+                                    "start@{:?} end@{:?} up={} down={} went_idle={} checked={:?}",
+                                    r.start_at, r.end_at, r.up, r.down, r.went_idle, r.checked,
+                                ),
+                                None => format!("not returned by {GIVE_UP:?}; left running"),
+                            };
+                            let line = format!(
+                                "NOT CLEAN {variant:?} #{id} app={app_read:?} relay={relay_end:?} \
+                                 gap={gap_us}us delay={delay:?} connect@{connect_at:?} \
+                                 client=(shutdown={shutdown_res:?}@{shutdown_at:?} read={read_res:?}@{read_end_at:?} bytes={} srv_done={srv_done_at_read} relay_done={relay_done_at_read}) \
+                                 server=({server}) relay=({relay})",
+                                got.len(),
+                            );
+                            say(&format!("{line}\n{}", trace.dump()));
+                            let mut guard = bad_lines.lock().unwrap();
+                            if (guard.len() as u64) < MAX_BAD_REPORTS {
+                                guard.push(line);
+                            }
+                        }
+                    }
+
+                    drop(job_tx);
+                    if server_ok {
+                        server_thread.join().unwrap();
+                    }
+                    // Otherwise the server thread is left running.
+                });
+            }
+        });
+
+        ProbeStats {
+            variant,
+            counts: counts.into_inner().unwrap(),
+            elapsed: started.elapsed(),
+            bad_lines: bad_lines.into_inner().unwrap(),
+        }
+    }
+
+    /// Runs `rounds` in turn, pausing `pause` between them, and writes each
+    /// round's counts and then [`report`] to standard error with [`say`].
+    fn run_rounds(
+        rounds: &[Variant],
+        workers: usize,
+        iters: u64,
+        budget: Duration,
+        pause: Duration,
+    ) -> Vec<ProbeStats> {
+        let started = Instant::now();
+        let mut all = Vec::with_capacity(rounds.len());
+        for (i, &variant) in rounds.iter().enumerate() {
+            if i > 0 && !pause.is_zero() {
+                say(&format!(
+                    "halfclose probe: pause {pause:?} at {:?}",
+                    started.elapsed()
+                ));
+                thread::sleep(pause);
+            }
+            say(&format!(
+                "halfclose probe: round {}/{} {variant:?} starts at {:?}",
+                i + 1,
+                rounds.len(),
+                started.elapsed()
+            ));
+            let stats = run_probe(variant, workers, iters, budget);
+            say(&format!(
+                "halfclose probe: round {}/{} {}",
+                i + 1,
+                rounds.len(),
+                stats.summary()
+            ));
+            all.push(stats);
+        }
+        say(&format!(
+            "halfclose probe: done in {:?}\n{}",
+            started.elapsed(),
+            report(&all)
+        ));
+        all
+    }
+
+    /// Each round's counts, then each variant's over its rounds.
+    fn report(all: &[ProbeStats]) -> String {
+        let mut lines: Vec<String> = all
+            .iter()
+            .enumerate()
+            .map(|(i, s)| format!("round {}: {}", i + 1, s.summary()))
+            .collect();
+        for variant in [Variant::Baseline, Variant::Candidate] {
+            let mut total = Counts::default();
+            let mut rounds = 0;
+            for s in all.iter().filter(|s| s.variant == variant) {
+                total.add(&s.counts);
+                rounds += 1;
+            }
+            if rounds > 0 {
+                lines.push(format!(
+                    "{variant:?} over {rounds} rounds: {}",
+                    total.summary()
+                ));
+            }
+        }
+        lines.join("\n")
+    }
+
+    /// What the rounds show, for the message of the test that fails on
+    /// purpose to keep it in the job log. With no iteration that was not
+    /// clean, the result is inconclusive, not a pass.
+    fn verdict(all: &[ProbeStats]) -> String {
+        let mut total = Counts::default();
+        for s in all {
+            total.add(&s.counts);
+        }
+        if total.not_clean() == 0 {
+            format!(
+                "halfclose probe INCONCLUSIVE: every one of {} completed runs over {} rounds \
+                 was clean, so the stall was not reproduced and neither variant is shown to \
+                 avoid it. This diagnostic test fails on purpose only to keep this report in \
+                 the job log; it did not reproduce a failure.\n{}",
+                total.completed,
+                all.len(),
+                report(all),
+            )
+        } else {
+            let bad: Vec<&str> = all
+                .iter()
+                .flat_map(|s| s.bad_lines.iter().map(String::as_str))
+                .collect();
+            format!(
+                "halfclose probe: {} of {} completed runs over {} rounds were not clean \
+                 (by category and variant below). This diagnostic test fails on purpose to \
+                 keep this report in the job log.\n{}\n{}",
+                total.not_clean(),
+                total.completed,
+                all.len(),
+                report(all),
+                bad.join("\n"),
+            )
+        }
+    }
+
+    /// Bounded diagnostic stress probe run on macOS CI: four rounds,
+    /// baseline and candidate in turn, each of up to 9,000 iterations over
+    /// 16 workers within 25 s, 35 s apart so one round's loopback
+    /// connections leave TIME_WAIT (30 s on macOS by default) before the
+    /// next opens as many. About 2 to 4 minutes in all.
+    ///
+    /// It always fails, on purpose: the full-suite `cargo test` in CI drops
+    /// a passing test's captured output, and the failure message carries
+    /// the [`verdict`], which says "INCONCLUSIVE" when every run was clean.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_halfclose_unix_proxy_stress_probe() {
+        let rounds = [
+            Variant::Baseline,
+            Variant::Candidate,
+            Variant::Baseline,
+            Variant::Candidate,
+        ];
+        let all = run_rounds(
+            &rounds,
+            16,
+            9_000,
+            Duration::from_secs(25),
+            Duration::from_secs(35),
+        );
+        assert_eq!(all.len(), rounds.len());
+        panic!("{}", verdict(&all));
+    }
+
+    /// Lightweight Linux/non-macOS smoke check keeping the probe code compiled
+    /// and exercised under `cargo test` and `cargo clippy`.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn halfclose_unix_proxy_probe_smoke() {
+        let all = run_rounds(
+            &[Variant::Baseline, Variant::Candidate],
+            4,
+            32,
+            Duration::from_secs(15),
+            Duration::ZERO,
+        );
+        for stats in &all {
+            assert_eq!(stats.counts.completed, 32, "{}", stats.summary());
+            assert_eq!(stats.counts.not_clean(), 0, "{}", verdict(&all));
+        }
+    }
+
+    /// A run is clean only with the banner, end of file, the relay back
+    /// within the window and the server's result; with no other run, the
+    /// verdict is inconclusive and claims no failure.
+    #[test]
+    fn halfclose_counts_and_verdict() {
+        let mut counts = Counts::default();
+        assert!(counts.record(AppRead::Eof, true, RelayEnd::InWindow, true));
+        assert!(!counts.record(AppRead::Eof, true, RelayEnd::Late, true));
+        assert!(!counts.record(AppRead::Eof, true, RelayEnd::Stuck, true));
+        assert!(!counts.record(AppRead::Eof, false, RelayEnd::InWindow, true));
+        assert!(!counts.record(AppRead::Timeout, false, RelayEnd::InWindow, true));
+        assert!(!counts.record(AppRead::Error, false, RelayEnd::InWindow, true));
+        assert!(!counts.record(AppRead::Eof, true, RelayEnd::InWindow, false));
+        assert_eq!(
+            counts,
+            Counts {
+                completed: 7,
+                clean: 1,
+                app_banner: 4,
+                app_short: 1,
+                app_timeout: 1,
+                app_error: 1,
+                relay_in_window: 5,
+                relay_late: 1,
+                relay_stuck: 1,
+                banner_relay_not_in_window: 2,
+                server_stuck: 1,
+            }
+        );
+
+        let stats = |variant, counts| ProbeStats {
+            variant,
+            counts,
+            elapsed: Duration::ZERO,
+            bad_lines: Vec::new(),
+        };
+        let mut clean = Counts::default();
+        clean.record(AppRead::Eof, true, RelayEnd::InWindow, true);
+        let quiet = verdict(&[
+            stats(Variant::Baseline, clean),
+            stats(Variant::Candidate, clean),
+        ]);
+        assert!(
+            quiet.starts_with("halfclose probe INCONCLUSIVE: every one of 2 completed runs"),
+            "{quiet}"
+        );
+        assert!(
+            quiet.contains("Baseline over 1 rounds: not clean 0/1 completed"),
+            "{quiet}"
+        );
+        assert!(
+            quiet.contains("Candidate over 1 rounds: not clean 0/1 completed"),
+            "{quiet}"
+        );
+        let hits = verdict(&[
+            stats(Variant::Baseline, counts),
+            stats(Variant::Candidate, clean),
+        ]);
+        assert!(
+            hits.starts_with("halfclose probe: 6 of 8 completed runs over 2 rounds"),
+            "{hits}"
+        );
+        assert!(!hits.contains("INCONCLUSIVE"), "{hits}");
+    }
+
+    /// One relay of the probe's setup, already half-closed by the app and
+    /// with the server's banner sent and closed, through the real
+    /// `tunnel::relay`; `probe` installs a trace first, when given. Returns
+    /// what the app read and the bytes the relay sent down.
+    #[cfg(not(target_os = "macos"))]
+    fn one_relay(probe: Option<(Arc<Trace>, Variant)>) -> (Vec<u8>, u64) {
+        let listener = tcp_listener(Ipv4Addr::LOCALHOST);
+        let up = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        let (mut app, cl) = UnixStream::pair().unwrap();
+        app.set_read_timeout(Some(CLIENT_READ_TIMEOUT)).unwrap();
+        server.write_all(BANNER).unwrap();
+        drop(server);
+        app.shutdown(Shutdown::Write).unwrap();
+        let (client, upstream) = (Stream::Unix(cl), Stream::Tcp(up));
+        let installed = probe.map(|(trace, variant)| probe::install(trace, variant));
+        let relayed = tunnel::relay(
+            &client,
+            &upstream,
+            RELAY_IDLE_LIMIT,
+            None,
+            None,
+            Some(NameCheck {
+                host: "mail.example.com".to_owned(),
+                held: Vec::new(),
+            }),
+        );
+        drop(installed);
+        drop(client);
+        let mut got = Vec::new();
+        app.read_to_end(&mut got).unwrap();
+        (got, relayed.down)
+    }
+
+    /// The real relay, traced, logs its reads and shutdowns with the side
+    /// each is on, from both of its threads, and only the candidate shuts
+    /// the client down for writing at its end.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn halfclose_trace_logs_each_variants_shutdowns() {
+        for variant in [Variant::Baseline, Variant::Candidate] {
+            let trace = Arc::new(Trace::new(Instant::now()));
+            let (got, down) = one_relay(Some((Arc::clone(&trace), variant)));
+            let dump = trace.dump();
+            assert_eq!(got, BANNER, "{variant:?}\n{dump}");
+            assert_eq!(down, BANNER.len() as u64, "{variant:?}\n{dump}");
+            let has = |role, side, op| trace.has(role, side, op);
+            assert!(has("relay", Side::Neither, "relay"), "{variant:?}\n{dump}");
+            // On the relay's copy-up thread.
+            assert!(
+                has("check_name", Side::Client, "read"),
+                "{variant:?}\n{dump}"
+            );
+            assert!(
+                has("relay:up", Side::Upstream, "shutdown(Write)"),
+                "{variant:?}\n{dump}"
+            );
+            // On the relay's own thread.
+            assert!(has("copy", Side::Upstream, "read"), "{variant:?}\n{dump}");
+            assert!(
+                has("write_counted", Side::Client, "write"),
+                "{variant:?}\n{dump}"
+            );
+            assert!(
+                has("relay", Side::Client, "shutdown(Both)"),
+                "{variant:?}\n{dump}"
+            );
+            assert!(
+                has("relay", Side::Neither, "join(up)"),
+                "{variant:?}\n{dump}"
+            );
+            assert_eq!(
+                has("relay", Side::Client, "shutdown(Write)"),
+                variant == Variant::Candidate,
+                "{variant:?}\n{dump}"
+            );
+            assert!(dump.contains(" start"), "{dump}");
+            assert!(dump.contains(" end +"), "{dump}");
+            assert!(dump.contains(&format!("variant={variant:?}")), "{dump}");
+        }
+    }
+
+    /// A relay is traced, and runs the candidate's end, only while its
+    /// thread holds an installed probe: once dropped, the relay runs and is
+    /// not traced, as every other test's and production's.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn halfclose_probe_is_off_unless_installed() {
+        let trace = Arc::new(Trace::new(Instant::now()));
+        drop(probe::install(Arc::clone(&trace), Variant::Candidate));
+        let (got, down) = one_relay(None);
+        assert_eq!(got, BANNER);
+        assert_eq!(down, BANNER.len() as u64);
+        assert_eq!(trace.dump(), "", "nothing traced once uninstalled");
+    }
+}
