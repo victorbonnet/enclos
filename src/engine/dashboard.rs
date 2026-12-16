@@ -281,6 +281,8 @@ impl Engine {
             .map(|local| local.command.clone())
             .unwrap_or(dashboard.command);
         let (command, reads) = command.into_parts();
+        let record = self.record(name)?;
+        self.check_interrupted_install(name, record.runtime)?;
         let Started {
             session, mut child, ..
         } = self.write(

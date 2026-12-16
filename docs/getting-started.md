@@ -80,6 +80,24 @@ From enclos 0.6.0, the first runtime installer uses the sandbox's active policy.
 2. Before running the installer, grant each required download host with `enclos policy allow <sandbox> <destination>`, for example `enclos policy allow lab github.com` for Hermes. Check that the grants are active with `enclos policy show lab`. A grant applies to the whole sandbox. Broad hosts such as `github.com` and `storage.googleapis.com` can also carry data out.
 3. If the install fails, check the installer output and `enclos net denied lab`. Compare refused destinations with the installer's expected downloads before granting anything else. Explicit grants persist even after a failed install. Review them and remove any you no longer want with `enclos policy edit lab`.
 
+### If a runtime install is interrupted
+
+If `enclos runtime install` is interrupted or its outcome is unknown, stop and leave the existing sandbox untouched; do not remove it or pass `--yes`. To start fresh in a new sandbox instead, first inspect the old sandbox's backend and policy so you can rechoose them explicitly:
+
+```bash
+enclos sandbox show lab
+enclos policy show lab
+```
+
+A new sandbox carries over none of the old sandbox's policy, secrets, or files. Create a uniquely named sandbox and install the runtime there (add `--backend <backend>` if not using the default backend):
+
+```bash
+enclos sandbox create <new-sandbox> --template <template>
+enclos runtime install hermes --sandbox <new-sandbox>
+```
+
+If the old sandbox already had a runtime or agents (such as an interrupted reinstall or `enclos runtime update`), a new sandbox is not a replacement for it; restoring an existing sandbox is designed separately.
+
 ## Add agents
 
 Hermes already has one agent once it is installed: its built-in `default`, the root of its home, which `hermes` uses when you name no agent, unless `hermes profile use` picked another. Once the setup above has picked a provider and a model, `enclos agent add` adds more, each starting on them:

@@ -108,6 +108,8 @@ impl Engine {
         service: &str,
         ended: &AtomicBool,
     ) -> Result<SessionEnd> {
+        let record = self.record(name)?;
+        self.check_interrupted_install(name, record.runtime)?;
         let kind = self.runtime_of(name)?;
         let command = adapter(kind)
             .services()

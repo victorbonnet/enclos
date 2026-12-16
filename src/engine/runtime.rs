@@ -138,13 +138,51 @@ impl InstallEnd {
         }
     }
 
+    /// Whether the installer ended by timeout or signal, leaving the sandbox's
+    /// state unknown.
+    pub fn is_interrupted(&self) -> bool {
+        self.stopped_after.is_some() || self.end.signal.is_some()
+    }
+
     /// What [`InstallEnd::record_left`] means for the next install, as a
     /// person reads it: None when no record was left.
     pub fn record_left_note(&self, name: &SandboxName) -> Option<String> {
-        self.record_left
-            .as_deref()
-            .map(|path| created_record_left_note(name, self.kind, path))
+        self.record_left.as_deref().map(|path| {
+            if self.is_interrupted() {
+                created_record_left_note_stopped(self.kind, path)
+            } else {
+                created_record_left_note(name, self.kind, path)
+            }
+        })
     }
+}
+
+/// Supported recovery guidance after an interrupted or unknown runtime
+/// installation: leaves the existing sandbox untouched, never removes it,
+/// never suggests `--yes`, and gives the exact commands to inspect the old
+/// sandbox's backend and policy and start fresh in a new, uniquely named
+/// sandbox. Also states that for a reinstall or update of a sandbox with
+/// existing agents, a new sandbox is not a replacement and restore is
+/// designed separately.
+pub fn interrupted_install_guidance(name: &SandboxName, kind: RuntimeKind) -> String {
+    interrupted_install_guidance_for(name, &kind.to_string())
+}
+
+fn interrupted_install_guidance_for(name: &SandboxName, runtime_label: &str) -> String {
+    format!(
+        "Leave sandbox {name} untouched and do not remove it. To start fresh in a new sandbox instead, first inspect sandbox {name}'s backend and policy with `enclos sandbox show {name}` and `enclos policy show {name}` so you can rechoose them explicitly; a new sandbox carries over none of {name}'s policy, secrets, or files. Then create a uniquely named sandbox and install {runtime_label} there: `enclos sandbox create <new-sandbox> --template <template>` (add `--backend <backend>` if not using the default backend), then `enclos runtime install {runtime_label} --sandbox <new-sandbox>`. If sandbox {name} already had a runtime or agents (such as an interrupted reinstall or update), a new sandbox is not a replacement for it; restoring an existing sandbox is designed separately."
+    )
+}
+
+fn interrupted_install_message(name: &SandboxName, kind: RuntimeKind) -> String {
+    interrupted_install_message_for(name, &kind.to_string())
+}
+
+fn interrupted_install_message_for(name: &SandboxName, runtime_label: &str) -> String {
+    format!(
+        "an earlier runtime install in sandbox {name} was interrupted or did not finish cleanly, so enclos cannot tell what state sandbox {name} is in. Nothing was changed. {}",
+        interrupted_install_guidance_for(name, runtime_label)
+    )
 }
 
 /// Says that a failed install kept the `created` fresh-install record at
@@ -153,6 +191,16 @@ impl InstallEnd {
 fn created_record_left_note(name: &SandboxName, kind: RuntimeKind, path: &Path) -> String {
     format!(
         "{kind}'s initial settings, which enclos created in the sandbox home before the installer ran, stay as the installer left them, with the fresh-install record {} that says enclos created them: the next `enclos runtime install {kind} --sandbox {name}` runs the installer again without creating or changing them",
+        path.display()
+    )
+}
+
+/// Says that an interrupted or uncertain install kept the `created`
+/// fresh-install record at `path` and the settings it says enclos created,
+/// without promising an in-place retry in the same sandbox.
+fn created_record_left_note_stopped(kind: RuntimeKind, path: &Path) -> String {
+    format!(
+        "{kind}'s initial settings, which enclos created in the sandbox home before the installer ran, stay as the installer left them, with the fresh-install record {} that says enclos created them",
         path.display()
     )
 }
@@ -820,6 +868,13 @@ impl Engine {
         let deadline = limit.map(|limit| Instant::now() + limit);
         let kind = runtime.kind();
         if confirm == Confirm::DryRun {
+            if self.install_in_progress(name)? {
+                return Err(Error::Session {
+                    what: format!(
+                        "another runtime install is already in progress for sandbox {name}; wait for it to finish before installing again"
+                    ),
+                });
+            }
             let plan = self.plan_install(name, runtime)?;
             return Ok(Planned::DryRun(plan.describe(name, runtime)));
         }
@@ -829,7 +884,11 @@ impl Engine {
                 name: name.to_string(),
             });
         }
+        if !self.install_in_progress(name)? {
+            self.check_interrupted_install(name, Some(kind))?;
+        }
         let _install_lock = self.acquire_install_lock(name)?;
+        self.check_interrupted_install(name, Some(kind))?;
         // A runtime's layer an interrupted install of an earlier enclos
         // left in force is taken back before anything else.
         self.recover_interrupted_install(by, name)?;
@@ -935,6 +994,7 @@ impl Engine {
         }
         ops.after_prepare(self, name)?;
         let mut spawned = false;
+        let mut marker_id = None;
         let ran = self.run_in_sandbox_for_install(
             by,
             name,
@@ -949,7 +1009,14 @@ impl Engine {
                         ),
                     });
                 }
-                ops.before_spawn(self, name)
+                ops.before_spawn(self, name)?;
+                marker_id = Some(self.write_install_in_progress(
+                    name,
+                    kind,
+                    &expected_instance_id,
+                    &attempt_id,
+                )?);
+                Ok(())
             },
             &mut spawned,
         );
@@ -958,15 +1025,30 @@ impl Engine {
             Err(e) => {
                 if spawned {
                     self.discard_installer_receipt(name, &receipt, ops);
+                } else if let Some(id) = marker_id {
+                    self.clear_install_in_progress(name, id);
                 }
-                let e = self.with_created_note(name, kind, &fresh, e);
+                let e = if spawned {
+                    let e = self.with_created_note_stopped(name, kind, &fresh, e);
+                    let what = format!("{e}. {}", interrupted_install_guidance(name, kind));
+                    Error::WithContext {
+                        what,
+                        error: Box::new(e),
+                    }
+                } else {
+                    self.with_created_note(name, kind, &fresh, e)
+                };
                 return Err(self.undo_install_after(by, name, kind, &expected_instance_id, e));
             }
         };
         // Told to end, it failed, even if it then exited 0: it may have
         // trapped TERM and stopped halfway.
         let stopped_after = limit.filter(|_| timed_out);
-        if end.exit != 0 || stopped_after.is_some() {
+        let interrupted = stopped_after.is_some() || end.signal.is_some();
+        if end.exit != 0 || interrupted {
+            if !interrupted && let Some(id) = marker_id {
+                self.clear_install_in_progress(name, id);
+            }
             let mut failed = InstallEnd {
                 kind,
                 end,
@@ -991,10 +1073,22 @@ impl Engine {
                 // cleanup's, not lost to it.
                 Err(undo_err) => {
                     let e = Error::Session {
-                        what: format!("{why} in sandbox {name}. Nothing was recorded as installed"),
+                        what: if interrupted {
+                            format!(
+                                "{why} in sandbox {name}. Nothing was recorded as installed. {}",
+                                interrupted_install_guidance(name, kind)
+                            )
+                        } else {
+                            format!("{why} in sandbox {name}. Nothing was recorded as installed")
+                        },
+                    };
+                    let e = if interrupted {
+                        self.with_created_note_stopped(name, kind, &fresh, e)
+                    } else {
+                        self.with_created_note(name, kind, &fresh, e)
                     };
                     Err(Error::CleanupFailed {
-                        error: Box::new(self.with_created_note(name, kind, &fresh, e)),
+                        error: Box::new(e),
                         left: cleanup_left(name, kind, &undo_err),
                     })
                 }
@@ -1021,11 +1115,12 @@ impl Engine {
                 |ended| {
                     let e = Error::Session {
                         what: format!(
-                            "{what}. Nothing was recorded as installed{}",
-                            without_destinations(kind, ended)
+                            "{what}. Nothing was recorded as installed{}. {}",
+                            without_destinations(kind, ended),
+                            interrupted_install_guidance(name, kind)
                         ),
                     };
-                    self.with_created_note(name, kind, &fresh, e)
+                    self.with_created_note_stopped(name, kind, &fresh, e)
                 },
             ));
         }
@@ -1116,15 +1211,30 @@ impl Engine {
             },
         );
         let version = match installed {
-            Ok(version) => version,
+            Ok(version) => {
+                if let Some(id) = marker_id {
+                    self.clear_install_in_progress(name, id);
+                }
+                version
+            }
             // Recorded, the runtime's destinations are its own: the error
             // says what was done. Not recorded, the install's end is
             // recorded with it, and nothing it allowed is in force.
             Err(e) => {
                 return Err(match runtime_recorded {
-                    true => e,
+                    true => {
+                        if let Some(id) = marker_id {
+                            self.clear_install_in_progress(name, id);
+                        }
+                        e
+                    }
                     false => {
-                        let e = self.with_created_note(name, kind, &fresh, e);
+                        let e = self.with_created_note_stopped(name, kind, &fresh, e);
+                        let what = format!("{e}. {}", interrupted_install_guidance(name, kind));
+                        let e = Error::WithContext {
+                            what,
+                            error: Box::new(e),
+                        };
                         self.undo_install_after(by, name, kind, &expected_instance_id, e)
                     }
                 });
@@ -1158,6 +1268,8 @@ impl Engine {
     /// ([`UpdateSeen`]), for [`Engine::preview_runtime_update`] to tell
     /// that its plan was read from the same sandbox.
     fn update_preflight_seen(&self, name: &SandboxName) -> Result<(UpdatePreflight, UpdateSeen)> {
+        let record = self.record(name)?;
+        self.check_interrupted_install(name, record.runtime)?;
         let kind = self.runtime_of(name)?;
         let active = self.policy(name)?;
         // The update writes no policy and its session runs under the active
@@ -1268,6 +1380,8 @@ impl Engine {
         shown: &UpdateSeen,
         limit: Option<Duration>,
     ) -> Result<Planned<UpdateEnd>> {
+        let record = self.record(name)?;
+        self.check_interrupted_install(name, record.runtime)?;
         let kind = self.runtime_of(name)?;
         let runtime = adapter(kind);
         self.update_runtime_shown(by, name, runtime.as_ref(), Confirm::Yes, limit, Some(shown))
@@ -1287,6 +1401,8 @@ impl Engine {
         digest: &str,
         limit: Option<Duration>,
     ) -> Result<Planned<UpdateEnd>> {
+        let record = self.record(name)?;
+        self.check_interrupted_install(name, record.runtime)?;
         let kind = self.runtime_of(name)?;
         self.update_runtime_previewed_with(by, name, adapter(kind).as_ref(), digest, limit)
     }
@@ -1483,6 +1599,8 @@ impl Engine {
         name: &SandboxName,
         confirm: Confirm,
     ) -> Result<Planned<UpdateEnd>> {
+        let record = self.record(name)?;
+        self.check_interrupted_install(name, record.runtime)?;
         let kind = self.runtime_of(name)?;
         self.update_runtime_with(by, name, adapter(kind).as_ref(), confirm)
     }
@@ -1497,6 +1615,8 @@ impl Engine {
         confirm: Confirm,
         limit: Duration,
     ) -> Result<Planned<UpdateEnd>> {
+        let record = self.record(name)?;
+        self.check_interrupted_install(name, record.runtime)?;
         let kind = self.runtime_of(name)?;
         self.update_runtime_limited(by, name, adapter(kind).as_ref(), confirm, Some(limit))
     }
@@ -1594,6 +1714,8 @@ impl Engine {
         shown: Option<&UpdateSeen>,
         claim: &mut Option<super::holder::UpdateClaim>,
     ) -> Result<Planned<UpdateEnd>> {
+        let record = self.record(name)?;
+        self.check_interrupted_install(name, record.runtime)?;
         let kind = self.runtime_of(name)?;
         let active = self.policy(name)?;
         // The update writes no policy and its session runs under the active
@@ -2956,6 +3078,10 @@ impl Engine {
         runtime: &dyn RuntimeAdapter,
     ) -> Result<InstallPlan> {
         let kind = runtime.kind();
+        let record = self.state.get(name)?.ok_or_else(|| Error::NoSuchSandbox {
+            name: name.to_string(),
+        })?;
+        self.check_interrupted_install(name, Some(kind))?;
         let active = self.policy(name)?;
         // The install resolves `policy.toml`, which holds the pending
         // change: it would be in force without the restart it needs.
@@ -2964,9 +3090,6 @@ impl Engine {
                 sandbox: name.to_string(),
             });
         }
-        let record = self.state.get(name)?.ok_or_else(|| Error::NoSuchSandbox {
-            name: name.to_string(),
-        })?;
         if let Some(other) = record.runtime.filter(|a| *a != kind) {
             return Err(Error::Session {
                 what: format!(
@@ -3633,20 +3756,120 @@ impl Engine {
             .join("fresh-install-init")
     }
 
-    /// What a person does about a fresh-install record at `path` enclos
-    /// will not rely on, at planning.
-    fn remove_record_advice(
+    /// What a person does about a fresh-install record enclos will not rely
+    /// on, at planning.
+    fn remove_record_advice(name: &SandboxName, kind: RuntimeKind) -> String {
+        format!(
+            "It is kept as it is, and nothing was changed. {}",
+            interrupted_install_guidance(name, kind)
+        )
+    }
+
+    /// Durable marker written beside the sandbox home right before the
+    /// installer spawns, so a process kill (SIGKILL) or crash while the
+    /// installer runs is detected on the next use.
+    fn write_install_in_progress(
+        &self,
         name: &SandboxName,
         kind: RuntimeKind,
-        path: &Path,
-        settings: &FreshSettings,
-    ) -> String {
-        format!(
-            "It is kept as it is, and nothing was changed. Inspect ~/{} with `enclos connect {name}`, then remove {} before installing again: an install that then finds ~/{} treats it as {kind}'s own and creates nothing there",
-            settings.folder,
-            path.display(),
-            settings.folder
-        )
+        instance_id: &str,
+        attempt_id: &str,
+    ) -> Result<FileId> {
+        let dir = self.open_sandbox_folder(name).map_err(|e| Error::Session {
+            what: format!(
+                "enclos cannot open the folder of sandbox {name} to mark the runtime install ({e}), so the installer did not run; nothing was changed"
+            ),
+        })?;
+        let flags =
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let fd = match rustix::fs::openat(
+            &dir,
+            INSTALL_IN_PROGRESS,
+            flags,
+            Mode::from_raw_mode(0o600),
+        ) {
+            Ok(fd) => fd,
+            Err(Errno::EXIST) => {
+                return Err(Error::Session {
+                    what: interrupted_install_message(name, kind),
+                });
+            }
+            Err(e) => {
+                return Err(Error::Session {
+                    what: format!(
+                        "enclos cannot write the runtime install marker for sandbox {name} ({e}), so the installer did not run; nothing was changed"
+                    ),
+                });
+            }
+        };
+        let mut file = File::from(fd);
+        let id = id_of(&file).map_err(|e| Error::Session {
+            what: format!(
+                "enclos cannot stat the runtime install marker for sandbox {name} ({e}), so the installer did not run"
+            ),
+        })?;
+        let body = format!("runtime={kind}\ninstance_id={instance_id}\nattempt_id={attempt_id}\n");
+        let wrote = file
+            .write_all(body.as_bytes())
+            .and_then(|()| file.sync_all())
+            .and_then(|()| dir.sync_all());
+        if let Err(e) = wrote {
+            self.clear_install_in_progress(name, id);
+            return Err(Error::Session {
+                what: format!(
+                    "enclos cannot sync the runtime install marker for sandbox {name} ({e}), so the installer did not run; nothing was changed"
+                ),
+            });
+        }
+        Ok(id)
+    }
+
+    fn clear_install_in_progress(&self, name: &SandboxName, id: FileId) {
+        let Ok(dir) = self.open_sandbox_folder(name) else {
+            return;
+        };
+        if let Ok(Some((now, _))) = entry_of(&dir, INSTALL_IN_PROGRESS)
+            && now == id
+        {
+            let _ = rustix::fs::unlinkat(&dir, INSTALL_IN_PROGRESS, AtFlags::empty());
+            let _ = dir.sync_all();
+        }
+    }
+
+    pub(super) fn check_interrupted_install(
+        &self,
+        name: &SandboxName,
+        fallback_kind: Option<RuntimeKind>,
+    ) -> Result<()> {
+        let fallback_label = fallback_kind
+            .map(|k| k.to_string())
+            .unwrap_or_else(|| "<runtime>".to_owned());
+        let dir = self.open_sandbox_folder(name).map_err(|e| Error::Session {
+            what: format!(
+                "enclos cannot check whether an earlier runtime install in sandbox {name} was interrupted ({e}), so it cannot tell what state sandbox {name} is in. Nothing was changed. {}",
+                interrupted_install_guidance_for(name, &fallback_label)
+            ),
+        })?;
+        match entry_of(&dir, INSTALL_IN_PROGRESS) {
+            Ok(None) => Ok(()),
+            Ok(Some(_)) => {
+                let runtime_label = read_entry(&dir, INSTALL_IN_PROGRESS, MAX_RECORD)
+                    .ok()
+                    .flatten()
+                    .and_then(|(bytes, _)| parse_install_marker_runtime(&bytes))
+                    .map(|k| k.to_string())
+                    .unwrap_or(fallback_label);
+                Err(Error::Session {
+                    what: interrupted_install_message_for(name, &runtime_label),
+                })
+            }
+            Err(e) => Err(Error::Session {
+                what: format!(
+                    "enclos cannot check whether an earlier runtime install in sandbox {name} was interrupted ({e}), so it cannot tell what state sandbox {name} is in. Nothing was changed. {}",
+                    interrupted_install_guidance_for(name, &fallback_label)
+                ),
+            }),
+        }
     }
 
     /// Opens the sandbox's folder, which holds the fresh-install record and
@@ -3698,7 +3921,7 @@ impl Engine {
         settings: &FreshSettings,
     ) -> Result<Option<FreshInstallRecord>> {
         let path = self.fresh_install_record(name);
-        let advice = || Self::remove_record_advice(name, kind, &path, settings);
+        let advice = || Self::remove_record_advice(name, kind);
         let cannot = |e: std::io::Error| Error::Session {
             what: format!(
                 "enclos cannot read the fresh-install record {} ({e}), so it cannot tell whether it created {kind}'s settings in the sandbox home of {name}. {}",
@@ -3711,11 +3934,10 @@ impl Engine {
         if !left.is_empty() {
             return Err(Error::Session {
                 what: format!(
-                    "an earlier install of a runtime in sandbox {name} left {} beside the fresh-install record {}, while replacing or removing it, so enclos cannot tell what the record says about {kind}'s settings. They are kept as they are, and nothing was changed. Inspect them and ~/{} with `enclos connect {name}`, then remove them and the record before installing again: an install that then finds ~/{} treats it as {kind}'s own and creates nothing there",
+                    "an earlier install of a runtime in sandbox {name} left {} beside the fresh-install record {}, while replacing or removing it, so enclos cannot tell what the record says about {kind}'s settings. They are kept as they are, and nothing was changed. {}",
                     left.join(", "),
                     path.display(),
-                    settings.folder,
-                    settings.folder
+                    interrupted_install_guidance(name, kind)
                 ),
             });
         }
@@ -3844,11 +4066,9 @@ impl Engine {
                 self.write_intent_record(name, &dir, &intent, ops)?;
                 let left = |why: &str| Error::Session {
                     what: format!(
-                        "enclos began creating {kind}'s initial settings {shown} in the sandbox home of {name}, but {why}, so it cannot show what it created there. The installer did not run, and nothing else was changed. {}. Every install refuses it until a person inspects ~/{} with `enclos connect {name}` and removes {} (an install that then finds ~/{} treats it as {kind}'s own and creates nothing there)",
+                        "enclos began creating {kind}'s initial settings {shown} in the sandbox home of {name}, but {why}, so it cannot show what it created there. The installer did not run, and nothing else was changed. {}. {}",
                         self.record_state(name),
-                        settings.folder,
-                        path.display(),
-                        settings.folder
+                        interrupted_install_guidance(name, kind)
                     ),
                 };
                 match create_settings(&dir, &self.sandbox_home(name), &settings, attempt_id, ops) {
@@ -4177,6 +4397,27 @@ impl Engine {
         }
     }
 
+    /// `error`, naming the kept fresh-install record without promising an
+    /// in-place retry when the install was interrupted or its outcome is
+    /// uncertain.
+    fn with_created_note_stopped(
+        &self,
+        name: &SandboxName,
+        kind: RuntimeKind,
+        fresh: &FreshPlan,
+        error: Error,
+    ) -> Error {
+        match fresh {
+            FreshPlan::None => error,
+            FreshPlan::Create(_) | FreshPlan::Created(..) => {
+                let path = self.fresh_install_record(name);
+                Error::Session {
+                    what: format!("{error}. {}", created_record_left_note_stopped(kind, &path)),
+                }
+            }
+        }
+    }
+
     /// Once the runtime is recorded, removes the fresh-install record this
     /// install relies on, `record`, only while it still holds its bytes:
     /// taken aside to a name of this attempt's own, checked, and removed,
@@ -4220,6 +4461,20 @@ impl Engine {
 /// entry an attempt writes or takes aside there is named
 /// `fresh-install-init.<attempt>.<what>`, after the attempt that owns it.
 const RECORD: &str = "fresh-install-init";
+
+/// Marker written in the sandbox's folder right before a runtime installer
+/// spawns and removed only once the installer ends without interruption.
+const INSTALL_IN_PROGRESS: &str = "install-in-progress";
+
+fn parse_install_marker_runtime(bytes: &[u8]) -> Option<RuntimeKind> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    for line in text.lines() {
+        if let Some(value) = line.strip_prefix("runtime=") {
+            return value.trim().parse().ok();
+        }
+    }
+    None
+}
 
 /// The most a fresh-install record holds; one larger is not enclos's.
 const MAX_RECORD: u64 = 4096;

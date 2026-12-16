@@ -155,46 +155,14 @@ pub fn run(
         Planned::Done(end) => end,
     };
     let shown = runtime.display_name();
-    // How the installer ended, and what that leaves recorded: the same in
-    // text and in JSON, since a policy left wider must be said.
-    let ended = end.ended();
-    let after = match end.recorded {
-        Some(kept) => format!(
-            "{} is still recorded as installed, and policy v{} still allows its destinations; its files may be incomplete",
-            kept.display_name(),
-            end.policy
-        ),
-        None => format!(
-            "Nothing is recorded as installed, and policy v{} is in force, with nothing this install allowed for {shown}",
-            end.policy
-        ),
-    };
-    // A failed fresh install keeps the settings enclos created, and their
-    // record, which the next install relies on: say so before "run it again".
-    let left = end
-        .record_left_note(&sandbox)
-        .map(|note| format!(". {note}"))
-        .unwrap_or_default();
     if output::json() {
-        let code = match end.installed {
-            true => exit::OK,
-            false => exit::ERROR,
-        };
-        return Ok(output::conclude(
-            install_json(&sandbox, runtime, &end),
-            code,
-            || {
-                format!(
-                    "the {shown} installer {ended} in sandbox {sandbox}. {after}{left}. Fix the cause, then run `enclos runtime install {runtime} --sandbox {sandbox}` again"
-                )
-            },
-        ));
+        let (doc, code) = install_conclude_json(&sandbox, runtime, &end);
+        output::emit(&doc);
+        return Ok(code);
     }
     super::connect::report_end(&sandbox, &end.end);
     if !end.installed {
-        eprintln!(
-            "enclos: the {shown} installer {ended} in sandbox {sandbox}; its output above says why. {after}{left}. Fix the cause, then run `enclos runtime install {runtime} --sandbox {sandbox}` again."
-        );
+        eprintln!("{}", install_failure_text(&sandbox, runtime, &end));
         return Ok(exit::ERROR);
     }
     let installed = match &end.version {
@@ -351,6 +319,84 @@ fn configure(
 /// (settings it could not create, a session that exited 0 without the
 /// attempt's receipt, a refused record) is an error, whose message names
 /// any record it kept.
+fn install_failure_guidance(
+    sandbox: &SandboxName,
+    runtime: RuntimeKind,
+    end: &enclos::engine::InstallEnd,
+) -> String {
+    if end.is_interrupted() {
+        enclos::engine::interrupted_install_guidance(sandbox, runtime)
+    } else {
+        format!(
+            "Fix the cause, then run `enclos runtime install {runtime} --sandbox {sandbox}` again"
+        )
+    }
+}
+
+fn install_failure_parts(
+    sandbox: &SandboxName,
+    runtime: RuntimeKind,
+    end: &enclos::engine::InstallEnd,
+) -> (String, String, String, String) {
+    let shown = runtime.display_name();
+    let ended = end.ended();
+    let after = match end.recorded {
+        Some(kept) => format!(
+            "{} is still recorded as installed, and policy v{} still allows its destinations; its files may be incomplete",
+            kept.display_name(),
+            end.policy
+        ),
+        None => format!(
+            "Nothing is recorded as installed, and policy v{} is in force, with nothing this install allowed for {shown}",
+            end.policy
+        ),
+    };
+    let left = end
+        .record_left_note(sandbox)
+        .map(|note| format!(". {note}"))
+        .unwrap_or_default();
+    let guidance = install_failure_guidance(sandbox, runtime, end);
+    (ended, after, left, guidance)
+}
+
+fn install_failure_message(
+    sandbox: &SandboxName,
+    runtime: RuntimeKind,
+    end: &enclos::engine::InstallEnd,
+) -> String {
+    let shown = runtime.display_name();
+    let (ended, after, left, guidance) = install_failure_parts(sandbox, runtime, end);
+    format!("the {shown} installer {ended} in sandbox {sandbox}. {after}{left}. {guidance}")
+}
+
+fn install_failure_text(
+    sandbox: &SandboxName,
+    runtime: RuntimeKind,
+    end: &enclos::engine::InstallEnd,
+) -> String {
+    let shown = runtime.display_name();
+    let (ended, after, left, guidance) = install_failure_parts(sandbox, runtime, end);
+    let end_punct = if guidance.ends_with('.') { "" } else { "." };
+    format!(
+        "enclos: the {shown} installer {ended} in sandbox {sandbox}; its output above says why. {after}{left}. {guidance}{end_punct}"
+    )
+}
+
+fn install_conclude_json(
+    sandbox: &SandboxName,
+    runtime: RuntimeKind,
+    end: &enclos::engine::InstallEnd,
+) -> (serde_json::Value, u8) {
+    let code = match end.installed {
+        true => exit::OK,
+        false => exit::ERROR,
+    };
+    let doc = output::with_error(install_json(sandbox, runtime, end), code, || {
+        install_failure_message(sandbox, runtime, end)
+    });
+    (doc, code)
+}
+
 fn install_json(
     sandbox: &SandboxName,
     runtime: RuntimeKind,
@@ -453,7 +499,7 @@ fn update_failure_message(
         },
     };
     format!(
-        "the {shown} updater {ended} in sandbox {sandbox}. Its log is {log_shown} (`enclos logs {sandbox}`). {state_sentence} There is no rollback: fix the cause, then run `enclos runtime update {sandbox}` again."
+        "the {shown} updater {ended} in sandbox {sandbox}. Its log is {log_shown} (`enclos logs {sandbox}`). {state_sentence} There is no rollback: fix the cause, then run `enclos runtime update {sandbox}` again. For an existing sandbox with a runtime or agents, a new sandbox is not a replacement; restoring an existing sandbox is designed separately."
     )
 }
 
@@ -1138,6 +1184,139 @@ mod tests {
         assert!(message.contains("was about to create its initial settings"));
         assert!(message.contains(&format!("then remove {record}")));
         assert!(shown.get("fresh_install_record_left").is_none());
+    }
+
+    #[test]
+    fn interrupted_install_guidance_matches_across_text_json_and_update_cases() {
+        use enclos::engine::{
+            InstallEnd, Left, ServicesAfter, SessionEnd, UpdateEnd, interrupted_install_guidance,
+        };
+        use enclos::error::Error;
+        use std::path::PathBuf;
+        use std::time::Duration;
+
+        let sandbox: SandboxName = "claw".parse().unwrap();
+        let expected = interrupted_install_guidance(&sandbox, RuntimeKind::OpenClaw);
+        let record_path = PathBuf::from("/tmp/enclos/sandboxes/claw/fresh-install-init");
+
+        // Signal-ended and timed-out installers exercise the production JSON
+        // (`install_conclude_json`) and text (`install_failure_text`) paths,
+        // including when a fresh-install record was left, and must never emit
+        // contradictory in-place retry promises.
+        for (signal, stopped_after) in [(Some(9), None), (None, Some(Duration::from_secs(60)))] {
+            let end = InstallEnd {
+                kind: RuntimeKind::OpenClaw,
+                end: SessionEnd {
+                    session: enclos::model::session::SessionId(9),
+                    exit: 137,
+                    signal,
+                    left: Left::Nothing,
+                    notes: Vec::new(),
+                    restarting: false,
+                },
+                installed: false,
+                recorded: None,
+                policy: 1,
+                login: "openclaw".into(),
+                stopped_after,
+                version: None,
+                fresh_default: None,
+                record_left: Some(record_path.clone()),
+            };
+            let (doc, code) = install_conclude_json(&sandbox, RuntimeKind::OpenClaw, &end);
+            assert_eq!(code, exit::ERROR);
+            let json_msg = doc["error"]["message"].as_str().unwrap();
+            let text_msg = install_failure_text(&sandbox, RuntimeKind::OpenClaw, &end);
+
+            for msg in [json_msg, text_msg.as_str()] {
+                assert!(msg.contains(&expected), "{msg}");
+                assert!(msg.contains(&record_path.display().to_string()), "{msg}");
+                assert!(
+                    !msg.contains("runs the installer again"),
+                    "interrupted install must not promise in-place retry: {msg}"
+                );
+                assert!(
+                    !msg.contains("Fix the cause, then run"),
+                    "interrupted install must not promise in-place retry: {msg}"
+                );
+                assert!(!msg.contains("sandbox rm"), "{msg}");
+                assert!(!msg.contains("--yes"), "{msg}");
+                assert!(msg.contains("`enclos sandbox show claw`"), "{msg}");
+                assert!(msg.contains("`enclos policy show claw`"), "{msg}");
+                assert!(
+                    msg.contains("carries over none of claw's policy, secrets, or files"),
+                    "{msg}"
+                );
+                assert!(
+                    msg.contains("`enclos sandbox create <new-sandbox> --template <template>`"),
+                    "{msg}"
+                );
+                assert!(
+                    msg.contains("`enclos runtime install openclaw --sandbox <new-sandbox>`"),
+                    "{msg}"
+                );
+                assert!(msg.contains("not a replacement"), "{msg}");
+                assert!(msg.contains("designed separately"), "{msg}");
+            }
+        }
+
+        // JSON error output carries the exact same guidance text.
+        let err = Error::Session {
+            what: format!(
+                "an earlier runtime install in sandbox claw was interrupted or did not finish cleanly, so enclos cannot tell what state sandbox claw is in. Nothing was changed. {expected}"
+            ),
+        };
+        let shown = output::error(&err, exit::ERROR);
+        let message = shown["error"]["message"].as_str().unwrap();
+        assert_eq!(message, err.to_string());
+        assert!(message.contains(&expected));
+
+        // Runtime update failures exercise the production JSON path and state a
+        // new sandbox is not a replacement for an existing sandbox with a
+        // runtime or agents (not implying only agents).
+        let update_end = UpdateEnd {
+            kind: RuntimeKind::Hermes,
+            updated: false,
+            succeeded: false,
+            before: None,
+            after: None,
+            session: SessionEnd {
+                session: enclos::model::session::SessionId(9),
+                exit: 137,
+                signal: Some(9),
+                left: Left::Nothing,
+                notes: Vec::new(),
+                restarting: false,
+            },
+            release: None,
+            policy: 2,
+            policy_missing: Vec::new(),
+            services: ServicesAfter::NotInstalled,
+            running_work: RunningWork::Count {
+                count: 0,
+                agents: Vec::new(),
+            },
+            stopped_after: None,
+            log: PathBuf::from("/e/logs/claw"),
+            unrecorded: None,
+            services_error: None,
+            cancelled: false,
+        };
+        let update_doc = output::with_error(
+            json!({ "sandbox": "claw", "succeeded": false }),
+            update_code(&update_end),
+            || update_error_message(&update_end, "Hermes", &sandbox, "/e/logs/claw"),
+        );
+        let update_msg = update_doc["error"]["message"].as_str().unwrap();
+        assert!(update_msg.contains(
+            "There is no rollback: fix the cause, then run `enclos runtime update claw` again."
+        ));
+        assert!(update_msg.contains(
+            "For an existing sandbox with a runtime or agents, a new sandbox is not a replacement; restoring an existing sandbox is designed separately."
+        ));
+        assert!(!update_msg.contains("with agents,"));
+        assert!(!update_msg.contains("sandbox rm"));
+        assert!(!update_msg.contains("--yes"));
     }
 
     #[test]

@@ -7381,37 +7381,36 @@ fn a_zero_exit_without_the_installer_running_records_nothing_and_keeps_the_creat
     assert!(!lab.allows("registry.npmjs.org"));
     let created = std::fs::read(lab.home.join(".openclaw/openclaw.json")).unwrap();
     let left = std::fs::read(&record).unwrap();
-
-    // DryRun says it leaves them, and changes nothing.
-    let Planned::DryRun(plan) = lab
-        .engine
-        .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::DryRun)
-        .unwrap()
-    else {
-        panic!("a dry run installed");
-    };
+    let expected = crate::engine::interrupted_install_guidance(&lab.name, RuntimeKind::OpenClaw);
+    assert!(said.contains(&expected), "{said}");
     assert!(
-        plan.changes
-            .iter()
-            .any(|c| c
-                == "leave ~/.openclaw/openclaw.json, which an earlier install created, as it is"),
-        "{:?}",
-        plan.changes
+        !said.contains("runs the installer again"),
+        "uncertain zero-exit must not promise in-place retry: {said}"
     );
-    assert_eq!(std::fs::read(&record).unwrap(), left);
-
-    let end = done(
+    assert!(
         lab.engine
-            .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
-            .unwrap(),
+            .layout
+            .sandbox_dir(lab.name.as_str())
+            .join("install-in-progress")
+            .is_file(),
+        "zero-exit wrapper missing receipt must preserve durable install-in-progress marker"
     );
-    assert!(end.installed);
-    assert_eq!(end.kept(), None);
-    assert_eq!(
-        std::fs::read(lab.home.join(".openclaw/openclaw.json")).unwrap(),
-        created
-    );
-    assert!(!record.exists());
+
+    // Next use (DryRun and Yes) stops with the shared guidance and leaves the
+    // sandbox untouched.
+    for confirm in [Confirm::DryRun, Confirm::Yes] {
+        let retry_err = lab
+            .engine
+            .install_runtime_with(&alice(), &lab.name, &runtime, confirm)
+            .unwrap_err();
+        let retry_said = retry_err.to_string();
+        assert!(retry_said.contains(&expected), "{retry_said}");
+        assert_eq!(std::fs::read(&record).unwrap(), left);
+        assert_eq!(
+            std::fs::read(lab.home.join(".openclaw/openclaw.json")).unwrap(),
+            created
+        );
+    }
     assert!(installer_receipts(&lab.home).is_empty());
 }
 
@@ -7500,21 +7499,27 @@ fn a_crash_after_the_installer_exited_keeps_the_created_settings_for_the_retry()
     );
     assert!(!lab.allows("registry.npmjs.org"));
     assert_eq!(lab.runtime(), None);
+    assert!(
+        lab.engine
+            .layout
+            .sandbox_dir(lab.name.as_str())
+            .join("install-in-progress")
+            .is_file(),
+        "process death before receipt/record commit must preserve durable marker"
+    );
 
     let config = lab.home.join(".openclaw/openclaw.json");
     std::fs::write(&config, "{}").unwrap();
-    let end = done(
-        lab.engine
-            .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
-            .unwrap(),
-    );
-    assert!(end.installed);
-    assert_eq!(
-        end.kept(),
-        Some("browser.extensionRelay.allowLegacyAuth is not set")
-    );
+    let expected = crate::engine::interrupted_install_guidance(&lab.name, RuntimeKind::OpenClaw);
+    for confirm in [Confirm::DryRun, Confirm::Yes] {
+        let err = lab
+            .engine
+            .install_runtime_with(&alice(), &lab.name, &runtime, confirm)
+            .unwrap_err();
+        assert!(err.to_string().contains(&expected), "{err}");
+    }
     assert_eq!(std::fs::read_to_string(&config).unwrap(), "{}");
-    assert!(!record.exists());
+    assert!(record.exists());
     assert_eq!(
         installer_receipts(&lab.home).len(),
         1,
@@ -8608,18 +8613,28 @@ fn a_runtime_record_that_cannot_be_written_leaves_no_destination_in_force() {
         err.to_string().contains("that says enclos created them"),
         "{err}"
     );
-    assert!(String::from_utf8_lossy(&std::fs::read(&record).unwrap()).ends_with("phase=created\n"));
-    let calls = || std::fs::read_to_string(lab.home.join("openclaw-calls")).unwrap_or_default();
-    let writes_before = calls().matches("config set").count();
-
-    let end = done(
-        lab.engine
-            .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
-            .unwrap(),
+    let expected = crate::engine::interrupted_install_guidance(&lab.name, RuntimeKind::OpenClaw);
+    assert!(err.to_string().contains(&expected), "{err}");
+    assert!(
+        !err.to_string().contains("runs the installer again"),
+        "{err}"
     );
-    assert!(end.installed);
-    assert_eq!(calls().matches("config set").count(), writes_before);
-    assert!(!record.exists());
+    assert!(String::from_utf8_lossy(&std::fs::read(&record).unwrap()).ends_with("phase=created\n"));
+    assert!(
+        lab.engine
+            .layout
+            .sandbox_dir(lab.name.as_str())
+            .join("install-in-progress")
+            .is_file(),
+        "failed record commit must preserve durable install-in-progress marker"
+    );
+
+    let retry_err = lab
+        .engine
+        .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
+        .unwrap_err();
+    assert!(retry_err.to_string().contains(&expected), "{retry_err}");
+    assert!(record.exists());
 }
 
 /// The installer session exits 0 without the attempt's receipt, and ending
@@ -9540,7 +9555,11 @@ fn a_failure_or_another_writer_after_the_folder_is_made_leaves_the_intent_for_in
                 said.contains("was about to create its initial settings"),
                 "{at:?}: {said}"
             );
-            assert!(said.contains("enclos connect home"), "{said}");
+            let expected =
+                crate::engine::interrupted_install_guidance(&lab.name, RuntimeKind::OpenClaw);
+            assert!(said.contains(&expected), "{said}");
+            assert!(!said.contains("enclos connect home"), "{said}");
+            assert!(!said.contains("before installing again"), "{said}");
             assert_eq!(std::fs::read(&record).unwrap(), left, "kept byte for byte");
         }
         assert_eq!(home_snapshot(&lab.home), home_before);
@@ -10162,8 +10181,28 @@ fn every_install_needs_its_receipt_whatever_its_settings() {
     assert_eq!(lab.runtime(), None);
     assert!(!lab.allows("registry.npmjs.org"));
     assert!(!lab.engine.fresh_install_record(&lab.name).exists());
+    assert!(
+        lab.engine
+            .layout
+            .sandbox_dir(lab.name.as_str())
+            .join("install-in-progress")
+            .is_file(),
+        "missing receipt on first install must preserve marker"
+    );
+    let expected = crate::engine::interrupted_install_guidance(&lab.name, RuntimeKind::OpenClaw);
+    let blocked = lab
+        .engine
+        .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
+        .unwrap_err();
+    assert!(blocked.to_string().contains(&expected), "{blocked}");
 
-    // A reinstall: the runtime stays recorded, under its destinations.
+    // A reinstall in a separate clean sandbox: the runtime stays recorded,
+    // under its destinations, and the missing-receipt wrapper preserves the
+    // marker so later installs stop with guidance.
+    let lab = Lab::new();
+    let runtime = TestOpenClaw::new(lab._dir.path());
+    std::fs::create_dir(lab.home.join(".openclaw")).unwrap();
+    std::fs::write(lab.home.join(".openclaw/openclaw.json"), "{}").unwrap();
     let end = done(
         lab.engine
             .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
@@ -10187,6 +10226,19 @@ fn every_install_needs_its_receipt_whatever_its_settings() {
         std::fs::read_to_string(lab.home.join(".openclaw/openclaw.json")).unwrap(),
         "{}"
     );
+    assert!(
+        lab.engine
+            .layout
+            .sandbox_dir(lab.name.as_str())
+            .join("install-in-progress")
+            .is_file(),
+        "missing receipt on reinstall must preserve marker"
+    );
+    let blocked = lab
+        .engine
+        .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
+        .unwrap_err();
+    assert!(blocked.to_string().contains(&expected), "{blocked}");
 }
 
 /// The receipt is written without replacing anything: a plain file already
@@ -15529,4 +15581,348 @@ fn a_partly_started_refusal_says_what_it_left_unchanged() {
     assert!(refuse_partly_started(&name, &failed, false).is_ok());
     assert!(refuse_partly_started(&name, &SandboxState::Stopped, true).is_ok());
     assert!(refuse_partly_started(&name, &SandboxState::Running, true).is_ok());
+}
+
+fn snapshot_tree(
+    root: &Path,
+) -> std::collections::BTreeMap<PathBuf, std::result::Result<Vec<u8>, (u64, u32, u64)>> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    fn walk(
+        base: &Path,
+        dir: &Path,
+        out: &mut std::collections::BTreeMap<
+            PathBuf,
+            std::result::Result<Vec<u8>, (u64, u32, u64)>,
+        >,
+    ) {
+        let mut entries: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap())
+            .collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let path = entry.path();
+            let ft = entry.file_type().unwrap();
+            if ft.is_dir() {
+                walk(base, &path, out);
+            } else if ft.is_file() {
+                let rel = path.strip_prefix(base).unwrap().to_path_buf();
+                let value = match std::fs::read(&path) {
+                    Ok(bytes) => Ok(bytes),
+                    Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                        let meta = std::fs::symlink_metadata(&path).unwrap();
+                        Err((meta.len(), meta.permissions().mode(), meta.ino()))
+                    }
+                    Err(e) => panic!("reading {}: {e}", path.display()),
+                };
+                out.insert(rel, value);
+            }
+        }
+    }
+    let mut out = std::collections::BTreeMap::new();
+    walk(root, root, &mut out);
+    out
+}
+
+/// Child helper spawned by
+/// `an_interrupted_install_killed_after_spawn_guides_new_sandbox_and_leaves_old_files_unchanged`.
+/// Skips immediately unless `ENCLOS_KILL_AFTER_SPAWN_LAYOUT` is set.
+#[test]
+fn kill_after_spawn_child_helper() {
+    let Ok(layout_root) = std::env::var("ENCLOS_KILL_AFTER_SPAWN_LAYOUT") else {
+        return;
+    };
+    let proxy = PathBuf::from(std::env::var("ENCLOS_KILL_AFTER_SPAWN_PROXY").unwrap());
+    let script_dir = PathBuf::from(std::env::var("ENCLOS_KILL_AFTER_SPAWN_DIR").unwrap());
+    let name: SandboxName = std::env::var("ENCLOS_KILL_AFTER_SPAWN_SANDBOX")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let engine = super::engine_on(
+        vec![Box::new(FakeBackend::available(BackendKind::Seatbelt))],
+        crate::layout::Layout::at(PathBuf::from(layout_root)),
+    )
+    .with_exe(proxy);
+    let hang_after_spawn = "#!/bin/sh\n\
+printf 'partial-bytes-from-killed-installer\\n' > \"$HOME/partial-install.txt\"\n\
+printf '%s\\n' \"$$\" > \"$HOME/installer-spawned.part\"\n\
+mv \"$HOME/installer-spawned.part\" \"$HOME/installer-spawned\"\n\
+exec /bin/sleep 60\n";
+    let runtime = TestRuntime::new(&script_dir, hang_after_spawn);
+    let _ = engine.install_runtime_with(&alice(), &name, &runtime, Confirm::Yes);
+}
+
+/// Real process kill (SIGKILL) after the fixture installer spawns leaves the
+/// interrupted-install marker on disk; the next use stops with the supported
+/// new-sandbox guidance, installing into a new uniquely named sandbox with a
+/// fixture runtime succeeds, and every file in the old sandbox remains
+/// byte-for-byte unchanged. Uses a fixture runtime (never a real runtime
+/// installer).
+#[test]
+fn an_interrupted_install_killed_after_spawn_guides_new_sandbox_and_leaves_old_files_unchanged() {
+    use std::os::unix::process::ExitStatusExt;
+    use std::time::{Duration, Instant};
+
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let lab = Lab::new();
+    let sentinel = lab.home.join("user-notes.txt");
+    std::fs::write(&sentinel, b"keep-me-byte-for-byte\n").unwrap();
+
+    let script_dir = lab._dir.path().join("child-runtime");
+    std::fs::create_dir_all(&script_dir).unwrap();
+    let layout_root = lab.engine.layout.data().to_path_buf();
+    let proxy = lab._dir.path().join("proxy.sh");
+
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "engine::tests::runtime::kill_after_spawn_child_helper",
+            "--nocapture",
+        ])
+        .env("ENCLOS_KILL_AFTER_SPAWN_LAYOUT", &layout_root)
+        .env("ENCLOS_KILL_AFTER_SPAWN_PROXY", &proxy)
+        .env("ENCLOS_KILL_AFTER_SPAWN_DIR", &script_dir)
+        .env("ENCLOS_KILL_AFTER_SPAWN_SANDBOX", lab.name.as_str())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let spawned_file = lab.home.join("installer-spawned");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !spawned_file.is_file() {
+        assert!(
+            Instant::now() < deadline,
+            "fixture installer did not spawn in time"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let installer_pid: i32 = std::fs::read_to_string(&spawned_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+
+    // Real SIGKILL of the enclos process after the installer has spawned.
+    child.kill().unwrap();
+    let status = child.wait().unwrap();
+    assert_eq!(
+        status.signal(),
+        Some(9),
+        "expected SIGKILL (9), got status {status:?}"
+    );
+
+    // Clean up the sleeping fixture installer so no process leaks.
+    let _ = std::process::Command::new("/bin/kill")
+        .args(["-9", &installer_pid.to_string()])
+        .status();
+
+    let old_dir = lab.engine.layout.sandbox_dir(lab.name.as_str());
+    assert!(
+        old_dir.join("install-in-progress").is_file(),
+        "expected durable install-in-progress marker after SIGKILL"
+    );
+    assert!(lab.home.join("partial-install.txt").is_file());
+    let before = snapshot_tree(&old_dir);
+
+    // Next use (both normal install and --dry-run) must stop and emit the
+    // exact supported new-sandbox guidance.
+    let expected_guidance =
+        crate::engine::interrupted_install_guidance(&lab.name, RuntimeKind::Hermes);
+    for confirm in [Confirm::DryRun, Confirm::Yes] {
+        let err = lab
+            .install(INSTALLS, confirm)
+            .expect_err("next install after SIGKILL must stop");
+        let said = err.to_string();
+        assert!(said.contains(&expected_guidance), "{said}");
+        assert!(said.contains("Leave sandbox home untouched and do not remove it."));
+        assert!(said.contains("`enclos sandbox show home`"));
+        assert!(said.contains("`enclos policy show home`"));
+        assert!(said.contains("carries over none of home's policy, secrets, or files"));
+        assert!(said.contains("`enclos sandbox create <new-sandbox> --template <template>`"));
+        assert!(said.contains("`enclos runtime install hermes --sandbox <new-sandbox>`"));
+        assert!(said.contains("not a replacement"));
+        assert!(said.contains("designed separately"));
+        assert!(!said.contains("sandbox rm"), "{said}");
+        assert!(!said.contains("--yes"), "{said}");
+    }
+
+    // Follow the guidance: inspect old sandbox backend/policy, create a new
+    // uniquely named sandbox, and install the fixture runtime there.
+    let old_view = lab.engine.show_sandbox(&lab.name).unwrap();
+    let _old_policy = lab.engine.policy(&lab.name).unwrap();
+    let fresh_name: SandboxName = "fresh-lab".parse().unwrap();
+    done(
+        lab.engine
+            .create_sandbox(
+                &alice(),
+                crate::engine::SandboxSpec {
+                    name: fresh_name.clone(),
+                    backend: old_view.record.backend,
+                    template: old_view.record.created_from,
+                },
+                Confirm::Yes,
+            )
+            .unwrap(),
+    );
+    let working = TestRuntime::new(lab._dir.path(), INSTALLS);
+    let end = done(
+        lab.engine
+            .install_runtime_with(&alice(), &fresh_name, &working, Confirm::Yes)
+            .unwrap(),
+    );
+    assert!(end.installed);
+    assert_eq!(
+        lab.engine.runtime(&fresh_name).unwrap(),
+        Some(RuntimeKind::Hermes)
+    );
+
+    // Every file in the old sandbox must be byte-for-byte unchanged.
+    let after = snapshot_tree(&old_dir);
+    assert_eq!(
+        after, before,
+        "old sandbox files changed after next-use guidance and new-sandbox install"
+    );
+    assert_eq!(lab.runtime(), None);
+}
+
+/// A sandbox marked with a durable `install-in-progress` marker must be
+/// refused with shared guidance before any mutation in install (including
+/// legacy policy recovery and pending-policy short-circuit), start, session
+/// activation (`connect`/`exec`), and update.
+#[test]
+fn marked_sandbox_blocks_install_start_sessions_and_update_without_mutation() {
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let lab = Lab::new();
+    let current = lab
+        .engine
+        .policy(&lab.name)
+        .unwrap()
+        .snapshot
+        .inputs
+        .enclos_version;
+    // Sets up both a legacy interrupted install policy AND a pending policy to
+    // ensure neither legacy policy recovery nor PolicyPending short-circuit
+    // runs ahead of the durable interrupted-install marker.
+    let _ = interrupted_with_pending(&lab, &current);
+
+    let old_dir = lab.engine.layout.sandbox_dir(lab.name.as_str());
+    std::fs::write(
+        old_dir.join("install-in-progress"),
+        "runtime=openclaw\ninstance_id=test\nattempt_id=test\n",
+    )
+    .unwrap();
+
+    let before_files = snapshot_tree(&old_dir);
+    let before_policy = lab.engine.policy(&lab.name).unwrap();
+    assert!(before_policy.snapshot.inputs.adapter.is_some());
+    assert!(before_policy.pending.is_some());
+
+    let expected = crate::engine::interrupted_install_guidance(&lab.name, RuntimeKind::OpenClaw);
+    let runtime = TestOpenClaw::new(lab._dir.path());
+
+    // Install (DryRun and Yes) must stop with shared guidance, without
+    // returning PolicyPending and without revoking legacy policy.
+    for confirm in [Confirm::DryRun, Confirm::Yes] {
+        let err = lab
+            .engine
+            .install_runtime_with(&alice(), &lab.name, &runtime, confirm)
+            .unwrap_err();
+        let said = err.to_string();
+        assert!(said.contains(&expected), "{confirm:?}: {said}");
+        assert!(!matches!(err, Error::PolicyPending { .. }), "{err:?}");
+    }
+
+    // Start must stop with shared guidance.
+    let err = lab.engine.start_sandbox(&alice(), &lab.name).unwrap_err();
+    assert!(err.to_string().contains(&expected), "{err}");
+
+    // Session activation (connect and exec, DryRun and Yes) must stop with
+    // shared guidance and must not revoke legacy policy or mark sandbox Failed.
+    for confirm in [Confirm::DryRun, Confirm::Yes] {
+        let err = lab
+            .engine
+            .connect(&alice(), &lab.name, vec!["/usr/bin/true".into()], confirm)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains(&expected),
+            "connect {confirm:?}: {err}"
+        );
+        let err = lab
+            .engine
+            .exec(&alice(), &lab.name, vec!["/usr/bin/true".into()], confirm)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains(&expected),
+            "exec {confirm:?}: {err}"
+        );
+    }
+
+    // Update preflight and update (DryRun and Yes) must stop with shared guidance.
+    let err = lab.engine.update_preflight(&lab.name).unwrap_err();
+    assert!(err.to_string().contains(&expected), "preflight: {err}");
+    for confirm in [Confirm::DryRun, Confirm::Yes] {
+        let err = lab
+            .engine
+            .update_runtime(&alice(), &lab.name, confirm)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains(&expected),
+            "update {confirm:?}: {err}"
+        );
+    }
+
+    // Nothing was mutated: files, active policy (including legacy adapter),
+    // pending policy, and sandbox state are unchanged.
+    assert_eq!(snapshot_tree(&old_dir), before_files);
+    let after_policy = lab.engine.policy(&lab.name).unwrap();
+    assert_eq!(after_policy.version, before_policy.version);
+    assert!(after_policy.snapshot.inputs.adapter.is_some());
+    assert!(after_policy.pending.is_some());
+    assert_eq!(lab.runtime(), None);
+}
+
+/// When an interrupted (signal/timeout) installer also hits a cleanup failure,
+/// the returned CleanupFailed error includes the shared guidance and does not
+/// promise an in-place retry, while preserving the durable marker.
+#[test]
+fn interrupted_install_cleanup_failure_includes_shared_guidance_without_in_place_retry() {
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut lab = Lab::new();
+    let runtime = TestOpenClaw::new(lab._dir.path());
+    let record = lab.engine.fresh_install_record(&lab.name);
+    lab.engine.audit = Box::new(FinishFailingAudit {
+        inner: crate::audit::jsonl::JsonlAuditLog::new(lab.engine.layout.audit_log()),
+        failed: "runtime install failed",
+        entry: std::cell::Cell::new(None),
+        done: std::cell::Cell::new(false),
+    });
+    let mut ops = crate::engine::runtime::FreshInstallOps::real();
+    ops.installer_command = Some(Box::new(|_| {
+        SandboxCommand::from_words(&["/bin/sh", "-c", "kill -KILL $$"])
+    }));
+    let err = lab
+        .engine
+        .install_runtime_with_ops(&alice(), &lab.name, &runtime, Confirm::Yes, &mut ops)
+        .unwrap_err();
+    drop(ops);
+    assert!(matches!(err, Error::CleanupFailed { .. }), "{err:?}");
+    let said = err.to_string();
+    let expected = crate::engine::interrupted_install_guidance(&lab.name, RuntimeKind::OpenClaw);
+    assert!(said.contains(&expected), "{said}");
+    assert!(said.contains(&record.display().to_string()), "{said}");
+    assert!(
+        !said.contains("runs the installer again"),
+        "interrupted cleanup failure must not promise in-place retry: {said}"
+    );
+    assert!(
+        lab.engine
+            .layout
+            .sandbox_dir(lab.name.as_str())
+            .join("install-in-progress")
+            .is_file(),
+        "signalled install with cleanup failure must preserve durable marker"
+    );
 }
