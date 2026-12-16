@@ -642,7 +642,7 @@ fn authorize_board_write(
         }
     })?;
     let reason = format!(
-        "{} {} {method} {route}",
+        "Request from sandbox-served board content in a paired browser session (human intent unverified): {} {} {method} {route}",
         grant.request.agent, grant.request.task
     );
     store
@@ -1176,7 +1176,9 @@ mod tests {
         assert_eq!(writes[0].person.as_deref(), Some("owner@example.com"));
         assert_eq!(
             writes[0].reason.as_deref(),
-            Some("lab/main review/t1 PATCH /api/plugins/kanban/tasks/t1")
+            Some(
+                "Request from sandbox-served board content in a paired browser session (human intent unverified): lab/main review/t1 PATCH /api/plugins/kanban/tasks/t1"
+            )
         );
         store.remove_device("phone").unwrap();
         assert!(get(cookie).starts_with("HTTP/1.1 403"));
