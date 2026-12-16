@@ -577,8 +577,6 @@ impl Engine {
     /// join one: one installed after that listing was installed since.
     fn start_checks(&self, name: &SandboxName, list_holder: bool) -> Result<StartChecks> {
         self.require_sandbox(name)?;
-        let record = self.record(name)?;
-        self.check_interrupted_install(name, record.runtime)?;
         // Before anything is stopped: an unavailable manager (no login
         // session, another system) would leave the sandbox with nothing.
         self.services.available()?;
@@ -589,6 +587,7 @@ impl Engine {
         // refused here, before anything is removed, rather than at each
         // start with only the service's log to say why. Each start checks
         // them again, under the service manager's own hard limit.
+        let record = self.record(name)?;
         self.launch_limits(&record, &self.active_policy(name)?.1.policy)?;
         let holder_installed = match list_holder && self.holder_of(record.backend).is_some() {
             true => self.unit_installed(name, Unit::Holder)?,

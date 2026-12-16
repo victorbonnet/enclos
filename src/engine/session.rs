@@ -297,8 +297,6 @@ impl Engine {
         ) -> Result<()>,
         spawned: &mut bool,
     ) -> Result<(SessionEnd, bool)> {
-        let record = self.record(name)?;
-        self.check_interrupted_install(name, record.runtime)?;
         let (command, reads) = command.into_parts();
         let summary = |started: &Started<KeepWaiting>| format!("session {}", started.session.id);
         let me = std::process::id();
@@ -317,8 +315,6 @@ impl Engine {
             unreachable,
             prepared: keep_waiting,
         } = self.write(by, audit_name, Some(name.to_string()), summary, |lock| {
-            let record = self.record(name)?;
-            self.check_interrupted_install(name, record.runtime)?;
             // Never under a runtime's layer with no such runtime recorded,
             // which an interrupted install of an earlier enclos left.
             self.revoke_abandoned_install_policy(lock, by, name)?;
@@ -1109,7 +1105,6 @@ impl Engine {
         let record = self.state.get(name)?.ok_or_else(|| Error::NoSuchSandbox {
             name: name.to_string(),
         })?;
-        self.check_interrupted_install(name, record.runtime)?;
         let (version, _) = self.active_policy(name)?;
         let mut changes = Vec::new();
         let mut starts_services = false;

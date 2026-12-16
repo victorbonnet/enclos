@@ -349,7 +349,6 @@ impl Engine {
             return Err(Error::Session { what });
         }
         let mut record = self.record(name)?;
-        self.check_interrupted_install(name, record.runtime)?;
         let mut compiled = self.compile_policy(name, record.proxy_port)?;
         // A service's `launch` waited for both before it took the lock.
         if starting.starts_as_a_command() {
