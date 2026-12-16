@@ -111,39 +111,58 @@ fn a_deny_entry_where_an_absolute_link_leads_is_masked_after_the_bind() {
     assert!(mask > bound, "{args:?}");
 }
 
+/// `~/work -> <between> -> ~/project`, with the link between made at
+/// `between`: the session is refused, naming the folder `~/work` reaches
+/// and the link it would not find in the sandbox.
+fn assert_refused_through(home: &Home, project: &Path, between: &Path, denied: Vec<PathBuf>) {
+    let alias = home.at("work");
+    symlink(project, between).unwrap();
+    let _ = std::fs::remove_file(&alias);
+    symlink(between, &alias).unwrap();
+    let c = compiled(
+        home,
+        Lists {
+            denied,
+            workspaces: vec![alias.clone()],
+            ..Lists::default()
+        },
+    );
+    let why = read(home, &c, None).unwrap_err().to_string();
+    let said = format!(
+        "workspace {} leads to {} through the link {},",
+        text(&alias),
+        text(project),
+        text(between)
+    );
+    assert!(why.contains(&said), "{why}");
+}
+
+/// `~/work -> /tmp/<link> -> ~/project`: the workspace is bound at
+/// `~/project`, and a link between under `/tmp` is not there in the
+/// sandbox, whose `/tmp` is a tmpfs of its own, so `~/work` would lead
+/// nowhere. Linux only: the host's `/tmp` is a link to `/private/tmp` on
+/// macOS, so the path the link resolves to is not under `/tmp`.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_workspace_through_a_link_under_the_sandboxs_own_tmp_is_refused() {
+    let home = Home::new();
+    let project = home.folder("project");
+    let tmp = tempfile::tempdir_in("/tmp").unwrap();
+    let in_tmp = real_path(tmp.path()).join("work-link");
+    assert_refused_through(&home, &project, &in_tmp, vec![]);
+}
+
 /// `~/work -> <link> -> ~/project`: the workspace is bound at `~/project`,
-/// and a link between that lies under the sandbox's own `/tmp`, or that a
-/// deny entry hides, is not there in the sandbox, so `~/work` would lead
-/// nowhere. The session is refused, naming the folder it reaches.
+/// and a link between that a deny entry hides is not there in the sandbox,
+/// so `~/work` would lead nowhere. The session is refused, naming the
+/// folder it reaches; a link the sandbox sees between is followed.
 #[test]
 fn a_workspace_through_a_link_the_sandbox_does_not_see_is_refused() {
     let home = Home::new();
     let project = home.folder("project");
     let alias = home.at("work");
-    let tmp = tempfile::tempdir_in("/tmp").unwrap();
-    let in_tmp = real_path(tmp.path()).join("work-link");
     let hidden = home.folder(".secret").join("work-link");
-    for (between, denied) in [(&in_tmp, vec![]), (&hidden, vec![home.at(".secret")])] {
-        symlink(&project, between).unwrap();
-        let _ = std::fs::remove_file(&alias);
-        symlink(between, &alias).unwrap();
-        let c = compiled(
-            &home,
-            Lists {
-                denied,
-                workspaces: vec![alias.clone()],
-                ..Lists::default()
-            },
-        );
-        let why = read(&home, &c, None).unwrap_err().to_string();
-        let said = format!(
-            "workspace {} leads to {} through the link {},",
-            text(&alias),
-            text(&project),
-            text(between)
-        );
-        assert!(why.contains(&said), "{why}");
-    }
+    assert_refused_through(&home, &project, &hidden, vec![home.at(".secret")]);
     // A link the sandbox sees between is followed as on the host.
     let seen = home.at("seen-link");
     symlink(&project, &seen).unwrap();
