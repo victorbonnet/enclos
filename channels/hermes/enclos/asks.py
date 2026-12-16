@@ -24,8 +24,8 @@ the hold again (`apply_kept`). Neither local admission path confirms delivery.
 
 Hermes workers can pull local submission status using `enclos_ask_status`.
 Queued means admitted locally, deferred means processing must retry, applied
-means the ask was saved for its original hold, and refused means that hold
-ended before the ask was saved. Terminal records are kept for seven days
+means the ask was saved for its original hold, and refused means it could
+not be applied. File submissions can also report an unconfirmed bridge outcome. Terminal records are kept for seven days
 and pending records keep their slots until processed.
 This is pull-only and does not establish timely wake, app receipt, phone
 delivery, viewing, or the cause of the original incident. OpenClaw held-task
@@ -41,19 +41,30 @@ import asyncio
 import contextlib
 import json
 import logging
+import mimetypes
 import os
+import re
+import stat
 import tempfile
 import threading
 import time
 import uuid
 from typing import Any, Callable, Optional
 
-from . import drops, held_tasks, visible
+from . import drops, held_tasks, protocol, visible
+
+MAX_ATTACHMENTS = 4
+MAX_FILE_BYTES = 25 * 1024 * 1024
+ATTACHMENT_CAPABILITY = "held_task_attachments.v1"
+ATTACHMENT_CAPABILITIES = {ATTACHMENT_CAPABILITY, "held_tasks", "held_task_decisions", "hold_episodes"}
+_STAGED_NAME = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?:\.[a-z0-9]{1,9})?")
+_REPLY_SECONDS = 30
+LEGACY_FILES_WARNING = "Files cannot be shown with this question."
 
 logger = logging.getLogger(__name__)
 
 _PULL_ONLY = (
-    "Hermes only. Status is pull-only and reports local processing. It does not confirm a timely wake, "
+    "Hermes only. Status is pull-only and reports submission processing. It does not confirm a timely wake, "
     "app receipt, phone delivery, or viewing, and is not evidence of the original incident cause."
 )
 
@@ -90,6 +101,7 @@ class Asks:
         self.path = path
         self._lock = threading.Lock()
         self._had_file = False
+        self.episodes = False
         # This process's writes of asks, counted (`mark`), and the count at
         # each task's latest one: what tells an ask kept after a reading
         # began from one kept before, which no wall clock can (it can be set
@@ -145,27 +157,43 @@ class Asks:
             raise
 
     def put(self, task: str, since: int, ask: dict[str, Any], hold: Optional[int] = None, *,
-            submission: Optional[str] = None) -> None:
+            submission: Optional[str] = None, expected_mark: Optional[int] = None, had_files: bool = False) -> None:
         """Keeps `ask` for `task`'s hold since `since`, whose event is `hold`
         (`held_tasks.HOLD`, None when the board has none), replacing any
         earlier one, stamped `asked` so the same words asked again read as a
         new question to the bridge."""
         with self._lock:
             data = self._read()
+            if expected_mark is not None and self._written.get(task, 0) > expected_mark:
+                if data.pop("\nfiles:" + task, None) is not None:
+                    self._write(data)
+                return
             now = time.time()
             before = data.get(task)
             # What else was kept for this very hold (`record`, `attach`) stays.
             marks = ({"shown": True}
                      if before is not None and _same_hold(before, since, hold)
                      and before.get("shown") is True else {})
-            data[task] = {"since": since, **_hold(hold), "at": now, "ask": {**ask, "asked": int(now * 1000)},
-                          **marks}
+            data[task] = {"since": since, **_hold(hold), "at": now, "ask": {"asked": int(now * 1000), **ask},
+                          **marks, **({"had_files": True} if had_files else {})}
             if submission is not None:
                 # The receipt is saved atomically with the ask and survives
                 # pruning, settling, or replacement of the task's question.
                 data["\n" + submission] = {"task": task, "since": since, **_hold(hold)}
+            data.pop("\nfiles:" + task, None)
             self._write(data)
             self._wrote(task)
+
+    def file_pending(self, identity: dict[str, Any], pending: bool) -> None:
+        """Fence ordinary projections while publication could be unresolved."""
+        with self._lock:
+            data = self._read()
+            key = "\nfiles:" + identity["task"]
+            if pending:
+                data[key] = identity
+            elif data.pop(key, None) is None:
+                return
+            self._write(data)
 
     def receipt(self, submission: str, identity: dict[str, Any]) -> bool:
         with self._lock:
@@ -199,6 +227,7 @@ class Asks:
             kept = {**kept, **_hold(hold)}
             kept["ask"]["settled"] = True
             data[task] = kept
+            data.pop("\nfiles:" + task, None)
             self._write(data)
             self._wrote(task)
 
@@ -232,6 +261,13 @@ class Asks:
             matching: dict[str, dict[str, Any]] = {}
             kept: dict[str, Any] = {}
             for task, value in data.items():
+                if task.startswith("\nfiles:"):
+                    entry = current.get(value["task"])
+                    if entry is not None and _same_hold(value, entry["since"], entry.get(held_tasks.HOLD)):
+                        raise OSError("the previous file submission has an unknown bridge outcome")
+                    if not prune:
+                        kept[task] = value
+                    continue
                 if task.startswith("\n"):
                     kept[task] = value
                     continue
@@ -265,12 +301,17 @@ class Asks:
                         self._written.pop(task, None)
 
         def annotated(entry: dict[str, Any]) -> dict[str, Any]:
+            if self.episodes and entry.get(held_tasks.HOLD) and entry["since"] > 0:
+                entry = {**entry, "episode": {
+                    "id": f'e:{entry[held_tasks.HOLD]}', "started_at": entry["since"],
+                    "reminder_eligible": False}}
             value = matching.get(entry["task"])
             if value is None:
                 return entry
             extra: dict[str, Any] = {}
             if isinstance(value.get("ask"), dict):
-                extra["ask"] = value["ask"]
+                ask = value["ask"]
+                extra["ask"] = _legacy_ask(ask) if value.get("had_files") and not self.episodes else ask
             if value.get("shown") is True:
                 extra[held_tasks.SHOWN] = True
             return {**entry, **extra}
@@ -409,7 +450,7 @@ def validate(args: dict[str, Any]) -> tuple[str, dict[str, Any]]:
 MAX_KEPT = 50
 MAX_SUBMISSIONS = 500
 STATUS_RETENTION = 7 * 24 * 60 * 60
-_TERMINAL = ("applied", "refused")
+_TERMINAL = ("applied", "refused", "unconfirmed")
 
 
 def _identity(record: dict[str, Any]) -> dict[str, Any]:
@@ -437,7 +478,7 @@ def _status(path: str) -> Optional[dict[str, Any]]:
     try:
         _identity(record)
         state = record["status"]
-        if state == "deferred" and "finished" not in record:
+        if state in ("deferred", "sending") and "finished" not in record:
             return record
         if state in _TERMINAL and type(record.get("finished")) is int and record["finished"] >= 0:
             return record
@@ -474,7 +515,76 @@ def _reserve_status(folder: str) -> None:
         raise OSError("the local submission status store is full")
 
 
-def _put_ask(asks: "Asks", entry: dict[str, Any], ask: dict[str, Any]) -> None:
+def _legacy_ask(ask: dict[str, Any]) -> dict[str, Any]:
+    room = MAX_BLOCKED_CHARS - len(LEGACY_FILES_WARNING) - 1
+    return {**ask, "blocked": LEGACY_FILES_WARNING + "\n" + ask["blocked"][:room]}
+
+
+def _stage_strict(socket: str, path: str) -> dict[str, Any]:
+    """Copy to outgoing media, enforcing the limit on the bytes actually read."""
+    name = os.path.basename(path)
+    media = os.path.join(os.path.dirname(socket), "media")
+    extension = os.path.splitext(name)[1].lower()[:10]
+    file = str(uuid.uuid4()) + (extension if re.fullmatch(r"\.[a-z0-9]{1,9}", extension) else "")
+    target_path = os.path.join(media, file)
+    created = False
+    complete = False
+    reason = "could not be read"
+    try:
+        # Nonblocking open also handles a file replaced by a FIFO before open.
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as source:
+            info = os.fstat(source.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError("not a regular file")
+            if info.st_size > MAX_FILE_BYTES:
+                raise ValueError("larger than 25 MiB")
+            reason = "could not be saved"
+            os.makedirs(media, mode=0o700, exist_ok=True)
+            fd = os.open(target_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            created = True
+            with os.fdopen(fd, "wb") as target:
+                size = 0
+                while True:
+                    reason = "could not be read"
+                    chunk = source.read(min(1024 * 1024, MAX_FILE_BYTES + 1 - size))
+                    if not chunk:
+                        break
+                    size += len(chunk)
+                    if size > MAX_FILE_BYTES:
+                        raise ValueError("larger than 25 MiB")
+                    reason = "could not be saved"
+                    target.write(chunk)
+                reason = "could not be saved"
+                target.flush()
+                os.fsync(target.fileno())
+        mime = mimetypes.guess_type(name)[0] or "application/octet-stream"
+        complete = True
+        return {"status": "ready", **protocol.attachment(file, mime, name, size)}
+    except FileNotFoundError:
+        raise ValueError(f"File {name!r}: {'missing' if reason == 'could not be read' else reason}") from None
+    except (OSError, ValueError) as error:
+        if isinstance(error, ValueError) and str(error) in ("larger than 25 MiB", "not a regular file"):
+            reason = str(error)
+        raise ValueError(f"File {name!r}: {reason}") from None
+    finally:
+        if created and not complete:
+            _discard_staged(socket, [{"file": file}])
+
+
+def _discard_staged(socket: str, files: list) -> None:
+    for item in files:
+        name = item.get("file") if isinstance(item, dict) else None
+        if isinstance(name, str) and _STAGED_NAME.fullmatch(name):
+            try:
+                os.unlink(os.path.join(os.path.dirname(socket), "media", name))
+            except FileNotFoundError:
+                pass
+            except OSError:
+                logger.warning("Could not remove a staged held-question file", exc_info=True)
+
+
+def _put_ask(asks: Asks, entry: dict[str, Any], ask: dict[str, Any]) -> None:
     asks.put(entry["task"], entry["since"], ask, hold=entry.get(held_tasks.HOLD))
 
 
@@ -518,6 +628,183 @@ def apply(asks: "Asks", record: dict[str, Any], held: dict[str, dict[str, Any]])
         raise ValueError("neither an ask nor an answer")
 
 
+class AttachmentManager(held_tasks.Manager):
+    """Serializes file publication with the normal held-task snapshots."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.files_supported = False
+        self._file_replies: dict[str, asyncio.Future] = {}
+        self.submission_lock = asyncio.Lock()
+
+    def file_reply(self, of: Optional[str], error: Optional[str] = None) -> None:
+        reply = self._file_replies.get(of)
+        if reply is not None and not reply.done():
+            reply.set_result(error)
+
+    def stop(self) -> None:
+        super().stop()
+        for reply in self._file_replies.values():
+            if not reply.done():
+                reply.set_exception(ConnectionError("the bridge disconnected"))
+
+    async def _exchange(self, message: dict[str, Any]) -> None:
+        reason = protocol.unsendable(message)
+        if reason:
+            raise ValueError(reason)
+        reply = asyncio.get_running_loop().create_future()
+        self._file_replies[message["id"]] = reply
+        try:
+            async with asyncio.timeout(_REPLY_SECONDS):
+                if not await self.write(message):
+                    raise ConnectionError("the bridge write was unconfirmed")
+                error = await reply
+            if error is not None:
+                raise ValueError(error)
+        finally:
+            self._file_replies.pop(message["id"], None)
+            if reply.done() and not reply.cancelled():
+                reply.exception()
+
+    async def publish_files(self, identity: dict[str, Any], wanted: dict[str, Any], files: list) -> None:
+        task, since, hold = identity["task"], identity["since"], identity["hold"]
+        async with self._loop_lock():
+            connection = self._connection
+            observed_at = time.time()
+            mark = self.asks.mark()
+            reading = await asyncio.to_thread(held_tasks._fresh, self.board.read, self.agent)
+            if not getattr(reading, "current", getattr(self.board, "current", False)):
+                raise drops.Deferred
+            entry = next((entry for entry in reading if entry["task"] == task), None)
+            if (entry is None or entry.get(held_tasks.DISPLAY_ONLY)
+                    or not _same_hold(identity, entry["since"], entry.get(held_tasks.HOLD))):
+                raise ValueError("the task's hold changed. No new question was sent.")
+            projection = await asyncio.to_thread(self.asks.attach, reading, observed_at, False)
+            if connection != self._connection:
+                raise drops.Deferred
+            for item in projection:
+                if item["task"] == task:
+                    item.pop(held_tasks.WOKEN, None)
+                    item["decision_owner"] = item["waits_on"] = "person"
+            tasks = held_tasks.for_the_person(self._judge(projection))
+            target = next(item for item in tasks if item["task"] == task)
+            if len(tasks) > held_tasks.MAX_TASKS or "episode" not in target:
+                raise ValueError("the bridge needs a complete held-task snapshot with the current hold episode")
+            tasks.sort(key=lambda item: {"person": 0, "unknown": 1, "team": 2}.get(item.get("decision_owner"), 1))
+            self._snapshot_revision += 1
+            base = protocol.held_task_snapshot(self._snapshot_revision, int(observed_at), tasks)
+            try:
+                await self._exchange(base)
+            except (TimeoutError, ConnectionError):
+                raise drops.Deferred from None
+            # The baseline was acknowledged. Do not bind the candidate to a
+            # newer revision or a new hold that appeared while it was in flight.
+            reading = await asyncio.to_thread(held_tasks._fresh, self.board.read, self.agent)
+            if connection != self._connection or not getattr(reading, "current", getattr(self.board, "current", False)):
+                raise drops.Deferred
+            if not any(item["task"] == task and not item.get(held_tasks.DISPLAY_ONLY)
+                       and _same_hold(identity, item["since"], item.get(held_tasks.HOLD))
+                       and item["revision"] == target["revision"] for item in reading):
+                raise ValueError("the task's hold changed. No new question was sent.")
+            before = (target.get("ask") or {}).get("asked", 0)
+            stamp = int(time.time() * 1000)
+            ask = {**wanted, "asked": stamp + (stamp == before)}
+            next_tasks = [{**item, "ask": ask} if item is target else item for item in tasks]
+            self._snapshot_revision += 1
+            message = protocol.message(
+                "held_tasks.attachments", base_revision=base["revision"], task=task, files=files,
+                snapshot={"revision": self._snapshot_revision,
+                          "observed_at": int(time.time()), "tasks": next_tasks})
+            try:
+                await asyncio.to_thread(self.asks.file_pending, identity, True)
+            except OSError:
+                raise drops.Deferred from None
+            try:
+                await self._exchange(message)
+            except ValueError:
+                try:
+                    await asyncio.to_thread(self.asks.file_pending, identity, False)
+                except OSError:
+                    logger.warning("Could not clear the held question's publication marker", exc_info=True)
+                raise
+            await asyncio.to_thread(self.asks.put, task, since, ask, hold,
+                                    expected_mark=mark, had_files=bool(files))
+            self.poke()
+
+
+def _validate_staged(files: Any) -> None:
+    if not isinstance(files, list) or len(files) > MAX_ATTACHMENTS:
+        raise ValueError("invalid staged file count")
+    for index, file in enumerate(files, 1):
+        if (not isinstance(file, dict) or file.get("status") != "ready"
+                or not isinstance(file.get("file"), str) or not _STAGED_NAME.fullmatch(file["file"])
+                or not isinstance(file.get("name"), str) or not isinstance(file.get("mime"), str)
+                or type(file.get("size")) is not int or not 0 <= file["size"] <= MAX_FILE_BYTES):
+            raise ValueError(f"File {index}: invalid staged descriptor")
+
+
+async def _apply_files(adapter, folder: str, name: str, record: dict[str, Any],
+                       entry: Optional[dict[str, Any]], partial: bool, board) -> None:
+    """Apply one tracked file request, keeping its terminal result before cleanup."""
+    submission = name[:-len(drops.SUBMISSION_SUFFIX)]
+    identity = _identity(record)
+    status_path = os.path.join(folder, submission + ".status")
+    files = record["files"]
+    manager = adapter._held
+    async with manager.submission_lock:
+        if not os.path.exists(os.path.join(folder, name)):
+            return
+        previous = _status(status_path)
+        if previous is not None and _identity(previous) != identity:
+            raise OSError("the local status does not match the queued ask")
+        if previous is None or previous["status"] not in _TERMINAL:
+            state, detail = "applied", ""
+            try:
+                if previous is not None and previous["status"] == "sending":
+                    raise ConnectionError("the prior submission was interrupted")
+                if record.get("submission_id") != submission or record.get("op") != "ask":
+                    raise ValueError("invalid queued ask")
+                _validate_staged(files)
+                if (partial or (entry is not None and not entry.get(held_tasks.DISPLAY_ONLY)
+                                and not _valid_hold_id(entry.get(held_tasks.HOLD)))
+                        or (entry is None and not await asyncio.to_thread(
+                            held_tasks._fresh, _hold_ended, board, identity["task"]))):
+                    raise drops.Deferred
+                if (entry is None or entry.get(held_tasks.DISPLAY_ONLY)
+                        or not _same_hold(identity, entry["since"], entry.get(held_tasks.HOLD))):
+                    raise ValueError("the task's hold changed. No new question was sent.")
+                if not manager.available:
+                    raise drops.Deferred
+                _, wanted = validate({**record["ask"], "task": identity["task"]})
+                drops.write(status_path, {**identity, "status": "sending"})
+                if manager.files_supported:
+                    await manager.publish_files(identity, wanted, files)
+                else:
+                    # An older bridge never sees our descriptors. Check the
+                    # staged copies still exist before substituting the warning.
+                    for file in files:
+                        staged = os.path.join(os.path.dirname(adapter._path), "media", file["file"])
+                        if not os.path.isfile(staged) or os.path.getsize(staged) != file["size"]:
+                            raise ValueError(f'File {file["name"]!r}: staged copy unavailable')
+                    _put_ask(adapter._asks, entry, _legacy_ask(wanted) if files else wanted)
+                    manager.poke()
+            except drops.Deferred:
+                drops.write(status_path, {**identity, "status": "deferred"})
+                return
+            except ValueError as error:
+                state, detail = "refused", f"Failed to publish the question. {error}"
+            except (TimeoutError, ConnectionError, OSError):
+                state, detail = "unconfirmed", "The bridge outcome is unknown. Delivery is not confirmed."
+            drops.write(status_path, {**identity, "status": state, "detail": detail, "finished": int(time.time())})
+        if isinstance(files, list):
+            _discard_staged(adapter._path, files)
+        if previous is not None and previous["status"] in _TERMINAL:
+            detail = previous.get("detail", "")
+        if detail:
+            await adapter._held_file_failure(identity["task"], submission, detail)
+        drops._remove(os.path.join(folder, name))
+
+
 # The connections whose asks file could not be saved, said once until it can.
 _UNSAVED: set[str] = set()
 
@@ -532,6 +819,7 @@ async def apply_kept(adapter) -> None:
         return
     applied: list[str] = []
     deferred = False
+    file_batch = []
 
     def take() -> None:
         board = adapter._held.board
@@ -556,6 +844,11 @@ async def apply_kept(adapter) -> None:
             if isinstance(task, str) and task in waiting:
                 raise drops.Deferred
             if name.endswith(drops.SUBMISSION_SUFFIX):
+                if "files" in record:
+                    file_batch.append((name, record, held.get(task) if isinstance(task, str) else None,
+                                       partial, board))
+                    # Preserve ordering with ordinary asks and answers.
+                    return False
                 submission = name[:-len(drops.SUBMISSION_SUFFIX)]
                 try:
                     with drops.locked(folder):
@@ -587,6 +880,8 @@ async def apply_kept(adapter) -> None:
     name = getattr(adapter, "name", "enclos")
     try:
         await asyncio.to_thread(take)
+        if file_batch:
+            await _apply_files(adapter, folder, *file_batch[0])
         if deferred:
             raise OSError("the task board or local ask storage is unavailable")
     except OSError as error:
@@ -815,9 +1110,10 @@ def register(ctx, adapters: list, current_agent: Callable[[], Optional[str]],
             raise _HoldRefusal(_UNVERIFIED)
         raise held_tasks._fresh(_missing_hold, found, agent, target)
 
-    def keep(agent: str, record: dict[str, Any], submission: Optional[str] = None) -> None:
+    def keep(agent: str, record: dict[str, Any], submission: Optional[str] = None,
+             socket: Optional[str] = None) -> None:
         """Keeps `record` for the agent's connection, in another process."""
-        folder = drops.folder(drops.agent_socket(socket_path(), agent), "asks")
+        folder = drops.folder(socket or drops.agent_socket(socket_path(), agent), "asks")
         reserve = None if submission is None else lambda: _reserve_status(folder)
         try:
             drops.put(folder, record, MAX_KEPT, submission=submission, reserve=reserve)
@@ -826,22 +1122,38 @@ def register(ctx, adapters: list, current_agent: Callable[[], Optional[str]],
 
     def ask(args, **_):
         queued = {}
+        staged = []
+        socket = None
         try:
             task, wanted = validate(args)
+            files = args.get("files", [])
+            if not isinstance(files, list) or len(files) > MAX_ATTACHMENTS:
+                raise ValueError(f"Attach at most {MAX_ATTACHMENTS} files.")
+            for index, item in enumerate(files):
+                if not isinstance(item, str) or not item.strip():
+                    raise ValueError(f"File {index + 1} needs a path.")
             agent, adapter = channel()
             entry = held_now(agent, adapter, task)
             task = entry["task"]
-            if adapter is None:
+            if "files" in args:
+                socket = adapter._path if adapter is not None else drops.agent_socket(socket_path(), agent)
+                for item in files:
+                    staged.append(_stage_strict(socket, item))
+            if adapter is None or socket is not None:
                 submission = uuid.uuid4().hex
                 record = {"op": "ask", "task": task, "since": entry["since"],
                           "hold": entry.get(held_tasks.HOLD), "ask": wanted,
                           "submission_id": submission, "status": "queued"}
+                if socket is not None:
+                    record["files"] = staged
                 _identity(record)
-                keep(agent, record, submission)
+                keep(agent, record, submission, socket)
                 queued = {"submission_id": submission, "submission_status": "queued"}
             else:
                 _put_ask(adapter._asks, entry, wanted)
         except Exception as error:
+            if staged:
+                _discard_staged(socket, staged)
             logger.info("A held-task question was refused: %s", error)
             if isinstance(error, _HoldRefusal):
                 route = [_DIRECTOR_ROUTE, _WORKER_ROUTE]
@@ -849,7 +1161,7 @@ def register(ctx, adapters: list, current_agent: Callable[[], Optional[str]],
                     route.insert(0, _CREATOR_ROUTE)
                 detail = " ".join([str(error), "No new question was sent.", *route])
             else:
-                detail = f"{str(error) or type(error).__name__}. No new question was sent."
+                detail = f"{(str(error) or type(error).__name__).rstrip('.')}. No new question was sent."
                 if isinstance(error, ValueError) and "already wait in the local queue" in str(error):
                     detail += " Retry when the local queue has room."
             return json.dumps({"error": detail})
@@ -898,7 +1210,7 @@ def register(ctx, adapters: list, current_agent: Callable[[], Optional[str]],
                         record = None
             if record is not None:
                 return json.dumps({"submission_id": submission, **_identity(record),
-                                   "status": record["status"], "message": _PULL_ONLY})
+                                   "status": record["status"], "message": " ".join(filter(None, (record.get("detail"), _PULL_ONLY)))})
         except FileNotFoundError:
             pass
         except (OSError, ValueError):
@@ -946,12 +1258,15 @@ def register(ctx, adapters: list, current_agent: Callable[[], Optional[str]],
                                                 "(time, attempts). When you ask for more time or attempts, offer more "
                                                 "than one amount, such as one hour and three hours. None asks for an "
                                                 "answer in the person's own words.")},
-                    "recommended": {"type": "integer", "description": "The index, from 0, of the choice you recommend."}},
+                    "recommended": {"type": "integer", "description": "The index, from 0, of the choice you recommend."},
+                    "files": {"type": "array", "maxItems": MAX_ATTACHMENTS, "items": {"type": "string"},
+                              "description": "Up to four local file paths in order, at most 25 MiB each."}},
                     "required": ["task", "decision", "blocked"]}})
     description = (
         "Read a held-task submission's status for your own profile. Queued means admitted, deferred means "
-        "waiting for retry, applied means the ask was saved for its hold, and refused means that hold ended "
-        f"before the ask was saved. {_PULL_ONLY}"
+        "waiting for retry, and sending means awaiting local or bridge processing. Applied means the ask was "
+        "saved for its hold, refused means publication failed, and unconfirmed means the bridge outcome is unknown. "
+        f" {_PULL_ONLY}"
     )
     ctx.register_tool(
         name="enclos_ask_status", toolset="enclos", handler=status, description=description,
