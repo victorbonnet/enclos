@@ -2005,3 +2005,281 @@ fn diagnostic_provenance_keeps_private_probe_blocked_but_out_of_approvals() {
         "a real request to the same address stays visible"
     );
 }
+
+/// Temporary, bounded diagnostic stress probe for the macOS half-closed Unix
+/// proxy incident. Exercises the real `proxy::tunnel::relay` path with a
+/// half-closed `UnixStream` client, a loopback `TcpStream` upstream, and
+/// `NameCheck`, mirroring `halfclose-stress.rs` timing combinations.
+mod halfclose_probe {
+    use std::io::{Read, Write};
+    use std::net::{Ipv4Addr, Shutdown, TcpStream};
+    use std::os::unix::net::UnixStream;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use super::super::tunnel::{NameCheck, relay};
+    use super::{Stream, tcp_listener};
+
+    const BANNER: &[u8] = b"220 banner\r\n";
+    const DELAYS: [Duration; 4] = [
+        Duration::ZERO,
+        Duration::from_micros(200),
+        Duration::from_millis(2),
+        Duration::from_millis(20),
+    ];
+    const GAPS_US: [u64; 7] = [0, 5, 15, 30, 60, 120, 250];
+    const CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(4);
+    const RELAY_IDLE_LIMIT: Duration = Duration::from_secs(8);
+    const MAX_BAD_REPORTS: u64 = 16;
+
+    struct ServerJob {
+        delay: Duration,
+        gap_us: u64,
+        t0: Instant,
+        done: Arc<AtomicBool>,
+    }
+
+    struct ServerTrace {
+        accept_ok: bool,
+        accept_at: Duration,
+        write_res: Option<Result<(), String>>,
+        write_end_at: Duration,
+        drop_at: Duration,
+    }
+
+    struct RelayTrace {
+        start_at: Duration,
+        end_at: Duration,
+        up: u64,
+        down: u64,
+        went_idle: bool,
+        checked: Option<String>,
+    }
+
+    struct ProbeStats {
+        runs: u64,
+        hang: u64,
+        short: u64,
+        elapsed: Duration,
+        bad_lines: Vec<String>,
+    }
+
+    fn run_probe(workers: usize, max_iters: u64, time_budget: Duration) -> ProbeStats {
+        let started = Instant::now();
+        let next = AtomicU64::new(0);
+        let runs = AtomicU64::new(0);
+        let hang = AtomicU64::new(0);
+        let short = AtomicU64::new(0);
+        let bad_lines: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+        thread::scope(|s| {
+            for _ in 0..workers {
+                s.spawn(|| {
+                    let listener = tcp_listener(Ipv4Addr::LOCALHOST);
+                    let addr = listener.local_addr().unwrap();
+                    let (job_tx, job_rx) = mpsc::channel::<ServerJob>();
+                    let (trace_tx, trace_rx) = mpsc::channel::<ServerTrace>();
+
+                    let server_thread = thread::spawn(move || {
+                        while let Ok(job) = job_rx.recv() {
+                            let accepted = listener.accept();
+                            let accept_at = job.t0.elapsed();
+                            let (accept_ok, write_res, write_end_at, drop_at) = match accepted {
+                                Ok((mut conn, _)) => {
+                                    if !job.delay.is_zero() {
+                                        thread::sleep(job.delay);
+                                    }
+                                    let w = conn.write_all(BANNER).map_err(|e| format!("{e:?}"));
+                                    let write_end_at = job.t0.elapsed();
+                                    let gap_start = Instant::now();
+                                    while gap_start.elapsed() < Duration::from_micros(job.gap_us) {
+                                        std::hint::spin_loop();
+                                    }
+                                    drop(conn);
+                                    let drop_at = job.t0.elapsed();
+                                    (true, Some(w), write_end_at, drop_at)
+                                }
+                                Err(e) => {
+                                    let now = job.t0.elapsed();
+                                    (false, Some(Err(format!("accept: {e:?}"))), now, now)
+                                }
+                            };
+                            job.done.store(true, Ordering::SeqCst);
+                            let _ = trace_tx.send(ServerTrace {
+                                accept_ok,
+                                accept_at,
+                                write_res,
+                                write_end_at,
+                                drop_at,
+                            });
+                        }
+                    });
+
+                    loop {
+                        if started.elapsed() >= time_budget {
+                            break;
+                        }
+                        let bad_so_far =
+                            hang.load(Ordering::SeqCst) + short.load(Ordering::SeqCst);
+                        if bad_so_far >= MAX_BAD_REPORTS {
+                            break;
+                        }
+                        let id = next.fetch_add(1, Ordering::SeqCst);
+                        if id >= max_iters {
+                            break;
+                        }
+                        runs.fetch_add(1, Ordering::SeqCst);
+
+                        let delay = DELAYS[(id % DELAYS.len() as u64) as usize];
+                        let gap_us = GAPS_US[(id % GAPS_US.len() as u64) as usize];
+                        let t0 = Instant::now();
+                        let up = TcpStream::connect(addr).unwrap();
+                        let connect_at = t0.elapsed();
+                        let (mut app, cl) = UnixStream::pair().unwrap();
+                        app.set_read_timeout(Some(CLIENT_READ_TIMEOUT)).unwrap();
+
+                        let server_done = Arc::new(AtomicBool::new(false));
+                        let relay_done = Arc::new(AtomicBool::new(false));
+                        job_tx
+                            .send(ServerJob {
+                                delay,
+                                gap_us,
+                                t0,
+                                done: Arc::clone(&server_done),
+                            })
+                            .unwrap();
+
+                        let relay_done_bg = Arc::clone(&relay_done);
+                        let relay_thread = thread::spawn(move || {
+                            let cl_stream = Stream::Unix(cl);
+                            let up_stream = Stream::Tcp(up);
+                            let start_at = t0.elapsed();
+                            let relayed = relay(
+                                &cl_stream,
+                                &up_stream,
+                                RELAY_IDLE_LIMIT,
+                                None,
+                                None,
+                                Some(NameCheck {
+                                    host: "mail.example.com".to_owned(),
+                                    held: Vec::new(),
+                                }),
+                            );
+                            let end_at = t0.elapsed();
+                            drop(cl_stream);
+                            drop(up_stream);
+                            relay_done_bg.store(true, Ordering::SeqCst);
+                            RelayTrace {
+                                start_at,
+                                end_at,
+                                up: relayed.up,
+                                down: relayed.down,
+                                went_idle: relayed.went_idle,
+                                checked: relayed
+                                    .checked
+                                    .map(|c| format!("{:?}/{:?}", c.seen, c.refused)),
+                            }
+                        });
+
+                        let shutdown_res = app.shutdown(Shutdown::Write);
+                        let shutdown_at = t0.elapsed();
+                        let mut got = Vec::new();
+                        let read_res = app.read_to_end(&mut got);
+                        let read_end_at = t0.elapsed();
+                        let srv_done_at_read = server_done.load(Ordering::SeqCst);
+                        let relay_done_at_read = relay_done.load(Ordering::SeqCst);
+
+                        let server_trace = trace_rx.recv().unwrap();
+                        let relay_trace = relay_thread.join().unwrap();
+
+                        let is_hang = read_res.is_err();
+                        let is_short = got != BANNER;
+                        if is_hang || is_short {
+                            if is_hang {
+                                hang.fetch_add(1, Ordering::SeqCst);
+                            } else {
+                                short.fetch_add(1, Ordering::SeqCst);
+                            }
+                            let line = format!(
+                                "BAD #{id} gap={gap_us}us delay={delay:?} \
+                                 connect@{connect_at:?} \
+                                 client=(shutdown={shutdown_res:?}@{shutdown_at:?} read={read_res:?}@{read_end_at:?} bytes={} srv_done={srv_done_at_read} relay_done={relay_done_at_read}) \
+                                 server=(accept={}@{:?} write={:?}@{:?} drop@{:?}) \
+                                 relay=(start@{:?} end@{:?} up={} down={} went_idle={} checked={:?})",
+                                got.len(),
+                                server_trace.accept_ok,
+                                server_trace.accept_at,
+                                server_trace.write_res,
+                                server_trace.write_end_at,
+                                server_trace.drop_at,
+                                relay_trace.start_at,
+                                relay_trace.end_at,
+                                relay_trace.up,
+                                relay_trace.down,
+                                relay_trace.went_idle,
+                                relay_trace.checked,
+                            );
+                            eprintln!("{line}");
+                            let mut guard = bad_lines.lock().unwrap();
+                            if (guard.len() as u64) < MAX_BAD_REPORTS {
+                                guard.push(line);
+                            }
+                        }
+                    }
+
+                    drop(job_tx);
+                    server_thread.join().unwrap();
+                });
+            }
+        });
+
+        ProbeStats {
+            runs: runs.load(Ordering::SeqCst),
+            hang: hang.load(Ordering::SeqCst),
+            short: short.load(Ordering::SeqCst),
+            elapsed: started.elapsed(),
+            bad_lines: bad_lines.into_inner().unwrap(),
+        }
+    }
+
+    /// Bounded diagnostic stress probe run on macOS CI (`<= 2m`, `<= 9,000`
+    /// iterations, 16 workers) to capture FIN/EOF stall steps in `tunnel::relay`.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_halfclose_unix_proxy_stress_probe() {
+        let stats = run_probe(16, 9_000, Duration::from_secs(90));
+        eprintln!(
+            "halfclose probe: runs={} hang={} short={} in {:?}",
+            stats.runs, stats.hang, stats.short, stats.elapsed
+        );
+        assert!(
+            stats.hang == 0 && stats.short == 0,
+            "halfclose probe reproduced failure: runs={} hang={} short={} in {:?}\n{}",
+            stats.runs,
+            stats.hang,
+            stats.short,
+            stats.elapsed,
+            stats.bad_lines.join("\n"),
+        );
+    }
+
+    /// Lightweight Linux/non-macOS smoke check keeping the probe code compiled
+    /// and exercised under `cargo test` and `cargo clippy`.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn halfclose_unix_proxy_probe_smoke() {
+        let stats = run_probe(4, 32, Duration::from_secs(15));
+        assert_eq!(stats.runs, 32);
+        assert!(
+            stats.hang == 0 && stats.short == 0,
+            "halfclose probe smoke failed: runs={} hang={} short={} in {:?}\n{}",
+            stats.runs,
+            stats.hang,
+            stats.short,
+            stats.elapsed,
+            stats.bad_lines.join("\n"),
+        );
+    }
+}
