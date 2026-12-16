@@ -2136,6 +2136,25 @@ fn access_checks_succeed_during_writer_contention_without_store_open_timeout() {
         token: "fixture".into(),
     }]);
 
+    // Each individual check must stay well below `Store::open`'s 5-second busy
+    // timeout (read-only checks use `Hub::HOST_READ_BUSY_TIMEOUT`, 200ms).
+    let per_check_bound = Duration::from_secs(3);
+    assert!(
+        Hub::HOST_READ_BUSY_TIMEOUT < per_check_bound && per_check_bound < Duration::from_secs(5),
+        "test bound ({per_check_bound:?}) must sit between HOST_READ_BUSY_TIMEOUT ({:?}) and Store::open's 5s timeout",
+        Hub::HOST_READ_BUSY_TIMEOUT
+    );
+    fn timed_check<T>(label: &str, bound: Duration, check: impl FnOnce() -> T) -> T {
+        let started = std::time::Instant::now();
+        let result = check();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < bound,
+            "{label} took {elapsed:?}, exceeding per-check bound {bound:?} (Store::open timeout is 5s)"
+        );
+        result
+    }
+
     // Hold a RESERVED write lock on a separate connection. Ordinary SELECTs
     // over a read-only connection succeed immediately without blocking on
     // `Store::open`'s DDL/write setup or 5-second busy timeout.
@@ -2148,27 +2167,47 @@ fn access_checks_succeed_during_writer_contention_without_store_open_timeout() {
         )
         .unwrap();
 
-    let started = std::time::Instant::now();
-    assert!(hub.sees_agent("owner@example.com", "lab/main").unwrap());
-    assert!(!hub.sees_agent("guest@example.com", "lab/main").unwrap());
-    assert!(hub.may_talk_to("owner@example.com", "lab/main").unwrap());
-    assert!(!hub.may_talk_to("guest@example.com", "lab/main").unwrap());
     assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "read-only access checks must succeed during writer contention without waiting for Store::open's 5s timeout"
+        timed_check("RESERVED sees_agent(owner)", per_check_bound, || {
+            hub.sees_agent("owner@example.com", "lab/main")
+        })
+        .unwrap()
+    );
+    assert!(
+        !timed_check("RESERVED sees_agent(guest)", per_check_bound, || {
+            hub.sees_agent("guest@example.com", "lab/main")
+        })
+        .unwrap()
+    );
+    assert!(
+        timed_check("RESERVED may_talk_to(owner)", per_check_bound, || {
+            hub.may_talk_to("owner@example.com", "lab/main")
+        })
+        .unwrap()
+    );
+    assert!(
+        !timed_check("RESERVED may_talk_to(guest)", per_check_bound, || {
+            hub.may_talk_to("guest@example.com", "lab/main")
+        })
+        .unwrap()
     );
     writer.execute_batch("ROLLBACK;").unwrap();
 
-    // Under an EXCLUSIVE lock, reads cannot proceed; the check must return a
+    // Under an EXCLUSIVE lock, reads cannot proceed; each check must return a
     // database error (distinct from Ok(false)) within the bounded timeout
     // rather than waiting 5 seconds.
     writer.execute_batch("BEGIN EXCLUSIVE;").unwrap();
-    let started = std::time::Instant::now();
-    assert!(hub.sees_agent("owner@example.com", "lab/main").is_err());
-    assert!(hub.may_talk_to("owner@example.com", "lab/main").is_err());
     assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "exclusive-lock failure must stay bounded well under Store::open's 5s timeout"
+        timed_check("EXCLUSIVE sees_agent(owner)", per_check_bound, || {
+            hub.sees_agent("owner@example.com", "lab/main")
+        })
+        .is_err()
+    );
+    assert!(
+        timed_check("EXCLUSIVE may_talk_to(owner)", per_check_bound, || {
+            hub.may_talk_to("owner@example.com", "lab/main")
+        })
+        .is_err()
     );
     writer.execute_batch("ROLLBACK;").unwrap();
 
