@@ -563,6 +563,25 @@ class Reading(FakeBoardCase):
             self.board.read("main")
         self.assertIn("reads again", logs.output[0])
 
+    def test_an_unreadable_board_only_returns_the_reading_profiles_cached_holds(self):
+        self.kb.create("t_main", created_by="main")
+        self.kb.hold("t_main")
+        fresh = self.board.read("main")
+        self.assertTrue(fresh.current)
+        self.assertEqual([task["task"] for task in fresh], ["t_main"])
+
+        self.kb.dbs["default"].write_bytes(b"not a database" * 100)
+        with self.assertLogs("enclos.held_tasks", "WARNING"):
+            other = self.board.read("research")
+        self.assertFalse(other.current)
+        self.assertEqual(other, [])
+        self.assertEqual(other.cached, frozenset())
+
+        original = self.board.read("main")
+        self.assertFalse(original.current)
+        self.assertEqual(original, fresh)
+        self.assertEqual(original.cached, frozenset({"t_main"}))
+
     def test_boards_that_cannot_be_listed_raise(self):
         self.kb.listing_error = RuntimeError("no root")
         with self.assertRaises(RuntimeError):
@@ -936,6 +955,32 @@ class Resuming(FakeBoardCase):
                 self.assertEqual(self.resume_error("t_loop", self.revision("t_loop")), "unsupported")
                 self.assertEqual((self.kb.status("t_loop"), self.kb.opened, self.kb.specified), ("triage", [], []))
 
+    def test_default_cannot_resume_a_display_only_cli_hold(self):
+        self.kb.create("t_cli", created_by="user")
+        self.kb.hold("t_cli", payload={"reason": None, "kind": "needs_input"})
+        [entry] = self.board.read("default")
+        self.assertTrue(entry.get(held_tasks.DISPLAY_ONLY))
+        self.assertFalse(entry["resumable"])
+        self.assertEqual(self.resume_error("t_cli", entry["revision"], profile="default"), "not_found")
+        self.assertEqual((self.kb.status("t_cli"), self.kb.opened), ("blocked", []))
+
+    def test_profiles_named_user_and_dashboard_can_resume_their_own_holds_and_others_cannot(self):
+        self.kb.create("t_user", created_by="user")
+        self.kb.hold("t_user", payload={"reason": "Which client?", "kind": "needs_input"})
+        self.kb.create("t_dash", created_by="dashboard")
+        self.kb.hold("t_dash", payload={"reason": "Approve deploy?", "kind": "needs_input"})
+
+        for other in ("default", "main", "research", "dashboard"):
+            self.assertEqual(self.resume_error("t_user", self.revision("t_user"), profile=other), "not_found", other)
+        for other in ("default", "main", "research", "user"):
+            self.assertEqual(self.resume_error("t_dash", self.revision("t_dash"), profile=other), "not_found", other)
+        self.assertEqual((self.kb.status("t_user"), self.kb.status("t_dash"), self.kb.opened),
+                         ("blocked", "blocked", []))
+
+        self.board.resume("user", "t_user", self.revision("t_user"))
+        self.board.resume("dashboard", "t_dash", self.revision("t_dash"))
+        self.assertEqual((self.kb.status("t_user"), self.kb.status("t_dash")), ("ready", "ready"))
+
 
 class Sent(FakeBoardCase, unittest.IsolatedAsyncioTestCase):
     """What the manager sends the bridge."""
@@ -957,8 +1002,8 @@ class Sent(FakeBoardCase, unittest.IsolatedAsyncioTestCase):
             self.arrived.set()
         return True
 
-    def manager(self, bridge=True, refresh_seconds=3600):
-        manager = held_tasks.Manager("main", self.write, board=self.board, refresh_seconds=refresh_seconds)
+    def manager(self, bridge=True, refresh_seconds=3600, agent="main"):
+        manager = held_tasks.Manager(agent, self.write, board=self.board, refresh_seconds=refresh_seconds)
         manager.bridge_supports = bridge
         return manager
 
@@ -994,6 +1039,75 @@ class Sent(FakeBoardCase, unittest.IsolatedAsyncioTestCase):
     async def test_an_empty_list_is_sent_so_the_bridge_releases_old_cards(self):
         await self.manager().refresh()
         self.assertEqual(self.lists(), [[]])
+
+    async def test_only_default_reports_an_unassigned_cli_hold_without_a_question(self):
+        self.kb.create("t_cli", created_by="user")
+        self.kb.hold("t_cli", payload={"reason": None, "kind": "needs_input"})
+        self.kb.create("t_team", created_by="user")
+        self.kb.hold("t_team", payload={"reason": None, "kind": "transient"})
+        self.kb.create("t_with_reason", created_by="user")
+        self.kb.hold("t_with_reason", payload={"reason": "Which client?", "kind": "needs_input"})
+        self.kb.create("t_assigned", created_by="user", assignee="research")
+        self.kb.hold("t_assigned", payload={"reason": None, "kind": "needs_input"})
+        self.kb.create("t_dashboard", created_by="dashboard")
+        self.kb.hold("t_dashboard", payload={"reason": None, "kind": "needs_input"})
+
+        for snapshots in (False, True):
+            with self.subTest(snapshots=snapshots):
+                manager = self.manager(agent="default")
+                manager.decision_snapshots = snapshots
+                await manager.refresh()
+                [task] = self.sent[-1]["tasks"]
+                self.assertEqual((task["task"], task["reason"], task["waits_on"], task["resumable"]),
+                                 ("t_cli", "", "person", False))
+                self.assertNotIn("ask", task)
+                self.assertNotIn(held_tasks.DISPLAY_ONLY, task)
+                if snapshots:
+                    self.assertEqual(task["decision_owner"], "unknown")
+                for agent in ("main", "research"):
+                    manager = self.manager(agent=agent)
+                    manager.decision_snapshots = snapshots
+                    await manager.refresh()
+                    self.assertEqual(self.sent[-1]["tasks"], [], agent)
+
+    async def test_profiles_named_user_and_dashboard_report_their_own_holds_normally(self):
+        self.kb.create("t_user", created_by="user")
+        self.kb.hold("t_user", payload={"reason": "Which client?", "kind": "needs_input"}, error="User failure")
+        self.kb.create("t_dashboard", created_by="dashboard")
+        self.kb.hold("t_dashboard", payload={"reason": "Approve deploy?", "kind": "needs_input"},
+                     error="Dashboard failure")
+
+        for profile, task_id, reason, error in (
+            ("user", "t_user", "Which client?", "User failure"),
+            ("dashboard", "t_dashboard", "Approve deploy?", "Dashboard failure"),
+        ):
+            with self.subTest(profile=profile):
+                [raw] = self.board.read(profile)
+                self.assertNotIn(held_tasks.DISPLAY_ONLY, raw)
+                manager = self.manager(agent=profile)
+                await manager.refresh()
+                [task] = self.sent[-1]["tasks"]
+                self.assertEqual(
+                    (task["task"], task["reason"], task["waits_on"], task["resumable"], task["resume"],
+                     task["last_error"]),
+                    (task_id, reason, "person", True, held_tasks.RESUME, error),
+                )
+                self.assertNotIn(held_tasks.DISPLAY_ONLY, task)
+
+        for other in ("default", "main", "research"):
+            with self.subTest(other=other):
+                await self.manager(agent=other).refresh()
+                self.assertEqual(self.sent[-1]["tasks"], [])
+
+    async def test_a_display_only_cli_hold_reports_no_last_error(self):
+        self.kb.create("t_cli", created_by="user")
+        self.kb.hold("t_cli", payload={"kind": "needs_input"}, error="Previous failure detail")
+
+        await self.manager(agent="default").refresh()
+
+        [task] = self.sent[-1]["tasks"]
+        self.assertEqual(task["task"], "t_cli")
+        self.assertNotIn("last_error", task)
 
     async def test_negotiated_snapshots_do_not_infer_recipient_or_episode(self):
         self.kb.create("t_unknown")

@@ -228,7 +228,7 @@ class Asks:
         nothing."""
         with self._lock:
             data = self._read()
-            current = {entry["task"]: entry for entry in held}
+            current = {entry["task"]: entry for entry in held if not entry.get(held_tasks.DISPLAY_ONLY)}
             matching: dict[str, dict[str, Any]] = {}
             kept: dict[str, Any] = {}
             for task, value in data.items():
@@ -497,6 +497,8 @@ def apply(asks: "Asks", record: dict[str, Any], held: dict[str, dict[str, Any]])
     if type(since) is not int or not _valid_hold_id(hold):
         raise ValueError("not a hold")
     entry = held.get(task)
+    if entry is not None and entry.get(held_tasks.DISPLAY_ONLY):
+        raise ValueError(_HOST_CREATED)
     current_hold = entry.get(held_tasks.HOLD) if entry is not None else None
     if (entry is None or not _same_int(since, entry["since"])
             or not _valid_hold_id(current_hold) or hold != current_hold):
@@ -652,6 +654,8 @@ def _apply_submission(asks: Asks, folder: str, submission: str, record: dict[str
     try:
         if asks.receipt(submission, identity):
             outcome = "applied"
+        elif entry is not None and entry.get(held_tasks.DISPLAY_ONLY):
+            outcome = "refused"
         elif ((entry is None and partial)
               or (entry is not None and not _valid_hold_id(entry.get(held_tasks.HOLD)))):
             return defer()
@@ -678,6 +682,7 @@ def _apply_submission(asks: Asks, folder: str, submission: str, record: dict[str
 
 
 _UNVERIFIED = "Could not verify the task's current hold or your authority to ask on it."
+_HOST_CREATED = "The target task was created from the host."
 _DIRECTOR_ROUTE = "The responsible agent can create a separate question and ask on it in that agent's own connected conversation."
 _CREATOR_ROUTE = "If an agent created the target task, have that agent ask on the original card while it is held."
 _WORKER_ROUTE = "If you are a worker, hand the complete question to the responsible agent without creating a blocked card."
@@ -703,10 +708,10 @@ def _missing_hold(board: held_tasks.Board, profile: str, ref: str) -> _HoldRefus
             if task is None:
                 return _HoldRefusal(_UNVERIFIED)
             creator = held_tasks._creator(task)
+            if creator in ("user", "dashboard"):
+                return _HoldRefusal(_HOST_CREATED, host_created=True)
             if creator != profile:
                 # The refusal does not inspect or report another creator's hold.
-                if creator in ("user", "dashboard"):
-                    return _HoldRefusal("The target task was created from the host.", host_created=True)
                 if creator:
                     return _HoldRefusal("The calling agent did not create the target task.")
                 return _HoldRefusal(_UNVERIFIED)
@@ -762,6 +767,8 @@ def register(ctx, adapters: list, current_agent: Callable[[], Optional[str]],
         cached = getattr(reading, "cached", ())
         for entry in reading:
             if entry["task"] == task and task not in cached:
+                if entry.get(held_tasks.DISPLAY_ONLY):
+                    raise _HoldRefusal(_HOST_CREATED, host_created=True)
                 # `since` may be task creation time (no boundary event) or a
                 # fallback when an event time is invalid; neither substitutes
                 # for the ID of an event that actually began this hold.

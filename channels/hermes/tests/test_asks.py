@@ -97,6 +97,12 @@ class Store(unittest.TestCase):
         self.assertEqual(sent, ask)
         self.assertNotIn("ask", listed[1])
 
+    def test_a_stored_ask_does_not_attach_to_a_display_only_hold(self):
+        _, ask = asks.validate(GOOD)
+        self.asks.put("t_1", 100, ask, hold=7)
+        display_only = entry(**{held_tasks.HOLD: 7, held_tasks.DISPLAY_ONLY: True})
+        self.assertEqual(self.asks.attach([display_only], prune=False), [display_only])
+
     def test_the_same_words_asked_again_carry_a_new_stamp(self):
         _, ask = asks.validate(GOOD)
         self.asks.put("t_1", 100, ask)
@@ -586,6 +592,40 @@ class CreatorAuthorization(unittest.TestCase):
         self.assertFalse(Path(self.channel._asks.path).exists())
         self.assertEqual(self.kb.opened, [])
 
+    def test_visible_cli_hold_refuses_both_tools_in_gateway_and_worker(self):
+        self.kb.create("host", created_by="user")
+        self.kb.hold("host", payload={"kind": "needs_input", "reason": ""})
+        board = self.channel._held.board
+        [visible] = board.read("default")
+        self.assertEqual(visible["task"], "host")
+        self.assertIs(visible[held_tasks.DISPLAY_ONLY], True)
+        sock = Path(self.channel._path).with_name("default.sock")
+        sock.touch()
+        gateway = Channel("default", {}, str(sock.parent))
+        gateway._held.board = board
+        with self.kb.db() as conn:
+            before = list(conn.iterdump())
+        for adapters in ([gateway], []):
+            ctx = Context()
+            asks.register(ctx, adapters, lambda: "default", lambda: str(sock), lambda: board)
+            for tool, args in (
+                ("enclos_ask_person", {**GOOD, "task": "host"}),
+                ("enclos_person_answered", {"task": "host"}),
+            ):
+                with self.subTest(gateway=bool(adapters), tool=tool):
+                    result = json.loads(ctx.tools[tool][0](args))
+                    self.assertEqual(set(result), {"error"})
+                    self.assertIn("The target task was created from the host.", result["error"])
+                    if tool == "enclos_ask_person":
+                        self.assertIn("No new question was sent.", result["error"])
+                        self.assertNotIn("original card", result["error"])
+                    self.assertFalse(Path(gateway._asks.path).exists())
+                    self.assertFalse(sock.with_suffix(".sock.asks").exists())
+                    self.assertEqual(gateway._loop.called, [])
+        with self.kb.db() as conn:
+            self.assertEqual(list(conn.iterdump()), before)
+        self.assertEqual(self.kb.opened, [])
+
     def test_only_a_verified_release_or_triage_proposal_says_not_held(self):
         self.kb.create_blocked("released")
         self.kb.move("released", "ready", "unblocked")
@@ -791,6 +831,16 @@ class BoardRun(unittest.TestCase):
 
     def restart(self):
         self.main._asks = asks.Asks(self.main._asks.path)
+
+    def test_queued_ask_and_answer_cannot_apply_to_a_display_only_hold(self):
+        submission = self.submit()
+        self.assertEqual(self.call("enclos_person_answered", {"task": "t_1"})["status"], "answered")
+        self.held["main"][0][held_tasks.DISPLAY_ONLY] = True
+        self.apply()
+        self.assertEqual(self.status(submission)["status"], "refused")
+        self.assertEqual(self.kept(), [])
+        self.assertFalse(Path(self.main._asks.path).exists())
+        self.assertEqual(self.pokes, 0)
 
     def test_pull_status_is_scoped_to_the_profile_and_works_without_a_socket(self):
         submission = self.submit()
