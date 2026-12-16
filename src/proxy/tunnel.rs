@@ -631,18 +631,24 @@ mod tests {
     #[test]
     fn a_client_done_sending_gets_its_end_while_the_server_holds_on() {
         use std::io::{Read, Write};
-        use std::net::{Shutdown, TcpStream};
+        use std::net::Shutdown;
+        use std::os::unix::net::UnixStream;
         use std::time::Duration;
 
+        let (reader, client) = UnixStream::pair().unwrap();
+        let mut reader = reader;
+        let client = Stream::from(client);
         let pair = || {
             let listener = crate::test_ports::tcp_listener(std::net::Ipv4Addr::LOCALHOST);
-            let near = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let near = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
             let (far, _) = listener.accept().unwrap();
             (Stream::from(near), Stream::from(far))
         };
-        let (mut reader, client) = pair();
         let (upstream, mut server) = pair();
         reader.shutdown(Shutdown::Write).unwrap();
+        reader
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
         server.write_all(b"answer").unwrap();
 
         let relayed = super::relay(
@@ -654,9 +660,6 @@ mod tests {
             None,
         );
         assert_eq!((relayed.up, relayed.down), (0, 6));
-        reader
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
         let mut got = Vec::new();
         reader.read_to_end(&mut got).unwrap();
         assert_eq!(got, b"answer");
@@ -683,8 +686,16 @@ mod tests {
         let stops_soon = |read: &(dyn Fn(&super::Activity) + Sync)| {
             let activity = super::Activity::new();
             std::thread::scope(|s| {
-                let reading = s.spawn(|| read(&activity));
-                std::thread::sleep(Duration::from_millis(300));
+                let started = std::sync::Arc::new(std::sync::Barrier::new(2));
+                let worker_started = started.clone();
+                let reading = s.spawn({
+                    let activity = &activity;
+                    move || {
+                        worker_started.wait();
+                        read(activity)
+                    }
+                });
+                started.wait();
                 let done = Instant::now();
                 activity.end();
                 reading.join().unwrap();
