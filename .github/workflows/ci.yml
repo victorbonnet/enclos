@@ -273,6 +273,11 @@ jobs:
         run: |
           cargo test --locked --all-features --test dashboard on_a_runner | tee dashboard.log
           grep -q 'test result: ok\. 1 passed' dashboard.log
+      - name: A runtime update as the app's bridge runs it
+        shell: bash
+        run: |
+          cargo test --locked --all-features --test runtime_update on_a_runner | tee runtime-update.log
+          grep -q 'test result: ok\. 1 passed' runtime-update.log
 
   libsecret:
     strategy:
@@ -404,6 +409,13 @@ jobs:
         run: |
           cargo test --locked --all-features --test dashboard on_a_runner | tee dashboard.log
           grep -Eq 'test result: ok\. [1-9][0-9]* passed' dashboard.log
+      - name: A runtime update as the app's bridge runs it
+        shell: bash
+        env:
+          ENCLOS_BUBBLEWRAP_TESTS: "1"
+        run: |
+          cargo test --locked --all-features --test runtime_update on_a_runner | tee runtime-update.log
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed' runtime-update.log
       - name: Scopes in the runner's user manager
         shell: bash
         env:

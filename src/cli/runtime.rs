@@ -90,6 +90,11 @@ enum RuntimeVerb {
         /// device, names its person and device.
         #[arg(long, hide = true, value_name = "WHO")]
         requested_by: Option<String>,
+        /// Update only if the sandbox still reads as the preview with this
+        /// digest, and change nothing otherwise: the mobile app's bridge
+        /// showed that preview, and the person confirmed it.
+        #[arg(long, hide = true, value_name = "DIGEST", requires = "time_limit")]
+        previewed: Option<String>,
     },
 }
 
@@ -130,10 +135,11 @@ pub fn run(
             sandbox,
             time_limit,
             requested_by,
+            previewed,
         } => {
             let by = &requester(by, requested_by);
             let limit = time_limit.map(Duration::from_secs);
-            return update(engine, layout, by, confirm, sandbox, limit);
+            return update(engine, layout, by, confirm, sandbox, limit, previewed);
         }
     };
     let by = &requester(by, requested_by);
@@ -458,6 +464,7 @@ fn update(
     confirm: Confirm,
     sandbox: SandboxName,
     limit: Option<Duration>,
+    previewed: Option<String>,
 ) -> Result<u8> {
     // Prompting before stopping services is enabled only when stdin is a
     // terminal, no `--time-limit` is set, and confirmation is `Confirm::Ask`.
@@ -641,10 +648,30 @@ fn update(
         // told what they were shown rather than asked again.
         shown = Some(seen);
     }
-    let updated = match (&shown, limit) {
-        (Some(seen), limit) => engine.update_runtime_confirmed(by, &sandbox, seen, limit)?,
-        (None, None) => engine.update_runtime(by, &sandbox, confirm)?,
-        (None, Some(limit)) => engine.update_runtime_within(by, &sandbox, confirm, limit)?,
+    let updated = match (&previewed, &shown, limit) {
+        // A dry run changes nothing whatever was previewed.
+        (Some(digest), _, limit) if confirm != Confirm::DryRun => {
+            match engine.update_runtime_previewed(by, &sandbox, digest, limit) {
+                Ok(updated) => updated,
+                Err(error) => match update_refused(&error) {
+                    Some(how) if json => {
+                        return Ok(output::conclude(
+                            json!({
+                                "sandbox": sandbox.to_string(),
+                                "updated": false,
+                                "ended": how,
+                            }),
+                            exit::ERROR,
+                            || error.to_string(),
+                        ));
+                    }
+                    _ => return Err(error),
+                },
+            }
+        }
+        (_, Some(seen), limit) => engine.update_runtime_confirmed(by, &sandbox, seen, limit)?,
+        (_, None, None) => engine.update_runtime(by, &sandbox, confirm)?,
+        (_, None, Some(limit)) => engine.update_runtime_within(by, &sandbox, confirm, limit)?,
     };
     let end = match updated {
         Planned::DryRun(plan) => {
@@ -663,7 +690,12 @@ fn update(
     let failure_message = || update_error_message(&end, shown, &sandbox, &log_shown);
     if output::json() {
         return Ok(output::conclude(
-            update_document(&end, &sandbox),
+            update_document(
+                &end,
+                &sandbox,
+                // Looked at for the bridge alone, as it takes a moment.
+                previewed.map(|_| services_state(engine, &end, &sandbox)),
+            ),
             update_code(&end),
             failure_message,
         ));
@@ -808,10 +840,55 @@ fn update_code(end: &UpdateEnd) -> u8 {
     }
 }
 
+/// How an update held to a preview ended, in one word for the bridge, when
+/// it changed nothing or a stop cancelled it before its updater ran: never
+/// read from the message. `None` for any other failure.
+fn update_refused(error: &enclos::error::Error) -> Option<&'static str> {
+    use enclos::error::Error;
+    match error {
+        Error::UpdatePreviewChanged { .. } => Some("preview_changed"),
+        Error::UpdateNotStarted { .. } => Some("not_started"),
+        Error::UpdateCancelled { .. } => Some("cancelled"),
+        _ => None,
+    }
+}
+
+/// How long each service must run as the same process to be said to run,
+/// and how long they are waited for.
+const SERVICES_SETTLE: Duration = Duration::from_secs(5);
+const SERVICES_WAIT: Duration = Duration::from_secs(30);
+
+/// The services after the update in one word, for a program: `running` when
+/// the service manager was seen to keep them running, `paused` when a pause
+/// in force keeps the runtime's down, `none` when the sandbox has none
+/// installed, and `unknown`, one that does not stay up among them.
+fn services_state(engine: &Engine, end: &UpdateEnd, sandbox: &SandboxName) -> &'static str {
+    match end.services {
+        ServicesAfter::StartedAgain | ServicesAfter::StartedMeanwhile => {
+            match engine.held_down_by_pause(sandbox) {
+                Ok(true) => "paused",
+                Ok(false) => {
+                    match engine.services_keep_running(sandbox, SERVICES_SETTLE, SERVICES_WAIT) {
+                        Ok(true) => "running",
+                        Ok(false) | Err(_) => "unknown",
+                    }
+                }
+                Err(_) => "unknown",
+            }
+        }
+        ServicesAfter::NotInstalledRunning | ServicesAfter::NotInstalled => "none",
+        ServicesAfter::NotReconciled => "unknown",
+    }
+}
+
 /// The JSON document of a finished `enclos runtime update`, whatever its
 /// code: the version, the log and the services are said even when the
 /// run's audit entry could not be written (`audit_unrecorded`).
-fn update_document(end: &UpdateEnd, sandbox: &SandboxName) -> serde_json::Value {
+fn update_document(
+    end: &UpdateEnd,
+    sandbox: &SandboxName,
+    services_state: Option<&str>,
+) -> serde_json::Value {
     let running_work = match &end.running_work {
         RunningWork::Count { count: n, agents } => json!({
             "count": n,
@@ -825,6 +902,7 @@ fn update_document(end: &UpdateEnd, sandbox: &SandboxName) -> serde_json::Value 
         "sandbox": sandbox.to_string(),
         "runtime": end.kind.to_string(),
         "updated": end.updated,
+        "succeeded": end.succeeded,
         "version_before": end.before.as_ref().map(|v| v.to_string()),
         "version_after": end.after.as_ref().and_then(|v| v.as_ref().ok()).map(|v| v.to_string()),
         "version_unreadable": end.after.as_ref().and_then(|v| v.as_ref().err()),
@@ -839,6 +917,7 @@ fn update_document(end: &UpdateEnd, sandbox: &SandboxName) -> serde_json::Value 
         "stopped_after": end.stopped_after.map(|d| d.as_secs()),
         "log": end.log.display().to_string(),
         "services": end.services.as_str(),
+        "services_state": services_state,
         "services_error": end.services_error,
         "cancelled": end.cancelled,
         "audit_unrecorded": end.unrecorded,
@@ -1075,12 +1154,14 @@ mod tests {
             "lab",
             "--requested-by=-alice (device d-1)",
             "--time-limit=3600",
+            "--previewed=ab12",
         ])
         .unwrap();
         let RuntimeVerb::Update {
             sandbox,
             time_limit,
             requested_by,
+            previewed,
         } = parsed.args.verb
         else {
             panic!("not an update");
@@ -1088,6 +1169,9 @@ mod tests {
         assert_eq!(sandbox.as_str(), "lab");
         assert_eq!(time_limit, Some(3600));
         assert_eq!(requested_by.as_deref(), Some("-alice (device d-1)"));
+        assert_eq!(previewed.as_deref(), Some("ab12"));
+        // Only the bridge's call holds an update to a preview.
+        assert!(Cli::try_parse_from(["enclos", "update", "lab", "--previewed=ab12"]).is_err());
         // One runtime per sandbox: no --runtime flag.
         assert!(Cli::try_parse_from(["enclos", "update", "lab", "--runtime", "hermes"]).is_err());
     }
@@ -1177,10 +1261,11 @@ mod tests {
         let end = update_unrecorded(true, ServicesAfter::StartedAgain);
         assert_eq!(update_code(&end), exit::ERROR);
         let message = update_error_message(&end, "Hermes", &sandbox, log_shown);
-        let document =
-            output::with_error(update_document(&end, &sandbox), update_code(&end), || {
-                message.clone()
-            });
+        let document = output::with_error(
+            update_document(&end, &sandbox, None),
+            update_code(&end),
+            || message.clone(),
+        );
         assert_eq!(document["updated"], true);
         assert_eq!(document["version_before"], "0.23.1");
         assert_eq!(document["version_after"], "0.23.2");
@@ -1215,7 +1300,7 @@ mod tests {
         end.unrecorded = None;
         assert_eq!(update_code(&end), exit::OK);
         assert_eq!(
-            update_document(&end, &sandbox)["audit_unrecorded"],
+            update_document(&end, &sandbox, None)["audit_unrecorded"],
             json!(null)
         );
     }
@@ -1234,10 +1319,11 @@ mod tests {
             Some("its services were not started again (would not install gateway)".to_owned());
         assert_eq!(update_code(&end), exit::ERROR);
         let message = update_error_message(&end, "Hermes", &sandbox, log_shown);
-        let document =
-            output::with_error(update_document(&end, &sandbox), update_code(&end), || {
-                message.clone()
-            });
+        let document = output::with_error(
+            update_document(&end, &sandbox, None),
+            update_code(&end),
+            || message.clone(),
+        );
         assert_eq!(document["version_after"], "0.23.2");
         assert_eq!(document["services"], ServicesAfter::NotReconciled.as_str());
         assert_eq!(
@@ -1265,7 +1351,7 @@ mod tests {
             said.contains("Also, a `sandbox stop` of sandbox lab cancelled the update"),
             "{said}"
         );
-        assert_eq!(update_document(&end, &sandbox)["cancelled"], true);
+        assert_eq!(update_document(&end, &sandbox, None)["cancelled"], true);
 
         // Only the final entry lost: the log is named all the same.
         let end = update_unrecorded(true, ServicesAfter::StartedAgain);

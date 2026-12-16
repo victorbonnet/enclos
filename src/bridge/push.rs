@@ -384,10 +384,17 @@ struct FileStamp {
     size: u64,
 }
 
+/// Explicit `ring` crypto provider for push TLS so removing the `ring`
+/// feature fails compilation and adding another provider cannot silently
+/// switch FCM connections.
+#[allow(deprecated)] // rustls 0.23.48 deprecates ring for lack of PQ; enclos intentionally pins ring.
+fn rustls_ring_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 impl Fcm {
     pub fn new(path: PathBuf) -> Fcm {
-        // Ring is the only rustls provider enabled by this workspace.
-        let crypto_provider = rustls::ClientConfig::builder().crypto_provider().clone();
+        let crypto_provider = Arc::new(rustls_ring_provider());
         let tls = ureq::tls::TlsConfig::builder()
             .provider(ureq::tls::TlsProvider::Rustls)
             .root_certs(ureq::tls::RootCerts::PlatformVerifier)

@@ -442,8 +442,8 @@ impl Engine {
         Ok(Some(labels))
     }
 
-    /// For a runtime update that ends before it stops any service, with
-    /// `error`, given its `claim`: installs again, in the lifecycle turn, the
+    /// For a runtime update that ends before it stops any service, given
+    /// its `claim`: installs again, in the lifecycle turn, the
     /// runtime services an agent's command paused while the update held
     /// its claim and could not install again beside it ([`Engine::leave_paused`]),
     /// as that command's resume would have, unless the sandbox was stopped
@@ -452,16 +452,15 @@ impl Engine {
     /// them: this update's never started, and no other update starts while
     /// its claim is held. The claim is let go in that turn, after the look:
     /// a resume that took the turn before left what it paused here, and one
-    /// that takes it after finds no update and installs them itself. Returns
-    /// `error`, saying too when they could not be installed again.
+    /// that takes it after finds no update and installs them itself. `Err`
+    /// says why they could not be installed again ([`paused_not_back`]).
     pub(super) fn put_back_paused(
         &self,
         by: &Actor,
         name: &SandboxName,
         claim: super::holder::UpdateClaim,
-        error: Error,
-    ) -> Error {
-        let put_back = match self.lifecycle_turn(name) {
+    ) -> std::result::Result<(), String> {
+        match self.lifecycle_turn(name) {
             Ok(turn) => {
                 let put_back = self.put_back_paused_in_turn(by, name);
                 drop(claim);
@@ -472,10 +471,6 @@ impl Engine {
                 drop(claim);
                 Err(e.to_string())
             }
-        };
-        match put_back {
-            Ok(()) => error,
-            Err(why) => paused_not_back(name, error, &why),
         }
     }
 

@@ -349,7 +349,7 @@ pub enum StateError {
     )]
     Locked { path: PathBuf },
     #[error(
-        "{path} uses schema {found}, older than this enclos ({current}). Run `enclos init` to upgrade it"
+        "{path} uses schema {found}, older than this enclos ({current}). Stop and leave the installation as it is. Do not run `enclos init` or alter enclos's files; open an issue for help at https://github.com/victorbonnet/enclos/issues/new"
     )]
     OutdatedSchema {
         path: PathBuf,

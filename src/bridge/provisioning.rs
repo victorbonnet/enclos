@@ -7,10 +7,16 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use enclos_protocol::device::{RuntimeInfo, RuntimeRelease, SandboxInfo};
+use enclos_protocol::device::{
+    RuntimeInfo, RuntimeRelease, RuntimeUpdateProgress, SandboxInfo, UpdateReason, UpdateServices,
+    UpdateState,
+};
 use serde_json::Value;
 
-use crate::engine::{Engine, INSTALL_STOP_TIME, Releases, RuntimeVersions, SandboxSpec};
+use crate::engine::{
+    Engine, INSTALL_STOP_TIME, Releases, RunningWork, RuntimeVersions, SandboxSpec,
+};
+use crate::error::Error;
 use crate::layout::Layout;
 use crate::model::audit::Actor;
 use crate::model::plan::{Confirm, Planned};
@@ -214,8 +220,9 @@ impl Host {
         // Give it a process of its own, no terminal and no stdin, instead of
         // changing the bridge process's signals or reading its terminal.
         // No --yes: an unrelated policy edit still needs review on the host.
-        let mut child = Command::new(&self.executable)
-            .args([
+        let ran = self.run_bounded(
+            INSTALL_TIMEOUT + INSTALL_STOP_TIME,
+            &[
                 "--json",
                 "runtime",
                 "install",
@@ -229,38 +236,14 @@ impl Host {
                 // The CLI stops the installer and all it started, records
                 // that and undoes the install: it knows the session.
                 &format!("--time-limit={}", INSTALL_TIMEOUT.as_secs()),
-            ])
-            .envs(self.layout.env())
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            // A runtime installer can leave background members holding
-            // stderr open. Discard it directly: waiting for a pipe's EOF
-            // would then wait for those members too, after install ended.
-            .stderr(Stdio::null())
-            .process_group(0)
-            .spawn()
-            .map_err(|e| format!("cannot start the runtime installer: {e}"))?;
-        let stdout = child.stdout.take().expect("piped stdout");
-        // CLI document output reserves its original stdout with a close-on-exec
-        // descriptor and redirects installer output to stderr (cli::output).
-        // Drain that document concurrently, retaining only bounded output.
-        // Installer output may contain secrets, so it is never sent to a
-        // phone or added to the bridge's log.
-        let output = std::thread::spawn(move || read_bounded(stdout, 65_536));
-        let Some(status) = wait_at_most(
-            &mut child,
-            INSTALL_TIMEOUT + INSTALL_STOP_TIME,
-            INSTALL_STOP_GRACE,
-        )?
-        else {
+            ],
+        );
+        let Some((status, bytes)) = ran.map_err(|(_, why)| why)? else {
             return Err(format!(
                 "the installer did not finish within {} minutes, and enclos, which was to stop it, had not exited 5 minutes later, so it was killed: what the installer started may still run; check the sandbox on the host (`enclos sandbox show`, `enclos audit`)",
                 INSTALL_TIMEOUT.as_secs() / 60
             ));
         };
-        let bytes = output
-            .join()
-            .map_err(|_| "cannot read the install result")??;
         let result: Value = serde_json::from_slice(&bytes)
             .map_err(|_| format!("the installer exited with {status} without a readable result; check the sandbox on the host"))?;
         if let Some(message) = result["error"]["message"].as_str() {
@@ -281,6 +264,225 @@ impl Host {
             login: result["login"].as_str().unwrap_or_default().to_owned(),
             note,
         })
+    }
+
+    /// What updating sandbox `name`'s runtime would interrupt, read now
+    /// (ADR 0074): the runtime's word, its versions, and the engine's
+    /// preview, whose digest [`Host::update`] is given back.
+    pub fn preview_update(&self, name: &SandboxName) -> Result<PreviewedUpdate, NoPreview> {
+        let engine = self.engine();
+        let preview = engine
+            .preview_runtime_update(name)
+            .map_err(|error| NoPreview {
+                said: unpreviewed(&error, name, || engine.update_may_run(name)),
+                why: error.to_string(),
+            })?;
+        let shown = preview.preflight();
+        let versions = released(engine.runtime_versions(name, shown.kind, &Releases::kept()));
+        Ok(PreviewedUpdate {
+            digest: preview.digest(),
+            runtime: shown.kind.to_string(),
+            version: versions.version,
+            release: versions.release,
+            activity: match &shown.running_work {
+                RunningWork::Count { count, .. } => Some(*count as u64),
+                RunningWork::Unknown(_) => None,
+            },
+            policy_missing: shown.policy_missing.clone(),
+        })
+    }
+
+    /// Updates sandbox `name`'s runtime for `by`, held to the preview with
+    /// `digest`, in a process of its own as an install is. What became of
+    /// it, and for the bridge's log, why: never an error, as an update
+    /// whose end cannot be read may have run.
+    pub fn update(
+        &self,
+        name: &SandboxName,
+        digest: &str,
+        by: &Actor,
+    ) -> (RuntimeUpdateProgress, Option<String>) {
+        let ran = self.run_bounded(
+            INSTALL_TIMEOUT + UPDATE_AROUND,
+            &[
+                "--json",
+                "runtime",
+                "update",
+                name.as_str(),
+                &format!("--previewed={digest}"),
+                &format!("--requested-by={}", by.user),
+                &format!("--time-limit={}", INSTALL_TIMEOUT.as_secs()),
+            ],
+        );
+        let result = match ran {
+            Ok(Some((_, bytes))) => serde_json::from_slice::<Value>(&bytes)
+                .map_err(|e| format!("the update's result could not be read: {e}")),
+            Ok(None) => Err("the update did not end at its time limit and was killed".to_owned()),
+            Err((Began::No, why)) => {
+                let refused = RuntimeUpdateProgress::only(
+                    UpdateState::Refused,
+                    Some(UpdateReason::NotStarted),
+                );
+                return (refused, Some(why));
+            }
+            Err((Began::Yes, why)) => Err(why),
+        };
+        match result {
+            Ok(result) => {
+                let why = result["error"]["message"].as_str().map(str::to_owned);
+                let may_run = || self.engine().update_may_run(name);
+                (update_progress(&result, name, may_run), why)
+            }
+            Err(why) => (
+                RuntimeUpdateProgress::only(UpdateState::Unknown, None),
+                Some(why),
+            ),
+        }
+    }
+
+    /// Runs enclos with `args` in a process of its own, bounded in time and
+    /// output: how it exited and its JSON document, or `None` when it ran
+    /// past `within` and was killed. An error says whether it began.
+    #[allow(clippy::type_complexity)]
+    fn run_bounded(
+        &self,
+        within: std::time::Duration,
+        args: &[&str],
+    ) -> Result<Option<(std::process::ExitStatus, Vec<u8>)>, (Began, String)> {
+        let mut child = Command::new(&self.executable)
+            .args(args)
+            .envs(self.layout.env())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            // A runtime installer can leave background members holding
+            // stderr open. Discard it directly: waiting for a pipe's EOF
+            // would then wait for those members too, after it ended.
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .map_err(|e| (Began::No, format!("cannot start enclos: {e}")))?;
+        let stdout = child.stdout.take().expect("piped stdout");
+        // CLI document output reserves its original stdout with a close-on-exec
+        // descriptor and redirects installer output to stderr (cli::output).
+        // Drain that document concurrently, retaining only bounded output.
+        // Installer output may contain secrets, so it is never sent to a
+        // phone or added to the bridge's log.
+        let output = std::thread::spawn(move || read_bounded(stdout, 65_536));
+        let Some(status) = wait_at_most(&mut child, within, INSTALL_STOP_GRACE)
+            .map_err(|why| (Began::Yes, why))?
+        else {
+            return Ok(None);
+        };
+        let bytes = output
+            .join()
+            .unwrap_or_else(|_| Err("cannot read the result".to_owned()))
+            .map_err(|why| (Began::Yes, why))?;
+        Ok(Some((status, bytes)))
+    }
+}
+
+/// Whether the process that was to do something began.
+enum Began {
+    No,
+    Yes,
+}
+
+/// Why a runtime update could not be previewed.
+#[derive(Debug)]
+pub struct NoPreview {
+    /// For the device: fixed text, never the host's own error, which may
+    /// hold a path of the host.
+    pub said: String,
+    /// For the bridge's log.
+    pub why: String,
+}
+
+fn unpreviewed(error: &Error, name: &SandboxName, may_run: impl FnOnce() -> bool) -> String {
+    match error {
+        Error::NoSuchSandbox { .. } => format!("Sandbox {name} is no longer on this host."),
+        Error::PolicyPending { .. } => format!(
+            "A policy change waits in sandbox {name}. Apply or discard it on the host, then try again."
+        ),
+        _ if may_run() => format!(
+            "An update of sandbox {name} is running, or an earlier one did not end. Check it on the host."
+        ),
+        _ => {
+            format!("Sandbox {name} cannot be updated now. On the host, `enclos app log` says why.")
+        }
+    }
+}
+
+/// What a runtime update's preview says, for a device.
+pub struct PreviewedUpdate {
+    pub digest: String,
+    pub runtime: String,
+    pub version: Option<String>,
+    pub release: Option<RuntimeRelease>,
+    pub activity: Option<u64>,
+    pub policy_missing: Vec<String>,
+}
+
+/// What `enclos runtime update --json` printed, as a device is told it:
+/// each part only as the document says it. `may_run` is asked when it says
+/// no end: whether something of the update may still run.
+fn update_progress(
+    result: &Value,
+    name: &SandboxName,
+    may_run: impl FnOnce() -> bool,
+) -> RuntimeUpdateProgress {
+    let text = |key: &str| result[key].as_str().map(str::to_owned);
+    match result["ended"].as_str() {
+        Some("preview_changed") => {
+            return RuntimeUpdateProgress::only(
+                UpdateState::Refused,
+                Some(UpdateReason::PreviewChanged),
+            );
+        }
+        Some("not_started") => {
+            return RuntimeUpdateProgress::only(
+                UpdateState::Refused,
+                Some(UpdateReason::NotStarted),
+            );
+        }
+        Some("cancelled") => return RuntimeUpdateProgress::only(UpdateState::Cancelled, None),
+        _ => {}
+    }
+    let Some(succeeded) = result["succeeded"].as_bool() else {
+        // An error and no result: refused, or ended by a fault of the
+        // host's. Nothing of it runs on only if its mark is gone.
+        return match result["error"].is_object() && !may_run() {
+            true => {
+                RuntimeUpdateProgress::only(UpdateState::Failed, Some(UpdateReason::NotCompleted))
+            }
+            false => RuntimeUpdateProgress::only(UpdateState::Unknown, None),
+        };
+    };
+    if result["sandbox"].as_str() != Some(name.as_str()) {
+        return RuntimeUpdateProgress::only(UpdateState::Unknown, None);
+    }
+    // An updater that succeeded did so whatever a stop then did to the
+    // services, which are told beside it.
+    let (state, reason) = if succeeded {
+        (UpdateState::Finished, None)
+    } else if result["cancelled"] == true {
+        (UpdateState::Cancelled, None)
+    } else if result["stopped_after"].is_number() {
+        (UpdateState::Failed, Some(UpdateReason::TimedOut))
+    } else {
+        (UpdateState::Failed, Some(UpdateReason::UpdaterFailed))
+    };
+    RuntimeUpdateProgress {
+        state,
+        reason,
+        version_before: text("version_before"),
+        version_after: text("version_after"),
+        services: Some(match result["services_state"].as_str() {
+            Some("running") => UpdateServices::Running,
+            Some("paused") => UpdateServices::Paused,
+            Some("none") => UpdateServices::None,
+            _ => UpdateServices::Unknown,
+        }),
+        audit_recorded: Some(result["audit_unrecorded"].is_null()),
     }
 }
 
@@ -318,6 +520,12 @@ const INSTALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60 *
 /// within its own limit and the time it takes to stop, before its process
 /// group is killed.
 const INSTALL_STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
+/// What an update takes around its updater's time limit, which starts only
+/// once its installer is downloaded and the sandbox's other commands let it
+/// go on: those, the stop of an updater that ran past its limit, and the
+/// services' return. Generous, as killing it leaves the sandbox without
+/// its services.
+const UPDATE_AROUND: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 
 /// Waits for `child`, which leads a process group of its own, at most
 /// `limit`: its exit status, or `None` when it ran longer and was stopped.
