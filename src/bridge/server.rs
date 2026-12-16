@@ -12367,7 +12367,8 @@ printf '%s\n' '{"sandbox":"lab","runtime":"hermes","installed":true,"login":"enc
     /// The plugin's cut to make room for the files warning can fall inside a
     /// joined emoji and leave a joiner at the end, which the bridge drops
     /// when it reads the warned question. The files still stay with the
-    /// question both ways; a change before the cut still loses them.
+    /// question both ways; a change before the cut still loses them. An
+    /// answer does not stay through the cut (enclos#547).
     #[test]
     fn held_attachments_stay_through_a_files_warning_cut_inside_a_joined_emoji() {
         use enclos_protocol::held_task::{
@@ -12503,22 +12504,30 @@ printf '%s\n' '{"sandbox":"lab","runtime":"hermes","installed":true,"login":"enc
         assert_eq!(current().ask.unwrap().blocked, blocked);
         assert_eq!(files(), kept, "the restored question kept its files");
 
-        // Answered, the same cut warning and its removal leave the question
-        // answered, with its answer.
-        let answered = store
-            .answer_held_task("lab/main", task.task.as_str(), current().revision, "Allow")
-            .unwrap()
-            .unwrap()
-            .card
-            .info;
-        let seq = store.newest_seq().unwrap();
+        // Answered, the same cut warning, its removal, and the warning
+        // taken away from a text whose end the cut hid and which changed
+        // (the same hold, asked at the same time, the same decision and
+        // choices): each cut what the person read or shows what they did
+        // not, so each holds the card again, without the answer, with a
+        // message (enclos#547).
+        let changed_end = format!("{prefix}\u{1F469}\u{200D}\u{1F4BB} Resume.");
+        assert_eq!(plugin_warned(&changed_end), warned, "the cut hides it");
         for (revision, (id, sent)) in [
             ("answered-warned", &warned),
             ("answered-restored", &blocked),
+            ("answered-warned-again", &warned),
+            ("answered-end-changed", &changed_end),
         ]
         .into_iter()
         .enumerate()
         {
+            let answered = store
+                .answer_held_task("lab/main", task.task.as_str(), current().revision, "Allow")
+                .unwrap()
+                .unwrap()
+                .card
+                .info;
+            let seq = store.newest_seq().unwrap();
             report_held_sync_tasks(
                 &mut writer,
                 id,
@@ -12526,20 +12535,24 @@ printf '%s\n' '{"sandbox":"lab","runtime":"hermes","installed":true,"login":"enc
             );
             expect_held_sync_report_ack(&mut reports, id);
             let card = current();
-            assert_eq!(card.state, HeldTaskState::Answered, "after {id}");
-            assert_eq!(card.answer, answered.answer, "after {id}");
-            assert_eq!(card.revision, answered.revision + 1 + revision as u64);
+            assert_eq!(card.state, HeldTaskState::Held, "after {id}");
+            assert_eq!(card.answer, None, "after {id}");
+            assert_eq!(card.revision, answered.revision + 1, "after {id}");
             assert!(card.ask.unwrap().attachments.is_empty());
-            assert_eq!(store.newest_seq().unwrap(), seq, "no message after {id}");
+            assert!(store.newest_seq().unwrap() > seq, "a message after {id}");
         }
 
         // Another emoji before the cut is another question, line or not:
         // held again, without the answer or the files.
         let changed = format!("{prefix}\u{1F468}\u{200D}\u{1F4BB} Keep paused.");
+        store
+            .answer_held_task("lab/main", task.task.as_str(), current().revision, "Allow")
+            .unwrap()
+            .unwrap();
         report_held_sync_tasks(
             &mut writer,
             "changed",
-            FromPlugin::HeldTaskSnapshot(snapshot(7, vec![asking(&plugin_warned(&changed))])),
+            FromPlugin::HeldTaskSnapshot(snapshot(9, vec![asking(&plugin_warned(&changed))])),
         );
         expect_held_sync_report_ack(&mut reports, "changed");
         let card = current();

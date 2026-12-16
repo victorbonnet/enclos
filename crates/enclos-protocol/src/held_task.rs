@@ -181,6 +181,21 @@ impl HeldTaskAsk {
                 || other.blocked == warned(&self.blocked))
     }
 
+    /// [`Self::same_question`], except that the [`FILES_UNAVAILABLE`] line
+    /// may be in either `blocked` or both, only when it cut nothing:
+    /// `blocked` the same once the line is out of both. A text the line cut
+    /// to make room is another question, since what was cut can differ
+    /// unseen and the person did not read it. For keeping a person's answer
+    /// through the line (ADR 0094), which a cut must not keep;
+    /// [`Self::same_question_apart_from_files_warning`] also allows a cut.
+    pub fn same_question_in_full_apart_from_files_warning(&self, other: &Self) -> bool {
+        self.decision == other.decision
+            && self.choices == other.choices
+            && self.recommended == other.recommended
+            && self.asked == other.asked
+            && without_files_warning(&self.blocked) == without_files_warning(&other.blocked)
+    }
+
     /// The ask as readable text, for a history message and an older app.
     pub fn text(&self, title: &str) -> String {
         let mut text = self.decision.clone();
@@ -208,14 +223,19 @@ fn normalize_blocked(text: &str) -> String {
     }
 }
 
-fn blocked_with_warning(text: &str) -> String {
-    let text = text
-        .lines()
+/// `text` without any [`FILES_UNAVAILABLE`] line, trimmed.
+fn without_files_warning(text: &str) -> String {
+    text.lines()
         .filter(|line| line.trim() != FILES_UNAVAILABLE)
         .collect::<Vec<_>>()
-        .join("\n");
+        .join("\n")
+        .trim()
+        .to_owned()
+}
+
+fn blocked_with_warning(text: &str) -> String {
     let kept = cut(
-        &text,
+        &without_files_warning(text),
         MAX_BLOCKED_CHARS - FILES_UNAVAILABLE.chars().count() - 1,
     );
     if kept.is_empty() {
@@ -1371,9 +1391,119 @@ mod tests {
             assert!(!with_line.same_question_apart_from_files_warning(&other));
             assert!(!other.same_question_apart_from_files_warning(&with_line));
         }
-        // What the cut drops cannot be told apart.
+        // What the cut drops cannot be told apart: enough for its files,
+        // never for an answer. The text the warned question shows, sent
+        // whole, is the same in full.
         let cut_short = asking(&format!("{prefix}\u{1F469}"));
         assert!(with_line.same_question_apart_from_files_warning(&cut_short));
+        assert!(with_line.same_question_in_full_apart_from_files_warning(&cut_short));
+        for (one, other) in [(&asked, &with_line), (&cut_short, &asked)] {
+            assert!(!one.same_question_in_full_apart_from_files_warning(other));
+            assert!(!other.same_question_in_full_apart_from_files_warning(one));
+        }
+    }
+
+    /// enclos#547: for an answer, the files warning line is the same
+    /// question only when it cuts nothing: `blocked` the same once the line
+    /// is taken out of both. What a cut drops may differ, and the person
+    /// did not read it either way.
+    #[test]
+    fn the_files_warning_keeps_an_answer_only_when_it_cuts_nothing() {
+        let room = MAX_BLOCKED_CHARS - FILES_UNAVAILABLE.chars().count() - 1;
+        let asking = |blocked: &str| {
+            HeldTaskAsk {
+                blocked: blocked.into(),
+                asked: Some(7),
+                ..ask(&["A", "B"], Some(0))
+            }
+            .normalized()
+            .unwrap()
+        };
+        let warned = |body: &str| asking(&blocked_with_warning(body));
+        let same = |one: &HeldTaskAsk, other: &HeldTaskAsk| {
+            let there = one.same_question_in_full_apart_from_files_warning(other);
+            assert_eq!(
+                there,
+                other.same_question_in_full_apart_from_files_warning(one),
+                "either way round"
+            );
+            if there {
+                assert!(one.same_question_apart_from_files_warning(other));
+            }
+            there
+        };
+
+        // Room to spare, or exactly enough, a line already in the text, or
+        // the line alone: added or taken away, the same question.
+        let head = format!("The backup stopped twice.\n{FILES_UNAVAILABLE}\n");
+        for body in [
+            "Both coding runs are used up.".to_owned(),
+            "a".repeat(room),
+            format!(
+                "{head}{}",
+                "x".repeat(MAX_BLOCKED_CHARS - head.chars().count())
+            ),
+            format!("{FILES_UNAVAILABLE}\n\nFirst.\n{FILES_UNAVAILABLE}\nSecond."),
+            String::new(),
+        ] {
+            let (plain, with_line) = (asking(&body), warned(&body));
+            assert!(same(&plain, &with_line), "{body:?}");
+            assert!(same(&with_line, &with_line));
+            assert!(same(&plain, &plain));
+        }
+
+        // One character past the room: the line cuts it, another question.
+        let over = asking(&"a".repeat(room + 1));
+        assert!(!same(&over, &warned(&over.blocked)));
+        assert!(over.same_question_apart_from_files_warning(&warned(&over.blocked)));
+
+        // Asked at the same time, with the same decision and choices, a
+        // change past the cut: hidden by the line, and so not the same
+        // question as either text, whichever way the line goes.
+        let ending = |end: &str| {
+            asking(&format!(
+                "{} {end}",
+                "w".repeat(MAX_BLOCKED_CHARS - 1 - end.chars().count())
+            ))
+        };
+        let (paused, resume) = (ending("Keep paused."), ending("Resume."));
+        let cut = warned(&paused.blocked);
+        assert_eq!(cut, warned(&resume.blocked), "the cut hides the change");
+        assert!(!same(&paused, &resume));
+        for full in [&paused, &resume] {
+            assert!(!same(&cut, full));
+        }
+
+        // Anything else changed is still another question.
+        let short = asking("Both coding runs are used up.");
+        for other in [
+            HeldTaskAsk {
+                decision: "Another decision?".into(),
+                ..short.clone()
+            },
+            HeldTaskAsk {
+                asked: Some(8),
+                ..short.clone()
+            },
+            HeldTaskAsk {
+                choices: vec!["A".into(), "C".into()],
+                ..short.clone()
+            },
+            HeldTaskAsk {
+                recommended: Some(1),
+                ..short.clone()
+            },
+            asking("Something else is blocked."),
+            asking(&format!("Files cannot be shown.\n{}", short.blocked)),
+        ] {
+            assert!(!same(&short, &other));
+            assert!(!same(&warned(&short.blocked), &other));
+            let other_warned = HeldTaskAsk {
+                blocked: blocked_with_warning(&other.blocked),
+                ..other.clone()
+            };
+            assert!(!same(&short, &other_warned));
+        }
     }
 
     fn card(ask: Option<HeldTaskAsk>) -> HeldTaskInfo {

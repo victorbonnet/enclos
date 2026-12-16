@@ -744,8 +744,14 @@ def _adopt_leftovers(adapter) -> None:
 
 
 def _legacy_ask(ask: dict[str, Any]) -> dict[str, Any]:
+    """`ask` with `LEGACY_FILES_WARNING` first, as the bridge reads a warned
+    question (`blocked_with_warning`, crates/enclos-protocol/src/held_task.rs):
+    a copy of the line already in `blocked` is taken out first, so the text
+    is not cut short for a second one, and warning it again changes nothing."""
     room = MAX_BLOCKED_CHARS - len(LEGACY_FILES_WARNING) - 1
-    return {**ask, "blocked": LEGACY_FILES_WARNING + "\n" + ask["blocked"][:room]}
+    rest = "\n".join(line for line in ask["blocked"].split("\n") if line.strip() != LEGACY_FILES_WARNING)
+    kept = rest.strip()[:room].rstrip()
+    return {**ask, "blocked": LEGACY_FILES_WARNING + ("\n" + kept if kept else "")}
 
 
 def _stage_strict(socket: str, path: str) -> dict[str, Any]:

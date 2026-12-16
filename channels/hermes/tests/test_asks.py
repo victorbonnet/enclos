@@ -126,6 +126,36 @@ class Validate(unittest.TestCase):
         self.assertIn("400", str(blocked_err.exception))
         self.assertIn("401", str(blocked_err.exception))
 
+    def test_the_files_warning_reads_as_the_bridge_reads_the_question(self):
+        """The line saying a question's files cannot be shown is added as the
+        bridge adds it (`blocked_with_warning`): a `blocked` already holding
+        the line, which the bridge reads as the warned question, is sent
+        unchanged with it, not with a second copy that cuts its end
+        (`same_question_in_full_apart_from_files_warning`, held_task.rs);
+        the line is added once, and again leaves the text as it is."""
+        line = asks.LEGACY_FILES_WARNING
+        head = "The backup stopped twice.\n" + line + "\n"
+        for blocked in [
+            head + "x" * (asks.MAX_BLOCKED_CHARS - len(head)),
+            "\n\n".join([line, "Both runs are used up.", line, "Keep paused?"]),
+            "y" * (asks.MAX_BLOCKED_CHARS - len(line) - 1),
+            "z" * asks.MAX_BLOCKED_CHARS,
+            "Short.",
+        ]:
+            with self.subTest(blocked=blocked[:30]):
+                _, ask = asks.validate({**GOOD, "blocked": blocked})
+                warned = asks._legacy_ask(ask)
+                self.assertEqual(warned["blocked"], _with_files_warning(ask["blocked"]))
+                self.assertEqual(warned["blocked"].splitlines()[0], line)
+                self.assertEqual(warned["blocked"].count(line), 1)
+                self.assertLessEqual(len(warned["blocked"]), asks.MAX_BLOCKED_CHARS)
+                self.assertEqual(asks._legacy_ask(warned), warned)
+                self.assertEqual({**warned, "blocked": ask["blocked"]}, ask)
+        # A text holding the line loses nothing to it.
+        _, ask = asks.validate({**GOOD, "blocked": head + "x" * (asks.MAX_BLOCKED_CHARS - len(head))})
+        rest = asks._legacy_ask(ask)["blocked"].split("\n", 1)[1]
+        self.assertEqual(rest, ask["blocked"].replace(line + "\n", "", 1))
+
 
 class Store(unittest.TestCase):
     def setUp(self):
