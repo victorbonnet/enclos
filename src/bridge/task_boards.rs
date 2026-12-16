@@ -1,5 +1,6 @@
 //! Browser access to a held task's runtime board, on the bridge's HTTPS origin.
 use super::*;
+use crate::bridge::transport;
 use crate::engine::{Engine, TaskBoardUpstream};
 use crate::model::{audit::Actor, sandbox::SandboxName};
 use base64::prelude::{BASE64_URL_SAFE_NO_PAD, Engine as _};
@@ -98,7 +99,7 @@ impl BrowserPeer {
 struct BrowserSession {
     grant: Grant,
     until: Instant,
-    origin: String,
+    authority: String,
     cookie: String,
     dashboard: Arc<Dashboard>,
     read_peer: Arc<Mutex<BrowserPeer>>,
@@ -143,18 +144,38 @@ impl Records {
     }
 }
 
+#[cfg(test)]
+type AuthorityResolver =
+    Arc<dyn Fn(u16) -> Result<Vec<String>, transport::ServedAuthorityError> + Send + Sync>;
+
 #[derive(Default)]
 pub(super) struct TaskBoards {
     records: Mutex<Records>,
     requests: AtomicUsize,
+    #[cfg(test)]
+    authority_resolver: Mutex<Option<AuthorityResolver>>,
 }
 
 impl TaskBoards {
+    #[cfg(test)]
+    fn set_authority_resolver(&self, resolver: AuthorityResolver) {
+        *self
+            .authority_resolver
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned) = Some(resolver);
+    }
+
     pub(super) fn sweep(&self) {
         self.records
             .lock()
             .unwrap_or_else(crate::bridge::poisoned)
             .sweep(Instant::now());
+    }
+
+    fn has_ticket(&self, key: &str) -> bool {
+        let mut records = self.records.lock().unwrap_or_else(crate::bridge::poisoned);
+        records.sweep(Instant::now());
+        records.tickets.contains_key(key)
     }
 
     fn issue(&self, ticket: String, grant: Grant) -> bool {
@@ -196,7 +217,7 @@ impl TaskBoards {
         &self,
         hub: &Hub,
         grant: Grant,
-        origin: String,
+        authority: String,
         peer: BrowserPeer,
     ) -> Option<(String, BrowserSession)> {
         let id = token().ok()?;
@@ -227,7 +248,7 @@ impl TaskBoards {
         let session = BrowserSession {
             grant,
             until: now + SESSION_LIFE,
-            origin,
+            authority,
             cookie,
             dashboard,
             read_peer: Arc::new(Mutex::new(peer)),
@@ -448,6 +469,39 @@ impl Hub {
         let _ = self.serve_board_request(&mut client, request);
     }
 
+    fn resolve_board_authorities(
+        &self,
+        client: &TcpStream,
+    ) -> Result<Vec<String>, transport::ServedAuthorityError> {
+        let port = client
+            .local_addr()
+            .map(|addr| addr.port())
+            .map_err(|e| transport::ServedAuthorityError::Unavailable(e.to_string()))?;
+        #[cfg(test)]
+        let resolved = if let Some(resolver) = self
+            .task_boards
+            .authority_resolver
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned)
+            .clone()
+        {
+            resolver(port)
+        } else {
+            self.transport.served_authorities(port)
+        };
+        #[cfg(not(test))]
+        let resolved = self.transport.served_authorities(port);
+        let raw_authorities = resolved?;
+        if raw_authorities.is_empty() {
+            return Err(transport::ServedAuthorityError::NotServed);
+        }
+        let mut canonical = Vec::with_capacity(raw_authorities.len());
+        for authority in raw_authorities {
+            canonical.push(transport::canonical_https_authority(&authority)?);
+        }
+        Ok(canonical)
+    }
+
     fn serve_board_request(
         &self,
         client: &mut TcpStream,
@@ -465,14 +519,19 @@ impl Hub {
                 "Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; connect-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'\r\n",
             );
         }
-        let Some(origin) = request.origin() else {
+        let Some(host_authority) = request.host_authority() else {
             return deny(client);
         };
-        if (!matches!(request.method.as_str(), "GET" | "HEAD")
-            || request.header("upgrade").is_some())
-            && request.header("origin") != Some(origin.as_bytes())
-        {
-            return deny(client);
+        let require_origin =
+            !matches!(request.method.as_str(), "GET" | "HEAD") || request.has_header("upgrade");
+        match request.origin_authority() {
+            OriginHeader::Authority(origin_authority) => {
+                if origin_authority != host_authority {
+                    return deny(client);
+                }
+            }
+            OriginHeader::Absent if !require_origin => {}
+            OriginHeader::Absent | OriginHeader::Invalid => return deny(client),
         }
         let Some((login, address)) = self.browser_identity(&request) else {
             return deny(client);
@@ -484,9 +543,18 @@ impl Hub {
             let Ok(ticket) = std::str::from_utf8(&request.body) else {
                 return deny(client);
             };
-            if !valid_token(ticket) {
+            if !valid_token(ticket) || !self.task_boards.has_ticket(ticket) {
                 return deny(client);
             }
+            let Ok(authorities) = self.resolve_board_authorities(client) else {
+                return deny(client);
+            };
+            let Some(canonical_authority) = authorities
+                .into_iter()
+                .find(|authority| authority == &host_authority)
+            else {
+                return deny(client);
+            };
             let Some(peer) = BrowserPeer::lookup(self, login, &address) else {
                 return deny(client);
             };
@@ -513,7 +581,10 @@ impl Hub {
                 )
             };
             let caller = peer.caller.clone();
-            let Some((id, session)) = self.task_boards.open(self, grant, origin, peer) else {
+            let Some((id, session)) = self
+                .task_boards
+                .open(self, grant, canonical_authority, peer)
+            else {
                 return unavailable(client);
             };
             if session.dashboard.upstream(START_WAIT).is_none() {
@@ -560,7 +631,7 @@ impl Hub {
         let Some(session) = self.task_boards.session(id) else {
             return deny(client);
         };
-        if origin != session.origin || !request.has_session_cookie(&session.cookie) {
+        if host_authority != session.authority || !request.has_session_cookie(&session.cookie) {
             return deny(client);
         }
         if request.method == "GET"
@@ -666,6 +737,13 @@ impl Drop for RequestSlot<'_> {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum OriginHeader {
+    Absent,
+    Authority(String),
+    Invalid,
+}
+
 struct BrowserRequest {
     method: String,
     target: String,
@@ -752,6 +830,12 @@ impl BrowserRequest {
         Ok(request)
     }
 
+    fn has_header(&self, name: &str) -> bool {
+        self.headers
+            .iter()
+            .any(|(key, _)| key.eq_ignore_ascii_case(name))
+    }
+
     fn header(&self, name: &str) -> Option<&[u8]> {
         let mut values = self
             .headers
@@ -762,12 +846,30 @@ impl BrowserRequest {
         values.next().is_none().then_some(first)
     }
 
-    fn origin(&self) -> Option<String> {
+    fn host_authority(&self) -> Option<String> {
         let host = std::str::from_utf8(self.header("host")?).ok()?;
-        if host.contains('@') || host.parse::<tungstenite::http::uri::Authority>().is_err() {
-            return None;
+        transport::canonical_https_authority(host).ok()
+    }
+
+    fn origin_authority(&self) -> OriginHeader {
+        let mut values = self
+            .headers
+            .iter()
+            .filter(|(key, _)| key.eq_ignore_ascii_case("origin"))
+            .map(|(_, value)| value.as_slice());
+        let Some(first) = values.next() else {
+            return OriginHeader::Absent;
+        };
+        if values.next().is_some() {
+            return OriginHeader::Invalid;
         }
-        Some(format!("https://{host}"))
+        let Some(raw) = std::str::from_utf8(first).ok() else {
+            return OriginHeader::Invalid;
+        };
+        match transport::canonical_https_origin_authority(raw) {
+            Ok(authority) => OriginHeader::Authority(authority),
+            Err(_) => OriginHeader::Invalid,
+        }
     }
 
     fn has_session_cookie(&self, expected: &str) -> bool {
@@ -843,6 +945,7 @@ fn write_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bridge::transport;
     use enclos_protocol::HeldTaskId;
 
     fn grant() -> Grant {
@@ -923,9 +1026,13 @@ mod tests {
 
     #[test]
     fn the_browser_exchange_has_one_bounded_request_body() {
-        let valid = request(b"POST /task-board/open HTTP/1.1\r\nHost: enclos.test\r\nOrigin: https://enclos.test\r\nContent-Length: 3\r\n\r\nabc").unwrap();
+        let valid = request(b"POST /task-board/open HTTP/1.1\r\nHost: enclos.test:443\r\nOrigin: https://enclos.test\r\nContent-Length: 3\r\n\r\nabc").unwrap();
         assert_eq!(valid.body, b"abc");
-        assert_eq!(valid.origin().as_deref(), Some("https://enclos.test"));
+        assert_eq!(valid.host_authority().as_deref(), Some("enclos.test"));
+        assert_eq!(
+            valid.origin_authority(),
+            OriginHeader::Authority("enclos.test".into())
+        );
         for headers in [
             "Transfer-Encoding: chunked",
             "Content-Length: 3\r\nContent-Length: 3",
@@ -994,6 +1101,15 @@ mod tests {
             SILENCE,
         );
         let store = hub.store().unwrap();
+        let authority_checks = Arc::new(AtomicUsize::new(0));
+        let checks = Arc::clone(&authority_checks);
+        hub.task_boards.set_authority_resolver(Arc::new(move |port| {
+            checks.fetch_add(1, Ordering::Relaxed);
+            let settings = format!(
+                r#"{{"TCP":{{"443":{{"HTTPS":true}}}},"Web":{{"enclos.test:443":{{"Handlers":{{"/":{{"Proxy":"http://127.0.0.1:{port}"}}}}}}}}}}"#
+            );
+            transport::serve_https_authorities(settings.as_bytes(), port)
+        }));
         store.set_host(&grant.device.person).unwrap();
         store.add_device(&grant.device).unwrap();
         store
@@ -1103,6 +1219,8 @@ mod tests {
             .next()
             .unwrap();
         let target = response.split_once("\r\n\r\n").unwrap().1;
+        let checks_after_exchange = authority_checks.load(Ordering::Relaxed);
+        assert!(checks_after_exchange >= 1);
         assert!(exchange("100.64.0.1", "https://enclos.test").starts_with("HTTP/1.1 403"));
         let get = |cookie| {
             browser(
@@ -1118,6 +1236,12 @@ mod tests {
         let before = lookups.load(Ordering::Relaxed);
         assert!(get(cookie).contains("test board"));
         assert_eq!(lookups.load(Ordering::Relaxed), before);
+        // Subsequent session requests must reuse the snapshotted authority and
+        // never re-query the transport command.
+        assert_eq!(
+            authority_checks.load(Ordering::Relaxed),
+            checks_after_exchange
+        );
         assert!(
             browser(
                 "GET",
@@ -1180,5 +1304,386 @@ mod tests {
         );
         store.remove_device("phone").unwrap();
         assert!(get(cookie).starts_with("HTTP/1.1 403"));
+        assert_eq!(
+            authority_checks.load(Ordering::Relaxed),
+            checks_after_exchange
+        );
+    }
+
+    fn test_hub_with_held_task(
+        folder: &tempfile::TempDir,
+        lookups: &Arc<AtomicUsize>,
+    ) -> (Hub, Grant, std::os::unix::net::UnixListener, Arc<Dashboard>) {
+        use enclos_protocol::held_task::HeldTask;
+        use std::os::unix::net::UnixListener;
+
+        let mut grant = grant();
+        grant.endpoint.socket = folder.path().join("plugin.sock");
+        let whois_count = Arc::clone(lookups);
+        let hub = Hub::new(
+            Transport::Tailscale,
+            Arc::new(move |addr| {
+                whois_count.fetch_add(1, Ordering::Relaxed);
+                Ok(Caller {
+                    login: "owner@example.com".into(),
+                    node_id: if addr == "100.64.0.1" {
+                        "node-1"
+                    } else {
+                        "node-2"
+                    }
+                    .into(),
+                    node: "Pixel".into(),
+                })
+            }),
+            folder.path().join("app.db"),
+            crate::layout::Layout::at(folder.path().join("enclos")),
+            vec![],
+            vec![grant.endpoint.clone()],
+            None,
+            SILENCE,
+        );
+        let store = hub.store().unwrap();
+        store.set_host(&grant.device.person).unwrap();
+        store.add_device(&grant.device).unwrap();
+        store
+            .conversation("held-board", "lab", "main", &grant.device.person)
+            .unwrap();
+        let task: HeldTask = serde_json::from_value(serde_json::json!({
+            "task":"review/t1", "title":"Review", "reason":"Decide",
+            "since":1, "revision":"e:1", "resume":"Use the board", "resumable":false
+        }))
+        .unwrap();
+        store
+            .report_held_tasks("lab/main", "held-board", std::slice::from_ref(&task))
+            .unwrap();
+        grant.request.revision = store
+            .held_task("lab/main", "review/t1")
+            .unwrap()
+            .unwrap()
+            .info
+            .revision;
+        let socket = folder.path().join("private-dashboard.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let dashboard = Arc::new(Dashboard {
+            stop: Arc::new(AtomicBool::new(false)),
+            startup: Mutex::new(Startup::Ready(TaskBoardUpstream::test_socket(socket))),
+            changed: Condvar::new(),
+        });
+        hub.task_boards
+            .records
+            .lock()
+            .unwrap()
+            .dashboards
+            .insert("lab".into(), Arc::downgrade(&dashboard));
+        (hub, grant, listener, dashboard)
+    }
+
+    fn send_board_raw(hub: &Hub, raw_request: &str) -> String {
+        let req = request(raw_request.as_bytes()).unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        hub.serve_board_request(&mut server, req).unwrap();
+        drop(server);
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        response
+    }
+
+    #[test]
+    fn origin_hardening_rejects_mismatched_spoofed_malformed_and_duplicate_headers_before_ticket_consumption()
+     {
+        let folder = tempfile::tempdir().unwrap();
+        let lookups = Arc::new(AtomicUsize::new(0));
+        let (hub, grant, listener, _dashboard) = test_hub_with_held_task(&folder, &lookups);
+        let authority_checks = Arc::new(AtomicUsize::new(0));
+        let checks = Arc::clone(&authority_checks);
+        hub.task_boards.set_authority_resolver(Arc::new(move |port| {
+            checks.fetch_add(1, Ordering::Relaxed);
+            let settings = format!(
+                r#"{{"TCP":{{"443":{{"HTTPS":true}}}},"Web":{{"enclos.test:443":{{"Handlers":{{"/":{{"Proxy":"http://127.0.0.1:{port}"}}}}}}}}}}"#
+            );
+            transport::serve_https_authorities(settings.as_bytes(), port)
+        }));
+
+        let upstream = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut reader = BufReader::new(&stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(line, "GET /kanban HTTP/1.0\r\n");
+            loop {
+                line.clear();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let body = "<html><head></head><body>ok</body></html>";
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+
+        let ticket = token().unwrap();
+        assert!(hub.task_boards.issue(ticket.clone(), grant));
+
+        let post = |extra_headers: &str| {
+            format!(
+                "POST {OPEN} HTTP/1.1\r\n{extra_headers}Tailscale-User-Login: owner@example.com\r\nX-Forwarded-For: 100.64.0.1\r\nContent-Length: {}\r\n\r\n{ticket}",
+                ticket.len()
+            )
+        };
+
+        // Wrong Host, wrong Origin, attacker matching Host+Origin (even with
+        // forwarded headers), missing Origin, malformed Host/Origin, and
+        // duplicate Host/Origin must all be refused BEFORE whois or ticket
+        // consumption.
+        let rejected_cases = [
+            (
+                "wrong host",
+                "Host: evil.test\r\nOrigin: https://enclos.test\r\n",
+            ),
+            (
+                "wrong origin",
+                "Host: enclos.test\r\nOrigin: https://evil.test\r\n",
+            ),
+            (
+                "attacker matching host+origin",
+                "Host: evil.test\r\nOrigin: https://evil.test\r\n",
+            ),
+            (
+                "attacker matching host+origin with forwarded headers",
+                "Host: evil.test\r\nOrigin: https://evil.test\r\nX-Forwarded-Host: enclos.test\r\nForwarded: host=enclos.test\r\n",
+            ),
+            ("missing origin", "Host: enclos.test\r\n"),
+            (
+                "malformed host userinfo",
+                "Host: user@enclos.test\r\nOrigin: https://enclos.test\r\n",
+            ),
+            (
+                "malformed host port 0",
+                "Host: enclos.test:0\r\nOrigin: https://enclos.test:0\r\n",
+            ),
+            (
+                "malformed origin scheme http",
+                "Host: enclos.test\r\nOrigin: http://enclos.test\r\n",
+            ),
+            (
+                "malformed origin null",
+                "Host: enclos.test\r\nOrigin: null\r\n",
+            ),
+            (
+                "malformed origin path",
+                "Host: enclos.test\r\nOrigin: https://enclos.test/\r\n",
+            ),
+            (
+                "duplicate host",
+                "Host: enclos.test\r\nHost: evil.test\r\nOrigin: https://enclos.test\r\n",
+            ),
+            (
+                "duplicate identical host",
+                "Host: enclos.test\r\nHost: enclos.test\r\nOrigin: https://enclos.test\r\n",
+            ),
+            (
+                "duplicate origin",
+                "Host: enclos.test\r\nOrigin: https://enclos.test\r\nOrigin: https://evil.test\r\n",
+            ),
+            (
+                "duplicate identical origin",
+                "Host: enclos.test\r\nOrigin: https://enclos.test\r\nOrigin: https://enclos.test\r\n",
+            ),
+            (
+                "wrong non-default port",
+                "Host: enclos.test:8443\r\nOrigin: https://enclos.test:8443\r\n",
+            ),
+        ];
+        for (label, headers) in rejected_cases {
+            let resp = send_board_raw(&hub, &post(headers));
+            assert!(
+                resp.starts_with("HTTP/1.1 403"),
+                "{label} should be 403, got: {resp}"
+            );
+            assert!(
+                hub.task_boards.has_ticket(&ticket),
+                "{label} must not consume ticket"
+            );
+        }
+        // None of the refused requests should have reached peer lookup.
+        assert_eq!(lookups.load(Ordering::Relaxed), 0);
+
+        // Now the legitimate browser redeems the SAME ticket with explicit :443
+        // on Host and canonical Origin without :443.
+        let ok = send_board_raw(
+            &hub,
+            &post("Host: enclos.test:443\r\nOrigin: https://enclos.test\r\n"),
+        );
+        assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
+        assert!(!hub.task_boards.has_ticket(&ticket));
+        let cookie = ok
+            .lines()
+            .find_map(|l| l.strip_prefix("Set-Cookie: "))
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap();
+        let target = ok.split_once("\r\n\r\n").unwrap().1;
+        let checks_after_open = authority_checks.load(Ordering::Relaxed);
+
+        // Subsequent session requests must enforce the snapshotted authority
+        // without re-querying the transport.
+        let session_req = |method: &str, extra_headers: &str| {
+            format!(
+                "{method} {target} HTTP/1.1\r\n{extra_headers}Tailscale-User-Login: owner@example.com\r\nX-Forwarded-For: 100.64.0.1\r\nCookie: {cookie}\r\n\r\n"
+            )
+        };
+        for (label, method, headers) in [
+            ("session wrong host", "GET", "Host: evil.test\r\n"),
+            (
+                "session wrong origin on GET",
+                "GET",
+                "Host: enclos.test\r\nOrigin: https://evil.test\r\n",
+            ),
+            (
+                "session attacker matching host+origin",
+                "GET",
+                "Host: evil.test\r\nOrigin: https://evil.test\r\n",
+            ),
+            (
+                "session duplicate origin on GET",
+                "GET",
+                "Host: enclos.test\r\nOrigin: https://enclos.test\r\nOrigin: https://enclos.test\r\n",
+            ),
+            (
+                "session missing origin on upgrade",
+                "GET",
+                "Host: enclos.test\r\nUpgrade: websocket\r\n",
+            ),
+            (
+                "session duplicate upgrade missing origin",
+                "GET",
+                "Host: enclos.test\r\nUpgrade: websocket\r\nUpgrade: h2c\r\n",
+            ),
+            (
+                "session missing origin on PATCH",
+                "PATCH",
+                "Host: enclos.test\r\n",
+            ),
+        ] {
+            let resp = send_board_raw(&hub, &session_req(method, headers));
+            assert!(
+                resp.starts_with("HTTP/1.1 403"),
+                "{label} should be 403, got: {resp}"
+            );
+        }
+
+        // Legitimate GET without Origin (normal browser navigation) succeeds.
+        let resp = send_board_raw(&hub, &session_req("GET", "Host: enclos.test\r\n"));
+        assert!(resp.contains("ok"), "{resp}");
+        assert_eq!(
+            authority_checks.load(Ordering::Relaxed),
+            checks_after_open,
+            "session requests must not re-query transport serve status"
+        );
+        upstream.join().unwrap();
+    }
+
+    #[test]
+    fn non_default_served_https_port_is_preserved_and_required() {
+        let folder = tempfile::tempdir().unwrap();
+        let lookups = Arc::new(AtomicUsize::new(0));
+        let (hub, grant, _listener, _dashboard) = test_hub_with_held_task(&folder, &lookups);
+        hub.task_boards.set_authority_resolver(Arc::new(move |port| {
+            let settings = format!(
+                r#"{{"TCP":{{"8443":{{"HTTPS":true}}}},"Web":{{"enclos.test:8443":{{"Handlers":{{"/":{{"Proxy":"http://127.0.0.1:{port}"}}}}}}}}}}"#
+            );
+            transport::serve_https_authorities(settings.as_bytes(), port)
+        }));
+        let ticket = token().unwrap();
+        assert!(hub.task_boards.issue(ticket.clone(), grant));
+
+        // Port-443 Host/Origin must be refused when served on :8443, without consuming ticket.
+        let wrong_port = format!(
+            "POST {OPEN} HTTP/1.1\r\nHost: enclos.test\r\nOrigin: https://enclos.test\r\nTailscale-User-Login: owner@example.com\r\nX-Forwarded-For: 100.64.0.1\r\nContent-Length: {}\r\n\r\n{ticket}",
+            ticket.len()
+        );
+        assert!(send_board_raw(&hub, &wrong_port).starts_with("HTTP/1.1 403"));
+        assert!(hub.task_boards.has_ticket(&ticket));
+
+        // Exact non-default port :8443 succeeds.
+        let right_port = format!(
+            "POST {OPEN} HTTP/1.1\r\nHost: enclos.test:8443\r\nOrigin: https://enclos.test:8443\r\nTailscale-User-Login: owner@example.com\r\nX-Forwarded-For: 100.64.0.1\r\nContent-Length: {}\r\n\r\n{ticket}",
+            ticket.len()
+        );
+        assert!(send_board_raw(&hub, &right_port).starts_with("HTTP/1.1 200"));
+        assert!(!hub.task_boards.has_ticket(&ticket));
+    }
+
+    #[test]
+    fn unavailable_or_invalid_configured_authority_fails_closed_without_consuming_ticket() {
+        use transport::ServedAuthorityError;
+
+        let folder = tempfile::tempdir().unwrap();
+        let lookups = Arc::new(AtomicUsize::new(0));
+        let (hub, grant, _listener, _dashboard) = test_hub_with_held_task(&folder, &lookups);
+        let ticket = token().unwrap();
+        assert!(hub.task_boards.issue(ticket.clone(), grant));
+
+        let exchange = format!(
+            "POST {OPEN} HTTP/1.1\r\nHost: enclos.test\r\nOrigin: https://enclos.test\r\nTailscale-User-Login: owner@example.com\r\nX-Forwarded-For: 100.64.0.1\r\nContent-Length: {}\r\n\r\n{ticket}",
+            ticket.len()
+        );
+
+        let failures: Vec<(&str, Result<Vec<String>, ServedAuthorityError>)> = vec![
+            (
+                "unavailable",
+                Err(ServedAuthorityError::Unavailable("no daemon".into())),
+            ),
+            ("not served", Err(ServedAuthorityError::NotServed)),
+            (
+                "unsafe funnel exposure",
+                Err(ServedAuthorityError::UnsafeExposure("funnel".into())),
+            ),
+            (
+                "malformed authority error",
+                Err(ServedAuthorityError::MalformedAuthority("bad host".into())),
+            ),
+            ("empty authorities", Ok(vec![])),
+            (
+                "malformed authority in Ok list",
+                Ok(vec!["user@enclos.test".into()]),
+            ),
+        ];
+
+        for (label, outcome) in failures {
+            hub.task_boards
+                .set_authority_resolver(Arc::new(move |_| outcome.clone()));
+            let resp = send_board_raw(&hub, &exchange);
+            assert!(
+                resp.starts_with("HTTP/1.1 403"),
+                "{label} must fail closed with 403, got: {resp}"
+            );
+            assert!(
+                hub.task_boards.has_ticket(&ticket),
+                "{label} must not consume ticket"
+            );
+        }
+        assert_eq!(lookups.load(Ordering::Relaxed), 0);
+
+        // Once trusted authority becomes available, the unconsumed ticket still works.
+        hub.task_boards
+            .set_authority_resolver(Arc::new(|_| Ok(vec!["enclos.test".into()])));
+        let ok = send_board_raw(&hub, &exchange);
+        assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
+        assert!(!hub.task_boards.has_ticket(&ticket));
     }
 }
