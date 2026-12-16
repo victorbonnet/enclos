@@ -37,14 +37,14 @@ async def main(scenario):
         return {'native_text_v1': {}}, 'fixture'
     async def no_release(*a):
         pass
-    async def after_write(*a):
+    async def after_write(*a, **kw):
         native_write_started.set(True)
         raise OSError('synthetic error after write-start boundary')
-    async def success(*a):
+    async def success(*a, **kw):
         return types.SimpleNamespace(admission_id='receipt')
-    async def transient(*a):
+    async def transient(*a, **kw):
         raise RuntimeStoreError('runtime_draining')
-    async def unknown(*a):
+    async def unknown(*a, **kw):
         raise ValueError('synthetic deterministic preparation refusal')
     event = types.SimpleNamespace(
         media_urls=['/synthetic/no-file-read'], message_id='fixture',
@@ -116,7 +116,7 @@ async def main(scenario):
     ended, captured = [], []
     adapter._incoming.admission_ended = lambda paths: ended.append(paths)
     adapter._incoming.captured = lambda paths, receipt: captured.append(receipt)
-    async def delayed(*a):
+    async def delayed(*a, **kw):
         entered.set()
         await finish.wait()
         return await success()
