@@ -1108,9 +1108,10 @@ class EnclosAdapter(BasePlatformAdapter):
 
     async def send_slash_confirm(self, chat_id, title, message, session_key, confirm_id, metadata=None):
         # Hermes asks the person to confirm some commands (`/new`, `/undo`,
-        # `/reload-mcp`, a guarded `/model`): a question card, answered through
-        # Hermes's own `tools.slash_confirm.resolve`, or the channel's own text.
-        # Neither shown, Hermes sends its text.
+        # `/reload mcp` or `/reload-mcp` on older Hermes, a guarded `/model`):
+        # a question card, answered through Hermes's own
+        # `tools.slash_confirm.resolve`, or the channel's own text. Neither
+        # shown, Hermes sends its text.
         shown = await self._questions.ask_confirm(chat_id, title, message, session_key, confirm_id)
         return SendResult(success=shown, message_id=confirm_id if shown else None,
                           error=None if shown else "Not supported")

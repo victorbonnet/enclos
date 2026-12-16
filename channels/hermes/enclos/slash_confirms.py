@@ -2,8 +2,9 @@
 
 Hermes asks the person to confirm some of their own commands before they run:
 `/new` (and its alias `/reset`) and `/undo` while `approvals.destructive_slash_confirm`
-is on, `/reload-mcp` while `approvals.mcp_reload_confirm` is, and a `/model` switch
-its guard warns about. It calls an adapter's `send_slash_confirm`, keeps one pending
+is on, `/reload mcp` (`/reload-mcp` on older Hermes) while
+`approvals.mcp_reload_confirm` is, and a `/model` switch its guard warns about. It
+calls an adapter's `send_slash_confirm`, keeps one pending
 confirmation per session key in `tools.slash_confirm`, and runs the command's handler
 when `resolve(session_key, confirm_id, choice)` is called with "once", "always" or
 "cancel", as its own button adapters (Telegram, Slack, Discord) do. A card is bound
