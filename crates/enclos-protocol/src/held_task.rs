@@ -163,6 +163,21 @@ impl HeldTaskAsk {
             && self.asked == other.asked
     }
 
+    /// [`Self::same_question`], except that `blocked` may also be the other's
+    /// with the [`FILES_UNAVAILABLE`] line first, as a plugin sends a
+    /// question when it cannot tell whether the bridge still has its files
+    /// (ADR 0094), either way round. Only for keeping the bridge's files
+    /// with a question; to a person the line is still a change.
+    pub fn same_question_apart_from_files_warning(&self, other: &Self) -> bool {
+        self.decision == other.decision
+            && self.choices == other.choices
+            && self.recommended == other.recommended
+            && self.asked == other.asked
+            && (self.blocked == other.blocked
+                || self.blocked == blocked_with_warning(&other.blocked)
+                || other.blocked == blocked_with_warning(&self.blocked))
+    }
+
     /// The ask as readable text, for a history message and an older app.
     pub fn text(&self, title: &str) -> String {
         let mut text = self.decision.clone();
@@ -1227,6 +1242,86 @@ mod tests {
         }));
         assert!(!asked.same_question(&ask(&["A", "C"], Some(0))));
         assert!(!asked.same_question(&ask(&["A", "B"], Some(1))));
+    }
+
+    #[test]
+    fn the_files_warning_line_alone_keeps_the_question_for_its_files() {
+        let asked = HeldTaskAsk {
+            asked: Some(7),
+            ..ask(&["A", "B"], Some(0))
+        };
+        // What a plugin sends when it cannot tell whether the bridge still
+        // has the question's files: the line first, the rest cut to fit.
+        let warned = |ask: &HeldTaskAsk| {
+            HeldTaskAsk {
+                blocked: format!(
+                    "{FILES_UNAVAILABLE}\n{}",
+                    ask.blocked
+                        .chars()
+                        .take(MAX_BLOCKED_CHARS - FILES_UNAVAILABLE.chars().count() - 1)
+                        .collect::<String>()
+                ),
+                ..ask.clone()
+            }
+            .normalized()
+            .unwrap()
+        };
+        let with_line = warned(&asked);
+        // Still another question to a person (`same_question`), but the same
+        // one for the files the bridge keeps with it, either way round.
+        assert!(!asked.same_question(&with_line));
+        assert!(asked.same_question_apart_from_files_warning(&with_line));
+        assert!(with_line.same_question_apart_from_files_warning(&asked));
+        assert!(asked.same_question_apart_from_files_warning(&asked));
+        assert!(with_line.same_question_apart_from_files_warning(&with_line));
+        // A blocked text at its limit, cut to make room for the line.
+        let long = HeldTaskAsk {
+            blocked: "b".repeat(MAX_BLOCKED_CHARS),
+            ..asked.clone()
+        }
+        .normalized()
+        .unwrap();
+        assert!(long.same_question_apart_from_files_warning(&warned(&long)));
+        assert!(warned(&long).same_question_apart_from_files_warning(&long));
+        // Anything else changed is another question, line or not.
+        for other in [
+            HeldTaskAsk {
+                blocked: "Something else is blocked.".into(),
+                ..asked.clone()
+            },
+            HeldTaskAsk {
+                decision: "Another decision?".into(),
+                ..asked.clone()
+            },
+            HeldTaskAsk {
+                asked: Some(8),
+                ..asked.clone()
+            },
+            HeldTaskAsk {
+                choices: vec!["A".into(), "C".into()],
+                ..asked.clone()
+            },
+            HeldTaskAsk {
+                recommended: Some(1),
+                ..asked.clone()
+            },
+        ] {
+            assert!(!asked.same_question_apart_from_files_warning(&other));
+            assert!(!asked.same_question_apart_from_files_warning(&warned(&other)));
+            assert!(!with_line.same_question_apart_from_files_warning(&other));
+            assert!(!warned(&other).same_question_apart_from_files_warning(&asked));
+        }
+        // Another line than the standard one is no warning.
+        let near = HeldTaskAsk {
+            blocked: format!("Files cannot be shown.\n{}", asked.blocked),
+            ..asked.clone()
+        };
+        assert!(!asked.same_question_apart_from_files_warning(&near));
+        // A body cut short without the line is another question too.
+        assert!(!long.same_question_apart_from_files_warning(&HeldTaskAsk {
+            blocked: "b".repeat(MAX_BLOCKED_CHARS - 1),
+            ..long.clone()
+        }));
     }
 
     fn card(ask: Option<HeldTaskAsk>) -> HeldTaskInfo {

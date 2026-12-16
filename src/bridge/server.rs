@@ -11821,6 +11821,255 @@ printf '%s\n' '{"sandbox":"lab","runtime":"hermes","installed":true,"login":"enc
         assert_eq!(current(), replacement_hold);
     }
 
+    /// A plugin sends a replacement for a question published with files,
+    /// then, not knowing whether the bridge took it, the published question
+    /// with the line saying its files cannot be shown. The bridge refuses the
+    /// replacement: the files stay with the published question through the
+    /// warned snapshot, and the plugin restoring it without the line shows
+    /// them again. A question changed otherwise loses them.
+    #[test]
+    fn held_attachments_stay_with_a_question_through_its_files_warning() {
+        use enclos_protocol::held_task::{
+            DecisionOwner, FILES_UNAVAILABLE, HeldTaskAsk, HeldTaskAttachmentSnapshot,
+            HeldTaskFile, HoldEpisode, HoldSnapshot,
+        };
+        use enclos_protocol::plugin::ErrorCode;
+
+        let folder = tempfile::tempdir().unwrap();
+        let inbox = folder.path().join(".enclos-app/media");
+        std::fs::create_dir_all(&inbox).unwrap();
+        let bridge = bridge(inbox.parent().unwrap());
+        let store = Store::open(&bridge.store).unwrap();
+        store.set_host(PERSON).unwrap();
+        let (mut reports, mut writer) = held_sync_reporter(
+            &bridge,
+            vec![
+                Capability::HeldTasks,
+                Capability::HeldTaskDecisions,
+                Capability::HoldEpisodes,
+                Capability::HeldTaskAttachmentsV1,
+            ],
+        );
+        let mut task = held_task_fixture("t_files", "Review files");
+        task.decision_owner = Some(DecisionOwner::Person);
+        task.episode = Some(Ok(HoldEpisode {
+            id: task.revision.clone(),
+            started_at: now(),
+            reminder_eligible: false,
+        }));
+        let mut other = held_task_fixture("t_other", "Other task");
+        other.revision = enclos_protocol::HeldTaskRevision::new("o:1").unwrap();
+        let snapshot = |revision, tasks| HoldSnapshot {
+            revision,
+            observed_at: now(),
+            truncated: false,
+            tasks,
+        };
+        let asking = |decision: &str, blocked: &str, asked| {
+            let mut task = task.clone();
+            task.ask = Some(HeldTaskAsk {
+                decision: decision.into(),
+                blocked: blocked.into(),
+                choices: vec!["Allow".into(), "Keep paused".into()],
+                recommended: Some(0),
+                settled: false,
+                asked: Some(asked),
+                attachments: vec![],
+            });
+            task
+        };
+        let blocked = "The backup is paused until you decide.";
+        // How the plugin says the question's files cannot be shown.
+        let warned = format!("{FILES_UNAVAILABLE}\n{blocked}");
+        let published = asking("With a file?", blocked, 2);
+        let ready = |name: &str| {
+            HeldTaskFile::Ready(OutAttachment {
+                file: name.into(),
+                mime: "text/plain".into(),
+                name: name.into(),
+                size: 0,
+            })
+        };
+        for name in ["first.txt", "again.txt"] {
+            std::fs::write(inbox.join(name), name).unwrap();
+        }
+        let current = || {
+            store
+                .held_task("lab/main", task.task.as_str())
+                .unwrap()
+                .unwrap()
+                .info
+        };
+        let files = || {
+            current()
+                .ask
+                .unwrap()
+                .attachments
+                .into_iter()
+                .map(|a| a.id)
+                .collect::<Vec<_>>()
+        };
+        let held_dir = held_attachments::directory(&bridge.hub);
+        let refused = |reports: &mut BufReader<UnixStream>, id: &str| {
+            let mut line = Vec::new();
+            reports.read_until(b'\n', &mut line).unwrap();
+            let FromBridge::Error(error) = decode_from_bridge(&line).unwrap().body else {
+                panic!("expected a correlated refusal of {id}");
+            };
+            assert_eq!(error.of.as_ref().unwrap().as_str(), id);
+            assert_eq!(error.code, ErrorCode::BadMessage);
+        };
+
+        report_held_sync_tasks(
+            &mut writer,
+            "base",
+            FromPlugin::HeldTaskSnapshot(snapshot(1, vec![task.clone(), other.clone()])),
+        );
+        expect_held_sync_report_ack(&mut reports, "base");
+        report_held_sync_tasks(
+            &mut writer,
+            "publish",
+            FromPlugin::HeldTaskAttachments(HeldTaskAttachmentSnapshot {
+                base_revision: 1,
+                task: task.task.clone(),
+                files: vec![ready("first.txt")],
+                snapshot: snapshot(2, vec![published.clone(), other.clone()]),
+            }),
+        );
+        expect_held_sync_report_ack(&mut reports, "publish");
+        let kept = files();
+        assert_eq!(kept.len(), 1);
+        assert!(held_dir.join(&kept[0]).exists());
+
+        // The replacement, refused (its file is missing), and before the
+        // plugin reads that refusal, the published question with the line;
+        // an unrelated task changes in the same snapshot.
+        report_held_sync_tasks(
+            &mut writer,
+            "replace",
+            FromPlugin::HeldTaskAttachments(HeldTaskAttachmentSnapshot {
+                base_revision: 2,
+                task: task.task.clone(),
+                files: vec![ready("missing.txt")],
+                snapshot: snapshot(3, vec![asking("Replaced?", blocked, 3), other.clone()]),
+            }),
+        );
+        let mut other_changed = other.clone();
+        other_changed.reason = "Waiting on something else".into();
+        report_held_sync_tasks(
+            &mut writer,
+            "warned",
+            FromPlugin::HeldTaskSnapshot(snapshot(
+                4,
+                vec![asking("With a file?", &warned, 2), other_changed.clone()],
+            )),
+        );
+        refused(&mut reports, "replace");
+        expect_held_sync_report_ack(&mut reports, "warned");
+        let card = current();
+        let ask = card.ask.as_ref().unwrap();
+        assert_eq!(ask.decision, "With a file?");
+        assert_eq!(ask.blocked, warned);
+        assert_eq!(
+            files(),
+            kept,
+            "the warned snapshot kept the published files"
+        );
+        assert!(held_dir.join(&kept[0]).exists());
+        assert_eq!(
+            store
+                .held_task("lab/main", "t_other")
+                .unwrap()
+                .unwrap()
+                .info
+                .reason,
+            "Waiting on something else"
+        );
+
+        // The plugin reads the refusal and restores the published question.
+        report_held_sync_tasks(
+            &mut writer,
+            "restored",
+            FromPlugin::HeldTaskSnapshot(snapshot(
+                5,
+                vec![published.clone(), other_changed.clone()],
+            )),
+        );
+        expect_held_sync_report_ack(&mut reports, "restored");
+        let ask = current().ask.unwrap();
+        assert_eq!(ask.blocked, blocked);
+        assert!(!ask.blocked.contains(FILES_UNAVAILABLE));
+        assert_eq!(files(), kept, "the restored question shows its files again");
+        // A device that reads files gets them, without the line; one that
+        // does not is told they cannot be shown.
+        let phone = paired(&bridge, "n-pixel");
+        let (mut capable, _) = connect_with(
+            &bridge,
+            &phone,
+            PERSON,
+            vec![
+                Capability::HeldTasksSyncV1,
+                Capability::HeldTaskAttachmentsV1,
+            ],
+        );
+        request_held_sync(&mut capable, 0);
+        assert!(collect_until_synced(&mut capable).iter().any(
+            |frame| matches!(frame, ToDevice::HeldTasksSyncItem { held_task, .. }
+            if held_task.ask.as_ref().is_some_and(|ask| ask.blocked == blocked
+                && ask.attachments.iter().map(|a| &a.id).eq(kept.iter())))
+        ));
+        let (mut legacy, _) = connect_with(
+            &bridge,
+            &paired(&bridge, "n-pixel"),
+            PERSON,
+            vec![Capability::HeldTasksSyncV1],
+        );
+        request_held_sync(&mut legacy, 0);
+        assert!(collect_until_synced(&mut legacy).iter().any(
+            |frame| matches!(frame, ToDevice::HeldTasksSyncItem { held_task, .. }
+            if held_task.ask.as_ref().is_some_and(|ask| ask.attachments.is_empty()
+                && ask.blocked.lines().next() == Some(FILES_UNAVAILABLE)))
+        ));
+
+        // Anything else changed in the same question, line or not, is
+        // another question to the bridge, which keeps no files with it.
+        report_held_sync_tasks(
+            &mut writer,
+            "rewritten",
+            FromPlugin::HeldTaskSnapshot(snapshot(
+                6,
+                vec![
+                    asking(
+                        "With a file?",
+                        &format!("{FILES_UNAVAILABLE}\nSomething else is blocked."),
+                        2,
+                    ),
+                    other_changed.clone(),
+                ],
+            )),
+        );
+        expect_held_sync_report_ack(&mut reports, "rewritten");
+        assert!(files().is_empty());
+
+        // Recovery: a later question the bridge takes shows its file.
+        report_held_sync_tasks(
+            &mut writer,
+            "again",
+            FromPlugin::HeldTaskAttachments(HeldTaskAttachmentSnapshot {
+                base_revision: 6,
+                task: task.task.clone(),
+                files: vec![ready("again.txt")],
+                snapshot: snapshot(7, vec![asking("Again?", blocked, 7), other_changed]),
+            }),
+        );
+        expect_held_sync_report_ack(&mut reports, "again");
+        let again = files();
+        assert_eq!(again.len(), 1);
+        assert_ne!(again, kept);
+        assert_eq!(current().ask.unwrap().decision, "Again?");
+        assert!(held_dir.join(&again[0]).exists());
+    }
+
     #[test]
     fn held_attachment_bounded_copy_removes_failed_output() {
         struct ReadFailure(bool);

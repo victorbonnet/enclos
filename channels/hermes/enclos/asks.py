@@ -37,7 +37,9 @@ was published with files, the bridge may have dropped them with the
 replacement, and nothing it sends tells which: the question is then reported
 saying its files cannot be shown (`Asks.stage`) until a question replaces it
 or the bridge refuses that same submission, in time or late on the same
-connection. Its staged copies stay until
+connection. A bridge that never took the replacement keeps the files with the
+question through that line (`HeldTaskAsk::same_question_apart_from_files_warning`),
+so the question restored after the refusal shows them again. Its staged copies stay until
 a late correlated result on the same connection, or for at most
 `STAGED_RETENTION_SECONDS` as the wall clock moves forward, released by the
 channel's periodic expiry whether or not a bridge is connected; together with
@@ -988,7 +990,9 @@ class AttachmentManager(held_tasks.Manager):
 
             def late(error: Optional[str]) -> None:
                 # A correlated result after the wait ended, on this connection:
-                # it settles the copies and the warning as one in time would.
+                # it settles the copies and the warning as one in time would,
+                # even after snapshots carried the question with the warning:
+                # the bridge kept its files through that line alone.
                 # Anything else (no result, a closed connection) keeps both.
                 if tracked:
                     release()

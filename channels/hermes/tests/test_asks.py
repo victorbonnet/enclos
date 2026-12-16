@@ -27,6 +27,57 @@ GOOD = {"task": "t_1", "decision": "Allow one more hour to fix backups?",
         "choices": ["Allow one 60-min fix", "Keep paused"], "recommended": 0}
 
 
+# What `HeldTaskAsk::same_question_apart_from_files_warning` compares
+# (crates/enclos-protocol/src/held_task.rs), besides `blocked`.
+_SAME_QUESTION = ("decision", "choices", "recommended", "asked")
+
+
+def _with_files_warning(blocked):
+    """`blocked_with_warning` in crates/enclos-protocol/src/held_task.rs."""
+    rest = "\n".join(line for line in blocked.splitlines() if line.strip() != asks.LEGACY_FILES_WARNING)
+    kept = rest.strip()[:asks.MAX_BLOCKED_CHARS - len(asks.LEGACY_FILES_WARNING) - 1].rstrip()
+    return asks.LEGACY_FILES_WARNING + ("\n" + kept if kept else "")
+
+
+def _same_blocked(old, new):
+    return old == new or old == _with_files_warning(new) or new == _with_files_warning(old)
+
+
+def bridge_cards(frames, taken):
+    """The asks the bridge keeps by task after it took `frames` in order, as
+    `held_task_store` projects them: a snapshot's ask keeps the files the
+    bridge stored with the task's previous ask only when it reads as the same
+    question (every field of `_SAME_QUESTION` equal, `blocked` equal or one of
+    them the other with the files warning line, the previous ask not settled),
+    and otherwise has none; a file request (`held_tasks.attachments`) is
+    applied only when its id is in `taken`, its task then holding its files."""
+    cards = {}
+    for frame in frames:
+        if frame["type"] == "held_tasks.snapshot":
+            tasks, replaced, files = frame["tasks"], None, []
+        elif frame["type"] == "held_tasks.attachments" and frame["id"] in taken:
+            tasks, replaced = frame["snapshot"]["tasks"], frame["task"]
+            files = [file["file"] for file in frame["files"]]
+        else:
+            continue
+        kept = {}
+        for task in tasks:
+            ask, old = task.get("ask"), cards.get(task["task"])
+            if ask is None:
+                kept[task["task"]] = None
+                continue
+            ask = {**ask, "attachments": []}
+            if task["task"] == replaced:
+                ask["attachments"] = files
+            elif (old is not None and not old.get("settled")
+                  and all(old.get(key) == ask.get(key) for key in _SAME_QUESTION)
+                  and _same_blocked(old.get("blocked", ""), ask.get("blocked", ""))):
+                ask["attachments"] = old["attachments"]
+            kept[task["task"]] = ask
+        cards = kept
+    return cards
+
+
 class Validate(unittest.TestCase):
     def test_a_good_ask_is_kept_as_given(self):
         task, ask = asks.validate(GOOD)
@@ -2055,10 +2106,11 @@ class Attachments(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ask["decision"], "Again?")
         self.assertNotIn(asks.LEGACY_FILES_WARNING, ask["blocked"])
 
-    async def uncertain_replacement(self):
+    async def uncertain_replacement(self, warned=True):
         """A question published with a file, then a replacement the bridge
         has not answered when the wait ends: the published question and the
-        replacement's request."""
+        replacement's request. With `warned`, a snapshot then carries the
+        published question saying its files cannot be shown."""
         first = self.call(self.paths[:1], decision="With a file?")["submission_id"]
         await asks.apply_kept(self.adapter)
         self.assertEqual(self.status(first)["status"], "applied")
@@ -2071,16 +2123,24 @@ class Attachments(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.status(sub)["status"], "unconfirmed")
         request = self.frames[-1]
         self.assertEqual(request["type"], "held_tasks.attachments")
-        before = len(self.frames)
-        await self.adapter._held.refresh()
-        self.assertEqual(self.frames[before]["tasks"][0]["ask"]["blocked"].splitlines()[0],
-                         asks.LEGACY_FILES_WARNING)
+        if warned:
+            before = len(self.frames)
+            await self.adapter._held.refresh()
+            self.assertEqual(self.frames[before]["tasks"][0]["ask"]["blocked"].splitlines()[0],
+                             asks.LEGACY_FILES_WARNING)
         return published, request
 
+    def published_files(self):
+        """The bridge took the first file request, and no other."""
+        first = next(frame for frame in self.frames if frame["type"] == "held_tasks.attachments")
+        return {first["id"]}, [file["file"] for file in first["files"]]
+
     async def test_a_late_correlated_rejection_restores_the_question_with_its_files(self):
-        published, request = await self.uncertain_replacement()
-        # The bridge refuses the replacement, late but on the same connection:
-        # it never dropped the published question's file.
+        published, request = await self.uncertain_replacement(warned=False)
+        taken, files = self.published_files()
+        # The bridge refuses the replacement, late but on the same connection,
+        # before any snapshot said the published question's file cannot be
+        # shown: it never dropped that file.
         await self.reply(request["id"], "File 1: staged file was not found.")
         await asyncio.sleep(0)
         self.assertEqual(self.staged(), [])
@@ -2091,14 +2151,61 @@ class Attachments(unittest.IsolatedAsyncioTestCase):
         await self.adapter._held.refresh()
         self.assertEqual(self.frames[before]["type"], "held_tasks.snapshot")
         self.assertEqual(self.frames[before]["tasks"][0]["ask"], published)
+        self.assertEqual(bridge_cards(self.frames, taken)["t_1"], {**published, "attachments": files})
         restarted = asks.Asks(self.socket + ".held-asks.json")
         restarted.episodes = True
         self.assertEqual(restarted.attach(self.entries["main"], prune=False)[0]["ask"], published)
         self.assertEqual([frame["type"] for frame in self.frames].count("held_tasks.attachments"), 2)
 
+    async def test_a_late_rejection_after_the_warning_was_sent_restores_the_question_with_its_files(self):
+        published, request = await self.uncertain_replacement()
+        taken, files = self.published_files()
+        self.entries["main"].append(entry("other/t_2", 101, **{held_tasks.HOLD: 9}))
+        # The bridge never took the replacement. The snapshot saying the
+        # published question's file cannot be shown differs from it only by
+        # that line, so the bridge keeps the file with it.
+        card = bridge_cards(self.frames, taken)["t_1"]
+        self.assertEqual((card["decision"], card["asked"], card["attachments"]),
+                         (published["decision"], published["asked"], files))
+        self.assertEqual(card["blocked"].splitlines()[0], asks.LEGACY_FILES_WARNING)
+        # Its late, correlated refusal comes after that snapshot.
+        await self.reply(request["id"], "File 1: staged file was not found.")
+        await asyncio.sleep(0)
+        self.assertEqual(self.staged(), [])
+        self.assertNotIn("files_uncertain", json.loads(Path(self.socket + ".held-asks.json").read_text())["t_1"])
+        # The person sees the published question again with its file and
+        # without the line; an unrelated task refreshes in the same snapshot.
+        self.adapter._asks.put("other/t_2", 101, {"decision": "Unrelated?", "blocked": "Other", "choices": []}, hold=9)
+        before = len(self.frames)
+        await self.adapter._held.refresh()
+        self.assertEqual(self.frames[before]["type"], "held_tasks.snapshot")
+        sent = {task["task"]: task.get("ask") for task in self.frames[before]["tasks"]}
+        self.assertEqual(sent["t_1"], published)
+        cards = bridge_cards(self.frames, taken)
+        self.assertEqual(cards["t_1"], {**published, "attachments": files})
+        self.assertEqual(cards["other/t_2"]["decision"], "Unrelated?")
+        restarted = asks.Asks(self.socket + ".held-asks.json")
+        restarted.episodes = True
+        self.assertEqual(restarted.attach(self.entries["main"], prune=False)[0]["ask"], published)
+        self.assertEqual([frame["type"] for frame in self.frames].count("held_tasks.attachments"), 2)
+        # Recovery: a later question the bridge takes shows its file, without the line.
+        self.failure = None
+        again = self.call(self.paths[2:3], decision="Again?")["submission_id"]
+        await asks.apply_kept(self.adapter)
+        self.assertEqual(self.status(again)["status"], "applied")
+        request = [frame for frame in self.frames if frame["type"] == "held_tasks.attachments"][-1]
+        taken.add(request["id"])
+        await self.adapter._held.refresh()
+        card = bridge_cards(self.frames, taken)["t_1"]
+        self.assertEqual(card["decision"], "Again?")
+        self.assertEqual(card["attachments"], [file["file"] for file in request["files"]])
+        self.assertNotIn(asks.LEGACY_FILES_WARNING, card["blocked"])
+
     async def test_a_late_correlated_ack_keeps_saying_the_files_cannot_be_shown(self):
         published, request = await self.uncertain_replacement()
+        taken, _ = self.published_files()
         # The bridge took the replacement, dropping the published file.
+        taken.add(request["id"])
         await self.reply(request["id"])
         await asyncio.sleep(0)
         self.assertEqual(self.staged(), [])
@@ -2107,6 +2214,12 @@ class Attachments(unittest.IsolatedAsyncioTestCase):
         restored = self.frames[before]["tasks"][0]["ask"]
         self.assertEqual((restored["decision"], restored["asked"]), (published["decision"], published["asked"]))
         self.assertEqual(restored["blocked"].splitlines()[0], asks.LEGACY_FILES_WARNING)
+        # The published question, asked before the replacement, is another
+        # question to the bridge: no file, and the line says so.
+        card = bridge_cards(self.frames, taken)["t_1"]
+        self.assertEqual((card["decision"], card["asked"], card["attachments"]),
+                         (published["decision"], published["asked"], []))
+        self.assertEqual(card["blocked"].splitlines()[0], asks.LEGACY_FILES_WARNING)
 
     async def test_only_the_rejection_of_the_uncertain_submission_clears_its_warning(self):
         self.call(self.paths[:1], decision="With a file?")

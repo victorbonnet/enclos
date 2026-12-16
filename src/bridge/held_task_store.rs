@@ -809,7 +809,9 @@ impl Store {
                         && let Some(mut old) = old.ask
                     {
                         let attachments = std::mem::take(&mut old.attachments);
-                        if !old.settled && old.same_question(ask) {
+                        // The files stay through a plugin adding or taking
+                        // away the line saying they cannot be shown.
+                        if !old.settled && old.same_question_apart_from_files_warning(ask) {
                             ask.attachments = attachments;
                         }
                     }
