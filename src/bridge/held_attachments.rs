@@ -82,6 +82,18 @@ pub(super) fn discard(copies: &[Taken], error: &mut (ErrorCode, String)) {
     }
 }
 
+fn shared_storage_error(count: usize, why: &str) -> (ErrorCode, String) {
+    let affected = if count == 1 {
+        "File 1".to_owned()
+    } else {
+        format!("Files 1-{count}")
+    };
+    (
+        ErrorCode::Internal,
+        format!("{affected}: shared held file storage failed: {why}"),
+    )
+}
+
 pub(super) fn stage(
     store: &Store,
     home: &Path,
@@ -106,8 +118,12 @@ pub(super) fn stage(
     if files.is_empty() {
         return Ok(vec![]);
     }
-    if reclaim(store, dir)? + files.len() > MAX_FILES {
-        return Err((ErrorCode::Internal, "Held file storage is full.".into()));
+    let kept = reclaim(store, dir).map_err(|(_, why)| shared_storage_error(files.len(), &why))?;
+    if kept + files.len() > MAX_FILES {
+        return Err(shared_storage_error(
+            files.len(),
+            "Held file storage is full.",
+        ));
     }
     let mut copies = Vec::new();
     for (index, file) in files.iter().enumerate() {
@@ -115,7 +131,11 @@ pub(super) fn stage(
             unreachable!("checked above")
         };
         match take_attachment_into(home, dir, "", file, true) {
-            Ok(copy) => copies.push(copy),
+            Ok(copy) => {
+                copies.push(copy);
+                #[cfg(test)]
+                test_after_copy(dir, copies.len());
+            }
             Err(error) => {
                 let (code, why) = match error {
                     NotTaken::Refused(why) => (ErrorCode::BadMessage, why),
@@ -128,4 +148,93 @@ pub(super) fn stage(
         }
     }
     Ok(copies)
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(super) enum CopyFault {
+    ReadAfterPartial,
+    WriteAfterPartial,
+}
+
+#[cfg(test)]
+pub(super) enum TestHook {
+    FailRead {
+        target_index: usize,
+        seen: usize,
+    },
+    FailWrite {
+        target_index: usize,
+        seen: usize,
+    },
+    PauseAfterCopy {
+        after_copies: usize,
+        entered: Arc<std::sync::Barrier>,
+        release: Arc<std::sync::Barrier>,
+    },
+}
+
+#[cfg(test)]
+static TEST_HOOKS: std::sync::LazyLock<Mutex<HashMap<PathBuf, TestHook>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[cfg(test)]
+pub(super) struct TestHookGuard(PathBuf);
+
+#[cfg(test)]
+impl Drop for TestHookGuard {
+    fn drop(&mut self) {
+        TEST_HOOKS
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned)
+            .remove(&self.0);
+    }
+}
+
+#[cfg(test)]
+pub(super) fn install_test_hook(dir: &Path, hook: TestHook) -> TestHookGuard {
+    let path = dir.to_path_buf();
+    TEST_HOOKS
+        .lock()
+        .unwrap_or_else(crate::bridge::poisoned)
+        .insert(path.clone(), hook);
+    TestHookGuard(path)
+}
+
+#[cfg(test)]
+pub(super) fn test_copy_fault(to: &Path) -> Option<CopyFault> {
+    let dir = to.parent()?;
+    let mut hooks = TEST_HOOKS.lock().unwrap_or_else(crate::bridge::poisoned);
+    match hooks.get_mut(dir)? {
+        TestHook::FailRead { target_index, seen } => {
+            let current = *seen;
+            *seen += 1;
+            (current == *target_index).then_some(CopyFault::ReadAfterPartial)
+        }
+        TestHook::FailWrite { target_index, seen } => {
+            let current = *seen;
+            *seen += 1;
+            (current == *target_index).then_some(CopyFault::WriteAfterPartial)
+        }
+        TestHook::PauseAfterCopy { .. } => None,
+    }
+}
+
+#[cfg(test)]
+fn test_after_copy(dir: &Path, copied: usize) {
+    let barriers = {
+        let hooks = TEST_HOOKS.lock().unwrap_or_else(crate::bridge::poisoned);
+        match hooks.get(dir) {
+            Some(TestHook::PauseAfterCopy {
+                after_copies,
+                entered,
+                release,
+            }) if copied == *after_copies => Some((Arc::clone(entered), Arc::clone(release))),
+            _ => None,
+        }
+    };
+    if let Some((entered, release)) = barriers {
+        entered.wait();
+        release.wait();
+    }
 }

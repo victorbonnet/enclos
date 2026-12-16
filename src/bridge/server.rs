@@ -5820,12 +5820,18 @@ fn copy_at_most(mut source: impl std::io::Read, to: &Path, max: u64) -> Result<u
         .mode(0o600)
         .open(to)
         .map_err(|e| NotTaken::Failed(e.to_string()))?;
+    #[cfg(test)]
+    let fault = held_attachments::test_copy_fault(to);
     let mut buffer = vec![0; 64 * 1024];
     let mut size = 0u64;
     let copied = loop {
         let length = buffer
             .len()
             .min(max.saturating_sub(size).saturating_add(1) as usize);
+        #[cfg(test)]
+        if matches!(fault, Some(held_attachments::CopyFault::ReadAfterPartial)) && size > 0 {
+            break Err(NotTaken::Refused("synthetic read failure".into()));
+        }
         let read = match source.read(&mut buffer[..length]) {
             Ok(0) => break Ok(size),
             Ok(read) => read,
@@ -5835,6 +5841,11 @@ fn copy_at_most(mut source: impl std::io::Read, to: &Path, max: u64) -> Result<u
         size += read as u64;
         if size > max {
             break Err(NotTaken::Refused(format!("longer than {max} bytes")));
+        }
+        #[cfg(test)]
+        if matches!(fault, Some(held_attachments::CopyFault::WriteAfterPartial)) {
+            let _ = target.write_all(&buffer[..read.min(1)]);
+            break Err(NotTaken::Failed("synthetic write failure".into()));
         }
         if let Err(e) = target.write_all(&buffer[..read]) {
             break Err(NotTaken::Failed(e.to_string()));
@@ -11567,14 +11578,33 @@ printf '%s\n' '{"sandbox":"lab","runtime":"hermes","installed":true,"login":"enc
         let saved = held_dir.with_extension("saved");
         std::fs::rename(&held_dir, &saved).unwrap();
         std::fs::write(&held_dir, "storage obstruction").unwrap();
-        submit(&mut writer, "disk", 7, 8, vec![ready(names[0])]);
-        let mut line = Vec::new();
-        reports.read_until(b'\n', &mut line).unwrap();
-        assert!(
-            matches!(decode_from_bridge(&line).unwrap().body, FromBridge::Error(error)
-            if error.of.as_ref().is_some_and(|id| id.as_str() == "disk") && error.code == ErrorCode::Internal)
-        );
-        assert_eq!(current(), prior);
+        for (request, staged, expected_prefix) in [
+            ("disk", vec![ready(names[0])], "File 1:"),
+            (
+                "disk-multi",
+                vec![ready(names[0]), ready(names[1])],
+                "Files 1-2:",
+            ),
+        ] {
+            submit(&mut writer, request, 7, 8, staged);
+            let mut line = Vec::new();
+            reports.read_until(b'\n', &mut line).unwrap();
+            let FromBridge::Error(error) = decode_from_bridge(&line).unwrap().body else {
+                panic!("expected correlated refusal for {request}");
+            };
+            assert_eq!(error.of.as_ref().unwrap().as_str(), request);
+            assert_eq!(error.code, ErrorCode::Internal);
+            assert!(
+                error.message.starts_with(expected_prefix),
+                "expected affected file prefix {expected_prefix:?}, got {error:?}"
+            );
+            assert!(
+                error.message.contains("shared held file storage failed"),
+                "expected shared storage attribution, got {error:?}"
+            );
+            assert!(!error.message.contains("/private"));
+            assert_eq!(current(), prior);
+        }
         std::fs::remove_file(&held_dir).unwrap();
         std::fs::rename(saved, &held_dir).unwrap();
 
@@ -11816,6 +11846,538 @@ printf '%s\n' '{"sandbox":"lab","runtime":"hermes","installed":true,"login":"enc
         }
         assert!(matches!(copy_at_most(ObstructCleanup(&output), &output, 8),
             Err(NotTaken::Failed(why)) if why.contains("partial file cleanup failed")));
+    }
+
+    #[test]
+    fn held_attachment_submission_read_failure_after_first_copy_discards_and_preserves_prior() {
+        use enclos_protocol::held_task::{
+            DecisionOwner, HeldTaskAsk, HeldTaskAttachmentSnapshot, HeldTaskFile, HoldEpisode,
+            HoldSnapshot,
+        };
+        use enclos_protocol::plugin::ErrorCode;
+
+        let folder = tempfile::tempdir().unwrap();
+        let inbox = folder.path().join(".enclos-app/media");
+        std::fs::create_dir_all(&inbox).unwrap();
+        let bridge = bridge(inbox.parent().unwrap());
+        let store = Store::open(&bridge.store).unwrap();
+        store.set_host(PERSON).unwrap();
+        let (mut reports, mut writer) = held_sync_reporter(
+            &bridge,
+            vec![
+                Capability::HeldTasks,
+                Capability::HeldTaskDecisions,
+                Capability::HoldEpisodes,
+                Capability::HeldTaskAttachmentsV1,
+            ],
+        );
+        let mut task = held_task_fixture("t_read_fail", "Read failure");
+        task.decision_owner = Some(DecisionOwner::Person);
+        task.episode = Some(Ok(HoldEpisode {
+            id: task.revision.clone(),
+            started_at: now(),
+            reminder_eligible: false,
+        }));
+        let snapshot = |revision, tasks| HoldSnapshot {
+            revision,
+            observed_at: now(),
+            truncated: false,
+            tasks,
+        };
+        report_held_sync_tasks(
+            &mut writer,
+            "base",
+            FromPlugin::HeldTaskSnapshot(snapshot(1, vec![task.clone()])),
+        );
+        expect_held_sync_report_ack(&mut reports, "base");
+
+        let task_with_ask = |asked, decision: &str| {
+            let mut task = task.clone();
+            task.ask = Some(HeldTaskAsk {
+                decision: decision.into(),
+                blocked: "Waiting on review".into(),
+                choices: vec!["First".into(), "Second".into()],
+                recommended: None,
+                settled: false,
+                asked: Some(asked),
+                attachments: vec![],
+            });
+            task
+        };
+        let ready = |name: &str| {
+            HeldTaskFile::Ready(OutAttachment {
+                file: name.into(),
+                mime: "text/plain".into(),
+                name: format!("/private/staged/{name}"),
+                size: 0,
+            })
+        };
+        for name in ["prior.txt", "first.txt", "second.txt"] {
+            std::fs::write(inbox.join(name), name.repeat(128)).unwrap();
+        }
+        report_held_sync_tasks(
+            &mut writer,
+            "prior",
+            FromPlugin::HeldTaskAttachments(HeldTaskAttachmentSnapshot {
+                base_revision: 1,
+                task: task.task.clone(),
+                files: vec![ready("prior.txt")],
+                snapshot: snapshot(2, vec![task_with_ask(2, "Prior question?")]),
+            }),
+        );
+        expect_held_sync_report_ack(&mut reports, "prior");
+        let current = || {
+            store
+                .held_task("lab/main", task.task.as_str())
+                .unwrap()
+                .unwrap()
+                .info
+        };
+        let held_dir = held_attachments::directory(&bridge.hub);
+        let dir_entries = || -> std::collections::BTreeSet<String> {
+            std::fs::read_dir(&held_dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect()
+        };
+        let prior = current();
+        let before_files = dir_entries();
+        assert_eq!(before_files.len(), 1);
+
+        let phone = paired(&bridge, "n-pixel");
+        let (mut device, _) = connect_with(
+            &bridge,
+            &phone,
+            PERSON,
+            vec![
+                Capability::HeldTasksSyncV1,
+                Capability::HeldTaskAttachmentsV1,
+            ],
+        );
+        request_held_sync(&mut device, 0);
+        let initial_frames = collect_until_synced(&mut device);
+        let synced_seq = initial_frames
+            .iter()
+            .find_map(|frame| match frame {
+                ToDevice::Synced { seq } => Some(*seq),
+                _ => None,
+            })
+            .expect("initial sync seq");
+
+        let _hook = held_attachments::install_test_hook(
+            &held_dir,
+            held_attachments::TestHook::FailRead {
+                target_index: 1,
+                seen: 0,
+            },
+        );
+        report_held_sync_tasks(
+            &mut writer,
+            "read-fail",
+            FromPlugin::HeldTaskAttachments(HeldTaskAttachmentSnapshot {
+                base_revision: 2,
+                task: task.task.clone(),
+                files: vec![ready("first.txt"), ready("second.txt")],
+                snapshot: snapshot(3, vec![task_with_ask(3, "New question?")]),
+            }),
+        );
+        let mut line = Vec::new();
+        reports.read_until(b'\n', &mut line).unwrap();
+        let FromBridge::Error(error) = decode_from_bridge(&line).unwrap().body else {
+            panic!("expected correlated refusal for read-fail");
+        };
+        assert_eq!(error.of.as_ref().unwrap().as_str(), "read-fail");
+        assert_eq!(error.code, ErrorCode::BadMessage);
+        assert!(error.message.starts_with("File 2:"), "{error:?}");
+        assert!(
+            error.message.contains("synthetic read failure"),
+            "{error:?}"
+        );
+        assert!(!error.message.contains("/private"));
+        assert_eq!(current(), prior);
+        assert_eq!(dir_entries(), before_files);
+
+        request_held_sync(&mut device, synced_seq);
+        let frames = collect_until_synced(&mut device);
+        assert!(
+            !frames
+                .iter()
+                .any(|frame| matches!(frame, ToDevice::HeldTask { .. } | ToDevice::Message(_))),
+            "failed submission must not publish a held ask: {frames:?}"
+        );
+        assert!(
+            frames
+                .iter()
+                .any(|frame| matches!(frame, ToDevice::Synced { seq } if *seq == synced_seq)),
+            "failed submission must not advance sync seq: {frames:?}"
+        );
+        assert!(
+            frames.iter().any(|frame| matches!(
+                frame,
+                ToDevice::HeldTasksSyncItem { held_task, .. } if held_task == &prior
+            )),
+            "sync must preserve prior held ask: {frames:?}"
+        );
+    }
+
+    #[test]
+    fn held_attachment_submission_write_failure_after_first_copy_discards_and_preserves_prior() {
+        use enclos_protocol::held_task::{
+            DecisionOwner, HeldTaskAsk, HeldTaskAttachmentSnapshot, HeldTaskFile, HoldEpisode,
+            HoldSnapshot,
+        };
+        use enclos_protocol::plugin::ErrorCode;
+
+        let folder = tempfile::tempdir().unwrap();
+        let inbox = folder.path().join(".enclos-app/media");
+        std::fs::create_dir_all(&inbox).unwrap();
+        let bridge = bridge(inbox.parent().unwrap());
+        let store = Store::open(&bridge.store).unwrap();
+        store.set_host(PERSON).unwrap();
+        let (mut reports, mut writer) = held_sync_reporter(
+            &bridge,
+            vec![
+                Capability::HeldTasks,
+                Capability::HeldTaskDecisions,
+                Capability::HoldEpisodes,
+                Capability::HeldTaskAttachmentsV1,
+            ],
+        );
+        let mut task = held_task_fixture("t_write_fail", "Write failure");
+        task.decision_owner = Some(DecisionOwner::Person);
+        task.episode = Some(Ok(HoldEpisode {
+            id: task.revision.clone(),
+            started_at: now(),
+            reminder_eligible: false,
+        }));
+        let snapshot = |revision, tasks| HoldSnapshot {
+            revision,
+            observed_at: now(),
+            truncated: false,
+            tasks,
+        };
+        report_held_sync_tasks(
+            &mut writer,
+            "base",
+            FromPlugin::HeldTaskSnapshot(snapshot(1, vec![task.clone()])),
+        );
+        expect_held_sync_report_ack(&mut reports, "base");
+
+        let task_with_ask = |asked, decision: &str| {
+            let mut task = task.clone();
+            task.ask = Some(HeldTaskAsk {
+                decision: decision.into(),
+                blocked: "Waiting on review".into(),
+                choices: vec!["First".into(), "Second".into()],
+                recommended: None,
+                settled: false,
+                asked: Some(asked),
+                attachments: vec![],
+            });
+            task
+        };
+        let ready = |name: &str| {
+            HeldTaskFile::Ready(OutAttachment {
+                file: name.into(),
+                mime: "text/plain".into(),
+                name: format!("/private/staged/{name}"),
+                size: 0,
+            })
+        };
+        for name in ["prior.txt", "first.txt", "second.txt"] {
+            std::fs::write(inbox.join(name), name.repeat(128)).unwrap();
+        }
+        report_held_sync_tasks(
+            &mut writer,
+            "prior",
+            FromPlugin::HeldTaskAttachments(HeldTaskAttachmentSnapshot {
+                base_revision: 1,
+                task: task.task.clone(),
+                files: vec![ready("prior.txt")],
+                snapshot: snapshot(2, vec![task_with_ask(2, "Prior question?")]),
+            }),
+        );
+        expect_held_sync_report_ack(&mut reports, "prior");
+        let current = || {
+            store
+                .held_task("lab/main", task.task.as_str())
+                .unwrap()
+                .unwrap()
+                .info
+        };
+        let held_dir = held_attachments::directory(&bridge.hub);
+        let dir_entries = || -> std::collections::BTreeSet<String> {
+            std::fs::read_dir(&held_dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect()
+        };
+        let prior = current();
+        let before_files = dir_entries();
+        assert_eq!(before_files.len(), 1);
+
+        let phone = paired(&bridge, "n-pixel");
+        let (mut device, _) = connect_with(
+            &bridge,
+            &phone,
+            PERSON,
+            vec![
+                Capability::HeldTasksSyncV1,
+                Capability::HeldTaskAttachmentsV1,
+            ],
+        );
+        request_held_sync(&mut device, 0);
+        let initial_frames = collect_until_synced(&mut device);
+        let synced_seq = initial_frames
+            .iter()
+            .find_map(|frame| match frame {
+                ToDevice::Synced { seq } => Some(*seq),
+                _ => None,
+            })
+            .expect("initial sync seq");
+
+        let _hook = held_attachments::install_test_hook(
+            &held_dir,
+            held_attachments::TestHook::FailWrite {
+                target_index: 1,
+                seen: 0,
+            },
+        );
+        report_held_sync_tasks(
+            &mut writer,
+            "write-fail",
+            FromPlugin::HeldTaskAttachments(HeldTaskAttachmentSnapshot {
+                base_revision: 2,
+                task: task.task.clone(),
+                files: vec![ready("first.txt"), ready("second.txt")],
+                snapshot: snapshot(3, vec![task_with_ask(3, "New question?")]),
+            }),
+        );
+        let mut line = Vec::new();
+        reports.read_until(b'\n', &mut line).unwrap();
+        let FromBridge::Error(error) = decode_from_bridge(&line).unwrap().body else {
+            panic!("expected correlated refusal for write-fail");
+        };
+        assert_eq!(error.of.as_ref().unwrap().as_str(), "write-fail");
+        assert_eq!(error.code, ErrorCode::Internal);
+        assert!(error.message.starts_with("File 2:"), "{error:?}");
+        assert!(
+            error.message.contains("synthetic write failure"),
+            "{error:?}"
+        );
+        assert!(!error.message.contains("/private"));
+        assert_eq!(current(), prior);
+        assert_eq!(dir_entries(), before_files);
+
+        request_held_sync(&mut device, synced_seq);
+        let frames = collect_until_synced(&mut device);
+        assert!(
+            !frames
+                .iter()
+                .any(|frame| matches!(frame, ToDevice::HeldTask { .. } | ToDevice::Message(_))),
+            "failed submission must not publish a held ask: {frames:?}"
+        );
+        assert!(
+            frames
+                .iter()
+                .any(|frame| matches!(frame, ToDevice::Synced { seq } if *seq == synced_seq)),
+            "failed submission must not advance sync seq: {frames:?}"
+        );
+        assert!(
+            frames.iter().any(|frame| matches!(
+                frame,
+                ToDevice::HeldTasksSyncItem { held_task, .. } if held_task == &prior
+            )),
+            "sync must preserve prior held ask: {frames:?}"
+        );
+    }
+
+    #[test]
+    fn held_attachment_submission_hold_change_during_copy_discards_and_preserves_newer() {
+        use enclos_protocol::held_task::{
+            DecisionOwner, HeldTaskAsk, HeldTaskAttachmentSnapshot, HeldTaskFile, HoldEpisode,
+            HoldSnapshot,
+        };
+        use enclos_protocol::plugin::ErrorCode;
+
+        let folder = tempfile::tempdir().unwrap();
+        let inbox = folder.path().join(".enclos-app/media");
+        std::fs::create_dir_all(&inbox).unwrap();
+        let bridge = bridge(inbox.parent().unwrap());
+        let store = Store::open(&bridge.store).unwrap();
+        store.set_host(PERSON).unwrap();
+        let (mut reports, mut writer) = held_sync_reporter(
+            &bridge,
+            vec![
+                Capability::HeldTasks,
+                Capability::HeldTaskDecisions,
+                Capability::HoldEpisodes,
+                Capability::HeldTaskAttachmentsV1,
+            ],
+        );
+        let mut task = held_task_fixture("t_mid_copy", "Hold change during copy");
+        task.decision_owner = Some(DecisionOwner::Person);
+        task.episode = Some(Ok(HoldEpisode {
+            id: task.revision.clone(),
+            started_at: now(),
+            reminder_eligible: false,
+        }));
+        let snapshot = |revision, tasks| HoldSnapshot {
+            revision,
+            observed_at: now(),
+            truncated: false,
+            tasks,
+        };
+        report_held_sync_tasks(
+            &mut writer,
+            "base",
+            FromPlugin::HeldTaskSnapshot(snapshot(1, vec![task.clone()])),
+        );
+        expect_held_sync_report_ack(&mut reports, "base");
+
+        let task_with_ask = |asked, decision: &str| {
+            let mut task = task.clone();
+            task.ask = Some(HeldTaskAsk {
+                decision: decision.into(),
+                blocked: "Waiting on review".into(),
+                choices: vec!["First".into(), "Second".into()],
+                recommended: None,
+                settled: false,
+                asked: Some(asked),
+                attachments: vec![],
+            });
+            task
+        };
+        let ready = |name: &str| {
+            HeldTaskFile::Ready(OutAttachment {
+                file: name.into(),
+                mime: "text/plain".into(),
+                name: format!("/private/staged/{name}"),
+                size: 0,
+            })
+        };
+        for name in ["prior.txt", "first.txt", "second.txt"] {
+            std::fs::write(inbox.join(name), name.repeat(128)).unwrap();
+        }
+        report_held_sync_tasks(
+            &mut writer,
+            "prior",
+            FromPlugin::HeldTaskAttachments(HeldTaskAttachmentSnapshot {
+                base_revision: 1,
+                task: task.task.clone(),
+                files: vec![ready("prior.txt")],
+                snapshot: snapshot(2, vec![task_with_ask(2, "Prior question?")]),
+            }),
+        );
+        expect_held_sync_report_ack(&mut reports, "prior");
+        let current = || {
+            store
+                .held_task("lab/main", task.task.as_str())
+                .unwrap()
+                .unwrap()
+                .info
+        };
+        let held_dir = held_attachments::directory(&bridge.hub);
+        let dir_entries = || -> std::collections::BTreeSet<String> {
+            std::fs::read_dir(&held_dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect()
+        };
+        let before_files = dir_entries();
+        assert_eq!(before_files.len(), 1);
+
+        let phone = paired(&bridge, "n-pixel");
+        let (mut device, _) = connect_with(
+            &bridge,
+            &phone,
+            PERSON,
+            vec![
+                Capability::HeldTasksSyncV1,
+                Capability::HeldTaskAttachmentsV1,
+            ],
+        );
+        request_held_sync(&mut device, 0);
+        let initial_frames = collect_until_synced(&mut device);
+        let synced_seq = initial_frames
+            .iter()
+            .find_map(|frame| match frame {
+                ToDevice::Synced { seq } => Some(*seq),
+                _ => None,
+            })
+            .expect("initial sync seq");
+
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let release = Arc::new(std::sync::Barrier::new(2));
+        let _hook = held_attachments::install_test_hook(
+            &held_dir,
+            held_attachments::TestHook::PauseAfterCopy {
+                after_copies: 1,
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+            },
+        );
+        report_held_sync_tasks(
+            &mut writer,
+            "hold-changed",
+            FromPlugin::HeldTaskAttachments(HeldTaskAttachmentSnapshot {
+                base_revision: 2,
+                task: task.task.clone(),
+                files: vec![ready("first.txt"), ready("second.txt")],
+                snapshot: snapshot(3, vec![task_with_ask(3, "Stale question?")]),
+            }),
+        );
+        // Wait deterministically until File 1 has been copied into held_dir.
+        entered.wait();
+        assert_eq!(dir_entries().len(), before_files.len() + 1);
+
+        // Replace the hold while copying is paused mid-submission.
+        let home = store.home_of("lab/main").unwrap().unwrap();
+        let mut replacement = task.clone();
+        replacement.title = "Replacement hold".into();
+        replacement.revision = enclos_protocol::HeldTaskRevision::new("rev-during-copy").unwrap();
+        replacement.episode.as_mut().unwrap().as_mut().unwrap().id =
+            enclos_protocol::HeldTaskRevision::new("episode-during-copy").unwrap();
+        store
+            .project_held_report("lab/main", &home, &[replacement], false, None)
+            .unwrap();
+        let newer = current();
+        assert_eq!(newer.title, "Replacement hold");
+
+        release.wait();
+
+        let mut line = Vec::new();
+        reports.read_until(b'\n', &mut line).unwrap();
+        let FromBridge::Error(error) = decode_from_bridge(&line).unwrap().body else {
+            panic!("expected correlated refusal for hold-changed");
+        };
+        assert_eq!(error.of.as_ref().unwrap().as_str(), "hold-changed");
+        assert_eq!(error.code, ErrorCode::Conflict);
+        assert!(!error.message.contains("/private"));
+        assert_eq!(current(), newer);
+        assert_eq!(dir_entries(), before_files);
+
+        request_held_sync(&mut device, synced_seq);
+        let frames = collect_until_synced(&mut device);
+        assert!(
+            !frames
+                .iter()
+                .any(|frame| matches!(frame, ToDevice::HeldTask { .. } | ToDevice::Message(_))),
+            "stale submission must not publish a held ask: {frames:?}"
+        );
+        assert!(
+            frames
+                .iter()
+                .any(|frame| matches!(frame, ToDevice::Synced { seq } if *seq == synced_seq)),
+            "stale submission must not advance sync seq: {frames:?}"
+        );
+        assert!(
+            frames.iter().any(|frame| matches!(
+                frame,
+                ToDevice::HeldTasksSyncItem { held_task, .. } if held_task == &newer
+            )),
+            "sync must preserve newer hold state: {frames:?}"
+        );
     }
 
     #[test]
