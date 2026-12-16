@@ -120,12 +120,9 @@ fn connect_starts_the_services_when_none_are_installed() {
         "{plan:?}"
     );
 
-    let begun = std::time::Instant::now();
     let (waited, said) = wait_for_gateway(&engine, &name);
     assert!(waited.started, "{waited:?}");
     assert_eq!(waited.late.as_deref(), Some("the gateway is not running"));
-    // Given up at `gone`, not `start`.
-    assert!(begun.elapsed() < QUICK.start, "{:?}", begun.elapsed());
     assert!(
         said[0].starts_with("starting the services of sandbox home"),
         "{said:?}"

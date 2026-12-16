@@ -20,7 +20,8 @@ pub use forget_store::{Forget, setup_home};
 #[path = "held_task_store.rs"]
 mod held_task_store;
 pub use held_task_store::{
-    CompleteHeldTasksSnapshot, HeldAlertAdmission, HeldTaskChange, StoredHeldTask, held_text,
+    CompleteHeldTasksSnapshot, HeldAlertAdmission, HeldAttachmentAdmission, HeldTaskChange,
+    StoredHeldTask, held_text,
 };
 #[path = "question_store.rs"]
 mod question_store;
