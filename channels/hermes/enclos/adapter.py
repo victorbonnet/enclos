@@ -1167,7 +1167,7 @@ class EnclosAdapter(BasePlatformAdapter):
             return None
 
     async def _send_files(self, chat_id: str, paths: list[tuple[str, Optional[str]]], text: str,
-                          reply_to: Optional[str]) -> SendResult:
+                          reply_to: Optional[str], routine: Optional[dict[str, Any]] = None) -> SendResult:
         # A file whose caption is a silence marker goes without the marker.
         if protocol.is_silence(text):
             text = ""
@@ -1185,7 +1185,8 @@ class EnclosAdapter(BasePlatformAdapter):
             last, at = self._last_in[chat_id]
             if asyncio.get_running_loop().time() - at < self.FILES_ANSWER_SECONDS:
                 reply_to = last
-        message = protocol.message_out(chat_id, text, reply_to, files)
+        message = protocol.message_out(chat_id, text, reply_to, files,
+                                       routine=None if reply_to else routine)
         pending_replies = suggested_replies.peek(self, chat_id, reply_to)
         replies = pending_replies.replies if pending_replies else []
         if replies:
@@ -1245,6 +1246,17 @@ class EnclosAdapter(BasePlatformAdapter):
             # Kept back, said sent: the working indicator shows it. No id, so
             # Hermes does not try to edit it and sends the next one here too.
             return SendResult(success=True)
+        # A routine's result: Hermes names the cron job it delivers for. It goes
+        # without the header and footer Hermes wraps it in, naming its routine.
+        routine = None
+        job = (metadata or {}).get("job_id")
+        if not literal_approval and reply_to is None and isinstance(job, str):
+            content, name = routines.cron_result(content, job)
+            if name is None:
+                name = await asyncio.to_thread(self._routines.name_of, job)
+            routine = routines.routine_ref(job, name)
+            if protocol.is_silence(content):
+                return SendResult(success=True)
         if literal_approval and len(protocol.encode_line(protocol.message_out(chat_id, content, reply_to))) > questions.MAX_APPROVAL_FRAME_BYTES:
             # Refuse before persistence. Base's visibility gate then keeps Deny
             # alone; our fallback sends complete, independently fenced parts.
@@ -1263,14 +1275,14 @@ class EnclosAdapter(BasePlatformAdapter):
         rest, images = (content, []) if literal_approval else protocol.local_images(content, take)
         files = [(sendable[p], None) for _, p in images]
         if files:
-            return await self._send_files(chat_id, files, rest, reply_to)
+            return await self._send_files(chat_id, files, rest, reply_to, routine=routine)
         # Hermes about itself (gateway online, shutting down): a quiet line.
-        notice = False if literal_approval else protocol.is_notice(content)
+        notice = False if literal_approval or routine else protocol.is_notice(content)
         # Hermes about one of its tasks (its kanban ping): a task line, with
         # the task as the board has it (ADR 0071).
-        event = None if literal_approval or notice or reply_to else await self._task_event(chat_id, content)
+        event = None if literal_approval or notice or reply_to or routine else await self._task_event(chat_id, content)
         message = protocol.message_out(chat_id, content, reply_to, kind="status" if notice else None,
-                                       task_event=event)
+                                       task_event=event, routine=routine)
         # A part of a runtime approval held as text (`questions.Manager._send_held`): kept
         # under the id it was held with, and said kept as soon as the outbox keeps it, before
         # the write below lets the bridge acknowledge it.

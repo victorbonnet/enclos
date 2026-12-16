@@ -270,6 +270,15 @@ pub enum FromPlugin {
             skip_serializing_if = "Option::is_none"
         )]
         task_event: Option<crate::task_event::TaskEvent>,
+        /// With `kind: notify`, the routine whose result it is. A bridge
+        /// leaves it out with another kind, and when it does not parse or
+        /// its id is unusable: the message is then one sent on the agent's own.
+        #[serde(
+            default,
+            deserialize_with = "crate::routine::lenient_ref",
+            skip_serializing_if = "Option::is_none"
+        )]
+        routine: Option<crate::routine::RoutineRef>,
     },
     /// The agent is, or stops, working on an answer.
     #[serde(rename = "typing")]

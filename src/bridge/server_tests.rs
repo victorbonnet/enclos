@@ -15,6 +15,7 @@ fn agent_text(text: &str) -> ConversationMessage {
         question: None,
         held_task: None,
         task_event: None,
+        routine: None,
         attachments: Vec::new(),
     }
 }
@@ -4110,6 +4111,7 @@ fn agent_says(text: &str) -> ConversationMessage {
         question: None,
         held_task: None,
         task_event: None,
+        routine: None,
         conversation: ConversationId::new("c-1").unwrap(),
         agent: "lab/main".to_owned(),
         from: "agent".to_owned(),

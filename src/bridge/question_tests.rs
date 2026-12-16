@@ -5306,6 +5306,7 @@ fn withheld_pending_question_recovers_original_text_across_reconnect_when_client
             reply_to: None,
             attachments: Vec::new(),
             task_event: None,
+            routine: None,
         },
     );
     native.ack("later-msg-1");
@@ -5585,6 +5586,7 @@ fn withheld_pending_question_does_not_replay_later_history_on_each_live_message(
                 reply_to: None,
                 attachments: Vec::new(),
                 task_event: None,
+                routine: None,
             },
         );
         native.ack(&format!("msg-{i}"));
