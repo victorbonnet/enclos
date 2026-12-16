@@ -56,6 +56,25 @@ class Validate(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, said):
                     asks.validate({**GOOD, **bad})
 
+    def test_overlong_decision_and_choice_name_field_and_length(self):
+        with self.assertRaises(ValueError) as decision_err:
+            asks.validate({**GOOD, "decision": "a" * 121})
+        self.assertIn("decision", str(decision_err.exception).lower())
+        self.assertIn("120", str(decision_err.exception))
+        self.assertIn("121", str(decision_err.exception))
+
+        with self.assertRaises(ValueError) as choice_err:
+            asks.validate({**GOOD, "choices": ["Keep paused", "x" * 85]})
+        self.assertIn("choices[1]", str(choice_err.exception))
+        self.assertIn("80", str(choice_err.exception))
+        self.assertIn("85", str(choice_err.exception))
+
+        with self.assertRaises(ValueError) as blocked_err:
+            asks.validate({**GOOD, "blocked": "b" * 401})
+        self.assertIn("blocked", str(blocked_err.exception))
+        self.assertIn("400", str(blocked_err.exception))
+        self.assertIn("401", str(blocked_err.exception))
+
 
 class Store(unittest.TestCase):
     def setUp(self):
@@ -630,12 +649,12 @@ class CreatorAuthorization(unittest.TestCase):
         self.kb.create_blocked("released")
         self.kb.move("released", "ready", "unblocked")
         self.kb.create("proposal", status="triage")
-        for task in ("released", "proposal"):
+        for task in ("default/released", "default/proposal"):
             with self.subTest(task=task):
                 said = self.ask(task)["error"]
                 self.assertIn("The task is not held now.", said)
                 self.assertIn("No new question was sent.", said)
-        self.assertIn("Could not verify", self.ask("missing")["error"])
+        self.assertIn("Could not verify", self.ask("default/missing")["error"])
         self.assertFalse(self.queue.exists())
         self.assertEqual(self.kb.opened, [])
 
@@ -666,6 +685,234 @@ class CreatorAuthorization(unittest.TestCase):
         self.assertEqual({json.loads(p.read_text())["task"] for p in self.queue.glob("*.json")},
                          {"t_1", "project/t_2"})
         self.assertEqual(self.kb.opened, [])
+
+    def test_bare_id_resolves_unique_fresh_held_entry(self):
+        self.kb.create_blocked("t_unique", board="project")
+        said = self.ask("t_unique")
+        self.assertEqual(said["status"], "asked")
+        submission = said["submission_id"]
+        status = json.loads(self.ctx.tools["enclos_ask_status"][0]({"submission_id": submission}))
+        self.assertEqual(status["task"], "project/t_unique")
+        self.assertEqual(status["status"], "queued")
+        [record] = self.queue.glob("*.json")
+        self.assertEqual(json.loads(record.read_text())["task"], "project/t_unique")
+        asyncio.run(asks.apply_kept(self.channel))
+        status = json.loads(self.ctx.tools["enclos_ask_status"][0]({"submission_id": submission}))
+        self.assertEqual(status["status"], "applied")
+        [attached] = self.channel._asks.attach(self.channel._held.board.read("main"))
+        self.assertEqual(attached["task"], "project/t_unique")
+        self.assertEqual(attached["ask"]["decision"], GOOD["decision"])
+
+        # Worker answered path also resolves bare id to canonical board/id.
+        ans = json.loads(self.ctx.tools["enclos_person_answered"][0]({"task": "t_unique"}))
+        self.assertEqual(ans["status"], "answered")
+        [ans_record] = self.queue.glob("*.json")
+        self.assertEqual(json.loads(ans_record.read_text())["task"], "project/t_unique")
+        asyncio.run(asks.apply_kept(self.channel))
+        [settled] = self.channel._asks.attach(self.channel._held.board.read("main"))
+        self.assertTrue(settled["ask"]["settled"])
+
+        # Gateway (connected adapter) path also resolves bare id.
+        gateway_ctx = Context()
+        asks.register(gateway_ctx, [self.channel], lambda: "main",
+                      lambda: self.channel._path, lambda: self.channel._held.board)
+        gw = json.loads(gateway_ctx.tools["enclos_ask_person"][0]({**GOOD, "task": "t_unique"}))
+        self.assertEqual(gw["status"], "asked")
+        [reasked] = self.channel._asks.attach(self.channel._held.board.read("main"))
+        self.assertEqual(reasked["task"], "project/t_unique")
+        self.assertFalse(reasked["ask"].get("settled", False))
+
+    def test_bare_id_with_no_matches_or_cached_only_instructs_board_slash_id(self):
+        said = self.ask("missing")
+        self.assertIn("Could not verify", said["error"])
+        self.assertIn("board/id", said["error"])
+        self.assertFalse(self.queue.exists())
+
+        # A cached entry from an unreadable board cannot authorize a bare id.
+        self.kb.create_blocked("t_cached", board="project")
+        board = self.channel._held.board
+        board.read("main")
+        read_board = board._read_board
+
+        def fail_project(slug, path, profile):
+            if slug == "project":
+                raise OSError("project unavailable")
+            return read_board(slug, path, profile)
+
+        with mock.patch.object(board, "_read_board", side_effect=fail_project):
+            cached_err = self.ask("t_cached")["error"]
+            self.assertIn("Could not verify", cached_err)
+            self.assertIn("board/id", cached_err)
+        self.assertFalse(self.queue.exists())
+
+    def test_bare_id_zero_match_default_board_does_not_distinguish_foreign_missing_or_non_held(self):
+        self.kb.create_blocked("foreign_def", created_by="other")
+        self.kb.create_blocked("host_def", created_by="dashboard")
+        self.kb.create_blocked("owned_ready")
+        self.kb.move("owned_ready", "ready", "unblocked")
+        self.kb.create("owned_triage", status="triage")
+        self.kb.create_blocked("t_proj", board="project")
+
+        ask_errors = {}
+        ans_errors = {}
+        for task in ("foreign_def", "host_def", "owned_ready", "owned_triage", "absent_def"):
+            ask_errors[task] = self.ask(task)["error"]
+            ans_errors[task] = json.loads(self.ctx.tools["enclos_person_answered"][0]({"task": task}))["error"]
+            self.assertIn("Could not verify", ask_errors[task])
+            self.assertIn("board/id", ask_errors[task])
+            self.assertNotIn("did not create", ask_errors[task])
+            self.assertNotIn("not held", ask_errors[task])
+            self.assertNotIn("created from the host", ask_errors[task])
+            self.assertIn("Could not verify", ans_errors[task])
+            self.assertIn("board/id", ans_errors[task])
+
+        # All zero-match bare-ID responses must be identical across default-board states.
+        self.assertEqual(len(set(ask_errors.values())), 1)
+        self.assertEqual(len(set(ans_errors.values())), 1)
+        self.assertFalse(self.queue.exists())
+
+        # Qualified default/id preserves existing authorization and non-held diagnostics.
+        self.assertIn("did not create the target task", self.ask("default/foreign_def")["error"])
+        self.assertIn("created from the host", self.ask("default/host_def")["error"])
+        self.assertIn("The task is not held now.", self.ask("default/owned_ready")["error"])
+        self.assertIn("The task is not held now.", self.ask("default/owned_triage")["error"])
+        self.assertIn("Could not verify", self.ask("default/absent_def")["error"])
+
+        # Malformed qualified default-board refs cannot alias named-board tasks.
+        self.assertIn("Could not verify", self.ask("default/project/t_proj")["error"])
+        self.assertIn("Could not verify", self.ask("default/")["error"])
+        self.assertFalse(self.queue.exists())
+
+    def test_bare_id_two_board_collision_with_default_supports_explicit_default_and_named_routes(self):
+        self.kb.create_blocked("t_col")
+        self.kb.create_blocked("t_col", board="project")
+
+        ask_err = self.ask("t_col")["error"]
+        self.assertIn("board/id", ask_err)
+        self.assertIn("default/t_col", ask_err)
+        self.assertIn("No new question was sent.", ask_err)
+        ans_err = json.loads(self.ctx.tools["enclos_person_answered"][0]({"task": "t_col"}))["error"]
+        self.assertIn("board/id", ans_err)
+        self.assertIn("default/t_col", ans_err)
+        self.assertFalse(self.queue.exists())
+
+        # Explicit default/id targets only the default-board hold.
+        default_ask = self.ask("default/t_col")
+        self.assertEqual(default_ask["status"], "asked")
+        [record] = self.queue.glob("*.json")
+        self.assertEqual(json.loads(record.read_text())["task"], "t_col")
+        asyncio.run(asks.apply_kept(self.channel))
+
+        # Explicit project/id targets only the named-board hold.
+        project_ask = self.ask("project/t_col")
+        self.assertEqual(project_ask["status"], "asked")
+        [record] = self.queue.glob("*.json")
+        self.assertEqual(json.loads(record.read_text())["task"], "project/t_col")
+        asyncio.run(asks.apply_kept(self.channel))
+
+        attached = {row["task"]: row for row in self.channel._asks.attach(self.channel._held.board.read("main"))}
+        self.assertEqual(set(attached), {"t_col", "project/t_col"})
+        self.assertEqual(attached["t_col"]["ask"]["decision"], GOOD["decision"])
+        self.assertEqual(attached["project/t_col"]["ask"]["decision"], GOOD["decision"])
+
+        # Settling default/t_col settles only the default-board card.
+        ans_default = json.loads(self.ctx.tools["enclos_person_answered"][0]({"task": "default/t_col"}))
+        self.assertEqual(ans_default["status"], "answered")
+        asyncio.run(asks.apply_kept(self.channel))
+        attached = {row["task"]: row for row in self.channel._asks.attach(self.channel._held.board.read("main"))}
+        self.assertTrue(attached["t_col"]["ask"]["settled"])
+        self.assertFalse(attached["project/t_col"]["ask"].get("settled", False))
+
+        # Gateway (connected adapter) path also accepts explicit default/id.
+        gateway_ctx = Context()
+        asks.register(gateway_ctx, [self.channel], lambda: "main",
+                      lambda: self.channel._path, lambda: self.channel._held.board)
+        gw = json.loads(gateway_ctx.tools["enclos_ask_person"][0]({**GOOD, "task": "default/t_col"}))
+        self.assertEqual(gw["status"], "asked")
+        attached = {row["task"]: row for row in self.channel._asks.attach(self.channel._held.board.read("main"))}
+        self.assertFalse(attached["t_col"]["ask"].get("settled", False))
+
+    def test_bare_id_incomplete_read_before_and_after_cache_refuses_rather_than_choosing(self):
+        self.kb.create_blocked("t_col")
+        self.kb.create_blocked("t_col", board="project")
+        self.kb.create_blocked("t_only_proj", board="project")
+        board = self.channel._held.board
+        read_board = board._read_board
+
+        def fail_default(slug, path, profile):
+            if slug == "default":
+                raise OSError("default unavailable")
+            return read_board(slug, path, profile)
+
+        # Before any cached read: default board is unread and uncached.
+        with mock.patch.object(board, "_read_board", side_effect=fail_default):
+            for bare in ("t_col", "t_only_proj"):
+                with self.subTest(phase="before_cache", bare=bare):
+                    err = self.ask(bare)["error"]
+                    self.assertIn("Could not verify", err)
+                    self.assertIn("board/id", err)
+                    ans_err = json.loads(self.ctx.tools["enclos_person_answered"][0]({"task": bare}))["error"]
+                    self.assertIn("Could not verify", ans_err)
+                    self.assertIn("board/id", ans_err)
+            self.assertFalse(self.queue.exists())
+            # Explicit qualified id on the freshly read board still works.
+            self.assertEqual(self.ask("project/t_col")["status"], "asked")
+
+        # Populate the cache with a complete read, then fail default again.
+        board.read("main")
+        with mock.patch.object(board, "_read_board", side_effect=fail_default):
+            before_files = set(self.queue.glob("*.json"))
+            for bare in ("t_col", "t_only_proj"):
+                with self.subTest(phase="after_cache", bare=bare):
+                    err = self.ask(bare)["error"]
+                    self.assertIn("Could not verify", err)
+                    self.assertIn("board/id", err)
+            self.assertEqual(set(self.queue.glob("*.json")), before_files)
+
+    def test_bare_id_ambiguous_across_boards_refuses_and_instructs_board_slash_id(self):
+        self.kb.add_board("second")
+        self.kb.create_blocked("t_dup", board="project")
+        self.kb.create_blocked("t_dup", board="second")
+
+        ask_err = self.ask("t_dup")["error"]
+        self.assertIn("board/id", ask_err)
+        self.assertIn("No new question was sent.", ask_err)
+        ans_err = json.loads(self.ctx.tools["enclos_person_answered"][0]({"task": "t_dup"}))["error"]
+        self.assertIn("board/id", ans_err)
+        self.assertFalse(self.queue.exists())
+
+        # Disambiguating with board/id succeeds.
+        self.assertEqual(self.ask("project/t_dup")["status"], "asked")
+
+    def test_bare_id_refuses_and_does_not_reveal_another_agents_private_card(self):
+        self.kb.add_board("secret")
+        self.kb.create_blocked("priv_1", created_by="other", board="secret")
+
+        said = self.ask("priv_1")
+        self.assertIn("Could not verify", said["error"])
+        self.assertIn("board/id", said["error"])
+        self.assertNotIn("secret", said["error"])
+        self.assertNotIn("did not create", said["error"])
+        self.assertFalse(self.queue.exists())
+
+        # Another agent's card with the same bare id does not collide with this agent's unique hold.
+        self.kb.create_blocked("shared_id", created_by="other", board="secret")
+        self.kb.create_blocked("shared_id", created_by="main", board="project")
+        ok = self.ask("shared_id")
+        self.assertEqual(ok["status"], "asked")
+        [record] = self.queue.glob("*.json")
+        self.assertEqual(json.loads(record.read_text())["task"], "project/shared_id")
+
+        # Display-only host card on a named board is still refused as host-created via bare id.
+        self.kb.create("host_named", created_by="user", board="project")
+        self.kb.hold("host_named", payload={"kind": "needs_input", "reason": ""}, board="project")
+        sock = Path(self.channel._path).with_name("default.sock")
+        sock.touch()
+        default_ctx = Context()
+        asks.register(default_ctx, [], lambda: "default", lambda: str(sock), lambda: self.channel._held.board)
+        host_err = json.loads(default_ctx.tools["enclos_ask_person"][0]({**GOOD, "task": "host_named"}))["error"]
+        self.assertIn("The target task was created from the host.", host_err)
+        self.assertFalse(sock.with_suffix(".sock.asks").exists())
 
 
 class List(unittest.TestCase):
