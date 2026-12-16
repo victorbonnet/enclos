@@ -176,6 +176,8 @@ pub fn run(
         .record_left_note()
         .map(|note| format!(". {note}"))
         .unwrap_or_default();
+    let (text_failure, json_failure) =
+        failed_install_messages(&sandbox, shown, &ended, &after, &left, &guidance);
     if output::json() {
         let code = match end.installed {
             true => exit::OK,
@@ -184,18 +186,12 @@ pub fn run(
         return Ok(output::conclude(
             install_json(&sandbox, runtime, &end),
             code,
-            || {
-                format!(
-                    "the {shown} installer {ended} in sandbox {sandbox}. {after}{left}. {guidance}"
-                )
-            },
+            || json_failure,
         ));
     }
     super::connect::report_end(&sandbox, &end.end);
     if !end.installed {
-        eprintln!(
-            "enclos: the {shown} installer {ended} in sandbox {sandbox}; its output above says why. {after}{left}. {guidance}"
-        );
+        eprintln!("{text_failure}");
         return Ok(exit::ERROR);
     }
     let installed = match &end.version {
@@ -222,6 +218,23 @@ pub fn run(
         );
     }
     Ok(exit::OK)
+}
+
+fn failed_install_messages(
+    sandbox: &SandboxName,
+    shown: &str,
+    ended: &str,
+    after: &str,
+    left: &str,
+    guidance: &str,
+) -> (String, String) {
+    let detail = format!("{after}{left}. {guidance}");
+    (
+        format!(
+            "enclos: the {shown} installer {ended} in sandbox {sandbox}; its output above says why. {detail}"
+        ),
+        format!("the {shown} installer {ended} in sandbox {sandbox}. {detail}"),
+    )
 }
 
 /// Who the audit log names for an install: the user running enclos, or
@@ -1083,6 +1096,28 @@ mod tests {
                 .as_str()
                 .is_some_and(|why| why.contains("cannot read whether"))
         );
+    }
+
+    #[test]
+    fn failed_install_text_and_json_give_stop_first_guidance() {
+        let sandbox: SandboxName = "claw".parse().unwrap();
+        let guidance =
+            enclos::engine::interrupted_install_guidance(&sandbox, RuntimeKind::OpenClaw);
+        let (text, json) = failed_install_messages(
+            &sandbox,
+            "OpenClaw",
+            "exited 1",
+            "Nothing is recorded as installed, and policy v4 is in force",
+            "",
+            &guidance,
+        );
+        assert!([&text, &json].iter().all(|message| {
+            message.contains("First run `enclos sandbox stop claw`")
+                && message.contains(
+                    "Install there with `enclos runtime install openclaw --sandbox <new>`",
+                )
+                && !message.contains("runtime install openclaw --sandbox claw` again")
+        }));
     }
 
     /// An install that fails after its installer session exited 0, whose

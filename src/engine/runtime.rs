@@ -159,10 +159,10 @@ fn created_record_left_note(kind: RuntimeKind, path: &Path) -> String {
 pub fn interrupted_install_guidance(name: &SandboxName, kind: RuntimeKind) -> String {
     format!(
         "Leave sandbox `{name}` as it is. First run `enclos sandbox stop {name}` to end any installer still running there. \
-         If enclos cannot confirm that the sandbox stopped, do not proceed. \
+         If enclos cannot confirm that the sandbox stopped with no survivors, do not proceed. \
          Use `enclos sandbox show {name}` to inspect its backend and `enclos policy show {name}` to inspect its policy. \
-         Then create a sandbox under a different name with `enclos sandbox create <new> --backend <backend> --template <template>`. Choose its backend and template deliberately; the old policy is not copied. Inspect the new policy with `enclos policy show <new>` and adjust its grants before installing. \
-         Install there with `enclos runtime install {kind} --sandbox <new>`. Policy, secrets and files do not carry over. Use this procedure only for a sandbox that had no agents. Restore for sandboxes with agents is designed separately."
+         Then create a sandbox under a different, genuinely unused name with `enclos sandbox create <new> --backend <backend> --template <template>`. Choose its backend and template deliberately; the old policy is not copied. Inspect the new policy with `enclos policy show <new>` and adjust its grants before installing. \
+         Install there with `enclos runtime install {kind} --sandbox <new>`. Policy, secrets and files from the old sandbox do not carry over. Do not use a name whose home was retained by an earlier removal. Use this procedure only for a sandbox that had no agents. Restore for sandboxes with agents is designed separately."
     )
 }
 

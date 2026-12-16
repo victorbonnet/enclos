@@ -15538,7 +15538,6 @@ fn a_partly_started_refusal_says_what_it_left_unchanged() {
     assert!(refuse_partly_started(&name, &SandboxState::Running, true).is_ok());
 }
 
-/// Child helper spawned by `stopping_after_an_interrupted_install_allows_a_fresh_install`.
 #[test]
 fn kill_after_spawn_child_helper() {
     let Ok(layout_root) = std::env::var("ENCLOS_KILL_AFTER_SPAWN_LAYOUT") else {
@@ -15562,7 +15561,6 @@ fn kill_after_spawn_child_helper() {
     let _ = engine.install_runtime_with(&alice(), &name, &runtime, Confirm::Yes);
 }
 
-/// Stop an installer orphaned by SIGKILL before installing in a new sandbox.
 #[test]
 fn stopping_after_an_interrupted_install_allows_a_fresh_install() {
     use std::os::unix::process::ExitStatusExt;
@@ -15598,7 +15596,6 @@ fn stopping_after_an_interrupted_install_allows_a_fresh_install() {
     let pid = pid.trim().to_owned();
     let _: i32 = pid.parse().unwrap();
 
-    // Real SIGKILL of the enclos process after the installer has spawned.
     child.kill().unwrap();
     assert_eq!(child.wait().unwrap().signal(), Some(9));
 
@@ -15615,15 +15612,13 @@ fn stopping_after_an_interrupted_install_allows_a_fresh_install() {
     assert!(running(), "installer must survive SIGKILL of enclos");
 
     let stop = lab.engine.stop_sandbox(&alice(), &lab.name, Confirm::Yes);
-    let survived = running();
-    if survived {
-        let _ = std::process::Command::new("/bin/kill")
-            .args(["-9", &pid])
-            .status();
-    }
     let report = done(stop.unwrap());
-    assert!(!survived, "stop left installer PID {pid} alive: {report:?}");
-    assert!(report.survivors.is_empty() && lab.home.join("partial-install.txt").is_file());
+    assert!(report.survivors.is_empty(), "{report:?}");
+    assert!(
+        !running(),
+        "stop left installer PID {pid} alive: {report:?}"
+    );
+    assert!(lab.home.join("partial-install.txt").is_file());
     let old_dir = lab.engine.layout.sandbox_dir(lab.name.as_str());
     let before = home_snapshot(&old_dir);
 
