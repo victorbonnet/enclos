@@ -161,6 +161,77 @@ fn a_workspace_through_a_link_the_sandbox_does_not_see_is_refused() {
     position(&args, &["--bind-try", &text(&project), &text(&project)]);
 }
 
+/// `~/work -> <root>/work-link -> ~/project`, with `<root>` a protected
+/// root outside the home: compile gives it a tmpfs of its own and lists it
+/// in `sealed`, so the link between is not there in the sandbox. The
+/// session is refused, naming the folder it reaches; the same link outside
+/// a protected root is followed.
+#[test]
+fn a_workspace_through_a_link_in_a_protected_root_is_refused() {
+    let home = Home::outside_tmp();
+    let project = home.folder("project");
+    let root = real_path(home.dir.path()).join("protected");
+    std::fs::create_dir_all(&root).unwrap();
+    let between = root.join("work-link");
+    symlink(&project, &between).unwrap();
+    let alias = home.at("work");
+    symlink(&between, &alias).unwrap();
+    let with = |sealed: Vec<PathBuf>| {
+        compiled(
+            &home,
+            Lists {
+                workspaces: vec![alias.clone()],
+                sealed,
+                ..Lists::default()
+            },
+        )
+    };
+    let why = read(&home, &with(vec![root.clone()]), None)
+        .unwrap_err()
+        .to_string();
+    let said = format!(
+        "workspace {} leads to {} through the link {},",
+        text(&alias),
+        text(&project),
+        text(&between)
+    );
+    assert!(why.contains(&said), "{why}");
+
+    let c = with(Vec::new());
+    let host = read(&home, &c, None).unwrap();
+    let args = strings(&arguments(&c, &host, &[]));
+    position(&args, &["--bind-try", &text(&project), &text(&project)]);
+}
+
+/// A deny entry compile kept under `/tmp` for a workspace reached through
+/// a link, in a launch where no workspace leads there: the sandbox's own
+/// `/tmp` hides it. A link the host's `/tmp` has at its name, which anyone
+/// may make, neither refuses a workspace it reaches nor masks a folder of
+/// the home.
+#[test]
+fn a_deny_entry_kept_under_tmp_without_a_workspace_there_does_nothing() {
+    let home = Home::outside_tmp();
+    let project = home.folder("project");
+    let notes = home.folder("notes");
+    let tmp = tempfile::tempdir_in("/tmp").unwrap();
+    let to_project = real_path(tmp.path()).join("to-project");
+    let to_notes = real_path(tmp.path()).join("to-notes");
+    symlink(&project, &to_project).unwrap();
+    symlink(&notes, &to_notes).unwrap();
+    let c = compiled(
+        &home,
+        Lists {
+            in_workspace: vec![to_notes, to_project],
+            workspaces: vec![project.clone()],
+            ..Lists::default()
+        },
+    );
+    let host = read(&home, &c, None).unwrap();
+    assert!(host.in_grants.is_empty(), "{host:?}");
+    assert!(host.elsewhere.is_empty(), "{host:?}");
+    assert!(!host.hidden.contains(&notes), "{host:?}");
+}
+
 /// `~/.ssh -> dotfiles/ssh`, as GNU stow sets a home up: the entry as
 /// written and the folder it leads to are both out of sight, as Seatbelt
 /// denies the resolved path (design §15), and so is the folder when a
@@ -208,6 +279,74 @@ fn a_deny_entry_that_is_a_link_has_the_folder_it_leads_to_masked_too() {
     assert!(!args.contains(&ssh), "{args:?}");
     let bound = position(&args, &["--bind-try", &text(&dotfiles)]);
     assert!(position(&args, &["--tmpfs", &target]) > bound, "{args:?}");
+}
+
+/// `~/work -> <elsewhere>/work`, with the deny entries `~/work/.env` and
+/// `~/work/.token`, each a link out of the workspace: what each leads to
+/// is masked where it is, outside the home after the root view is built
+/// and in the home by the home's mask, so the link in the workspace's bind
+/// leads to nothing. The entry is masked at its own name too, where the
+/// workspace is bound; written by its real path, outside the home, it is
+/// masked where it leads alone.
+#[test]
+fn a_deny_entry_that_is_a_link_out_of_a_linked_workspace_is_masked_where_it_leads() {
+    let home = Home::outside_tmp();
+    let real = real_path(home.dir.path()).join("elsewhere/work");
+    std::fs::create_dir_all(&real).unwrap();
+    let secret = real_path(home.dir.path()).join("outside/secret.env");
+    std::fs::create_dir_all(secret.parent().unwrap()).unwrap();
+    std::fs::write(&secret, "TOKEN=secret\n").unwrap();
+    let token = home.file(".secrets/token");
+    symlink(&secret, real.join(".env")).unwrap();
+    symlink(&token, real.join(".token")).unwrap();
+    let alias = home.at("work");
+    symlink(&real, &alias).unwrap();
+
+    let c = compiled(
+        &home,
+        Lists {
+            in_workspace: vec![alias.join(".env"), alias.join(".token")],
+            workspaces: vec![alias.clone()],
+            ..Lists::default()
+        },
+    );
+    let host = read(&home, &c, None).unwrap();
+    assert_eq!(host.elsewhere, [(secret.clone(), Kind::Other)]);
+    assert!(host.hidden.contains(&token), "{host:?}");
+    assert_eq!(
+        host.in_grants,
+        [
+            (alias.join(".env"), Kind::Other),
+            (alias.join(".token"), Kind::Other)
+        ]
+    );
+    let args = strings(&arguments(&c, &host, &[]));
+    let bound = position(&args, &["--bind-try", &text(&real), &text(&real)]);
+    assert!(
+        position(&args, &["--ro-bind", "/dev/null", &text(&secret)]) < bound,
+        "{args:?}"
+    );
+    position(&args, &["--tmpfs", &text(&home.at(".secrets"))]);
+    assert!(!args.contains(&text(&token)), "{args:?}");
+    for entry in [".env", ".token"] {
+        let at = text(&real.join(entry));
+        assert!(
+            position(&args, &["--ro-bind", "/dev/null", &at]) > bound,
+            "{args:?}"
+        );
+    }
+
+    let c = compiled(
+        &home,
+        Lists {
+            elsewhere: vec![real.join(".env")],
+            workspaces: vec![alias.clone()],
+            ..Lists::default()
+        },
+    );
+    let host = read(&home, &c, None).unwrap();
+    assert_eq!(host.elsewhere, [(secret.clone(), Kind::Other)]);
+    assert!(host.in_grants.is_empty(), "{host:?}");
 }
 
 /// `~/.config -> ../data` with the deny entry `~/.config/google-chrome`:

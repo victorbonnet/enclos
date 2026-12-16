@@ -127,13 +127,27 @@ impl Masks {
 }
 
 /// Every deny entry the compiled file lists, as written and where it really
-/// is now.
-pub(super) fn resolved_entries(compiled: &CompiledSandbox) -> Vec<(PathBuf, PathBuf)> {
+/// is now. One compile kept under `/tmp` or `/var/tmp` for a workspace
+/// reached through a link counts only when a workspace there really holds
+/// it: otherwise the sandbox's own tmpfs hides it, and a link the host's
+/// `/tmp` has at its name, which anyone may make, must not mask or refuse
+/// anything.
+pub(super) fn resolved_entries(
+    compiled: &CompiledSandbox,
+    grants: &Grants<'_>,
+) -> Vec<(PathBuf, PathBuf)> {
     let root_masks = &compiled.bubblewrap.root_masks;
     let grant_masks = &compiled.bubblewrap.grant_masks;
+    let in_workspace = paths(&grant_masks.in_workspace).filter(|entry| {
+        grants.workspaces.iter().any(|w| is_within(entry, w))
+            || grants
+                .present
+                .iter()
+                .any(|(_, real)| is_within(entry, real))
+    });
     paths(&root_masks.denied)
         .chain(paths(&root_masks.denied_elsewhere))
-        .chain(paths(&grant_masks.in_workspace))
+        .chain(in_workspace)
         .chain(paths(&grant_masks.in_sandbox_home))
         .map(|entry| {
             let real = real_path(&entry);

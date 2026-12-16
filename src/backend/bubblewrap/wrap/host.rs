@@ -205,19 +205,24 @@ fn links_on_the_way(path: &Path) -> Vec<PathBuf> {
 }
 
 /// Refuses a workspace reached through a link that the sandbox does not
-/// see: one under a place the sandbox has its own of, or one a deny entry
-/// hides. The workspace is bound where it really is, and its link at its
-/// own name would lead nowhere there (`~/work -> /tmp/work-link ->
-/// ~/project`, with the sandbox's own `/tmp`). A link under the user's home
-/// is the host's in the sandbox, as the root view rebuilds or binds it.
+/// see: one under a place the sandbox has its own of, under a protected
+/// root outside the home, which is a tmpfs of its own (`sealed`), or one a
+/// deny entry hides. The workspace is bound where it really is, and its
+/// link at its own name would lead nowhere there (`~/work ->
+/// /tmp/work-link -> ~/project`, with the sandbox's own `/tmp`). A link
+/// under the user's home is the host's in the sandbox, as the root view
+/// rebuilds or binds it.
 fn refuse_workspace_through_an_unseen_link(
+    compiled: &CompiledSandbox,
     entries: &[(PathBuf, PathBuf)],
     grants: &Grants<'_>,
 ) -> Result<(), WrapError> {
+    let sealed: Vec<PathBuf> = paths(&compiled.bubblewrap.sealed).collect();
     let unseen = |link: &Path| {
         let in_home = is_within(link, &grants.home) || is_within(link, &grants.real_home);
         // One that leads to the home or above it is refused for itself.
         (!in_home && sandbox_own(link))
+            || sealed.iter().any(|root| is_within(link, root))
             || entries.iter().any(|(entry, real)| {
                 is_within(link, entry)
                     || (is_within(link, real) && !is_within(&grants.real_home, real))
@@ -284,9 +289,9 @@ pub(in crate::backend::bubblewrap) fn read_host(
     refuse_workspace_on_an_own_place(compiled)?;
     let root_masks = &compiled.bubblewrap.root_masks;
     let grants = Grants::read(compiled, sandbox_home);
-    let entries = resolved_entries(compiled);
+    let entries = resolved_entries(compiled, &grants);
     refuse_workspace_reaching_an_entry(&entries, &grants)?;
-    refuse_workspace_through_an_unseen_link(&entries, &grants)?;
+    refuse_workspace_through_an_unseen_link(compiled, &entries, &grants)?;
 
     // An entry outside the home that is itself a link is masked where it
     // leads alone: bubblewrap's mount would follow it there anyway, and the
