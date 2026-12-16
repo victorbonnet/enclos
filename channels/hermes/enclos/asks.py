@@ -36,11 +36,13 @@ this source, and later questions on it publish as usual. When that question
 was published with files, the bridge may have dropped them with the
 replacement, and nothing it sends tells which: the question is then reported
 saying its files cannot be shown (`Asks.stage`) until a question replaces it
-or the bridge refuses that same submission. Its staged copies stay until
+or the bridge refuses that same submission, in time or late on the same
+connection. Its staged copies stay until
 a late correlated result on the same connection, or for at most
 `STAGED_RETENTION_SECONDS` as the wall clock moves forward, released by the
 channel's periodic expiry whether or not a bridge is connected; together with
-the queued ones they hold at most `MAX_STAGED_BYTES` in `MAX_STAGED_FILES`
+the queued ones, and those a refused submission could not remove, they hold
+at most `MAX_STAGED_BYTES` in `MAX_STAGED_FILES`
 files. A correlated result that comes while the request's write still drains
 stands. One file submission is published per pass; while
 it waits (a partial board reading or an unusable hold ID defers it) later
@@ -219,7 +221,7 @@ class Asks:
         source whether it took one whose outcome is unknown. `attach` then
         reports that question with `LEGACY_FILES_WARNING`, until a question
         replaces it (`put`) or the bridge refuses, with a correlated result,
-        the submission named (`files_kept`). A later submission leaves the
+        in time or late, the submission named (`files_kept`). A later submission leaves the
         name as it is: its refusal says nothing of the earlier one."""
         with self._lock:
             data = self._read()
@@ -235,14 +237,16 @@ class Asks:
             if changed:
                 self._write(data)
 
-    def retain_staged(self, submission: str, identity: dict[str, Any], files: list[str]) -> None:
+    def retain_staged(self, submission: str, identity: dict[str, Any], files: list[str],
+                      at: Optional[float] = None) -> None:
         """Records staged copies of `submission` whose removal failed after
-        its queue record is done with, as `stage` records them: counted
-        against the staging budget and removed by the expiry sweep
-        (`sweep_staged`) at `STAGED_RETENTION_SECONDS`."""
+        its queue record is done with, or after it was refused at admission
+        (`_keep_leftover`, `at` then the refusal's time), as `stage` records
+        them: counted against the staging budget and removed by the expiry
+        sweep (`sweep_staged`) at `STAGED_RETENTION_SECONDS`."""
         with self._lock:
             data = self._read()
-            data[_STAGED + submission] = {**identity, "at": time.time(), "files": files}
+            data[_STAGED + submission] = {**identity, "at": time.time() if at is None else at, "files": files}
             self._write(data)
 
     def files_kept(self, submission: str, identity: dict[str, Any]) -> None:
@@ -564,7 +568,8 @@ STATUS_RETENTION = 7 * 24 * 60 * 60
 # queued (`.ask.json` drops) and kept for a bridge that may still take them
 # in (`Asks.stage`) together: four full submissions, and sixteen files per
 # allowed attachment. A submission beyond it is refused at admission, its
-# copies removed (`_reserve_staging`).
+# copies removed (`_reserve_staging`); those whose removal fails are
+# recorded, counted and swept like the others (`_keep_leftover`).
 MAX_STAGED_BYTES = 4 * MAX_ATTACHMENTS * MAX_FILE_BYTES
 MAX_STAGED_FILES = 16 * MAX_ATTACHMENTS
 _TERMINAL = ("applied", "refused", "unconfirmed")
@@ -641,6 +646,13 @@ def _reserve_staging(folder: str, socket: str, files: list) -> None:
     names = {file["file"] for file in files}
     suffix = drops.SUBMISSION_SUFFIX
     for name in os.listdir(folder):
+        if _leftover_id(name) is not None:
+            # Copies a refused submission could not remove (`_keep_leftover`).
+            record = _optional_record(os.path.join(folder, name))
+            left = record.get("files") if record is not None else None
+            if isinstance(left, list):
+                names.update(file for file in left if isinstance(file, str))
+            continue
         if not name.endswith(suffix) or not drops.SUBMISSION_ID.fullmatch(name[:-len(suffix)]):
             continue
         record = _optional_record(os.path.join(folder, name))
@@ -662,6 +674,71 @@ def _reserve_staging(folder: str, socket: str, files: list) -> None:
     if count > MAX_STAGED_FILES or size > MAX_STAGED_BYTES:
         raise ValueError(f"The files of held questions waiting here would exceed the local limit of "
                          f"{MAX_STAGED_FILES} files and {MAX_STAGED_BYTES // (1024 * 1024)} MiB. Retry later")
+
+
+# Beside the queued asks, a record of staged copies a submission refused at
+# admission could not remove (`_keep_leftover`), until the connection's
+# expiry sweep takes it over (`_adopt_leftovers`).
+_LEFTOVER = ".staged"
+
+
+def _leftover_id(name: str) -> Optional[str]:
+    key = name[:-len(_LEFTOVER)]
+    return key if name.endswith(_LEFTOVER) and drops.SUBMISSION_ID.fullmatch(key) else None
+
+
+def _keep_leftover(socket: str, identity: dict[str, Any], files: list) -> None:
+    """Records, in the agent's queue folder, the staged copies of a
+    submission refused at admission whose removal failed, in whichever
+    process refused it (the asks file is the connection's to write): counted
+    against the staging budget (`_reserve_staging`) and taken over by the
+    connection's expiry sweep (`sweep_staged`), which removes them
+    `STAGED_RETENTION_SECONDS` after the refusal. When they cannot be
+    recorded either, says so, naming them."""
+    names = [file["file"] for file in files if isinstance(file, dict)
+             and isinstance(file.get("file"), str) and _STAGED_NAME.fullmatch(file["file"])]
+    folder = drops.folder(socket, "asks")
+    try:
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+        # Under the queue's lock: admission removes others' temporary files.
+        with drops.locked(folder):
+            drops.write(os.path.join(folder, uuid.uuid4().hex + _LEFTOVER),
+                        {**identity, "at": time.time(), "files": names})
+    except (OSError, ValueError):
+        logger.warning("Staged held-question files could not be removed or recorded and stay in %s: %s",
+                       os.path.join(os.path.dirname(socket), "media"), ", ".join(names), exc_info=True)
+
+
+def _adopt_leftovers(adapter) -> None:
+    """Takes over each record `_keep_leftover` left in the queue folder into
+    the asks file (`Asks.retain_staged`, from the refusal's time), then
+    removes it; it stays when that cannot be saved. A record that does not
+    read as one is removed, said."""
+    folder = drops.folder(adapter._path, "asks")
+    try:
+        names = os.listdir(folder)
+    except FileNotFoundError:
+        return
+    for name in names:
+        key = _leftover_id(name)
+        if key is None:
+            continue
+        path = os.path.join(folder, name)
+        try:
+            record = drops.read(path)
+            identity, files, at = _identity(record), record.get("files"), record.get("at")
+            if (not isinstance(files, list) or not all(isinstance(file, str) and _STAGED_NAME.fullmatch(file)
+                                                       for file in files)
+                    or type(at) not in (int, float) or not float("-inf") < at < float("inf")):
+                raise ValueError("invalid staged-copy record")
+        except FileNotFoundError:
+            continue
+        except (ValueError, RecursionError):
+            logger.warning("A record of staged held-question files could not be read and was removed", exc_info=True)
+            drops._remove(path)
+            continue
+        adapter._asks.retain_staged(key, identity, files, at=at)
+        drops._remove(path)
 
 
 def _legacy_ask(ask: dict[str, Any]) -> dict[str, Any]:
@@ -802,12 +879,12 @@ class AttachmentManager(held_tasks.Manager):
                 reply.set_exception(ConnectionError("the bridge disconnected"))
 
     async def _exchange(self, message: dict[str, Any],
-                        late: Optional[Callable[[], None]] = None) -> None:
+                        late: Optional[Callable[[Optional[str]], None]] = None) -> None:
         """Sends `message` and waits for its correlated result. A result
         that came while the write still drained stands, however the write
         then ended. With `late`, a request whose wait ended in a timeout or
         an unconfirmed write without one stays correlated: a late `ack` or
-        `error` on this connection calls `late`."""
+        `error` on this connection calls `late` with None or the error."""
         reason = protocol.unsendable(message)
         if reason:
             raise ValueError(reason)
@@ -836,11 +913,12 @@ class AttachmentManager(held_tasks.Manager):
         if error is not None:
             raise ValueError(error)
 
-    def _late_result(self, key: str, reply: asyncio.Future, late: Callable[[], None]) -> None:
+    def _late_result(self, key: str, reply: asyncio.Future,
+                     late: Callable[[Optional[str]], None]) -> None:
         self._file_replies.pop(key, None)
         if reply.cancelled() or reply.exception() is not None:
             return        # The connection ended: no correlated result will come.
-        late()
+        late(reply.result())
 
     async def publish_files(self, identity: dict[str, Any], wanted: dict[str, Any], files: list,
                             submission: Optional[str] = None,
@@ -898,6 +976,26 @@ class AttachmentManager(held_tasks.Manager):
                 snapshot={"revision": self._snapshot_revision,
                           "observed_at": int(time.time()), "tasks": next_tasks})
             tracked = submission is not None and release is not None and bool(files)
+
+            def refused() -> None:
+                # The bridge refused it, with a correlated result: the
+                # question kept for the hold still has its files there.
+                try:
+                    self.asks.files_kept(submission, identity)
+                except OSError:
+                    # Kept marked: the question then says its files are missing.
+                    logger.warning("Could not clear a held question's file warning", exc_info=True)
+
+            def late(error: Optional[str]) -> None:
+                # A correlated result after the wait ended, on this connection:
+                # it settles the copies and the warning as one in time would.
+                # Anything else (no result, a closed connection) keeps both.
+                if tracked:
+                    release()
+                if error is not None:
+                    refused()
+                    self.poke()
+
             if submission is not None:
                 try:
                     await asyncio.to_thread(self.asks.stage, submission, identity,
@@ -905,16 +1003,12 @@ class AttachmentManager(held_tasks.Manager):
                 except OSError:
                     raise drops.Deferred from None
             try:
-                await self._exchange(message, release if tracked else None)
+                await self._exchange(message, late if submission is not None else None)
             except ValueError:
                 if tracked:
                     release()
                 if submission is not None:
-                    try:
-                        await asyncio.to_thread(self.asks.files_kept, submission, identity)
-                    except OSError:
-                        # Kept marked: the question then says its files are missing.
-                        logger.warning("Could not clear a held question's file warning", exc_info=True)
+                    await asyncio.to_thread(refused)
                 raise
             if tracked:
                 release()
@@ -1028,7 +1122,12 @@ def sweep_staged(adapter) -> None:
     each pass of the agent's connection (`apply_kept`) and, whether or not a
     bridge is connected, by the channel's periodic expiry
     (`EnclosAdapter._expire_incoming`), so they never outlive the bound by
-    more than its period."""
+    more than its period. Copies a submission refused at admission left
+    are taken over first (`_adopt_leftovers`)."""
+    try:
+        _adopt_leftovers(adapter)
+    except OSError:
+        logger.debug("Staged copies left by a refused held question wait", exc_info=True)
     try:
         expired = adapter._asks.expired_staged(time.time())
     except OSError:
@@ -1399,8 +1498,10 @@ def register(ctx, adapters: list, current_agent: Callable[[], Optional[str]],
             else:
                 _put_ask(adapter._asks, entry, wanted)
         except Exception as error:
-            if staged:
-                _discard_staged(socket, staged)
+            if staged and not _discard_staged(socket, staged):
+                # Staging needs the hold read (`held_now`): `entry` is set.
+                _keep_leftover(socket, {"task": entry["task"], "since": entry["since"],
+                                        "hold": entry.get(held_tasks.HOLD)}, staged)
             logger.info("A held-task question was refused: %s", error)
             if isinstance(error, _HoldRefusal):
                 route = [_DIRECTOR_ROUTE, _WORKER_ROUTE]

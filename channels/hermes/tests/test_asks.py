@@ -2055,6 +2055,59 @@ class Attachments(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ask["decision"], "Again?")
         self.assertNotIn(asks.LEGACY_FILES_WARNING, ask["blocked"])
 
+    async def uncertain_replacement(self):
+        """A question published with a file, then a replacement the bridge
+        has not answered when the wait ends: the published question and the
+        replacement's request."""
+        first = self.call(self.paths[:1], decision="With a file?")["submission_id"]
+        await asks.apply_kept(self.adapter)
+        self.assertEqual(self.status(first)["status"], "applied")
+        published = self.frames[-1]["snapshot"]["tasks"][0]["ask"]
+        self.assertEqual(published, self.current())
+        sub = self.call(self.paths[1:2], decision="Replace?")["submission_id"]
+        self.failure = "silent"
+        with mock.patch.object(asks, "_REPLY_SECONDS", 0.05):
+            await asks.apply_kept(self.adapter)
+        self.assertEqual(self.status(sub)["status"], "unconfirmed")
+        request = self.frames[-1]
+        self.assertEqual(request["type"], "held_tasks.attachments")
+        before = len(self.frames)
+        await self.adapter._held.refresh()
+        self.assertEqual(self.frames[before]["tasks"][0]["ask"]["blocked"].splitlines()[0],
+                         asks.LEGACY_FILES_WARNING)
+        return published, request
+
+    async def test_a_late_correlated_rejection_restores_the_question_with_its_files(self):
+        published, request = await self.uncertain_replacement()
+        # The bridge refuses the replacement, late but on the same connection:
+        # it never dropped the published question's file.
+        await self.reply(request["id"], "File 1: staged file was not found.")
+        await asyncio.sleep(0)
+        self.assertEqual(self.staged(), [])
+        self.assertNotIn("files_uncertain", json.loads(Path(self.socket + ".held-asks.json").read_text())["t_1"])
+        # The recovery snapshot carries the question exactly as published
+        # with its file, so the bridge reads it as the same question and keeps it.
+        before = len(self.frames)
+        await self.adapter._held.refresh()
+        self.assertEqual(self.frames[before]["type"], "held_tasks.snapshot")
+        self.assertEqual(self.frames[before]["tasks"][0]["ask"], published)
+        restarted = asks.Asks(self.socket + ".held-asks.json")
+        restarted.episodes = True
+        self.assertEqual(restarted.attach(self.entries["main"], prune=False)[0]["ask"], published)
+        self.assertEqual([frame["type"] for frame in self.frames].count("held_tasks.attachments"), 2)
+
+    async def test_a_late_correlated_ack_keeps_saying_the_files_cannot_be_shown(self):
+        published, request = await self.uncertain_replacement()
+        # The bridge took the replacement, dropping the published file.
+        await self.reply(request["id"])
+        await asyncio.sleep(0)
+        self.assertEqual(self.staged(), [])
+        before = len(self.frames)
+        await self.adapter._held.refresh()
+        restored = self.frames[before]["tasks"][0]["ask"]
+        self.assertEqual((restored["decision"], restored["asked"]), (published["decision"], published["asked"]))
+        self.assertEqual(restored["blocked"].splitlines()[0], asks.LEGACY_FILES_WARNING)
+
     async def test_only_the_rejection_of_the_uncertain_submission_clears_its_warning(self):
         self.call(self.paths[:1], decision="With a file?")
         await asks.apply_kept(self.adapter)
@@ -2097,6 +2150,48 @@ class Attachments(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(self.staged()), 2)
         self.assertEqual(asks.MAX_STAGED_BYTES, 4 * asks.MAX_ATTACHMENTS * asks.MAX_FILE_BYTES)
         self.assertEqual(asks.MAX_STAGED_FILES, 16 * asks.MAX_ATTACHMENTS)
+
+    async def test_failed_cleanup_after_a_budget_refusal_stays_tracked_until_the_bound(self):
+        record = Path(self.socket + ".held-asks.json")
+        started = time.time()
+        # The test files hold 9 or 10 bytes each: two exceed the budget.
+        with mock.patch.object(asks, "MAX_STAGED_BYTES", 15), self.unlink_denied():
+            refused = self.call(self.paths[:2])
+        self.assertIn("local limit", refused["error"])
+        self.assertIn("No new question was sent", refused["error"])
+        staged = self.staged()
+        self.assertEqual(len(staged), 2)
+        # Counted by the budget, though no queued submission names them.
+        with mock.patch.object(asks, "MAX_STAGED_BYTES", 25):
+            self.assertIn("local limit", self.call(self.paths[2:3])["error"])
+        self.assertEqual(self.staged(), staged)
+        # Released by the expiry sweep alone, which runs with no bridge, at the bound.
+        with mock.patch.object(asks.time, "time", return_value=started + asks.STAGED_RETENTION_SECONDS - 5):
+            asks.sweep_staged(self.adapter)
+        self.assertEqual(self.staged(), staged)
+        with mock.patch.object(asks, "MAX_STAGED_BYTES", 25):
+            self.assertIn("local limit", self.call(self.paths[2:3])["error"])
+        with mock.patch.object(asks.time, "time", return_value=started + asks.STAGED_RETENTION_SECONDS + 5):
+            asks.sweep_staged(self.adapter)
+        self.assertEqual(self.staged(), [])
+        self.assertFalse([key for key in json.loads(record.read_text()) if key.startswith("\nstaged:")])
+        self.assertEqual(sorted(os.listdir(asks.drops.folder(self.socket, "asks"))), [])
+        with mock.patch.object(asks, "MAX_STAGED_BYTES", 25):
+            self.assertEqual(self.status(self.call(self.paths[2:3])["submission_id"])["status"], "queued")
+
+    async def test_failed_cleanup_that_cannot_be_tracked_after_a_refusal_is_said(self):
+        with (mock.patch.object(asks, "MAX_STAGED_BYTES", 15), self.unlink_denied(),
+              mock.patch.object(asks.drops, "write", side_effect=OSError("disk full")),
+              self.assertLogs("enclos.asks", "WARNING") as logs):
+            refused = self.call(self.paths[:2])
+        self.assertIn("local limit", refused["error"])
+        self.assertIn("No new question was sent", refused["error"])
+        staged = self.staged()
+        self.assertEqual(len(staged), 2)
+        said = "\n".join(logs.output)
+        self.assertIn("could not be removed or recorded", said)
+        for path in staged:
+            self.assertIn(path.name, said)
 
 
 if __name__ == "__main__":
