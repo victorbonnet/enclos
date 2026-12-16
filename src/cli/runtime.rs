@@ -194,7 +194,7 @@ pub fn run(
     super::connect::report_end(&sandbox, &end.end);
     if !end.installed {
         eprintln!(
-            "enclos: the {shown} installer {ended} in sandbox {sandbox}; its output above says why. {after}{left}. {guidance}."
+            "enclos: the {shown} installer {ended} in sandbox {sandbox}; its output above says why. {after}{left}. {guidance}"
         );
         return Ok(exit::ERROR);
     }

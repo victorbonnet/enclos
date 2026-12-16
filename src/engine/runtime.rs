@@ -1012,13 +1012,11 @@ impl Engine {
                 // cleanup's, not lost to it.
                 Err(undo_err) => {
                     let e = Error::Session {
-                        what: format!(
-                            "{why} in sandbox {name}. Nothing was recorded as installed. {}",
-                            interrupted_install_guidance(name, kind)
-                        ),
+                        what: format!("{why} in sandbox {name}. Nothing was recorded as installed"),
                     };
+                    let e = self.with_created_note(name, kind, &fresh, e);
                     Err(Error::CleanupFailed {
-                        error: Box::new(self.with_created_note(name, kind, &fresh, e)),
+                        error: Box::new(with_interrupted_install_guidance(e, name, kind)),
                         left: cleanup_left(name, kind, &undo_err),
                     })
                 }
@@ -1045,12 +1043,12 @@ impl Engine {
                 |ended| {
                     let e = Error::Session {
                         what: format!(
-                            "{what}. Nothing was recorded as installed{}. {}",
-                            without_destinations(kind, ended),
-                            interrupted_install_guidance(name, kind)
+                            "{what}. Nothing was recorded as installed{}",
+                            without_destinations(kind, ended)
                         ),
                     };
-                    self.with_created_note(name, kind, &fresh, e)
+                    let e = self.with_created_note(name, kind, &fresh, e);
+                    with_interrupted_install_guidance(e, name, kind)
                 },
             ));
         }

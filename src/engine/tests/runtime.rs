@@ -8610,22 +8610,11 @@ fn a_runtime_record_that_cannot_be_written_leaves_no_destination_in_force() {
         read_openclaw_allow_legacy_auth(&lab.home),
         Some(serde_json::Value::Bool(false))
     );
-    assert!(
-        err.to_string().contains("that says enclos created them"),
-        "{err}"
-    );
-    assert!(
-        err.to_string()
-            .contains(&crate::engine::interrupted_install_guidance(
-                &lab.name,
-                RuntimeKind::OpenClaw
-            )),
-        "{err}"
-    );
-    assert!(
-        !err.to_string().contains("runs the installer again"),
-        "{err}"
-    );
+    let said = err.to_string();
+    assert!(said.contains("that says enclos created them"), "{said}");
+    let guide = crate::engine::interrupted_install_guidance(&lab.name, RuntimeKind::OpenClaw);
+    assert!(said.contains(&guide), "{said}");
+    assert!(!said.contains("runs the installer again"), "{said}");
     assert!(String::from_utf8_lossy(&std::fs::read(&record).unwrap()).ends_with("phase=created\n"));
     let calls = || std::fs::read_to_string(lab.home.join("openclaw-calls")).unwrap_or_default();
     let writes_before = calls().matches("config set").count();
@@ -15549,9 +15538,7 @@ fn a_partly_started_refusal_says_what_it_left_unchanged() {
     assert!(refuse_partly_started(&name, &SandboxState::Running, true).is_ok());
 }
 
-/// Child helper spawned by
-/// `stopping_after_an_interrupted_install_allows_a_fresh_install`.
-/// Skips immediately unless `ENCLOS_KILL_AFTER_SPAWN_LAYOUT` is set.
+/// Child helper spawned by `stopping_after_an_interrupted_install_allows_a_fresh_install`.
 #[test]
 fn kill_after_spawn_child_helper() {
     let Ok(layout_root) = std::env::var("ENCLOS_KILL_AFTER_SPAWN_LAYOUT") else {
@@ -15568,12 +15555,10 @@ fn kill_after_spawn_child_helper() {
         crate::layout::Layout::at(PathBuf::from(layout_root)),
     )
     .with_exe(proxy);
-    let hang_after_spawn = "#!/bin/sh\n\
-printf 'partial-bytes-from-killed-installer\\n' > \"$HOME/partial-install.txt\"\n\
-printf '%s\\n' \"$$\" > \"$HOME/installer-spawned.part\"\n\
-mv \"$HOME/installer-spawned.part\" \"$HOME/installer-spawned\"\n\
-exec /bin/sleep 60\n";
-    let runtime = TestRuntime::new(&script_dir, hang_after_spawn);
+    let hang = "#!/bin/sh\nprintf 'partial\\n' > \"$HOME/partial-install.txt\"\n\
+        printf '%s\\n' \"$$\" > \"$HOME/installer-spawned.part\"\n\
+        mv \"$HOME/installer-spawned.part\" \"$HOME/installer-spawned\"\nexec /bin/sleep 60\n";
+    let runtime = TestRuntime::new(&script_dir, hang);
     let _ = engine.install_runtime_with(&alice(), &name, &runtime, Confirm::Yes);
 }
 
@@ -15585,21 +15570,16 @@ fn stopping_after_an_interrupted_install_allows_a_fresh_install() {
 
     let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
     let lab = Lab::new();
-    let sentinel = lab.home.join("user-notes.txt");
-    std::fs::write(&sentinel, b"keep-me-byte-for-byte\n").unwrap();
+    std::fs::write(lab.home.join("user-notes.txt"), b"keep-me-byte-for-byte\n").unwrap();
+    std::os::unix::fs::symlink("user-notes.txt", lab.home.join("user-notes.link")).unwrap();
 
     let script_dir = lab._dir.path().join("child-runtime");
     std::fs::create_dir_all(&script_dir).unwrap();
-    let layout_root = lab.engine.layout.data().to_path_buf();
     let proxy = lab._dir.path().join("proxy.sh");
-
+    let test = "engine::tests::runtime::kill_after_spawn_child_helper";
     let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "engine::tests::runtime::kill_after_spawn_child_helper",
-            "--nocapture",
-        ])
-        .env("ENCLOS_KILL_AFTER_SPAWN_LAYOUT", &layout_root)
+        .args(["--exact", test, "--nocapture"])
+        .env("ENCLOS_KILL_AFTER_SPAWN_LAYOUT", lab.engine.layout.data())
         .env("ENCLOS_KILL_AFTER_SPAWN_PROXY", &proxy)
         .env("ENCLOS_KILL_AFTER_SPAWN_DIR", &script_dir)
         .env("ENCLOS_KILL_AFTER_SPAWN_SANDBOX", lab.name.as_str())
@@ -15611,96 +15591,61 @@ fn stopping_after_an_interrupted_install_allows_a_fresh_install() {
     let spawned_file = lab.home.join("installer-spawned");
     let deadline = Instant::now() + Duration::from_secs(15);
     while !spawned_file.is_file() {
-        assert!(
-            Instant::now() < deadline,
-            "fixture installer did not spawn in time"
-        );
+        assert!(Instant::now() < deadline, "installer did not spawn");
         std::thread::sleep(Duration::from_millis(20));
     }
-
-    let installer_pid: i32 = std::fs::read_to_string(&spawned_file)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
+    let pid = std::fs::read_to_string(&spawned_file).unwrap();
+    let pid = pid.trim().to_owned();
+    let _: i32 = pid.parse().unwrap();
 
     // Real SIGKILL of the enclos process after the installer has spawned.
     child.kill().unwrap();
-    let status = child.wait().unwrap();
-    assert_eq!(
-        status.signal(),
-        Some(9),
-        "expected SIGKILL (9), got status {status:?}"
-    );
+    assert_eq!(child.wait().unwrap().signal(), Some(9));
 
-    let installer_pid = installer_pid.to_string();
     let running = || {
-        let output = std::process::Command::new("/bin/ps")
-            .args(["-p", &installer_pid, "-o", "stat="])
+        let out = std::process::Command::new("/bin/ps")
+            .args(["-p", &pid, "-o", "stat="])
             .output()
             .unwrap();
-        assert!(matches!(output.status.code(), Some(0 | 1)));
-        assert!(output.stderr.is_empty(), "{output:?}");
-        let state = std::str::from_utf8(&output.stdout).unwrap().trim();
+        assert!(matches!(out.status.code(), Some(0 | 1)));
+        assert!(out.stderr.is_empty(), "{out:?}");
+        let state = std::str::from_utf8(&out.stdout).unwrap().trim();
         !state.is_empty() && !state.starts_with('Z')
     };
-    assert!(
-        running(),
-        "fixture installer must survive SIGKILL of enclos"
-    );
+    assert!(running(), "installer must survive SIGKILL of enclos");
+
     let stop = lab.engine.stop_sandbox(&alice(), &lab.name, Confirm::Yes);
-    let installer_survived = running();
-    if installer_survived {
-        // Clean up after recording the outcome so a failing test leaves no sleeper.
+    let survived = running();
+    if survived {
         let _ = std::process::Command::new("/bin/kill")
-            .args(["-9", &installer_pid])
+            .args(["-9", &pid])
             .status();
     }
     let report = done(stop.unwrap());
-    assert!(
-        !installer_survived,
-        "sandbox stop returned {report:?} but fixture installer PID {installer_pid} was still running"
-    );
-    assert!(report.survivors.is_empty(), "{report:?}");
-    assert!(lab.home.join("partial-install.txt").is_file());
+    assert!(!survived, "stop left installer PID {pid} alive: {report:?}");
+    assert!(report.survivors.is_empty() && lab.home.join("partial-install.txt").is_file());
     let old_dir = lab.engine.layout.sandbox_dir(lab.name.as_str());
     let before = home_snapshot(&old_dir);
 
-    // Follow the guidance: inspect old sandbox backend/policy, create a new
-    // uniquely named sandbox, and install the fixture runtime there.
     let old_view = lab.engine.show_sandbox(&lab.name).unwrap();
     let _old_policy = lab.engine.policy(&lab.name).unwrap();
-    let fresh_name: SandboxName = "fresh-lab".parse().unwrap();
-    done(
-        lab.engine
-            .create_sandbox(
-                &alice(),
-                crate::engine::SandboxSpec {
-                    name: fresh_name.clone(),
-                    backend: old_view.record.backend,
-                    template: old_view.record.created_from,
-                },
-                Confirm::Yes,
-            )
-            .unwrap(),
-    );
+    let fresh: SandboxName = "fresh-lab".parse().unwrap();
+    let spec = crate::engine::SandboxSpec {
+        name: fresh.clone(),
+        backend: old_view.record.backend,
+        template: old_view.record.created_from,
+    };
+    let created = lab.engine.create_sandbox(&alice(), spec, Confirm::Yes);
+    done(created.unwrap());
     let working = TestRuntime::new(lab._dir.path(), INSTALLS);
-    let end = done(
-        lab.engine
-            .install_runtime_with(&alice(), &fresh_name, &working, Confirm::Yes)
-            .unwrap(),
-    );
-    assert!(end.installed);
+    let ran = lab
+        .engine
+        .install_runtime_with(&alice(), &fresh, &working, Confirm::Yes);
+    assert!(done(ran.unwrap()).installed);
     assert_eq!(
-        lab.engine.runtime(&fresh_name).unwrap(),
+        lab.engine.runtime(&fresh).unwrap(),
         Some(RuntimeKind::Hermes)
     );
-
-    // Every file in the old sandbox must be byte-for-byte unchanged.
-    let after = home_snapshot(&old_dir);
-    assert_eq!(
-        after, before,
-        "old sandbox files changed after stop and new-sandbox install"
-    );
+    assert_eq!(home_snapshot(&old_dir), before);
     assert_eq!(lab.runtime(), None);
 }
