@@ -617,7 +617,7 @@ class NativeHermesSlashConfirms(unittest.IsolatedAsyncioTestCase):
 
     async def test_reload_mcp_asks_with_hermess_own_explanation(self):
         self.runner._execute_mcp_reload = AsyncMock(return_value="Reloaded.")
-        self.assertIsNone(await self.runner._handle_reload_mcp_command(self.event("/reload-mcp")))
+        self.assertIsNone(await self.runner._handle_reload_mcp_command(self.event("/reload mcp")))
         card = list(self.manager.cards.values())[-1]
         self.assertEqual(len(card.definition["choices"]), 3)
         self.assertIn("prompt cache", card.definition["text"])
