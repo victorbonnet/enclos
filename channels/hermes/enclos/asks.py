@@ -360,13 +360,14 @@ class _quiet:
 
 
 def _line(value: Any, what: str, limit: int) -> str:
+    label = what if what.startswith("`") else what.capitalize()
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"Give {what}.")
     value = value.strip()
     if "\n" in value or visible.has_hidden(value):
-        raise ValueError(f"{what.capitalize()} must be one visible line.")
+        raise ValueError(f"{label} must be one visible line.")
     if len(value) > limit:
-        raise ValueError(f"{what.capitalize()} holds at most {limit} characters.")
+        raise ValueError(f"{label} holds at most {limit} characters (got {len(value)}).")
     return value
 
 
@@ -378,15 +379,17 @@ def validate(args: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     if not isinstance(blocked, str) or not blocked.strip():
         raise ValueError("Say in `blocked`, in two or three sentences, what was tried, why it stopped and whether another attempt would go differently.")
     blocked = blocked.strip()
-    if visible.has_hidden(blocked, lines=True) or len(blocked) > MAX_BLOCKED_CHARS:
+    if visible.has_hidden(blocked, lines=True):
         raise ValueError(f"What is blocked must be visible text of at most {MAX_BLOCKED_CHARS} characters.")
+    if len(blocked) > MAX_BLOCKED_CHARS:
+        raise ValueError(f"`blocked` holds at most {MAX_BLOCKED_CHARS} characters (got {len(blocked)}).")
     choices = args.get("choices") or []
     if not isinstance(choices, list) or len(choices) > MAX_CHOICES:
         raise ValueError(f"Offer at most {MAX_CHOICES} choices.")
     seen: set[str] = set()
     kept = []
-    for choice in choices:
-        choice = _line(choice, "each choice", MAX_CHOICE_CHARS)
+    for index, choice in enumerate(choices):
+        choice = _line(choice, f"`choices[{index}]`", MAX_CHOICE_CHARS)
         if visible.bare(choice) in seen:
             raise ValueError("Each choice must differ from the others.")
         seen.add(visible.bare(choice))
@@ -699,7 +702,10 @@ def _missing_hold(board: held_tasks.Board, profile: str, ref: str) -> _HoldRefus
     if not isinstance(board, held_tasks.Board):
         return _HoldRefusal(_UNVERIFIED)
     slug, task_id = board._split(ref)
-    if not task_id or board._ref(slug, task_id) != ref:
+    if not task_id:
+        return _HoldRefusal(_UNVERIFIED)
+    canonical = board._ref(slug, task_id)
+    if canonical != ref and not (slug == board.kb.DEFAULT_BOARD and "/" not in task_id and ref == f"{slug}/{task_id}"):
         return _HoldRefusal(_UNVERIFIED)
     try:
         with contextlib.closing(board.read_only(board._path(slug))) as conn:
@@ -748,6 +754,17 @@ def register(ctx, adapters: list, current_agent: Callable[[], Optional[str]],
             raise ValueError("This agent is not connected to the enclos app.")
         return agent, None
 
+    def _validate_entry(entry: dict[str, Any]) -> dict[str, Any]:
+        if entry.get(held_tasks.DISPLAY_ONLY):
+            raise _HoldRefusal(_HOST_CREATED, host_created=True)
+        # `since` may be task creation time (no boundary event) or a
+        # fallback when an event time is invalid; neither substitutes
+        # for the ID of an event that actually began this hold.
+        hold = entry.get(held_tasks.HOLD)
+        if not _valid_hold_id(hold):
+            raise ValueError("The board did not provide a valid event ID for the task's current hold")
+        return entry
+
     def held_now(agent: str, adapter, task: str) -> dict[str, Any]:
         if adapter is not None:
             found = adapter._held.board
@@ -765,20 +782,38 @@ def register(ctx, adapters: list, current_agent: Callable[[], Optional[str]],
         except Exception as error:
             raise _HoldRefusal(_UNVERIFIED) from error
         cached = getattr(reading, "cached", ())
-        for entry in reading:
-            if entry["task"] == task and task not in cached:
-                if entry.get(held_tasks.DISPLAY_ONLY):
-                    raise _HoldRefusal(_HOST_CREATED, host_created=True)
-                # `since` may be task creation time (no boundary event) or a
-                # fallback when an event time is invalid; neither substitutes
-                # for the ID of an event that actually began this hold.
-                hold = entry.get(held_tasks.HOLD)
-                if not _valid_hold_id(hold):
-                    raise ValueError("The board did not provide a valid event ID for the task's current hold")
-                return entry
-        if task in cached or not getattr(reading, "current", getattr(found, "current", True)):
+        current = getattr(reading, "current", getattr(found, "current", True))
+        fresh = [entry for entry in reading if entry["task"] not in cached]
+        default_board = getattr(getattr(found, "kb", None), "DEFAULT_BOARD", "default")
+        if "/" not in task:
+            if not current or cached:
+                raise _HoldRefusal(f"{_UNVERIFIED} Pass the task as board/id.")
+            matches = [
+                entry for entry in fresh
+                if entry["task"] == task
+                or ("/" in entry["task"] and entry["task"].split("/", 1)[1] == task)
+            ]
+            if len(matches) > 1:
+                raise ValueError(
+                    f"Multiple held tasks match bare id {task!r}; pass the task as board/id "
+                    f"(use {default_board}/{task} for the default board)"
+                )
+            if len(matches) == 1:
+                return _validate_entry(matches[0])
+            raise _HoldRefusal(f"{_UNVERIFIED} Pass the task as board/id.")
+        slug, task_id = task.split("/", 1)
+        if slug == default_board:
+            if not task_id or "/" in task_id:
+                raise _HoldRefusal(_UNVERIFIED)
+            target = task_id
+        else:
+            target = task
+        for entry in fresh:
+            if entry["task"] == target:
+                return _validate_entry(entry)
+        if target in cached or not current:
             raise _HoldRefusal(_UNVERIFIED)
-        raise held_tasks._fresh(_missing_hold, found, agent, task)
+        raise held_tasks._fresh(_missing_hold, found, agent, target)
 
     def keep(agent: str, record: dict[str, Any], submission: Optional[str] = None) -> None:
         """Keeps `record` for the agent's connection, in another process."""
@@ -795,6 +830,7 @@ def register(ctx, adapters: list, current_agent: Callable[[], Optional[str]],
             task, wanted = validate(args)
             agent, adapter = channel()
             entry = held_now(agent, adapter, task)
+            task = entry["task"]
             if adapter is None:
                 submission = uuid.uuid4().hex
                 record = {"op": "ask", "task": task, "since": entry["since"],
@@ -874,6 +910,7 @@ def register(ctx, adapters: list, current_agent: Callable[[], Optional[str]],
             task = _line(args.get("task"), "the task's id", 256)
             agent, adapter = channel()
             entry = held_now(agent, adapter, task)
+            task = entry["task"]
             if adapter is None:
                 keep(agent, {"op": "answered", "task": task, "since": entry["since"],
                              "hold": entry.get(held_tasks.HOLD)})
@@ -898,7 +935,7 @@ def register(ctx, adapters: list, current_agent: Callable[[], Optional[str]],
                                 "Write for the person in plain words: no run numbers, hashes or board terms. "
                                 "Their answer comes back as their message naming the task."),
                 "parameters": {"type": "object", "properties": {
-                    "task": {"type": "string", "description": "The task's id, as the board names it (board/id off the default board)."},
+                    "task": {"type": "string", "description": "The task's id, as board/id (use default/id for the default board; a bare id is accepted only when a complete read uniquely matches one of your held tasks)."},
                     "decision": {"type": "string", "description": "The decision as one short question, at most 120 characters."},
                     "blocked": {"type": "string", "description": (
                         "Two or three plain sentences the person decides from, without opening anything else: what "
@@ -928,4 +965,4 @@ def register(ctx, adapters: list, current_agent: Callable[[], Optional[str]],
         schema={"name": "enclos_person_answered",
                 "description": "Call after the person answered, in the conversation, a held task you handed to them.",
                 "parameters": {"type": "object", "properties": {
-                    "task": {"type": "string", "description": "The task's id."}}, "required": ["task"]}})
+                    "task": {"type": "string", "description": "The task's id, as board/id (use default/id for the default board; a bare id is accepted only when a complete read uniquely matches one of your held tasks)."}}, "required": ["task"]}})
