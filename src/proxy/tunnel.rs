@@ -100,13 +100,25 @@ fn is_address(host: &str) -> bool {
 /// the check open, its bytes and its log record, for days.
 const HELLO_WAIT: Duration = Duration::from_secs(30);
 
+/// The longest one read of the client waits before the copy up looks again
+/// whether the copy down is done: closing the client does not end a read
+/// under way everywhere. Its idle limit and [`HELLO_WAIT`] stay whole: the
+/// next read waits on for what is left of them. The copy down, which
+/// nothing ends but its own reader, reads the server without it.
+const READ_SLICE: Duration = Duration::from_millis(250);
+
 /// When bytes last moved through a connection, either way, as both copies
-/// of a relay see it, and whether one of them closed it for the idle limit.
+/// of a relay see it, whether one of them closed it for the idle limit, and
+/// whether the copy down is done.
 struct Activity {
     start: Instant,
     /// Milliseconds from `start` to the last move.
     last: AtomicU64,
     went_idle: AtomicBool,
+    ended: AtomicBool,
+    /// How many reads began to wait, so a test knows one is under way.
+    #[cfg(test)]
+    reads: AtomicU64,
 }
 
 impl Activity {
@@ -115,7 +127,26 @@ impl Activity {
             start: Instant::now(),
             last: AtomicU64::new(0),
             went_idle: AtomicBool::new(false),
+            ended: AtomicBool::new(false),
+            #[cfg(test)]
+            reads: AtomicU64::new(0),
         }
+    }
+
+    /// The copy down is done: the client is read no more.
+    fn end(&self) {
+        self.ended.store(true, Ordering::Relaxed);
+    }
+
+    fn ended(&self) -> bool {
+        self.ended.load(Ordering::Relaxed)
+    }
+
+    /// A read is about to wait, its timeout set, past its last look at
+    /// whether the copy down is done; counted for tests.
+    fn reading(&self) {
+        #[cfg(test)]
+        self.reads.fetch_add(1, Ordering::Release);
     }
 
     fn moved(&self) {
@@ -165,7 +196,8 @@ pub(super) fn relay(
             let (checked, mut moved, go_on, done) = match check {
                 None => (None, 0, true, false),
                 Some(check) => {
-                    match check_name(client, upstream, check, &activity, limit, HELLO_WAIT) {
+                    let slice = Some(READ_SLICE);
+                    match check_name(client, upstream, check, &activity, limit, HELLO_WAIT, slice) {
                         Held::Decided {
                             checked,
                             sent,
@@ -186,7 +218,7 @@ pub(super) fn relay(
                 }
             };
             if go_on {
-                moved += copy(client, upstream, &activity, limit, room);
+                moved += copy(client, upstream, &activity, limit, room, Some(READ_SLICE));
             }
             // The server is told the client is done, and may still answer,
             // unless the proxy ends the tunnel.
@@ -204,7 +236,7 @@ pub(super) fn relay(
             (moved, checked)
         });
         let down = match up {
-            Ok(_) => copy(upstream, client, &activity, limit, None),
+            Ok(_) => copy(upstream, client, &activity, limit, None, None),
             Err(_) => 0,
         };
         // Nothing went down yet, so the client's send buffer is empty and
@@ -215,7 +247,13 @@ pub(super) fn relay(
         {
             let _ = (&*client).write_all(answer.as_bytes());
         }
-        // Ends the client side too, which also ends the copy reading it.
+        // Ends the client side too, which also ends the copy reading it, or
+        // where it does not, the copy sees soon that this one is done.
+        activity.end();
+        // The client is told first that nothing more comes: shutting both
+        // ways at once can fail once the client is done sending (macOS), and
+        // the client would then wait for an end that never comes.
+        let _ = client.shutdown(Shutdown::Write);
         let _ = client.shutdown(Shutdown::Both);
         let (up, checked) = match up {
             Err(_) => (0, None),
@@ -252,7 +290,8 @@ enum Held {
 /// Reads the client's first bytes until they show what server it asks
 /// for, or [`hello::MAX_HELLO`] of them do not, and sends them upstream
 /// unless the check refuses them; stopped, as idle, at `deadline` (the
-/// proxy's is [`HELLO_WAIT`]) whatever moved.
+/// proxy's is [`HELLO_WAIT`]) whatever moved. One read waits at most
+/// `slice` (the proxy's is [`READ_SLICE`]).
 fn check_name(
     mut client: &Stream,
     upstream: &Stream,
@@ -260,6 +299,7 @@ fn check_name(
     activity: &Activity,
     limit: Duration,
     deadline: Duration,
+    slice: Option<Duration>,
 ) -> Held {
     let NameCheck { host, mut held } = check;
     let began = Instant::now();
@@ -305,6 +345,14 @@ fn check_name(
         let stopped = Held::Stopped {
             held: !held.is_empty(),
         };
+        // As when closing the client ends a read: the copy down is done.
+        if activity.ended() {
+            return if held.is_empty() {
+                Held::ClientDone
+            } else {
+                stopped
+            };
+        }
         let quiet = activity.quiet();
         let left = deadline.saturating_sub(began.elapsed());
         if quiet >= limit || left.is_zero() {
@@ -312,8 +360,9 @@ fn check_name(
             return stopped;
         }
         // As `copy` waits: at most until the connection would turn idle, and
-        // never past the check's own deadline.
-        if let Err(e) = client.set_read_timeout(Some((limit - quiet).min(left)))
+        // never past the check's own deadline, a slice at a time.
+        let wait = (limit - quiet).min(left);
+        if let Err(e) = client.set_read_timeout(Some(slice.map_or(wait, |s| wait.min(s))))
             && e.kind() != io::ErrorKind::InvalidInput
         {
             eprintln!("enclos proxy: cannot wait on the client of a tunnel to {host}: {e}");
@@ -323,6 +372,7 @@ fn check_name(
         let room = hello::MAX_HELLO
             .saturating_sub(held.len())
             .clamp(1, buf.len());
+        activity.reading();
         match client.read(&mut buf[..room]) {
             Ok(0) if held.is_empty() => return Held::ClientDone,
             Ok(0) => return stopped,
@@ -355,33 +405,45 @@ fn check_name(
 /// first; what `from` sends from then on is read and dropped, and is no
 /// activity. Read, so that closing `from` later does not reset it and lose
 /// the answer on its way.
+///
+/// With `slice`, one read waits at most that long, so a copy of the client
+/// sees soon that the copy down is done; the copy down reads without it.
 fn copy(
     mut from: &Stream,
     to: &Stream,
     activity: &Activity,
     limit: Duration,
     mut room: Option<u64>,
+    slice: Option<Duration>,
 ) -> u64 {
     let mut buf = [0u8; 16 * 1024];
     let mut moved = 0;
     // Whether `to` was told the client is done.
     let mut told = false;
     loop {
+        // The copy up stops once the copy down is done, which never happens
+        // while the copy down runs.
+        if activity.ended() {
+            return moved;
+        }
         let quiet = activity.quiet();
         if quiet >= limit {
             activity.close_idle();
             return moved;
         }
-        // Waits at most until the connection would turn idle; if the other
-        // copy moved bytes meanwhile, the next turn of the loop waits again.
+        // Waits at most until the connection would turn idle, a slice at a
+        // time when given; if the other copy moved bytes meanwhile, or the
+        // slice passed, the next turn of the loop waits again.
         // macOS refuses the option once the connection is closed both ways
         // (EINVAL), while what it received can still be read, and a read
         // then cannot wait: stopping here would lose a server's answer.
-        if let Err(e) = from.set_read_timeout(Some(limit - quiet))
+        let wait = limit - quiet;
+        if let Err(e) = from.set_read_timeout(Some(slice.map_or(wait, |s| wait.min(s))))
             && e.kind() != io::ErrorKind::InvalidInput
         {
             return moved;
         }
+        activity.reading();
         match from.read(&mut buf) {
             Ok(0) => return moved,
             Ok(read) => {
@@ -543,6 +605,7 @@ mod tests {
             &activity,
             Duration::from_secs(10),
             Duration::from_secs(1),
+            Some(super::READ_SLICE),
         );
         assert!(matches!(held, super::Held::Stopped { held: true }));
         assert!(
@@ -579,11 +642,137 @@ mod tests {
         std::thread::sleep(Duration::from_millis(100));
 
         let activity = super::Activity::new();
-        let moved = super::copy(&upstream, &client, &activity, Duration::from_secs(5), None);
+        let limit = Duration::from_secs(5);
+        let moved = super::copy(&upstream, &client, &activity, limit, None, None);
         assert_eq!(moved, 6);
         drop(client);
         let mut got = Vec::new();
         reader.read_to_end(&mut got).unwrap();
         assert_eq!(got, b"answer");
+    }
+
+    /// A client done sending, whose server answered and holds its
+    /// connection open: once the relay is over, the client has the answer
+    /// and its end, before the proxy lets go of either connection.
+    #[test]
+    fn a_client_done_sending_gets_its_end_while_the_server_holds_on() {
+        use std::io::{Read, Write};
+        use std::net::Shutdown;
+        use std::os::unix::net::UnixStream;
+        use std::time::Duration;
+
+        let (reader, client) = UnixStream::pair().unwrap();
+        let mut reader = reader;
+        let client = Stream::from(client);
+        let pair = || {
+            let listener = crate::test_ports::tcp_listener(std::net::Ipv4Addr::LOCALHOST);
+            let near = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (far, _) = listener.accept().unwrap();
+            (Stream::from(near), Stream::from(far))
+        };
+        let (upstream, mut server) = pair();
+        reader.shutdown(Shutdown::Write).unwrap();
+        reader
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        server.write_all(b"answer").unwrap();
+
+        let relayed = super::relay(
+            &client,
+            &upstream,
+            Duration::from_millis(500),
+            None,
+            None,
+            None,
+        );
+        assert_eq!((relayed.up, relayed.down), (0, 6));
+        let mut got = Vec::new();
+        reader.read_to_end(&mut got).unwrap();
+        assert_eq!(got, b"answer");
+        drop((client, upstream, server));
+    }
+
+    /// How long the copy up and then the server name check read a client,
+    /// open and silent, once the copy down is done while one of their reads
+    /// waits, each read waiting at most `slice`.
+    fn reading_after_the_end(
+        limit: std::time::Duration,
+        slice: Option<std::time::Duration>,
+    ) -> [(&'static str, std::time::Duration); 2] {
+        use std::net::TcpStream;
+        use std::sync::atomic::Ordering;
+        use std::time::{Duration, Instant};
+
+        let pair = || {
+            let listener = crate::test_ports::tcp_listener(std::net::Ipv4Addr::LOCALHOST);
+            let near = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (far, _) = listener.accept().unwrap();
+            (Stream::from(near), Stream::from(far))
+        };
+        let (_sender, client) = pair();
+        let (upstream, _server) = pair();
+        let after = |read: &(dyn Fn(&super::Activity) + Sync)| {
+            let activity = super::Activity::new();
+            std::thread::scope(|s| {
+                let reading = s.spawn(|| read(&activity));
+                // A read began to wait, past its last look at whether the
+                // copy down is done: only its timeout ends it now.
+                let began = Instant::now();
+                while activity.reads.load(Ordering::Acquire) == 0 {
+                    assert!(began.elapsed() < Duration::from_secs(5), "no read began");
+                    std::thread::yield_now();
+                }
+                let done = Instant::now();
+                activity.end();
+                reading.join().unwrap();
+                done.elapsed()
+            })
+        };
+        let copied = after(&|activity| {
+            let moved = super::copy(&client, &upstream, activity, limit, None, slice);
+            assert_eq!(moved, 0);
+        });
+        let checked = after(&|activity| {
+            let check = super::NameCheck {
+                host: "api.example.com".into(),
+                held: Vec::new(),
+            };
+            let held = super::check_name(
+                &client,
+                &upstream,
+                check,
+                activity,
+                limit,
+                super::HELLO_WAIT,
+                slice,
+            );
+            assert!(matches!(held, super::Held::ClientDone));
+        });
+        [("copy up", copied), ("name check", checked)]
+    }
+
+    /// Once the copy down is done, the copy up and the server name check
+    /// stop reading the client soon, long before the idle limit, though the
+    /// client is still open and a read of theirs was waiting.
+    #[test]
+    fn reading_the_client_stops_soon_after_the_copy_down_is_done() {
+        use std::time::Duration;
+
+        let limit = Duration::from_secs(10);
+        for (read, took) in reading_after_the_end(limit, Some(super::READ_SLICE)) {
+            assert!(took < Duration::from_secs(2), "{read}: {took:?}");
+        }
+    }
+
+    /// The control of the test above: without a slice, the same reads wait
+    /// out the idle limit, so that test fails if the slice goes.
+    #[test]
+    fn reading_the_client_without_a_slice_waits_out_the_idle_limit() {
+        use std::time::Duration;
+
+        let limit = Duration::from_secs(3);
+        for (read, took) in reading_after_the_end(limit, None) {
+            assert!(took >= Duration::from_secs(2), "{read}: {took:?}");
+        }
     }
 }
