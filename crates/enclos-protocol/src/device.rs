@@ -1362,6 +1362,14 @@ pub struct ConversationMessage {
     /// `notify`, its text alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_event: Option<crate::task_event::TaskEvent>,
+    /// With `kind: notify`, the routine whose result it is, as its runtime
+    /// named it then; none for anything else the agent sent on its own.
+    #[serde(
+        default,
+        deserialize_with = "crate::routine::lenient_ref",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub routine: Option<crate::routine::RoutineRef>,
     /// Its files, which the device fetches with `attachment.get`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<Attachment>,
@@ -1450,6 +1458,7 @@ mod tests {
             question: None,
             held_task: None,
             task_event: None,
+            routine: None,
             conversation: ConversationId::new("c-1").unwrap(),
             agent: "lab/main".into(),
             from: "agent".into(),
@@ -1747,6 +1756,7 @@ mod tests {
             question: None,
             held_task: None,
             task_event: None,
+            routine: None,
             attachments: vec![Attachment {
                 id: "a-1".into(),
                 mime: "image/png".into(),

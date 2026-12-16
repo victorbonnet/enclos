@@ -1139,6 +1139,7 @@ mod tests {
                 question: Some(question.id.clone()),
                 held_task: None,
                 task_event: None,
+                routine: None,
                 attachments: vec![],
             });
             assert!(

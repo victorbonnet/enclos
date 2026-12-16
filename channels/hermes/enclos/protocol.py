@@ -435,11 +435,13 @@ def commands(listed: list[tuple[str, str, str]]) -> dict[str, Any]:
 
 def message_out(conversation: str, text: str, reply_to: str | None = None,
                 attachments: list[dict[str, Any]] | None = None,
-                kind: str | None = None, task_event: dict[str, Any] | None = None) -> dict[str, Any]:
+                kind: str | None = None, task_event: dict[str, Any] | None = None,
+                routine: dict[str, Any] | None = None) -> dict[str, Any]:
     """A reply when it answers a message, `notify` otherwise (a cron job, background work),
     or the `kind` given (`status`: the runtime about itself); with the files it carries,
     each already in the channel's media folder (`attachment`). With `task_event` (the
-    runtime about one of its tasks, `task_events.py`), its kind is `task_event`."""
+    runtime about one of its tasks, `task_events.py`), its kind is `task_event`. A
+    `notify` may name the `routine` whose result it is (`routines.routine_ref`)."""
     fields: dict[str, Any] = {"conversation": conversation, "text": text,
                               "kind": "task_event" if task_event else kind or ("reply" if reply_to else "notify")}
     if reply_to:
@@ -448,6 +450,8 @@ def message_out(conversation: str, text: str, reply_to: str | None = None,
         fields["attachments"] = attachments
     if task_event:
         fields["task_event"] = task_event
+    if routine and fields["kind"] == "notify":
+        fields["routine"] = routine
     return _message("message.out", **fields)
 
 

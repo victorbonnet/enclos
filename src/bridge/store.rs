@@ -52,6 +52,9 @@ pub struct Message {
     /// none when it was not kept or can no longer be read, and
     /// the message then reaches devices as a `notify`.
     pub task_event: Option<enclos_protocol::task_event::TaskEvent>,
+    /// For an agent's `notify`, the routine whose result it is; none when
+    /// it was not given or can no longer be read.
+    pub routine: Option<enclos_protocol::routine::RoutineRef>,
     pub seq: i64,
     pub id: String,
     pub conversation: String,
@@ -65,7 +68,7 @@ pub struct Message {
 }
 
 /// The columns [`message_row`] reads, in its order.
-const MESSAGE_COLUMNS: &str = "SELECT seq, id, conversation, person, text, kind, at, speaker, question, held_task, suggested_replies, task_event FROM messages";
+const MESSAGE_COLUMNS: &str = "SELECT seq, id, conversation, person, text, kind, at, speaker, question, held_task, suggested_replies, task_event, routine FROM messages";
 
 fn message_row(row: &rusqlite::Row) -> rusqlite::Result<Message> {
     let person: Option<String> = row.get(3)?;
@@ -86,6 +89,10 @@ fn message_row(row: &rusqlite::Row) -> rusqlite::Result<Message> {
                 })
                 .ok()
         }),
+        routine: row
+            .get::<_, Option<String>>(12)?
+            .and_then(|s| serde_json::from_str::<enclos_protocol::routine::RoutineRef>(&s).ok())
+            .and_then(enclos_protocol::routine::RoutineRef::cleaned),
         held_task: row
             .get::<_, Option<String>>(9)?
             .map(|id| {
@@ -602,6 +609,8 @@ fn upgrade(db: &Connection) -> rusqlite::Result<()> {
     add_column(db, "messages", "suggested_replies", "TEXT")?;
     // A runtime's task event keeps its task with the line (ADR 0071).
     add_column(db, "messages", "task_event", "TEXT")?;
+    // A routine's result names its routine.
+    add_column(db, "messages", "routine", "TEXT")?;
     // A question's owner is its conversation's, read from there: the copy
     // an earlier build kept went stale when a Home was claimed.
     let mut query = db.prepare("SELECT name FROM pragma_table_info('questions')")?;
@@ -755,7 +764,8 @@ CREATE TABLE IF NOT EXISTS messages (
     question TEXT,
     held_task TEXT,
     suggested_replies TEXT,
-    task_event TEXT
+    task_event TEXT,
+    routine TEXT
 );
 CREATE TABLE IF NOT EXISTS open_item_dismissals (person TEXT NOT NULL, kind TEXT NOT NULL, agent TEXT NOT NULL, item TEXT NOT NULL, version TEXT NOT NULL, request TEXT NOT NULL, PRIMARY KEY(person,kind,agent,item), UNIQUE(person,request));
 -- Reminder state follows its source through deletion/agent forgetting.
@@ -2326,11 +2336,11 @@ impl Store {
         files: &[StoredAttachment],
         replies: &[String],
     ) -> rusqlite::Result<Option<Vec<i64>>> {
-        self.add_agent_pieces(pieces, conversation, from, kind, files, replies, None)
+        self.add_agent_pieces(pieces, conversation, from, kind, files, replies, None, None)
     }
 
     /// As [`Store::add_pieces_with_replies`], with a runtime's task event
-    /// kept on each piece (ADR 0071).
+    /// (ADR 0071) and the routine whose result it is kept on each piece.
     #[allow(clippy::too_many_arguments)]
     pub fn add_agent_pieces(
         &self,
@@ -2341,6 +2351,7 @@ impl Store {
         files: &[StoredAttachment],
         replies: &[String],
         task_event: Option<&enclos_protocol::task_event::TaskEvent>,
+        routine: Option<&enclos_protocol::routine::RoutineRef>,
     ) -> rusqlite::Result<Option<Vec<i64>>> {
         let transaction = self.db.unchecked_transaction()?;
         let mut seqs = Vec::new();
@@ -2362,6 +2373,15 @@ impl Store {
                 self.db.execute(
                     "UPDATE messages SET task_event=?2 WHERE id=?1",
                     params![id, event],
+                )?;
+            }
+        }
+        if let Some(routine) = routine {
+            let routine = serde_json::to_string(routine).expect("a routine reference serializes");
+            for (id, _) in pieces {
+                self.db.execute(
+                    "UPDATE messages SET routine=?2 WHERE id=?1",
+                    params![id, routine],
                 )?;
             }
         }
@@ -2673,7 +2693,7 @@ impl Store {
     /// The messages of `owner`'s conversations after `since`, in order.
     pub fn since(&self, owner: &str, since: i64) -> rusqlite::Result<Vec<Message>> {
         let mut query = self.db.prepare(
-            "SELECT m.seq, m.id, m.conversation, m.person, m.text, m.kind, m.at, m.speaker, m.question, m.held_task, m.suggested_replies, m.task_event FROM messages m
+            "SELECT m.seq, m.id, m.conversation, m.person, m.text, m.kind, m.at, m.speaker, m.question, m.held_task, m.suggested_replies, m.task_event, m.routine FROM messages m
              JOIN conversations c ON c.id = m.conversation
              WHERE c.owner = ?1 AND m.seq > ?2 ORDER BY m.seq",
         )?;
@@ -2719,7 +2739,7 @@ impl Store {
         owner: &str,
     ) -> rusqlite::Result<Vec<Message>> {
         let mut query = self.db.prepare(
-            "SELECT m.seq, m.id, m.conversation, m.person, m.text, m.kind, m.at, m.speaker, m.question, m.held_task, m.suggested_replies, m.task_event
+            "SELECT m.seq, m.id, m.conversation, m.person, m.text, m.kind, m.at, m.speaker, m.question, m.held_task, m.suggested_replies, m.task_event, m.routine
              FROM withheld_questions w
              JOIN questions q ON q.id = w.question
              JOIN conversations c ON c.id = q.conversation
@@ -2742,7 +2762,7 @@ impl Store {
     /// The messages of conversation `id` after `since`, in order.
     pub fn messages_after(&self, id: &str, since: i64) -> rusqlite::Result<Vec<Message>> {
         let mut query = self.db.prepare(
-            "SELECT seq, id, conversation, person, text, kind, at, speaker, question, held_task, suggested_replies, task_event FROM messages
+            "SELECT seq, id, conversation, person, text, kind, at, speaker, question, held_task, suggested_replies, task_event, routine FROM messages
              WHERE conversation = ?1 AND seq > ?2 ORDER BY seq",
         )?;
         let rows = query.query_map(params![id, since], message_row)?;
@@ -2759,7 +2779,7 @@ impl Store {
         at_most: usize,
     ) -> rusqlite::Result<Vec<Message>> {
         let mut query = self.db.prepare(
-            "SELECT seq, id, conversation, person, text, kind, at, speaker, question, held_task, suggested_replies, task_event FROM messages
+            "SELECT seq, id, conversation, person, text, kind, at, speaker, question, held_task, suggested_replies, task_event, routine FROM messages
              WHERE conversation = ?1 AND seq > ?2 ORDER BY seq DESC LIMIT ?3",
         )?;
         let rows = query.query_map(params![id, since, at_most as i64], message_row)?;
@@ -3710,6 +3730,7 @@ mod tests {
                 &[],
                 &[],
                 Some(&event),
+                None,
             )
             .unwrap();
         assert_eq!(

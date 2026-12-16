@@ -1693,6 +1693,7 @@ impl Hub {
                         attachments,
                         reply_to,
                         task_event,
+                        routine,
                     } => {
                         match store.deletion_started(conversation.as_str()) {
                             Ok(false) => {}
@@ -1739,6 +1740,11 @@ impl Hub {
                             OutKind::TaskEvent if task_event.is_some() => "task_event",
                             OutKind::TaskEvent => "notify",
                         };
+                        // A routine's result names its routine: only a
+                        // `notify`, the agent's own, is one.
+                        let routine = routine
+                            .filter(|_| kind == "notify")
+                            .and_then(enclos_protocol::routine::RoutineRef::cleaned);
                         // A group this agent is a member of: its reply may end
                         // its turn, or pass, or come too late to be kept.
                         let member = agent
@@ -1817,6 +1823,7 @@ impl Hub {
                             question: None,
                             held_task: None,
                             task_event,
+                            routine,
                             conversation: conversation.clone(),
                             agent: agent.clone(),
                             from: "agent".to_owned(),
@@ -2138,6 +2145,7 @@ impl Hub {
             &stored,
             &whole.suggested_replies,
             whole.task_event.as_ref(),
+            whole.routine.as_ref(),
         ) {
             Ok(Some(seqs)) => seqs,
             // Stored meanwhile, with copies of its own: the plugin's are
@@ -2575,6 +2583,7 @@ pub(super) fn message_frame(store: &Store, m: super::store::Message) -> Result<T
         question: m.question,
         held_task: m.held_task,
         task_event: m.task_event,
+        routine: m.routine,
         conversation: ConversationId::new(m.conversation).map_err(|e| e.to_string())?,
         agent,
         from: match m.from {
@@ -6086,6 +6095,7 @@ fn send_written(
         question: None,
         held_task: None,
         task_event: None,
+        routine: None,
         conversation: conversation.clone(),
         // A group is its sandbox's
         agent: if group { sandbox } else { name.clone() },
@@ -6615,6 +6625,7 @@ mod connection_end_tests {
                                     reply_to: None,
                                     attachments: vec![],
                                     task_event: None,
+                                    routine: None,
                                 });
                             }
                         }
@@ -6714,6 +6725,7 @@ mod connection_end_tests {
                 &[],
                 &[],
                 Some(&event),
+                None,
             )
             .unwrap()
             .unwrap()[0];
@@ -6763,6 +6775,7 @@ mod connection_end_tests {
                 &[],
                 &[],
                 Some(&event),
+                None,
             )
             .unwrap()
             .unwrap()[0];
@@ -8327,6 +8340,7 @@ printf '%s\n' '{"sandbox":"lab","runtime":"hermes","installed":true,"login":"enc
                 reply_to: None,
                 attachments: vec![],
                 task_event: None,
+                routine: None,
             };
             out.write_all(&encode_line(&Envelope::new(
                 MessageId::new("o-1").unwrap(),

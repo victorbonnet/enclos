@@ -325,6 +325,43 @@ impl RoutineResult {
     }
 }
 
+/// The routine a message of the agent comes from: its result, delivered by
+/// the runtime. `id` is the runtime's own; `name` is the routine's name when
+/// the result was sent, to show with it (a later rename does not change it).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoutineRef {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+impl RoutineRef {
+    /// The reference as the bridge keeps it and a device gets it: none when
+    /// its id fails the id rule, and its name on one line without hidden
+    /// characters, cut to [`crate::task::MAX_TITLE_CHARS`], and left out when
+    /// nothing is left of it. Idempotent.
+    pub fn cleaned(self) -> Option<RoutineRef> {
+        if !valid_id(&self.id) {
+            return None;
+        }
+        let name = self
+            .name
+            .as_deref()
+            .map(|n| crate::task::one_line(n, crate::task::MAX_TITLE_CHARS))
+            .filter(|n| !n.is_empty());
+        Some(RoutineRef { id: self.id, name })
+    }
+}
+
+/// A message's `routine`, read leniently: one that does not parse reads as
+/// none, so its message is still read, as one sent on the agent's own.
+pub(crate) fn lenient_ref<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<RoutineRef>, D::Error> {
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value.and_then(|v| serde_json::from_value(v).ok()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -467,6 +504,36 @@ mod tests {
         assert_eq!(
             serde_json::to_value(options).unwrap()["operations"],
             serde_json::json!([])
+        );
+    }
+
+    #[test]
+    fn a_routine_reference_is_cleaned_for_a_screen() {
+        let named = RoutineRef {
+            id: "86bd7f8a34da".into(),
+            name: Some("runtime-daily-check\n\u{202e}gpj".into()),
+        };
+        let cleaned = named.cleaned().unwrap();
+        assert_eq!(cleaned.id, "86bd7f8a34da");
+        assert_eq!(cleaned.name.as_deref(), Some("runtime-daily-check gpj"));
+        assert_eq!(cleaned.clone().cleaned(), Some(cleaned));
+        let blank = RoutineRef {
+            id: "job".into(),
+            name: Some(" \u{200b} ".into()),
+        };
+        assert_eq!(blank.cleaned().unwrap().name, None);
+        let bad = RoutineRef {
+            id: "a\u{202e}b".into(),
+            name: None,
+        };
+        assert_eq!(bad.cleaned(), None);
+        assert_eq!(
+            serde_json::to_string(&RoutineRef {
+                id: "j".into(),
+                name: None
+            })
+            .unwrap(),
+            r#"{"id":"j"}"#
         );
     }
 }

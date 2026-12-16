@@ -644,6 +644,38 @@ class AdapterTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("suggested_replies", following)
         writer.close()
 
+    async def test_a_routines_result_goes_without_hermes_wrapper_and_names_its_routine(self):
+        reader, writer = await self.bridge()
+        await self.hello(reader, writer)
+        wrapped = ("Cronjob Response: runtime-daily-check\n(job_id: 86bd7f8a34da)\n-------------\n\n"
+                   "OpenClaw 2026.12.12 failed its runtime check.\n\n"
+                   "To stop or manage this job, send me a new message "
+                   "(e.g. \"stop reminder runtime-daily-check\").")
+        result = await self.adapter.send("c-1", wrapped, None, metadata={"job_id": "86bd7f8a34da", "notify": True})
+        self.assertTrue(result.success)
+        sent = json.loads(await asyncio.wait_for(reader.readline(), 5))
+        self.assertEqual(
+            (sent["kind"], sent["text"], sent["routine"]),
+            ("notify", "OpenClaw 2026.12.12 failed its runtime check.",
+             {"id": "86bd7f8a34da", "name": "runtime-daily-check"}))
+        # Delivered unwrapped (`cron.wrap_response: false`): its name from Hermes's store.
+        with patch.object(self.adapter._routines, "name_of", return_value="nightly") as name_of:
+            await self.adapter.send("c-1", "All clear.", None, metadata={"job_id": "j2"})
+        name_of.assert_called_once_with("j2")
+        sent = json.loads(await asyncio.wait_for(reader.readline(), 5))
+        self.assertEqual((sent["text"], sent["routine"]), ("All clear.", {"id": "j2", "name": "nightly"}))
+        # A header that names another job is the agent's own text, kept whole.
+        with patch.object(self.adapter._routines, "name_of", return_value=None):
+            await self.adapter.send("c-1", wrapped, None, metadata={"job_id": "other"})
+        sent = json.loads(await asyncio.wait_for(reader.readline(), 5))
+        self.assertEqual((sent["text"], sent["routine"]), (wrapped, {"id": "other"}))
+        # Without Hermes's job id, nothing is taken from the text.
+        await self.adapter.send("c-1", wrapped, None)
+        sent = json.loads(await asyncio.wait_for(reader.readline(), 5))
+        self.assertEqual(sent["text"], wrapped)
+        self.assertNotIn("routine", sent)
+        writer.close()
+
     async def test_the_still_working_heartbeat_is_kept_back(self):
         reader, writer = await self.bridge()
         await self.hello(reader, writer)

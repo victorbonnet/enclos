@@ -115,6 +115,7 @@ fn says(group: &str, text: &str, kind: OutKind, reply_to: Option<&MessageId>) ->
         reply_to: reply_to.cloned(),
         attachments: Vec::new(),
         task_event: None,
+        routine: None,
     }
 }
 

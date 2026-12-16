@@ -20,6 +20,8 @@ from contextvars import ContextVar
 from datetime import datetime
 from pathlib import Path
 
+from . import visible
+
 logger = logging.getLogger(__name__)
 
 # The most live routines the app may have made for one agent: each runs
@@ -200,6 +202,41 @@ def _error_summary(value):
     return _short(lines[-1] if lines[0].startswith("Traceback") else lines[0], 512)
 
 
+# What Hermes puts around a cron job's result it delivers (`cron.wrap_response`,
+# on by default): a header naming the job, and a footer that tells the person to
+# send "stop reminder <name>". The app names the routine and has its own
+# controls, so the channel sends the result without them. Hermes keeps its own
+# record of the delivery under the header it wrote, so a reply to it is still
+# read as one about a past report.
+_CRON_HEADER = re.compile(r"\ACronjob Response: (?P<name>[^\n]*)\n\(job_id: (?P<job>[^\n]*)\)\n-{5,}\n\n?")
+_CRON_FOOTER = re.compile(r"\n*To stop or manage this job, send me a new message \(e\.g\. \"stop reminder [^\n]*\"\)\.\s*\Z")
+
+
+def cron_result(text, job):
+    """`text`, a cron job's result as Hermes delivers it, without the header and
+    footer Hermes wraps it in, and the job's name from the header. Only a header
+    that names `job`, the id Hermes gave with the delivery, is taken: otherwise
+    the text is the agent's own and stays as it is, with no name."""
+    header = _CRON_HEADER.match(text)
+    if not header or header.group("job").strip() != job:
+        return text, None
+    body = _CRON_FOOTER.sub("", text[header.end():])
+    name = header.group("name").strip()
+    return body, name or None
+
+
+def routine_ref(job, name=None):
+    """The `routine` of a `message.out`: the runtime's id for the job, and its
+    name when it has one; none for an id the bridge would not take (blank, over
+    128 bytes, or with a hidden character)."""
+    if not isinstance(job, str) or not job.strip() or len(job.encode("utf-8")) > 128 or visible.has_hidden(job):
+        return None
+    ref = {"id": job}
+    if isinstance(name, str) and name.strip():
+        ref["name"] = name.strip()
+    return ref
+
+
 class Manager:
     def __init__(self, socket, home=None):
         self.socket = socket
@@ -251,6 +288,20 @@ class Manager:
     @property
     def available(self):
         return self.jobs is not None
+
+    def name_of(self, routine):
+        """The name of the routine `routine` in Hermes's cron store, or None:
+        for a result Hermes delivered without its header."""
+        if not self.available:
+            return None
+        try:
+            with self._scope():
+                job = self.jobs.get_job(routine)
+        except Exception:
+            logger.debug("The name of routine %r could not be read", routine, exc_info=True)
+            return None
+        name = job.get("name") if isinstance(job, dict) else None
+        return name if isinstance(name, str) and name.strip() else None
 
     @contextlib.contextmanager
     def _scope(self):
