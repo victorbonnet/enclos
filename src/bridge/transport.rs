@@ -322,73 +322,180 @@ fn parse_https_authority(raw: &str) -> Result<(String, u16), ServedAuthorityErro
 
 /// Verified canonical HTTPS authorities in `tailscale serve status --json`
 /// that proxy to the host's loopback `port`. Walks root, `Foreground`, and
-/// `Services` configs, failing closed on invalid JSON, unsafe exposure
-/// (funnel or plain TCP forward), malformed authority, or no matching HTTPS
-/// handler.
+/// `Services` configs, failing closed on invalid JSON, malformed/incomplete
+/// schema, unsafe exposure (funnel or plain TCP forward), malformed authority,
+/// or no matching HTTPS handler.
 pub(crate) fn serve_https_authorities(
     settings: &[u8],
     port: u16,
 ) -> Result<Vec<String>, ServedAuthorityError> {
-    let Ok(root) = serde_json::from_slice::<serde_json::Value>(settings) else {
+    fn optional_object<'a>(
+        parent: &'a serde_json::Map<String, serde_json::Value>,
+        field: &str,
+    ) -> Result<Option<&'a serde_json::Map<String, serde_json::Value>>, ServedAuthorityError> {
+        match parent.get(field) {
+            None | Some(serde_json::Value::Null) => Ok(None),
+            Some(serde_json::Value::Object(map)) => Ok(Some(map)),
+            Some(_) => Err(ServedAuthorityError::Unavailable(format!(
+                "unexpected `{field}` shape in `tailscale serve status`"
+            ))),
+        }
+    }
+
+    fn optional_bool(
+        parent: &serde_json::Map<String, serde_json::Value>,
+        field: &str,
+        context: &str,
+    ) -> Result<bool, ServedAuthorityError> {
+        match parent.get(field) {
+            None | Some(serde_json::Value::Null) => Ok(false),
+            Some(serde_json::Value::Bool(flag)) => Ok(*flag),
+            Some(_) => Err(ServedAuthorityError::Unavailable(format!(
+                "unexpected `{context}.{field}` shape in `tailscale serve status`"
+            ))),
+        }
+    }
+
+    let Ok(root_val) = serde_json::from_slice::<serde_json::Value>(settings) else {
         return Err(ServedAuthorityError::Unavailable(
             "cannot read `tailscale serve status`'s answer".to_owned(),
         ));
     };
-    let nested = |key: &str| {
-        root.get(key)
-            .and_then(|v| v.as_object())
-            .into_iter()
-            .flat_map(|map| map.values())
+    let Some(root) = root_val.as_object() else {
+        return Err(ServedAuthorityError::Unavailable(
+            "unexpected root shape in `tailscale serve status`".to_owned(),
+        ));
     };
-    let mut authorities = std::collections::BTreeSet::new();
-    for config in std::iter::once(&root)
-        .chain(nested("Foreground"))
-        .chain(nested("Services"))
-    {
-        let forwards = config.get("TCP").and_then(|v| v.as_object());
-        for (at, forward) in forwards.into_iter().flatten() {
-            let target = forward.get("TCPForward").and_then(|v| v.as_str());
-            if target.is_some_and(|target| points_at(target, port)) {
-                return Err(ServedAuthorityError::UnsafeExposure(format!(
-                    "plain TCP forward on port {at}"
-                )));
+
+    let mut configs = vec![root];
+    for section in ["Foreground", "Services"] {
+        if let Some(map) = optional_object(root, section)? {
+            for (name, val) in map {
+                let Some(obj) = val.as_object() else {
+                    return Err(ServedAuthorityError::Unavailable(format!(
+                        "unexpected `{section}.{name}` shape in `tailscale serve status`"
+                    )));
+                };
+                configs.push(obj);
             }
         }
-        let handlers = config.get("Web").and_then(|v| v.as_object());
-        for (at, web) in handlers.into_iter().flatten() {
-            let ours = web
-                .get("Handlers")
-                .and_then(|v| v.as_object())
-                .into_iter()
-                .flat_map(|handlers| handlers.values())
-                .filter_map(|handler| handler.get("Proxy")?.as_str())
-                .any(|target| points_at(target, port));
+    }
+
+    let mut authorities = std::collections::BTreeSet::new();
+    for config in configs {
+        let tcp = optional_object(config, "TCP")?;
+        if let Some(tcp_map) = tcp {
+            for (at, entry_val) in tcp_map {
+                let Some(entry) = entry_val.as_object() else {
+                    return Err(ServedAuthorityError::Unavailable(format!(
+                        "unexpected `TCP.{at}` shape in `tailscale serve status`"
+                    )));
+                };
+                match entry.get("TCPForward") {
+                    None | Some(serde_json::Value::Null) => {}
+                    Some(serde_json::Value::String(target)) => {
+                        if points_at(target, port) {
+                            return Err(ServedAuthorityError::UnsafeExposure(format!(
+                                "plain TCP forward on port {at}"
+                            )));
+                        }
+                    }
+                    Some(_) => {
+                        return Err(ServedAuthorityError::Unavailable(format!(
+                            "unexpected `TCP.{at}.TCPForward` shape in `tailscale serve status`"
+                        )));
+                    }
+                }
+                let _ = optional_bool(entry, "HTTPS", &format!("TCP.{at}"))?;
+                let _ = optional_bool(entry, "HTTP", &format!("TCP.{at}"))?;
+            }
+        }
+
+        let allow_funnel = optional_object(config, "AllowFunnel")?;
+        if let Some(funnel_map) = allow_funnel {
+            for (funnel_at, allowed) in funnel_map {
+                if !allowed.is_boolean() {
+                    return Err(ServedAuthorityError::Unavailable(format!(
+                        "unexpected `AllowFunnel.{funnel_at}` shape in `tailscale serve status`"
+                    )));
+                }
+            }
+        }
+
+        let Some(web_map) = optional_object(config, "Web")? else {
+            continue;
+        };
+        for (at, web_val) in web_map {
+            let Some(web) = web_val.as_object() else {
+                return Err(ServedAuthorityError::Unavailable(format!(
+                    "unexpected `Web.{at}` shape in `tailscale serve status`"
+                )));
+            };
+            let Some(handlers) = optional_object(web, "Handlers")? else {
+                continue;
+            };
+            let mut ours = false;
+            for (route, handler_val) in handlers {
+                let Some(handler) = handler_val.as_object() else {
+                    return Err(ServedAuthorityError::Unavailable(format!(
+                        "unexpected `Web.{at}.Handlers.{route}` shape in `tailscale serve status`"
+                    )));
+                };
+                match handler.get("Proxy") {
+                    None | Some(serde_json::Value::Null) => {}
+                    Some(serde_json::Value::String(target)) => {
+                        if points_at(target, port) {
+                            ours = true;
+                        }
+                    }
+                    Some(_) => {
+                        return Err(ServedAuthorityError::Unavailable(format!(
+                            "unexpected `Web.{at}.Handlers.{route}.Proxy` shape in `tailscale serve status`"
+                        )));
+                    }
+                }
+            }
             if !ours {
                 continue;
             }
-            let funnelled = config
-                .get("AllowFunnel")
-                .and_then(|v| v.get(at))
+            if allow_funnel
+                .and_then(|map| map.get(at))
                 .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            if funnelled {
+                .unwrap_or(false)
+            {
                 return Err(ServedAuthorityError::UnsafeExposure(format!(
                     "funnel at {at}"
                 )));
             }
             let (canonical, served_port) = parse_https_authority(at)?;
-            let is_https = match config
-                .get("TCP")
+            if allow_funnel.is_some_and(|map| {
+                map.iter().any(|(funnel_at, allowed)| {
+                    allowed.as_bool() == Some(true)
+                        && canonical_https_authority(funnel_at).ok().as_deref()
+                            == Some(canonical.as_str())
+                })
+            }) {
+                return Err(ServedAuthorityError::UnsafeExposure(format!(
+                    "funnel at {at}"
+                )));
+            }
+            let port_key = served_port.to_string();
+            let Some(tcp_entry) = tcp
+                .and_then(|map| map.get(&port_key))
                 .and_then(|v| v.as_object())
-                .and_then(|tcp| tcp.get(&served_port.to_string()))
-            {
-                Some(entry) => entry
-                    .get("HTTPS")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false),
-                None => served_port != 80,
+            else {
+                return Err(ServedAuthorityError::Unavailable(format!(
+                    "incomplete `tailscale serve status`: missing `TCP.{port_key}` for `{at}`"
+                )));
             };
-            if !is_https {
+            let https = optional_bool(tcp_entry, "HTTPS", &format!("TCP.{port_key}"))?;
+            let http = optional_bool(tcp_entry, "HTTP", &format!("TCP.{port_key}"))?;
+            if https && http {
+                return Err(ServedAuthorityError::Unavailable(format!(
+                    "ambiguous `TCP.{port_key}` config in `tailscale serve status`"
+                )));
+            }
+            if !https {
                 continue;
             }
             authorities.insert(canonical);
@@ -950,6 +1057,221 @@ mod tests {
             authorities("not json"),
             Err(ServedAuthorityError::Unavailable(_))
         ));
+    }
+
+    #[test]
+    fn served_authorities_require_valid_https_tcp_config_and_reject_malformed_schema() {
+        let authorities = |settings: &str| serve_https_authorities(settings.as_bytes(), 47100);
+
+        // Absent TCP, null TCP, empty TCP, or missing matching port entry must fail closed.
+        for incomplete in [
+            r#"{
+                "Web": {
+                    "board.test:443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:47100"}}}
+                }
+            }"#,
+            r#"{
+                "Web": {
+                    "board.test:8443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:47100"}}}
+                }
+            }"#,
+            r#"{
+                "TCP": null,
+                "Web": {
+                    "board.test:443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:47100"}}}
+                }
+            }"#,
+            r#"{
+                "TCP": {},
+                "Web": {
+                    "board.test:443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:47100"}}}
+                }
+            }"#,
+            r#"{
+                "TCP": {"8443": {"HTTPS": true}},
+                "Web": {
+                    "board.test:443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:47100"}}}
+                }
+            }"#,
+            // Missing TCP in Foreground/Services must not inherit root TCP.
+            r#"{
+                "TCP": {"443": {"HTTPS": true}},
+                "Foreground": {
+                    "s1": {
+                        "Web": {
+                            "fg.test:443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:47100"}}}
+                        }
+                    }
+                }
+            }"#,
+            r#"{
+                "TCP": {"443": {"HTTPS": true}},
+                "Services": {
+                    "svc:bridge": {
+                        "Web": {
+                            "svc.test:443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:47100"}}}
+                        }
+                    }
+                }
+            }"#,
+        ] {
+            assert!(
+                matches!(
+                    authorities(incomplete),
+                    Err(ServedAuthorityError::Unavailable(_))
+                ),
+                "expected Unavailable for incomplete config: {incomplete}"
+            );
+        }
+
+        // Malformed / non-object structures must fail closed as Unavailable.
+        for malformed_schema in [
+            "[]",
+            "null",
+            "\"bad\"",
+            "123",
+            r#"{
+                "TCP": "not-an-object",
+                "Web": {
+                    "board.test:443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:47100"}}}
+                }
+            }"#,
+            r#"{
+                "TCP": [],
+                "Web": {
+                    "board.test:443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:47100"}}}
+                }
+            }"#,
+            r#"{
+                "TCP": {"443": "HTTPS"},
+                "Web": {
+                    "board.test:443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:47100"}}}
+                }
+            }"#,
+            r#"{
+                "TCP": {"443": {"HTTPS": "true"}},
+                "Web": {
+                    "board.test:443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:47100"}}}
+                }
+            }"#,
+            r#"{
+                "TCP": {"443": {"HTTPS": true, "HTTP": true}},
+                "Web": {
+                    "board.test:443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:47100"}}}
+                }
+            }"#,
+            r#"{
+                "TCP": {"443": {"HTTPS": true}},
+                "Web": {
+                    "board.test:443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:47100"}}}
+                },
+                "Foreground": []
+            }"#,
+            r#"{
+                "TCP": {"443": {"HTTPS": true}},
+                "Web": {
+                    "board.test:443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:47100"}}}
+                },
+                "Foreground": {"s1": "bad"}
+            }"#,
+            r#"{
+                "TCP": {"443": {"HTTPS": true}},
+                "Web": {
+                    "board.test:443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:47100"}}}
+                },
+                "Services": {"svc:bridge": 42}
+            }"#,
+            r#"{
+                "TCP": {"443": {"HTTPS": true}},
+                "Web": []
+            }"#,
+            r#"{
+                "TCP": {"443": {"HTTPS": true}},
+                "Web": {"board.test:443": "bad"}
+            }"#,
+            r#"{
+                "TCP": {"443": {"HTTPS": true}},
+                "Web": {"board.test:443": {"Handlers": []}}
+            }"#,
+            r#"{
+                "TCP": {"443": {"HTTPS": true}},
+                "AllowFunnel": [],
+                "Web": {
+                    "board.test:443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:47100"}}}
+                }
+            }"#,
+            r#"{
+                "TCP": {"443": {"HTTPS": true}},
+                "AllowFunnel": {"board.test:443": "true"},
+                "Web": {
+                    "board.test:443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:47100"}}}
+                }
+            }"#,
+        ] {
+            assert!(
+                matches!(
+                    authorities(malformed_schema),
+                    Err(ServedAuthorityError::Unavailable(_))
+                ),
+                "expected Unavailable for malformed schema: {malformed_schema}"
+            );
+        }
+
+        // Explicit HTTP (port 80 or non-80) and explicit HTTPS: false are not served over HTTPS.
+        for non_https in [
+            r#"{
+                "TCP": {"80": {"HTTP": true}},
+                "Web": {
+                    "board.test:80": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:47100"}}}
+                }
+            }"#,
+            r#"{
+                "TCP": {"8080": {"HTTP": true}},
+                "Web": {
+                    "board.test:8080": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:47100"}}}
+                }
+            }"#,
+            r#"{
+                "TCP": {"443": {"HTTPS": false}},
+                "Web": {
+                    "board.test:443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:47100"}}}
+                }
+            }"#,
+        ] {
+            assert_eq!(
+                authorities(non_https),
+                Err(ServedAuthorityError::NotServed),
+                "expected NotServed for non-HTTPS config: {non_https}"
+            );
+        }
+
+        // Funnel key differing by case or default :443 omission must still fail closed as UnsafeExposure.
+        let canonical_funnel = r#"{
+            "TCP": {"443": {"HTTPS": true}},
+            "AllowFunnel": {"board.test": true},
+            "Web": {
+                "BOARD.Test:443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:47100"}}}
+            }
+        }"#;
+        assert!(matches!(
+            authorities(canonical_funnel),
+            Err(ServedAuthorityError::UnsafeExposure(_))
+        ));
+
+        // Positive controls: valid root, Foreground, and Services configs with optional nulls.
+        let valid_with_nulls = r#"{
+            "TCP": {"443": {"HTTPS": true}},
+            "AllowFunnel": null,
+            "Foreground": null,
+            "Services": null,
+            "Web": {
+                "board.test:443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:47100"}}}
+            }
+        }"#;
+        assert_eq!(
+            authorities(valid_with_nulls),
+            Ok(vec!["board.test".to_owned()])
+        );
     }
 
     #[test]

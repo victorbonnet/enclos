@@ -1686,4 +1686,207 @@ mod tests {
         assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
         assert!(!hub.task_boards.has_ticket(&ticket));
     }
+
+    #[test]
+    fn incomplete_or_malformed_serve_json_fails_closed_at_request_gate_before_ticket_consumption_or_forwarding()
+     {
+        let folder = tempfile::tempdir().unwrap();
+        let lookups = Arc::new(AtomicUsize::new(0));
+        let (hub, grant, listener, _dashboard) = test_hub_with_held_task(&folder, &lookups);
+        listener.set_nonblocking(true).unwrap();
+
+        let ticket = token().unwrap();
+        assert!(hub.task_boards.issue(ticket.clone(), grant.clone()));
+
+        let exchange = |host: &str, origin: &str, tok: &str| {
+            format!(
+                "POST {OPEN} HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\nTailscale-User-Login: owner@example.com\r\nX-Forwarded-For: 100.64.0.1\r\nContent-Length: {}\r\n\r\n{tok}",
+                tok.len()
+            )
+        };
+
+        let rejected_configs = [
+            (
+                "missing TCP",
+                "enclos.test",
+                "https://enclos.test",
+                r#"{"Web":{"enclos.test:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:{PORT}"}}}}}"#,
+            ),
+            (
+                "malformed non-object TCP",
+                "enclos.test",
+                "https://enclos.test",
+                r#"{"TCP":"bad","Web":{"enclos.test:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:{PORT}"}}}}}"#,
+            ),
+            (
+                "empty TCP object",
+                "enclos.test",
+                "https://enclos.test",
+                r#"{"TCP":{},"Web":{"enclos.test:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:{PORT}"}}}}}"#,
+            ),
+            (
+                "explicit HTTP on port 80",
+                "enclos.test:80",
+                "https://enclos.test:80",
+                r#"{"TCP":{"80":{"HTTP":true}},"Web":{"enclos.test:80":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:{PORT}"}}}}}"#,
+            ),
+            (
+                "explicit HTTP on port 8080",
+                "enclos.test:8080",
+                "https://enclos.test:8080",
+                r#"{"TCP":{"8080":{"HTTP":true}},"Web":{"enclos.test:8080":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:{PORT}"}}}}}"#,
+            ),
+            (
+                "non-object root",
+                "enclos.test",
+                "https://enclos.test",
+                r#"[]"#,
+            ),
+            (
+                "malformed Foreground",
+                "enclos.test",
+                "https://enclos.test",
+                r#"{"TCP":{"443":{"HTTPS":true}},"Web":{"enclos.test:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:{PORT}"}}}},"Foreground":"bad"}"#,
+            ),
+            (
+                "missing TCP in Foreground",
+                "fg.test",
+                "https://fg.test",
+                r#"{"TCP":{"443":{"HTTPS":true}},"Foreground":{"s1":{"Web":{"fg.test:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:{PORT}"}}}}}}}"#,
+            ),
+            (
+                "missing TCP in Services",
+                "svc.test",
+                "https://svc.test",
+                r#"{"TCP":{"443":{"HTTPS":true}},"Services":{"svc:bridge":{"Web":{"svc.test:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:{PORT}"}}}}}}}"#,
+            ),
+            (
+                "malformed Web authority",
+                "enclos.test",
+                "https://enclos.test",
+                r#"{"TCP":{"443":{"HTTPS":true}},"Web":{"user@enclos.test:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:{PORT}"}}}}}"#,
+            ),
+            (
+                "canonicalized funnel match",
+                "enclos.test",
+                "https://enclos.test",
+                r#"{"TCP":{"443":{"HTTPS":true}},"AllowFunnel":{"enclos.test":true},"Web":{"ENCLOS.TEST:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:{PORT}"}}}}}"#,
+            ),
+        ];
+
+        for (label, host, origin, template) in rejected_configs {
+            let template = template.to_owned();
+            hub.task_boards
+                .set_authority_resolver(Arc::new(move |port| {
+                    let settings = template.replace("{PORT}", &port.to_string());
+                    transport::serve_https_authorities(settings.as_bytes(), port)
+                }));
+            let resp = send_board_raw(&hub, &exchange(host, origin, &ticket));
+            assert!(
+                resp.starts_with("HTTP/1.1 403"),
+                "{label} must be refused with 403, got: {resp}"
+            );
+            assert!(
+                hub.task_boards.has_ticket(&ticket),
+                "{label} must not consume ticket"
+            );
+            assert_eq!(
+                lookups.load(Ordering::Relaxed),
+                0,
+                "{label} must fail before whois lookup"
+            );
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                io::ErrorKind::WouldBlock,
+                "{label} must not forward to upstream"
+            );
+        }
+
+        // Positive control 1: valid root HTTPS config admits the still-unconsumed ticket
+        // and forwards an authenticated GET to upstream.
+        hub.task_boards.set_authority_resolver(Arc::new(move |port| {
+            let settings = format!(
+                r#"{{"TCP":{{"443":{{"HTTPS":true}}}},"Web":{{"enclos.test:443":{{"Handlers":{{"/":{{"Proxy":"http://127.0.0.1:{port}"}}}}}}}}}}"#
+            );
+            transport::serve_https_authorities(settings.as_bytes(), port)
+        }));
+        let ok = send_board_raw(
+            &hub,
+            &exchange("enclos.test", "https://enclos.test", &ticket),
+        );
+        assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
+        assert!(!hub.task_boards.has_ticket(&ticket));
+
+        let cookie = ok
+            .lines()
+            .find_map(|line| line.strip_prefix("Set-Cookie: "))
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        let target = ok.split("\r\n\r\n").nth(1).unwrap().to_owned();
+
+        listener.set_nonblocking(false).unwrap();
+        let upstream = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut reader = BufReader::new(&stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(line, "GET /kanban HTTP/1.0\r\n");
+            loop {
+                line.clear();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let body = "<html><head></head><body>ok</body></html>";
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+
+        let get = format!(
+            "GET {target} HTTP/1.1\r\nHost: enclos.test\r\nTailscale-User-Login: owner@example.com\r\nX-Forwarded-For: 100.64.0.1\r\nCookie: {cookie}\r\n\r\n"
+        );
+        let board_resp = send_board_raw(&hub, &get);
+        assert!(board_resp.contains("ok"), "{board_resp}");
+        upstream.join().unwrap();
+
+        // Positive controls 2 & 3: valid Foreground and Services HTTPS layouts also succeed.
+        for (host, origin, template) in [
+            (
+                "fg.test",
+                "https://fg.test",
+                r#"{"Foreground":{"s1":{"TCP":{"443":{"HTTPS":true}},"Web":{"fg.test:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:{PORT}"}}}}}}}"#,
+            ),
+            (
+                "svc.test:9443",
+                "https://svc.test:9443",
+                r#"{"Services":{"svc:bridge":{"TCP":{"9443":{"HTTPS":true}},"Web":{"svc.test:9443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:{PORT}"}}}}}}}"#,
+            ),
+        ] {
+            let next_ticket = token().unwrap();
+            assert!(hub.task_boards.issue(next_ticket.clone(), grant.clone()));
+            let template = template.to_owned();
+            hub.task_boards
+                .set_authority_resolver(Arc::new(move |port| {
+                    let settings = template.replace("{PORT}", &port.to_string());
+                    transport::serve_https_authorities(settings.as_bytes(), port)
+                }));
+            let resp = send_board_raw(&hub, &exchange(host, origin, &next_ticket));
+            assert!(
+                resp.starts_with("HTTP/1.1 200"),
+                "{host} should succeed, got: {resp}"
+            );
+            assert!(!hub.task_boards.has_ticket(&next_ticket));
+        }
+    }
 }
