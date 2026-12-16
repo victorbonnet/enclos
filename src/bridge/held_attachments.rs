@@ -136,12 +136,13 @@ pub(super) fn stage(
                 #[cfg(test)]
                 test_after_copy(dir, copies.len());
             }
-            Err(error) => {
-                let (code, why) = match error {
-                    NotTaken::Refused(why) => (ErrorCode::BadMessage, why),
-                    NotTaken::Failed(why) => (ErrorCode::Internal, why),
-                };
-                let mut error = (code, format!("File {}: {why}", index + 1));
+            Err(NotTaken::Refused(why)) => {
+                let mut error = (ErrorCode::BadMessage, format!("File {}: {why}", index + 1));
+                discard(&copies, &mut error);
+                return Err(error);
+            }
+            Err(NotTaken::Failed(why)) => {
+                let mut error = shared_storage_error(files.len(), &why);
                 discard(&copies, &mut error);
                 return Err(error);
             }
@@ -153,12 +154,18 @@ pub(super) fn stage(
 #[cfg(test)]
 #[derive(Clone, Copy)]
 pub(super) enum CopyFault {
+    Create,
     ReadAfterPartial,
     WriteAfterPartial,
 }
 
 #[cfg(test)]
 pub(super) enum TestHook {
+    FailDirCreate,
+    FailCreate {
+        target_index: usize,
+        seen: usize,
+    },
     FailRead {
         target_index: usize,
         seen: usize,
@@ -202,10 +209,21 @@ pub(super) fn install_test_hook(dir: &Path, hook: TestHook) -> TestHookGuard {
 }
 
 #[cfg(test)]
+pub(super) fn test_fail_dir_create(dir: &Path) -> bool {
+    let hooks = TEST_HOOKS.lock().unwrap_or_else(crate::bridge::poisoned);
+    matches!(hooks.get(dir), Some(TestHook::FailDirCreate))
+}
+
+#[cfg(test)]
 pub(super) fn test_copy_fault(to: &Path) -> Option<CopyFault> {
     let dir = to.parent()?;
     let mut hooks = TEST_HOOKS.lock().unwrap_or_else(crate::bridge::poisoned);
     match hooks.get_mut(dir)? {
+        TestHook::FailCreate { target_index, seen } => {
+            let current = *seen;
+            *seen += 1;
+            (current == *target_index).then_some(CopyFault::Create)
+        }
         TestHook::FailRead { target_index, seen } => {
             let current = *seen;
             *seen += 1;
@@ -216,7 +234,7 @@ pub(super) fn test_copy_fault(to: &Path) -> Option<CopyFault> {
             *seen += 1;
             (current == *target_index).then_some(CopyFault::WriteAfterPartial)
         }
-        TestHook::PauseAfterCopy { .. } => None,
+        TestHook::FailDirCreate | TestHook::PauseAfterCopy { .. } => None,
     }
 }
 

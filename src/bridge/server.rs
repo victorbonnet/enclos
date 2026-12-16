@@ -5814,14 +5814,18 @@ fn plain_file_name(file: &str) -> bool {
 fn copy_at_most(mut source: impl std::io::Read, to: &Path, max: u64) -> Result<u64, NotTaken> {
     use std::io::{ErrorKind, Write};
     use std::os::unix::fs::OpenOptionsExt;
+    #[cfg(test)]
+    let fault = held_attachments::test_copy_fault(to);
+    #[cfg(test)]
+    if matches!(fault, Some(held_attachments::CopyFault::Create)) {
+        return Err(NotTaken::Failed("synthetic create failure".into()));
+    }
     let mut target = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(to)
         .map_err(|e| NotTaken::Failed(e.to_string()))?;
-    #[cfg(test)]
-    let fault = held_attachments::test_copy_fault(to);
     let mut buffer = vec![0; 64 * 1024];
     let mut size = 0u64;
     let copied = loop {
@@ -5935,6 +5939,12 @@ fn take_attachment_into(
     if held {
         id.insert_str(0, held_attachments::ID_PREFIX);
     }
+    #[cfg(test)]
+    if held && held_attachments::test_fail_dir_create(incoming) {
+        return Err(NotTaken::Failed(
+            "synthetic directory creation failure".into(),
+        ));
+    }
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -5948,7 +5958,11 @@ fn take_attachment_into(
         })?;
     let copy = incoming.join(&id);
     // The sandbox may write on while the bridge reads.
-    let size = copy_at_most(source, &copy, MAX_ATTACHMENT_BYTES).map_err(|e| e.of(&from))?;
+    let size = copy_at_most(source, &copy, MAX_ATTACHMENT_BYTES).map_err(|e| match e {
+        NotTaken::Refused(_) => e.of(&from),
+        NotTaken::Failed(_) if held => e,
+        NotTaken::Failed(_) => e.of(&from),
+    })?;
     let (mime, name) = if held {
         (attachment_mime(&a.mime), attachment_name(&a.name, "file"))
     } else {
@@ -11990,6 +12004,14 @@ printf '%s\n' '{"sandbox":"lab","runtime":"hermes","installed":true,"login":"enc
         assert_eq!(error.code, ErrorCode::BadMessage);
         assert!(error.message.starts_with("File 2:"), "{error:?}");
         assert!(
+            error.message.contains("staged file:"),
+            "expected staged-input attribution for source read failure, got {error:?}"
+        );
+        assert!(
+            !error.message.contains("shared held file storage failed"),
+            "source read failure must not blame shared storage: {error:?}"
+        );
+        assert!(
             error.message.contains("synthetic read failure"),
             "{error:?}"
         );
@@ -12160,7 +12182,18 @@ printf '%s\n' '{"sandbox":"lab","runtime":"hermes","installed":true,"login":"enc
         };
         assert_eq!(error.of.as_ref().unwrap().as_str(), "write-fail");
         assert_eq!(error.code, ErrorCode::Internal);
-        assert!(error.message.starts_with("File 2:"), "{error:?}");
+        assert!(
+            error.message.starts_with("Files 1-2:"),
+            "expected affected file range for shared destination write failure, got {error:?}"
+        );
+        assert!(
+            error.message.contains("shared held file storage failed"),
+            "expected shared storage attribution for destination write failure, got {error:?}"
+        );
+        assert!(
+            !error.message.contains("staged file"),
+            "destination write failure must not blame staged input: {error:?}"
+        );
         assert!(
             error.message.contains("synthetic write failure"),
             "{error:?}"
@@ -12168,6 +12201,257 @@ printf '%s\n' '{"sandbox":"lab","runtime":"hermes","installed":true,"login":"enc
         assert!(!error.message.contains("/private"));
         assert_eq!(current(), prior);
         assert_eq!(dir_entries(), before_files);
+        drop(_hook);
+
+        let _single_write_hook = held_attachments::install_test_hook(
+            &held_dir,
+            held_attachments::TestHook::FailWrite {
+                target_index: 0,
+                seen: 0,
+            },
+        );
+        report_held_sync_tasks(
+            &mut writer,
+            "write-fail-single",
+            FromPlugin::HeldTaskAttachments(HeldTaskAttachmentSnapshot {
+                base_revision: 2,
+                task: task.task.clone(),
+                files: vec![ready("first.txt")],
+                snapshot: snapshot(3, vec![task_with_ask(3, "New single question?")]),
+            }),
+        );
+        let mut line = Vec::new();
+        reports.read_until(b'\n', &mut line).unwrap();
+        let FromBridge::Error(error) = decode_from_bridge(&line).unwrap().body else {
+            panic!("expected correlated refusal for write-fail-single");
+        };
+        assert_eq!(error.of.as_ref().unwrap().as_str(), "write-fail-single");
+        assert_eq!(error.code, ErrorCode::Internal);
+        assert!(error.message.starts_with("File 1:"), "{error:?}");
+        assert!(
+            error.message.contains("shared held file storage failed"),
+            "{error:?}"
+        );
+        assert!(!error.message.contains("staged file"), "{error:?}");
+        assert!(
+            error.message.contains("synthetic write failure"),
+            "{error:?}"
+        );
+        assert!(!error.message.contains("/private"));
+        assert_eq!(current(), prior);
+        assert_eq!(dir_entries(), before_files);
+        drop(_single_write_hook);
+
+        let _create_hook = held_attachments::install_test_hook(
+            &held_dir,
+            held_attachments::TestHook::FailCreate {
+                target_index: 1,
+                seen: 0,
+            },
+        );
+        report_held_sync_tasks(
+            &mut writer,
+            "create-fail",
+            FromPlugin::HeldTaskAttachments(HeldTaskAttachmentSnapshot {
+                base_revision: 2,
+                task: task.task.clone(),
+                files: vec![ready("first.txt"), ready("second.txt")],
+                snapshot: snapshot(3, vec![task_with_ask(3, "New create question?")]),
+            }),
+        );
+        let mut line = Vec::new();
+        reports.read_until(b'\n', &mut line).unwrap();
+        let FromBridge::Error(error) = decode_from_bridge(&line).unwrap().body else {
+            panic!("expected correlated refusal for create-fail");
+        };
+        assert_eq!(error.of.as_ref().unwrap().as_str(), "create-fail");
+        assert_eq!(error.code, ErrorCode::Internal);
+        assert!(error.message.starts_with("Files 1-2:"), "{error:?}");
+        assert!(
+            error.message.contains("shared held file storage failed"),
+            "{error:?}"
+        );
+        assert!(!error.message.contains("staged file"), "{error:?}");
+        assert!(
+            error.message.contains("synthetic create failure"),
+            "{error:?}"
+        );
+        assert!(!error.message.contains("/private"));
+        assert_eq!(current(), prior);
+        assert_eq!(dir_entries(), before_files);
+        drop(_create_hook);
+
+        request_held_sync(&mut device, synced_seq);
+        let frames = collect_until_synced(&mut device);
+        assert!(
+            !frames
+                .iter()
+                .any(|frame| matches!(frame, ToDevice::HeldTask { .. } | ToDevice::Message(_))),
+            "failed submission must not publish a held ask: {frames:?}"
+        );
+        assert!(
+            frames
+                .iter()
+                .any(|frame| matches!(frame, ToDevice::Synced { seq } if *seq == synced_seq)),
+            "failed submission must not advance sync seq: {frames:?}"
+        );
+        assert!(
+            frames.iter().any(|frame| matches!(
+                frame,
+                ToDevice::HeldTasksSyncItem { held_task, .. } if held_task == &prior
+            )),
+            "sync must preserve prior held ask: {frames:?}"
+        );
+    }
+
+    #[test]
+    fn held_attachment_submission_missing_dir_create_failure_reports_shared_storage() {
+        use enclos_protocol::held_task::{
+            DecisionOwner, HeldTaskAsk, HeldTaskAttachmentSnapshot, HeldTaskFile, HoldEpisode,
+            HoldSnapshot,
+        };
+        use enclos_protocol::plugin::ErrorCode;
+
+        let folder = tempfile::tempdir().unwrap();
+        let inbox = folder.path().join(".enclos-app/media");
+        std::fs::create_dir_all(&inbox).unwrap();
+        let bridge = bridge(inbox.parent().unwrap());
+        let store = Store::open(&bridge.store).unwrap();
+        store.set_host(PERSON).unwrap();
+        let (mut reports, mut writer) = held_sync_reporter(
+            &bridge,
+            vec![
+                Capability::HeldTasks,
+                Capability::HeldTaskDecisions,
+                Capability::HoldEpisodes,
+                Capability::HeldTaskAttachmentsV1,
+            ],
+        );
+        let mut task = held_task_fixture("t_dir_fail", "Dir create failure");
+        task.decision_owner = Some(DecisionOwner::Person);
+        task.episode = Some(Ok(HoldEpisode {
+            id: task.revision.clone(),
+            started_at: now(),
+            reminder_eligible: false,
+        }));
+        let snapshot = |revision, tasks| HoldSnapshot {
+            revision,
+            observed_at: now(),
+            truncated: false,
+            tasks,
+        };
+        let task_with_ask = |asked, decision: &str| {
+            let mut task = task.clone();
+            task.ask = Some(HeldTaskAsk {
+                decision: decision.into(),
+                blocked: "Waiting on review".into(),
+                choices: vec!["First".into(), "Second".into()],
+                recommended: None,
+                settled: false,
+                asked: Some(asked),
+                attachments: vec![],
+            });
+            task
+        };
+        report_held_sync_tasks(
+            &mut writer,
+            "prior",
+            FromPlugin::HeldTaskSnapshot(snapshot(1, vec![task_with_ask(1, "Prior question?")])),
+        );
+        expect_held_sync_report_ack(&mut reports, "prior");
+        let current = || {
+            store
+                .held_task("lab/main", task.task.as_str())
+                .unwrap()
+                .unwrap()
+                .info
+        };
+        let prior = current();
+        let held_dir = held_attachments::directory(&bridge.hub);
+        assert!(!held_dir.exists());
+
+        let phone = paired(&bridge, "n-pixel");
+        let (mut device, _) = connect_with(
+            &bridge,
+            &phone,
+            PERSON,
+            vec![
+                Capability::HeldTasksSyncV1,
+                Capability::HeldTaskAttachmentsV1,
+            ],
+        );
+        request_held_sync(&mut device, 0);
+        let initial_frames = collect_until_synced(&mut device);
+        let synced_seq = initial_frames
+            .iter()
+            .find_map(|frame| match frame {
+                ToDevice::Synced { seq } => Some(*seq),
+                _ => None,
+            })
+            .expect("initial sync seq");
+
+        let ready = |name: &str| {
+            HeldTaskFile::Ready(OutAttachment {
+                file: name.into(),
+                mime: "text/plain".into(),
+                name: format!("/private/staged/{name}"),
+                size: 0,
+            })
+        };
+        for name in ["first.txt", "second.txt"] {
+            std::fs::write(inbox.join(name), name.repeat(128)).unwrap();
+        }
+        let _hook = held_attachments::install_test_hook(
+            &held_dir,
+            held_attachments::TestHook::FailDirCreate,
+        );
+        for (request, staged, expected_prefix) in [
+            ("dir-create-single", vec![ready("first.txt")], "File 1:"),
+            (
+                "dir-create-multi",
+                vec![ready("first.txt"), ready("second.txt")],
+                "Files 1-2:",
+            ),
+        ] {
+            report_held_sync_tasks(
+                &mut writer,
+                request,
+                FromPlugin::HeldTaskAttachments(HeldTaskAttachmentSnapshot {
+                    base_revision: 1,
+                    task: task.task.clone(),
+                    files: staged,
+                    snapshot: snapshot(2, vec![task_with_ask(2, "New question?")]),
+                }),
+            );
+            let mut line = Vec::new();
+            reports.read_until(b'\n', &mut line).unwrap();
+            let FromBridge::Error(error) = decode_from_bridge(&line).unwrap().body else {
+                panic!("expected correlated refusal for {request}");
+            };
+            assert_eq!(error.of.as_ref().unwrap().as_str(), request);
+            assert_eq!(error.code, ErrorCode::Internal);
+            assert!(
+                error.message.starts_with(expected_prefix),
+                "expected affected file prefix {expected_prefix:?}, got {error:?}"
+            );
+            assert!(
+                error.message.contains("shared held file storage failed"),
+                "expected shared storage attribution, got {error:?}"
+            );
+            assert!(
+                !error.message.contains("staged file"),
+                "directory creation failure must not blame staged input: {error:?}"
+            );
+            assert!(
+                error
+                    .message
+                    .contains("synthetic directory creation failure"),
+                "{error:?}"
+            );
+            assert!(!error.message.contains("/private"));
+            assert!(!held_dir.exists());
+            assert_eq!(current(), prior);
+        }
 
         request_held_sync(&mut device, synced_seq);
         let frames = collect_until_synced(&mut device);
