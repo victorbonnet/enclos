@@ -280,6 +280,16 @@ fn known(capabilities: Vec<Capability>) -> Vec<Capability> {
 #[cfg(test)]
 type ReceivedHook = Box<dyn Fn(&FromDevice) + Send>;
 
+/// Test-only: what a test runs right after [`Hub::deliver_host_fitting`] takes
+/// its SQLite host+devices snapshot, before recipient selection and enqueue.
+#[cfg(test)]
+type HostSnapshotHook = Box<dyn Fn() + Send>;
+
+/// Test-only: what a test runs at host-scoped inventory delivery time on a
+/// connection's session thread, given `(device_id, generation)`.
+#[cfg(test)]
+type HostDeliveryHook = Arc<dyn Fn(&str, u64) + Send + Sync>;
+
 /// What every connection shares.
 struct Hub {
     transport: Transport,
@@ -375,6 +385,9 @@ struct Hub {
     /// Connected devices: who they speak for, where to send, and which
     /// connection that is (a phone that reconnects has two for a while).
     devices: Mutex<HashMap<String, Route>>,
+    /// Authenticated `(noise_key, device_key, generation)` for each connected
+    /// device, kept in lockstep with `devices` under the `devices` lock.
+    device_keys: Mutex<HashMap<String, (Vec<u8>, Vec<u8>, u64)>>,
     /// Revisions last observed by the cross-process presentation watcher.
     presentation_revisions: Mutex<HashMap<String, (u64, i64)>>,
     /// Connections not yet authenticated.
@@ -403,6 +416,21 @@ struct Hub {
     /// what the bridge holds in exactly that window. `None` in a run.
     #[cfg(test)]
     received: Mutex<Option<ReceivedHook>>,
+    /// Test-only: called right after `Store::host_devices` inside
+    /// [`Hub::deliver_host_fitting`], so a test can probe whether the route
+    /// registry is already locked before the snapshot. `None` in a run.
+    #[cfg(test)]
+    after_host_snapshot: Mutex<Option<HostSnapshotHook>>,
+    /// Test-only: called in [`send_host_scoped_frame`] right after preparing
+    /// the plaintext frame and right before [`Hub::host_delivery_authorized`],
+    /// with no hub or SQLite locks held. `None` in a run.
+    #[cfg(test)]
+    before_host_delivery: Mutex<Option<HostDeliveryHook>>,
+    /// Test-only: called in [`send_host_scoped_frame`] right after
+    /// `link.send_prepared` succeeds, with no hub or SQLite locks held. `None`
+    /// in a run.
+    #[cfg(test)]
+    after_host_delivery: Mutex<Option<HostDeliveryHook>>,
     silence: Duration,
     /// The key the bridge signs each runtime-approval decision with (ADR
     /// 0060), which the plugin checks; without it the bridge
@@ -469,9 +497,12 @@ impl Hub {
             };
             match host.sandboxes_looked_up() {
                 Some(Ok(listed)) => {
-                    hub.log_release_notes(&person, &listed.notes);
                     let sandboxes = listed.sandboxes;
-                    hub.deliver_fitting(&person, ToDevice::SandboxesList { sandboxes });
+                    if let Some(host_person) =
+                        hub.deliver_host_fitting(ToDevice::SandboxesList { sandboxes })
+                    {
+                        hub.log_release_notes(&host_person, &listed.notes);
+                    }
                 }
                 // The device keeps the list it has; the host's log says why.
                 Some(Err(why)) => hub.log_release_notes(&person, &[why]),
@@ -585,9 +616,12 @@ impl Hub {
                 .expect("provisioning request checked")
                 .sandboxes()
             {
-                hub.log_release_notes(&person, &listed.notes);
                 let sandboxes = listed.sandboxes;
-                hub.deliver_fitting(&person, ToDevice::SandboxesList { sandboxes });
+                if let Some(host_person) =
+                    hub.deliver_host_fitting(ToDevice::SandboxesList { sandboxes })
+                {
+                    hub.log_release_notes(&host_person, &listed.notes);
+                }
             }
             if let Ok(store) = hub.store() {
                 let _ = store.log(
@@ -934,6 +968,7 @@ impl Hub {
             stops: Mutex::new(HashSet::new()),
             generations: AtomicU64::new(0),
             devices: Mutex::new(HashMap::new()),
+            device_keys: Mutex::new(HashMap::new()),
             presentation_revisions: Mutex::new(HashMap::new()),
             waiting: AtomicUsize::new(0),
             waiting_callers: Mutex::new(HashMap::new()),
@@ -945,6 +980,12 @@ impl Hub {
             audience: Mutex::new(None),
             #[cfg(test)]
             received: Mutex::new(None),
+            #[cfg(test)]
+            after_host_snapshot: Mutex::new(None),
+            #[cfg(test)]
+            before_host_delivery: Mutex::new(None),
+            #[cfg(test)]
+            after_host_delivery: Mutex::new(None),
             silence,
             approval_key: None,
             push: None,
@@ -1213,6 +1254,125 @@ impl Hub {
                 let _ = sender.send(message.clone());
             }
         }
+    }
+
+    /// Sends `body` to the currently authorized connected devices of the
+    /// then-current host person when it fits one device-leg message; else
+    /// none. Fails closed when the store or host authority snapshot cannot be
+    /// read. Returns the resolved host person from that same snapshot.
+    ///
+    /// Enqueue ordering: `self.devices` and `self.device_keys` are locked in
+    /// that order (matching connection registration and teardown) BEFORE the
+    /// single SQLite statement in [`Store::host_devices`] reads host identity
+    /// and all paired devices (including `noise_key` and `device_key`) from
+    /// one committed snapshot, and both locks are retained through recipient
+    /// selection and enqueue so routes registered after the snapshot do not
+    /// receive the earlier refresh.
+    ///
+    /// Delivery ordering: queuing into a session's outbox is not delivery.
+    /// Before writing any queued host-scoped inventory frame (`SandboxesList`)
+    /// to the transport, [`send_host_scoped_frame`] re-checks both route
+    /// generation/keys and a fresh single-statement SQLite snapshot via
+    /// [`Hub::host_delivery_authorized`] immediately before encrypting and
+    /// sending the prepared frame, suppressing the frame if host or device
+    /// authority or route generation changed before the delivery-time snapshot.
+    pub(super) fn deliver_host_fitting(&self, body: ToDevice) -> Option<String> {
+        let Ok(store) = self.store() else {
+            return None;
+        };
+        let devices = self.devices.lock().unwrap_or_else(crate::bridge::poisoned);
+        let device_keys = self
+            .device_keys
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned);
+        let Ok(Some((host_person, paired))) = store.host_devices() else {
+            return None;
+        };
+        #[cfg(test)]
+        if let Some(hook) = self
+            .after_host_snapshot
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned)
+            .as_ref()
+        {
+            hook();
+        }
+        if !agent_names::agent_message_fits(&body).unwrap_or(false) {
+            return Some(host_person);
+        }
+        for (device_id, (owner, sender, generation)) in devices.iter() {
+            if owner == &host_person
+                && device_keys
+                    .get(device_id)
+                    .is_some_and(|(noise_key, device_key, key_gen)| {
+                        key_gen == generation
+                            && paired.iter().any(|d| {
+                                d.id == *device_id
+                                    && d.person == host_person
+                                    && d.noise_key == *noise_key
+                                    && d.device_key == *device_key
+                            })
+                    })
+            {
+                let _ = sender.send(body.clone());
+            }
+        }
+        Some(host_person)
+    }
+
+    /// Rechecks host identity, paired device keys, and active route generation
+    /// at actual delivery time, immediately before writing a queued
+    /// host-scoped inventory frame to the transport.
+    ///
+    /// Locks `self.devices` then `self.device_keys` (matching connection
+    /// registration, teardown, and [`Hub::deliver_host_fitting`]) before
+    /// reading the single-statement SQLite snapshot in
+    /// [`Store::host_device_authority`], and releases all locks before socket
+    /// I/O so stalled transport never holds a global lock or blocks SQLite
+    /// writers. Fails closed on missing generation, store error, or any
+    /// mismatch in host person, device person, `noise_key`, `device_key`, or
+    /// route generation.
+    fn host_delivery_authorized(
+        &self,
+        store: &Store,
+        device: &Device,
+        person: &str,
+        generation: Option<u64>,
+    ) -> bool {
+        let Some(generation) = generation else {
+            return false;
+        };
+        let devices = self.devices.lock().unwrap_or_else(crate::bridge::poisoned);
+        let device_keys = self
+            .device_keys
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned);
+        let route_matches = devices
+            .get(&device.id)
+            .is_some_and(|(owner, _, route_gen)| owner == person && *route_gen == generation);
+        if !route_matches {
+            return false;
+        }
+        let keys_match =
+            device_keys
+                .get(&device.id)
+                .is_some_and(|(noise_key, device_key, key_gen)| {
+                    *key_gen == generation
+                        && *noise_key == device.noise_key
+                        && *device_key == device.device_key
+                });
+        if !keys_match {
+            return false;
+        }
+        let Ok((host_person, paired)) = store.host_device_authority(&device.id) else {
+            return false;
+        };
+        host_person.as_deref() == Some(person)
+            && paired.is_some_and(|d| {
+                d.person == person
+                    && d.noise_key == device.noise_key
+                    && d.device_key == device.device_key
+            })
     }
 
     /// Sends `message`, which is about `agent`, to the connected devices of
@@ -3642,6 +3802,13 @@ fn connection(
         let mut devices = hub.devices.lock().unwrap_or_else(crate::bridge::poisoned);
         hub.question_device_capabilities(&device.id, &device_capabilities);
         devices.insert(device.id.clone(), (person.clone(), sender, this));
+        hub.device_keys
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned)
+            .insert(
+                device.id.clone(),
+                (device.noise_key.clone(), device.device_key.clone(), this),
+            );
         let mut pause_devices = hub
             .pause_devices
             .lock()
@@ -3656,12 +3823,27 @@ fn connection(
         .get_ref()
         .set_read_timeout(Some(Duration::from_millis(200)))
         .map_err(|e| e.to_string())?;
-    let ended = run_session(hub, &store, &mut link, &device, &person, &outbox);
+    let ended = run_session_for_route(
+        hub,
+        &store,
+        &mut link,
+        &device,
+        &person,
+        Some(this),
+        &outbox,
+    );
     {
         // Only this connection's route: the device may have connected again
         let mut devices = hub.devices.lock().unwrap_or_else(crate::bridge::poisoned);
         if devices.get(&device.id).map(|d| d.2) == Some(this) {
             devices.remove(&device.id);
+            let mut device_keys = hub
+                .device_keys
+                .lock()
+                .unwrap_or_else(crate::bridge::poisoned);
+            if device_keys.get(&device.id).map(|k| k.2) == Some(this) {
+                device_keys.remove(&device.id);
+            }
             hub.question_device_capabilities(&device.id, &[]);
             let mut pause_devices = hub
                 .pause_devices
@@ -3853,12 +4035,25 @@ fn cut_off(link: &mut Link) -> String {
     UNPAIRED.to_owned()
 }
 
+#[cfg(test)]
 fn run_session(
     hub: &Arc<Hub>,
     store: &Store,
     link: &mut Link,
     device: &Device,
     person: &str,
+    outbox: &Receiver<ToDevice>,
+) -> Result<(), String> {
+    run_session_for_route(hub, store, link, device, person, None, outbox)
+}
+
+fn run_session_for_route(
+    hub: &Arc<Hub>,
+    store: &Store,
+    link: &mut Link,
+    device: &Device,
+    person: &str,
+    generation: Option<u64>,
     outbox: &Receiver<ToDevice>,
 ) -> Result<(), String> {
     // The newest `seq` of the person's messages this connection sent, once
@@ -3875,7 +4070,9 @@ fn run_session(
         if !still_paired(store, device)? {
             return Err(cut_off(link));
         }
-        drain(hub, store, link, &device.id, person, outbox, &mut sent)?;
+        drain(
+            hub, store, link, device, person, generation, outbox, &mut sent,
+        )?;
         let message = match link.receive() {
             Ok(Some(message)) => message,
             Ok(None) => continue,
@@ -4081,7 +4278,9 @@ fn run_session(
                             link.send(ToDevice::Error(error))?;
                         } else {
                             // After the echo, which the outbox holds
-                            drain(hub, store, link, &device.id, person, outbox, &mut sent)?;
+                            drain(
+                                hub, store, link, device, person, generation, outbox, &mut sent,
+                            )?;
                             link.send(ToDevice::HeldTaskResult {
                                 of: message.id,
                                 held_task: card,
@@ -4436,7 +4635,9 @@ fn run_session(
                     SendWait::ForRestart,
                 )? {
                     // After the echo, which the outbox holds
-                    drain(hub, store, link, &device.id, person, outbox, &mut sent)?;
+                    drain(
+                        hub, store, link, device, person, generation, outbox, &mut sent,
+                    )?;
                     link.send(answer)?;
                 }
             }
@@ -4450,7 +4651,9 @@ fn run_session(
                 let answer = incoming::part(hub, store, device, &mut upload, message.id, part)?;
                 if let Some(answer) = answer {
                     // After the echo, which the outbox holds
-                    drain(hub, store, link, &device.id, person, outbox, &mut sent)?;
+                    drain(
+                        hub, store, link, device, person, generation, outbox, &mut sent,
+                    )?;
                     link.send(answer)?;
                 }
             }
@@ -4478,7 +4681,9 @@ fn run_session(
                     Ok(()) => {
                         // Its `conversation.deleted`, in this device's outbox
                         // with the others', precede the `ack`.
-                        drain(hub, store, link, &device.id, person, outbox, &mut sent)?;
+                        drain(
+                            hub, store, link, device, person, generation, outbox, &mut sent,
+                        )?;
                         link.send(ToDevice::Ack { of: message.id })?;
                     }
                     Err(mut error) => {
@@ -4629,7 +4834,9 @@ fn run_session(
                 };
                 sent = Some(sent.map_or(shown, |s| s.max(shown)));
                 if link.held_tasks_sync {
-                    send_held_tasks_sync(hub, store, link, device, person, outbox, &mut sent)?;
+                    send_held_tasks_sync(
+                        hub, store, link, device, person, generation, outbox, &mut sent,
+                    )?;
                 }
                 link.send(ToDevice::Synced { seq: cursor.synced })?;
             }
@@ -4706,8 +4913,9 @@ fn drain(
     hub: &Hub,
     store: &Store,
     link: &mut Link,
-    device: &str,
+    device: &Device,
     person: &str,
+    generation: Option<u64>,
     outbox: &Receiver<ToDevice>,
     sent: &mut Option<i64>,
 ) -> Result<(), String> {
@@ -4722,7 +4930,7 @@ fn drain(
                             hub,
                             store,
                             link,
-                            device,
+                            &device.id,
                             person,
                             after,
                             !link.held_tasks_sync,
@@ -4731,7 +4939,77 @@ fn drain(
                     );
                 }
             }
-            other => link.send(other)?,
+            other => deliver_outbox_frame(hub, store, link, device, person, generation, other)?,
+        }
+    }
+    Ok(())
+}
+
+/// Sends a non-message frame drained from a connection's outbox, re-authorizing
+/// host-scoped inventory frames at actual delivery time.
+fn deliver_outbox_frame(
+    hub: &Hub,
+    store: &Store,
+    link: &mut Link,
+    device: &Device,
+    person: &str,
+    generation: Option<u64>,
+    frame: ToDevice,
+) -> Result<(), String> {
+    match frame {
+        body @ ToDevice::SandboxesList { .. } => {
+            send_host_scoped_frame(hub, store, link, device, person, generation, body)
+        }
+        other => link.send(other),
+    }
+}
+
+/// Authorizes a queued host-scoped inventory frame at the delivery-time
+/// snapshot before sending.
+///
+/// The plaintext envelope is prepared before the delivery-time authority check
+/// so a rejected delivery mutates no Noise transport state and writes no bytes.
+/// [`Hub::host_delivery_authorized`] checks the registered route generation,
+/// authenticated device keys, and a single-statement SQLite snapshot of host
+/// identity and paired device keys, then releases all locks before
+/// `link.send_prepared` so stalled transport never holds a global lock or
+/// blocks SQLite writers.
+fn send_host_scoped_frame(
+    hub: &Hub,
+    store: &Store,
+    link: &mut Link,
+    device: &Device,
+    person: &str,
+    generation: Option<u64>,
+    body: ToDevice,
+) -> Result<(), String> {
+    let body = for_device(body, link.task_events);
+    let id = MessageId::new(new_id().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    let plain = encode_line(&Envelope::new(id, body));
+    #[cfg(test)]
+    if let Some(generation) = generation {
+        let hook = hub
+            .before_host_delivery
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned)
+            .clone();
+        if let Some(hook) = hook {
+            hook(&device.id, generation);
+        }
+    }
+    if !hub.host_delivery_authorized(store, device, person, generation) {
+        return Ok(());
+    }
+    link.send_prepared(&plain)?;
+    #[cfg(test)]
+    if let Some(generation) = generation {
+        let hook = hub
+            .after_host_delivery
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned)
+            .clone();
+        if let Some(hook) = hook {
+            hook(&device.id, generation);
         }
     }
     Ok(())
@@ -5027,6 +5305,7 @@ fn send_held_tasks_sync(
     link: &mut Link,
     device: &Device,
     person: &str,
+    generation: Option<u64>,
     outbox: &Receiver<ToDevice>,
     sent: &mut Option<i64>,
 ) -> Result<(), String> {
@@ -5055,7 +5334,7 @@ fn send_held_tasks_sync(
                     );
                 }
             }
-            other => link.send(other)?,
+            other => deliver_outbox_frame(hub, store, link, device, person, generation, other)?,
         }
     }
     if let Some(why) = &incomplete {

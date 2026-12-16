@@ -64,7 +64,16 @@ impl Hub {
         capabilities
     }
 
-    /// Recheck the host's current person and both keys of this paired device.
+    /// Recheck the host's current person and both keys of this paired device
+    /// from one coherent SQLite snapshot.
+    ///
+    /// An early host-person mismatch check rejects before reading `devices`,
+    /// preserving `NotAllowed` when the host identity already mismatches even
+    /// if `devices` is unavailable. Only a mismatch rejects early; when it
+    /// matches, the single SQLite statement in [`Store::host_device_authority`]
+    /// remains the sole grant decision and linearization point, so host or
+    /// device changes across the two reads can never authorize incorrectly.
+    ///
     /// Database details stay on the host, including before authority is established.
     pub(super) fn host_authority(
         &self,
@@ -79,14 +88,21 @@ impl Hub {
                 "The host's device access could not be checked. Try again later.".to_owned(),
             )
         };
-        if store.host_person().map_err(internal)?.as_deref() != Some(person) {
-            return Err((
+        let host_mismatch = || {
+            (
                 ErrorCode::NotAllowed,
                 "Only the host's person can use this operation. The host's identity must be known."
                     .to_owned(),
-            ));
+            )
+        };
+        if store.host_person().map_err(internal)?.as_deref() != Some(person) {
+            return Err(host_mismatch());
         }
-        if store.device(&device.id).map_err(internal)?.is_none_or(|d| {
+        let (host_person, paired) = store.host_device_authority(&device.id).map_err(internal)?;
+        if host_person.as_deref() != Some(person) {
+            return Err(host_mismatch());
+        }
+        if paired.is_none_or(|d| {
             d.person != person
                 || d.noise_key != device.noise_key
                 || d.device_key != device.device_key
@@ -118,5 +134,61 @@ mod tests {
             device_actor("alice@example.com", "d-1", Some("r-1")).user,
             "alice@example.com (device d-1, request r-1)"
         );
+    }
+
+    #[test]
+    fn host_authority_rejects_host_mismatch_even_when_devices_table_is_unavailable() {
+        use crate::bridge::server::{Hub, SILENCE};
+        use crate::bridge::transport::Transport;
+        use crate::layout::Layout;
+
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::new(
+            Transport::Tailscale,
+            std::sync::Arc::new(|_| Err("unused".into())),
+            dir.path().join("bridge.db"),
+            Layout::at(dir.path().join("enclos")),
+            vec![7; 32],
+            vec![],
+            Some("alice".into()),
+            SILENCE,
+        );
+        let store = hub.store().unwrap();
+        let device = Device {
+            id: "phone".into(),
+            name: "Phone".into(),
+            person: "alice".into(),
+            noise_key: vec![1; 32],
+            device_key: vec![2; 32],
+            push_key: vec![],
+            push_token: None,
+            paired: 0,
+            seen: None,
+            node: None,
+        };
+        store.add_device(&device).unwrap();
+        assert!(hub.host_authority(&store, &device, "alice").is_ok());
+
+        let db = rusqlite::Connection::open(&hub.store_path).unwrap();
+        db.execute("DROP TABLE devices", []).unwrap();
+
+        let (code, message) = hub.host_authority(&store, &device, "guest").unwrap_err();
+        assert_eq!(code, ErrorCode::NotAllowed);
+        assert!(!message.contains("devices"));
+
+        let (code, message) = hub.host_authority(&store, &device, "alice").unwrap_err();
+        assert_eq!(code, ErrorCode::Internal);
+        assert!(!message.contains("devices"));
+
+        db.execute("DELETE FROM settings WHERE name = 'host_person'", [])
+            .unwrap();
+        let (code, message) = hub.host_authority(&store, &device, "alice").unwrap_err();
+        assert_eq!(code, ErrorCode::NotAllowed);
+        assert!(!message.contains("devices"));
+
+        db.execute("DROP TABLE settings", []).unwrap();
+        let (code, message) = hub.host_authority(&store, &device, "guest").unwrap_err();
+        assert_eq!(code, ErrorCode::Internal);
+        assert!(!message.contains("settings"));
     }
 }
