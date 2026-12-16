@@ -7289,11 +7289,9 @@ fn a_failed_installer_keeps_the_created_settings_and_the_retry_writes_nothing_in
         );
         assert!(!end.installed);
         assert_eq!(end.record_left.as_deref(), Some(record.as_path()));
-        let note = end.record_left_note(&lab.name).unwrap();
-        assert!(
-            note.contains("runs the installer again without creating or changing them"),
-            "{note}"
-        );
+        let note = end.record_left_note().unwrap();
+        assert!(note.contains(&record.display().to_string()), "{note}");
+        assert!(!note.contains("runs the installer again"), "{note}");
         assert_eq!(lab.runtime(), None);
         assert!(!lab.allows("registry.npmjs.org"));
         let left = std::fs::read_to_string(&record).unwrap();
@@ -8583,8 +8581,8 @@ fn a_fresh_install_creates_nothing_beside_a_running_session() {
 
 /// The installer ran, then recording the runtime fails: no destination of
 /// the runtime is in force with no runtime, as none was allowed before
-/// recording. The `created` record stays, and a retry installs without
-/// writing the settings again.
+/// recording. The `created` record stays, so the error gives the stop-first
+/// guidance before a person continues in a different sandbox.
 #[test]
 fn a_runtime_record_that_cannot_be_written_leaves_no_destination_in_force() {
     let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
@@ -8614,6 +8612,18 @@ fn a_runtime_record_that_cannot_be_written_leaves_no_destination_in_force() {
     );
     assert!(
         err.to_string().contains("that says enclos created them"),
+        "{err}"
+    );
+    assert!(
+        err.to_string()
+            .contains(&crate::engine::interrupted_install_guidance(
+                &lab.name,
+                RuntimeKind::OpenClaw
+            )),
+        "{err}"
+    );
+    assert!(
+        !err.to_string().contains("runs the installer again"),
         "{err}"
     );
     assert!(String::from_utf8_lossy(&std::fs::read(&record).unwrap()).ends_with("phase=created\n"));

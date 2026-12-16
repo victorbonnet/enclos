@@ -173,7 +173,7 @@ pub fn run(
     // A failed fresh install keeps the settings enclos created and their
     // record; include that context before the shared recovery instructions.
     let left = end
-        .record_left_note(&sandbox)
+        .record_left_note()
         .map(|note| format!(". {note}"))
         .unwrap_or_default();
     if output::json() {
@@ -1049,9 +1049,9 @@ mod tests {
         );
         assert_eq!(shown["fresh_default_kept"], serde_json::Value::Null);
         assert_eq!(shown["fresh_default_unreadable"], serde_json::Value::Null);
-        assert!(end.record_left_note(&sandbox).is_some_and(|note| {
+        assert!(end.record_left_note().is_some_and(|note| {
             note.contains(&record.display().to_string())
-                && note.contains("runs the installer again without creating or changing them")
+                && !note.contains("runs the installer again")
         }));
 
         end.installed = true;

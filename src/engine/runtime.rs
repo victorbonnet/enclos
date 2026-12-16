@@ -138,18 +138,12 @@ impl InstallEnd {
         }
     }
 
-    /// What [`InstallEnd::record_left`] means for the next install, as a
-    /// person reads it: None when no record was left.
-    pub fn record_left_note(&self, name: &SandboxName) -> Option<String> {
+    /// What [`InstallEnd::record_left`] means as a note for the person:
+    /// None when no record was left.
+    pub fn record_left_note(&self) -> Option<String> {
         self.record_left
             .as_deref()
-            .map(|path| {
-                let kind = self.kind;
-                let note = created_record_left_note(kind, path);
-                format!(
-                    "{note}: the next `enclos runtime install {kind} --sandbox {name}` runs the installer again without creating or changing them"
-                )
-            })
+            .map(|path| created_record_left_note(self.kind, path))
     }
 }
 
@@ -167,9 +161,16 @@ pub fn interrupted_install_guidance(name: &SandboxName, kind: RuntimeKind) -> St
         "Leave sandbox `{name}` as it is. First run `enclos sandbox stop {name}` to end any installer still running there. \
          If enclos cannot confirm that the sandbox stopped, do not proceed. \
          Use `enclos sandbox show {name}` to inspect its backend and `enclos policy show {name}` to inspect its policy. \
-         Then create a sandbox under a different name with `enclos sandbox create <new> --template <template>` and install there with `enclos runtime install {kind} --sandbox <new>`. \
-         Policy, secrets and files do not carry over. Use this procedure only for a sandbox that had no agents. Restore for sandboxes with agents is designed separately."
+         Then create a sandbox under a different name with `enclos sandbox create <new> --backend <backend> --template <template>`. Choose its backend and template deliberately; the old policy is not copied. Inspect the new policy with `enclos policy show <new>` and adjust its grants before installing. \
+         Install there with `enclos runtime install {kind} --sandbox <new>`. Policy, secrets and files do not carry over. Use this procedure only for a sandbox that had no agents. Restore for sandboxes with agents is designed separately."
     )
+}
+
+fn with_interrupted_install_guidance(error: Error, name: &SandboxName, kind: RuntimeKind) -> Error {
+    Error::WithContext {
+        what: format!("{error}. {}", interrupted_install_guidance(name, kind)),
+        error: Box::new(error),
+    }
 }
 
 /// What a failed install whose end could not be recorded, for `undo_err`,
@@ -975,6 +976,11 @@ impl Engine {
                     self.discard_installer_receipt(name, &receipt, ops);
                 }
                 let e = self.with_created_note(name, kind, &fresh, e);
+                let e = if spawned {
+                    with_interrupted_install_guidance(e, name, kind)
+                } else {
+                    e
+                };
                 return Err(self.undo_install_after(by, name, kind, &expected_instance_id, e));
             }
         };
@@ -1144,6 +1150,7 @@ impl Engine {
                     true => e,
                     false => {
                         let e = self.with_created_note(name, kind, &fresh, e);
+                        let e = with_interrupted_install_guidance(e, name, kind);
                         self.undo_install_after(by, name, kind, &expected_instance_id, e)
                     }
                 });
