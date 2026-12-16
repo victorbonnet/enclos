@@ -96,6 +96,10 @@ class EnclosAdapter(BasePlatformAdapter):
     # By conversation: a spoken message that came while another turn ran there, whose
     # answer is said only once its own turn starts.
     _spoken_waiting: Optional[dict[str, str]] = None
+    # By conversation: the turn Hermes runs there and its source, and the last spoken
+    # turn whose answer was said, so that one Hermes did not say is told (`_say_final`).
+    _turn_source: Optional[dict[str, Any]] = None
+    _said: Optional[dict[str, str]] = None
     # The spoken turns stopped while their voice clip was transcribed.
     _unheard: Optional[set[str]] = None
     # The spoken turns whose voice clip Hermes is transcribing, by `message.in` id.
@@ -1166,8 +1170,12 @@ class EnclosAdapter(BasePlatformAdapter):
     async def on_processing_start(self, event) -> None:
         self._interrupts.start(event)
         source = getattr(event, "source", None)
-        _spoken_turn_started(self, getattr(event, "message_id", None),
-                             source.get("chat_id") if isinstance(source, dict) else getattr(source, "chat_id", None))
+        chat_id = source.get("chat_id") if isinstance(source, dict) else getattr(source, "chat_id", None)
+        _spoken_turn_started(self, getattr(event, "message_id", None), chat_id)
+        if chat_id is not None and self._spoken_turn(chat_id) is not None:
+            if self._turn_source is None:
+                self._turn_source = {}
+            self._turn_source[str(chat_id)] = source
         native_hook = getattr(super(), "on_processing_start", None)
         if callable(native_hook):
             await native_hook(event)
@@ -1384,9 +1392,43 @@ class EnclosAdapter(BasePlatformAdapter):
         message = protocol.message_out(chat_id, text, of, [{**audio, "mime": mime}], kind="reply", spoken=True)
         if not self._outbox.put(message):
             return SendResult(success=False, error="too many messages waiting for the bridge")
+        if self._said is None:
+            self._said = {}
+        self._said[str(chat_id)] = of
         await self._write(message)
         self._check_title_soon(chat_id)
         return SendResult(success=True, message_id=message["id"])
+
+    async def _say_final(self, chat_id: str, content: str) -> None:
+        """Says the final answer to a spoken turn where Hermes did not: its automatic speech
+        comes before the answer's text, and gives no reason when it makes none. Tried once
+        more with Hermes's own synthesis; the log has why when that makes none either. It
+        never raises: the answer's text goes whatever happens here."""
+        of = self._spoken_turn(chat_id)
+        if of is None or (self._said or {}).get(str(chat_id)) == of:
+            return
+        paths, requested = [], None
+        try:
+            synthesize = getattr(self, "_synthesize_auto_tts", None)
+            if not callable(synthesize):
+                logger.warning("[%s] A spoken turn's answer goes as text: this Hermes has no speech to call", self.name)
+                return
+            paths, requested = await synthesize(content, (self._turn_source or {}).get(str(chat_id)))
+            if not paths:
+                logger.warning("[%s] A spoken turn's answer goes as text: Hermes's speech made no audio (%s)", self.name,
+                               "its provider was asked" if requested else "its text-to-speech is not available")
+                return
+            logger.info("[%s] A spoken turn's answer that Hermes did not say was said by the channel", self.name)
+            for path in paths:
+                await self._send_spoken(chat_id, path, "", of)
+        except Exception:
+            logger.warning("[%s] A spoken turn's answer could not be said; it goes as text", self.name, exc_info=True)
+        finally:
+            for path in {*paths, requested} - {None}:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
 
     def _local_image(self, path: str) -> Optional[str]:
         """A markdown image's file, when it is one Hermes may send: by its path,
@@ -1453,6 +1495,8 @@ class EnclosAdapter(BasePlatformAdapter):
         # Hermes about one of its tasks (its kanban ping): a task line, with
         # the task as the board has it (ADR 0071).
         event = None if literal_approval or notice or reply_to or routine else await self._task_event(chat_id, content)
+        if not (literal_approval or routine or notice or event) and (metadata or {}).get("notify"):
+            await self._say_final(chat_id, content)
         message = protocol.message_out(chat_id, content, reply_to, kind="status" if notice else None,
                                        task_event=event, routine=routine)
         # A part of a runtime approval held as text (`questions.Manager._send_held`): kept

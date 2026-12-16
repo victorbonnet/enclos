@@ -1244,6 +1244,58 @@ class AdapterTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.adapter._spoken_waiting)
         writer.close()
 
+    async def test_a_final_answer_hermes_did_not_say_is_said_by_the_channel(self):
+        reader, writer = await self.bridge()
+        await self.spoken_hello(reader, writer)
+        writer.write(line("message.in", conversation="c-1", person="alice@example.com", text="Catch me up.", spoken=True))
+        await writer.drain()
+        await self.frames(reader, 1)
+        [event] = self.adapter.received
+        await self.adapter.on_processing_start(event)
+        asked = []
+
+        async def synthesize(text, source=None):
+            asked.append((text, source))
+            path = self.audio("final.mp3")
+            return [path], path
+        self.adapter._synthesize_auto_tts = synthesize
+        # What the agent says on the way is not its answer
+        await self.adapter.send("c-1", "Looking.")
+        [way] = await self.frames(reader, 1)
+        self.assertEqual((way["text"], asked), ("Looking.", []))
+        await self.adapter.send("c-1", "All done.", metadata={"notify": True})
+        said, text = await self.frames(reader, 2)
+        self.assertEqual((said["spoken"], said["text"], said["reply_to"]), (True, "", event.message_id))
+        self.assertEqual(text["text"], "All done.")
+        self.assertEqual(asked, [("All done.", event.source)])
+        # Said once: the rest of a long answer, or one Hermes said itself, is not said again
+        await self.adapter.send("c-1", "And more.", metadata={"notify": True})
+        [more] = await self.frames(reader, 1)
+        self.assertEqual((more["text"], len(asked)), ("And more.", 1))
+        writer.close()
+
+    async def test_an_answer_no_speech_can_be_made_of_goes_as_text_and_the_log_says_why(self):
+        reader, writer = await self.bridge()
+        await self.spoken_hello(reader, writer)
+
+        async def none(text, source=None):
+            return [], None
+
+        async def fails(text, source=None):
+            raise RuntimeError("no speech")
+        for synthesize, why in ((none, "text-to-speech is not available"), (fails, "could not be said")):
+            writer.write(line("message.in", conversation="c-1", person="alice@example.com", text="Catch me up.", spoken=True))
+            await writer.drain()
+            await self.frames(reader, 1)
+            self.adapter._synthesize_auto_tts = synthesize
+            with self.assertLogs(level="WARNING") as logs:
+                await self.adapter.send("c-1", "All done.", metadata={"notify": True})
+            self.assertIn(why, "".join(logs.output))
+            [text] = await self.frames(reader, 1)
+            self.assertEqual(text["text"], "All done.")
+            self.assertNotIn("spoken", text)
+        writer.close()
+
     async def test_a_spoken_turn_is_said_to_its_end_while_a_second_one_waits(self):
         reader, writer = await self.bridge()
         await self.spoken_hello(reader, writer)
