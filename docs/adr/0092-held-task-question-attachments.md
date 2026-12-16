@@ -1,6 +1,8 @@
-# Held-task question attachments: small first version
-
+---
 status: proposed
+---
+
+# Held-task question attachments: small first version
 
 ## Decision
 
