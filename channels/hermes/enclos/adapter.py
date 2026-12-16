@@ -287,11 +287,27 @@ class EnclosAdapter(BasePlatformAdapter):
                 # A pass a stop gave up waiting for is still running: restarted after that
                 # stop, this waits for it rather than start a second beside it.
                 if self._incoming_cleanup_pass is None or self._incoming_cleanup_pass.done():
-                    self._incoming_cleanup_pass = asyncio.create_task(asyncio.to_thread(self._incoming.cleanup))
+                    self._incoming_cleanup_pass = asyncio.create_task(asyncio.to_thread(self._expiry_pass))
                 await asyncio.shield(self._incoming_cleanup_pass)
             except Exception:
                 logger.exception("Incoming expiry pass failed")
             await asyncio.sleep(60)
+
+    def _expiry_pass(self) -> None:
+        """One pass of the channel's periodic expiry, which runs while it
+        listens, a bridge connected or not: expired incoming files, then the
+        staged copies of held questions past their bound (`asks.sweep_staged`),
+        which the kept-asks watcher, running only while a bridge is
+        connected, may never reach. The sweep never fails the pass: a stop
+        joins it (`_stop`)."""
+        try:
+            self._incoming.cleanup()
+        finally:
+            if getattr(self, "_asks", None) is not None:
+                try:
+                    asks.sweep_staged(self)
+                except Exception:
+                    logger.warning("[%s] Staged held-question files could not be swept", self.name, exc_info=True)
 
     async def disconnect(self) -> None:
         # A bridge that stops reading would hold every write, each waiting on the
