@@ -291,6 +291,7 @@ fn open_on(
                 Capability::HeldTaskDecisions,
                 Capability::HoldSnapshotLimits,
                 Capability::HoldEpisodes,
+                Capability::HeldTaskAttachmentsV1,
                 Capability::HoldReminders,
                 Capability::FeatureProgress,
                 Capability::AgentUsage,

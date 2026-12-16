@@ -1,4 +1,8 @@
 use super::*;
+use crate::bridge::store::HeldAttachmentAdmission;
+use enclos_protocol::held_task::HeldTaskAttachmentSnapshot;
+
+static ATTACHMENT_INTAKE: Mutex<()> = Mutex::new(());
 
 impl Hub {
     /// An agent's channel connected on `connection`. One without
@@ -93,7 +97,7 @@ impl Hub {
         agent: &str,
         tasks: Vec<HeldTask>,
     ) -> Result<(), (ErrorCode, String)> {
-        self.store_held_report(store, agent, tasks, None)
+        self.store_held_report(store, agent, tasks, None, None)
     }
 
     pub(in crate::bridge::server) fn held_task_snapshot(
@@ -103,6 +107,87 @@ impl Hub {
         connection: &str,
         generation: u64,
         snapshot: enclos_protocol::held_task::HoldSnapshot,
+    ) -> Result<(), (ErrorCode, String)> {
+        self.held_snapshot_with_files(store, agent, connection, generation, snapshot, None)
+    }
+
+    pub(in crate::bridge::server) fn held_attachment_report(
+        self: &Arc<Self>,
+        store: &Store,
+        agent: &str,
+        connection: &str,
+        generation: u64,
+        submission: HeldTaskAttachmentSnapshot,
+    ) -> Result<(), (ErrorCode, String)> {
+        let endpoint = self
+            .plugins
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned)
+            .get(agent)
+            .filter(|plugin| {
+                plugin.generation == generation
+                    && plugin
+                        .capabilities
+                        .contains(&Capability::HeldTaskAttachmentsV1)
+                    && plugin.capabilities.contains(&Capability::HeldTaskDecisions)
+                    && plugin.capabilities.contains(&Capability::HoldEpisodes)
+            })
+            .and_then(|plugin| plugin.endpoint.clone())
+            .ok_or((
+                ErrorCode::Unsupported,
+                "Held task files are unavailable.".into(),
+            ))?;
+        let _intake = ATTACHMENT_INTAKE
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned);
+        let card = store
+            .held_task(agent, submission.task.as_str())
+            .map_err(|_| (ErrorCode::Internal, "Could not read the held task.".into()))?
+            .ok_or((ErrorCode::Conflict, CHANGED.into()))?;
+        let directory = held_attachments::directory(self);
+        let copies = held_attachments::stage(
+            store,
+            &sandbox_home(&endpoint.socket),
+            &directory,
+            &submission.files,
+        )?;
+        let result = self.held_snapshot_with_files(
+            store,
+            agent,
+            connection,
+            generation,
+            submission.snapshot,
+            Some(FileReport {
+                base_revision: submission.base_revision,
+                admission: HeldAttachmentAdmission {
+                    task: &submission.task,
+                    card_revision: card.info.revision,
+                },
+                attachments: copies
+                    .iter()
+                    .map(|copy| attachment_info(copy.stored.clone()))
+                    .collect(),
+            }),
+        );
+        if let Err(mut error) = result {
+            held_attachments::discard(&copies, &mut error);
+            return Err(error);
+        }
+        // The committed ask still succeeds if retiring an older copy fails.
+        if let Err((_, why)) = held_attachments::reclaim(store, &directory) {
+            eprintln!("enclos app: held ask published, retired file cleanup incomplete: {why}");
+        }
+        Ok(())
+    }
+
+    fn held_snapshot_with_files(
+        self: &Arc<Self>,
+        store: &Store,
+        agent: &str,
+        connection: &str,
+        generation: u64,
+        snapshot: enclos_protocol::held_task::HoldSnapshot,
+        files: Option<FileReport<'_>>,
     ) -> Result<(), (ErrorCode, String)> {
         use enclos_protocol::held_task::HoldSnapshot;
         let HoldSnapshot {
@@ -134,6 +219,7 @@ impl Hub {
                 generation,
                 observation,
             }),
+            files,
         )
     }
 
@@ -143,6 +229,7 @@ impl Hub {
         agent: &str,
         mut tasks: Vec<HeldTask>,
         source: Option<SnapshotReport<'_>>,
+        files: Option<FileReport<'_>>,
     ) -> Result<(), (ErrorCode, String)> {
         let announced = self
             .plugins
@@ -212,6 +299,13 @@ impl Hub {
         // Keep the authenticated generation pinned until the projection
         // commits. Publication uses this admission, even after a new hello.
         let plugins = source.map(|_| self.plugins.lock().unwrap_or_else(crate::bridge::poisoned));
+        if let Some(files) = &files
+            && !requests.observations.get(agent).is_some_and(|prior| {
+                prior.revision == files.base_revision && prior.current() && !prior.truncated
+            })
+        {
+            return Err((ErrorCode::Conflict, CHANGED.into()));
+        }
         if let Some(SnapshotReport {
             connection,
             generation,
@@ -334,20 +428,49 @@ impl Hub {
                 invalid_episodes: Some(&invalid_episodes),
             });
         }
+        let files = if let Some(files) = files {
+            let ask = tasks
+                .iter_mut()
+                .find(|task| {
+                    &task.task == files.admission.task
+                        && task.episode().is_some()
+                        && task.decision_owner
+                            == Some(enclos_protocol::held_task::DecisionOwner::Person)
+                })
+                .and_then(|task| task.ask.as_mut())
+                .filter(|ask| ask.asked.is_some() && !ask.settled)
+                .filter(|_| source.is_some_and(|source| !source.observation.truncated))
+                .ok_or((
+                    ErrorCode::BadMessage,
+                    "A held file submission needs a current person-owned ask and episode.".into(),
+                ))?;
+            ask.attachments = files.attachments;
+            Some(files.admission)
+        } else {
+            None
+        };
+        let with_files = files.is_some();
         let agent_served = agents.is_some() || self.serves(agent);
         let order = self
             .held_sync_order
             .lock()
             .unwrap_or_else(crate::bridge::poisoned);
         let changes = store
-            .project_held_report(
+            .project_held_report_with_files(
                 agent,
                 &home,
                 &tasks,
                 source.is_some_and(|source| source.observation.truncated),
                 alert,
+                files,
             )
-            .map_err(internal)?;
+            .map_err(|e| {
+                if with_files && matches!(e, rusqlite::Error::QueryReturnedNoRows) {
+                    (ErrorCode::Conflict, CHANGED.into())
+                } else {
+                    internal(e)
+                }
+            })?;
         drop(agents);
         drop(plugins);
         let mut refreshed = false;
@@ -461,4 +584,10 @@ impl Hub {
             observation.invalidated = true;
         }
     }
+}
+
+struct FileReport<'a> {
+    base_revision: u64,
+    admission: HeldAttachmentAdmission<'a>,
+    attachments: Vec<Attachment>,
 }
