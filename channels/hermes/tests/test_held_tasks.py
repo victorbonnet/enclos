@@ -955,6 +955,32 @@ class Resuming(FakeBoardCase):
                 self.assertEqual(self.resume_error("t_loop", self.revision("t_loop")), "unsupported")
                 self.assertEqual((self.kb.status("t_loop"), self.kb.opened, self.kb.specified), ("triage", [], []))
 
+    def test_default_cannot_resume_a_display_only_cli_hold(self):
+        self.kb.create("t_cli", created_by="user")
+        self.kb.hold("t_cli", payload={"reason": None, "kind": "needs_input"})
+        [entry] = self.board.read("default")
+        self.assertTrue(entry.get(held_tasks.DISPLAY_ONLY))
+        self.assertFalse(entry["resumable"])
+        self.assertEqual(self.resume_error("t_cli", entry["revision"], profile="default"), "not_found")
+        self.assertEqual((self.kb.status("t_cli"), self.kb.opened), ("blocked", []))
+
+    def test_profiles_named_user_and_dashboard_can_resume_their_own_holds_and_others_cannot(self):
+        self.kb.create("t_user", created_by="user")
+        self.kb.hold("t_user", payload={"reason": "Which client?", "kind": "needs_input"})
+        self.kb.create("t_dash", created_by="dashboard")
+        self.kb.hold("t_dash", payload={"reason": "Approve deploy?", "kind": "needs_input"})
+
+        for other in ("default", "main", "research", "dashboard"):
+            self.assertEqual(self.resume_error("t_user", self.revision("t_user"), profile=other), "not_found", other)
+        for other in ("default", "main", "research", "user"):
+            self.assertEqual(self.resume_error("t_dash", self.revision("t_dash"), profile=other), "not_found", other)
+        self.assertEqual((self.kb.status("t_user"), self.kb.status("t_dash"), self.kb.opened),
+                         ("blocked", "blocked", []))
+
+        self.board.resume("user", "t_user", self.revision("t_user"))
+        self.board.resume("dashboard", "t_dash", self.revision("t_dash"))
+        self.assertEqual((self.kb.status("t_user"), self.kb.status("t_dash")), ("ready", "ready"))
+
 
 class Sent(FakeBoardCase, unittest.IsolatedAsyncioTestCase):
     """What the manager sends the bridge."""
@@ -1038,11 +1064,40 @@ class Sent(FakeBoardCase, unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn(held_tasks.DISPLAY_ONLY, task)
                 if snapshots:
                     self.assertEqual(task["decision_owner"], "unknown")
-                for agent in ("main", "research", "user", "dashboard"):
+                for agent in ("main", "research"):
                     manager = self.manager(agent=agent)
                     manager.decision_snapshots = snapshots
                     await manager.refresh()
                     self.assertEqual(self.sent[-1]["tasks"], [], agent)
+
+    async def test_profiles_named_user_and_dashboard_report_their_own_holds_normally(self):
+        self.kb.create("t_user", created_by="user")
+        self.kb.hold("t_user", payload={"reason": "Which client?", "kind": "needs_input"}, error="User failure")
+        self.kb.create("t_dashboard", created_by="dashboard")
+        self.kb.hold("t_dashboard", payload={"reason": "Approve deploy?", "kind": "needs_input"},
+                     error="Dashboard failure")
+
+        for profile, task_id, reason, error in (
+            ("user", "t_user", "Which client?", "User failure"),
+            ("dashboard", "t_dashboard", "Approve deploy?", "Dashboard failure"),
+        ):
+            with self.subTest(profile=profile):
+                [raw] = self.board.read(profile)
+                self.assertNotIn(held_tasks.DISPLAY_ONLY, raw)
+                manager = self.manager(agent=profile)
+                await manager.refresh()
+                [task] = self.sent[-1]["tasks"]
+                self.assertEqual(
+                    (task["task"], task["reason"], task["waits_on"], task["resumable"], task["resume"],
+                     task["last_error"]),
+                    (task_id, reason, "person", True, held_tasks.RESUME, error),
+                )
+                self.assertNotIn(held_tasks.DISPLAY_ONLY, task)
+
+        for other in ("default", "main", "research"):
+            with self.subTest(other=other):
+                await self.manager(agent=other).refresh()
+                self.assertEqual(self.sent[-1]["tasks"], [])
 
     async def test_a_display_only_cli_hold_reports_no_last_error(self):
         self.kb.create("t_cli", created_by="user")

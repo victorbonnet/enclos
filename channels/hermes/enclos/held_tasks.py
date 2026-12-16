@@ -466,7 +466,7 @@ class Board:
                     creator = _creator(task)
                     cli_hold = (creator == "user" and profile == "default" and status == "blocked"
                                 and not task.assignee)
-                    if not cli_hold and (creator in ("user", "dashboard") or creator != profile):
+                    if not cli_hold and creator != profile:
                         continue
                     entry = self._describe(conn, slug, task, profile, subscriptions, cli_hold=cli_hold)
                     if entry is not None:
