@@ -82,6 +82,85 @@ fn a_workspace_named_by_an_absolute_link_is_bound_where_it_leads() {
     );
 }
 
+/// `~/work -> /tmp/project` with `/tmp/project/config.env` denied: compile
+/// keeps the entry as written, under `/tmp` (design §5), and the bind of
+/// `/tmp/project` would bring it back, so it is masked after that bind.
+#[test]
+fn a_deny_entry_where_an_absolute_link_leads_is_masked_after_the_bind() {
+    let home = Home::new();
+    let real = home.dir.path().join("elsewhere/project");
+    std::fs::create_dir_all(&real).unwrap();
+    let real = real_path(&real);
+    let env = real.join("config.env");
+    std::fs::write(&env, "TOKEN=secret\n").unwrap();
+    let alias = home.at("work");
+    symlink(&real, &alias).unwrap();
+    let c = compiled(
+        &home,
+        Lists {
+            in_workspace: vec![env.clone()],
+            workspaces: vec![alias.clone()],
+            ..Lists::default()
+        },
+    );
+    let host = read(&home, &c, None).unwrap();
+    assert_eq!(host.in_grants, [(alias.join("config.env"), Kind::Other)]);
+    let args = strings(&arguments(&c, &host, &[]));
+    let bound = position(&args, &["--bind-try", &text(&real), &text(&real)]);
+    let mask = position(&args, &["--ro-bind", "/dev/null", &text(&env)]);
+    assert!(mask > bound, "{args:?}");
+}
+
+/// `~/work -> <link> -> ~/project`: the workspace is bound at `~/project`,
+/// and a link between that lies under the sandbox's own `/tmp`, or that a
+/// deny entry hides, is not there in the sandbox, so `~/work` would lead
+/// nowhere. The session is refused, naming the folder it reaches.
+#[test]
+fn a_workspace_through_a_link_the_sandbox_does_not_see_is_refused() {
+    let home = Home::new();
+    let project = home.folder("project");
+    let alias = home.at("work");
+    let tmp = tempfile::tempdir_in("/tmp").unwrap();
+    let in_tmp = real_path(tmp.path()).join("work-link");
+    let hidden = home.folder(".secret").join("work-link");
+    for (between, denied) in [(&in_tmp, vec![]), (&hidden, vec![home.at(".secret")])] {
+        symlink(&project, between).unwrap();
+        let _ = std::fs::remove_file(&alias);
+        symlink(between, &alias).unwrap();
+        let c = compiled(
+            &home,
+            Lists {
+                denied,
+                workspaces: vec![alias.clone()],
+                ..Lists::default()
+            },
+        );
+        let why = read(&home, &c, None).unwrap_err().to_string();
+        let said = format!(
+            "workspace {} leads to {} through the link {},",
+            text(&alias),
+            text(&project),
+            text(between)
+        );
+        assert!(why.contains(&said), "{why}");
+    }
+    // A link the sandbox sees between is followed as on the host.
+    let seen = home.at("seen-link");
+    symlink(&project, &seen).unwrap();
+    std::fs::remove_file(&alias).unwrap();
+    symlink(&seen, &alias).unwrap();
+    let c = compiled(
+        &home,
+        Lists {
+            workspaces: vec![alias.clone()],
+            ..Lists::default()
+        },
+    );
+    let host = read(&home, &c, None).unwrap();
+    let args = strings(&arguments(&c, &host, &[]));
+    position(&args, &["--bind-try", &text(&project), &text(&project)]);
+}
+
 /// `~/.ssh -> dotfiles/ssh`, as GNU stow sets a home up: the entry as
 /// written and the folder it leads to are both out of sight, as Seatbelt
 /// denies the resolved path (design §15), and so is the folder when a

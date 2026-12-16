@@ -7,11 +7,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use super::masks::{
     Grants, Masks, agents_socket, at_a_workspaces_name, home_sockets, in_grants_as_written,
-    refuse_workspace_reaching_an_entry, resolved_entries, unmovable, where_links_lead,
+    refuse_workspace_reaching_an_entry, resolved_entries, sandbox_own, unmovable, where_links_lead,
 };
 use super::paths;
 use crate::backend::WrapError;
@@ -163,6 +163,82 @@ fn refuse_workspace_on_an_own_place(compiled: &CompiledSandbox) -> Result<(), Wr
     Ok(())
 }
 
+/// The links `path` passes through on the way to where it really is, each
+/// where it lies, as the kernel follows them: the components after a link
+/// are taken from where it leads.
+fn links_on_the_way(path: &Path) -> Vec<PathBuf> {
+    fn push_parts(rest: &mut Vec<OsString>, path: &Path) {
+        for part in path.components().rev() {
+            rest.push(match part {
+                Component::RootDir => "/".into(),
+                Component::ParentDir => "..".into(),
+                Component::Normal(name) => name.to_owned(),
+                Component::CurDir | Component::Prefix(_) => continue,
+            });
+        }
+    }
+    // As the kernel's own limit, which `real_path` met already.
+    const MOST: usize = 40;
+    let mut found = Vec::new();
+    let mut rest = Vec::new();
+    push_parts(&mut rest, path);
+    let mut at = PathBuf::from("/");
+    while let Some(part) = rest.pop() {
+        if part == "/" {
+            at = PathBuf::from("/");
+            continue;
+        }
+        if part == ".." {
+            at.pop();
+            continue;
+        }
+        let next = at.join(&part);
+        match std::fs::read_link(&next) {
+            Ok(target) if found.len() < MOST => {
+                found.push(next);
+                push_parts(&mut rest, &target);
+            }
+            _ => at = next,
+        }
+    }
+    found
+}
+
+/// Refuses a workspace reached through a link that the sandbox does not
+/// see: one under a place the sandbox has its own of, or one a deny entry
+/// hides. The workspace is bound where it really is, and its link at its
+/// own name would lead nowhere there (`~/work -> /tmp/work-link ->
+/// ~/project`, with the sandbox's own `/tmp`). A link under the user's home
+/// is the host's in the sandbox, as the root view rebuilds or binds it.
+fn refuse_workspace_through_an_unseen_link(
+    entries: &[(PathBuf, PathBuf)],
+    grants: &Grants<'_>,
+) -> Result<(), WrapError> {
+    let unseen = |link: &Path| {
+        let in_home = is_within(link, &grants.home) || is_within(link, &grants.real_home);
+        // One that leads to the home or above it is refused for itself.
+        (!in_home && sandbox_own(link))
+            || entries.iter().any(|(entry, real)| {
+                is_within(link, entry)
+                    || (is_within(link, real) && !is_within(&grants.real_home, real))
+            })
+    };
+    for (written, real) in grants.present.iter().filter(|(w, r)| w != r) {
+        if let Some(link) = links_on_the_way(written).into_iter().find(|l| unseen(l)) {
+            return Err(WrapError(format!(
+                "workspace {} leads to {} through the link {}, which the sandbox does not see, so the workspace's name would lead nowhere there: the session is refused; point {} straight at {}, or grant {}",
+                written.display(),
+                real.display(),
+                link.display(),
+                written.display(),
+                real.display(),
+                real.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// The folders between `grant` and `entry` that are there, parents first.
 pub(super) fn holders(grant: &Path, entry: &Path) -> Vec<PathBuf> {
     let Ok(rest) = entry.strip_prefix(grant) else {
@@ -210,6 +286,7 @@ pub(in crate::backend::bubblewrap) fn read_host(
     let grants = Grants::read(compiled, sandbox_home);
     let entries = resolved_entries(compiled);
     refuse_workspace_reaching_an_entry(&entries, &grants)?;
+    refuse_workspace_through_an_unseen_link(&entries, &grants)?;
 
     // An entry outside the home that is itself a link is masked where it
     // leads alone: bubblewrap's mount would follow it there anyway, and the

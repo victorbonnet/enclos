@@ -95,7 +95,9 @@ pub struct GrantMasks {
     pub unmovable: Vec<String>,
     /// Deny entries inside the sandbox's home.
     pub in_sandbox_home: Vec<String>,
-    /// Deny entries inside a workspace.
+    /// Deny entries inside a workspace, and those under `/tmp` or
+    /// `/var/tmp`, where a workspace reached through a link may lead: `wrap`
+    /// masks each after the bind of a workspace that holds it, or not at all.
     pub in_workspace: Vec<String>,
     /// The workspaces, as written: `wrap` resolves each at every launch, and
     /// masks a deny entry whose real path one holds at the workspace's own

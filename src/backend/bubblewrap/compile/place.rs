@@ -159,6 +159,18 @@ pub(super) fn place_deny_entries(
                 entry.display()
             )));
         }
+        // A workspace reached through a link may lead under `/tmp` or
+        // `/var/tmp` (`~/work -> /tmp/project`), and its bind brings back
+        // what the tmpfs hides: kept for `wrap`, which masks the entry after
+        // the bind of a workspace that really holds it, and nowhere else.
+        let under_a_workspace_place = OWN_PLACES
+            .0
+            .iter()
+            .any(|p| p.holds_workspaces && is_within(&entry, Path::new(p.path)));
+        if under_a_workspace_place {
+            placed.in_workspace.push(entry);
+            continue;
+        }
         let hidden = OWN_TMPFS.iter().any(|t| is_within(&entry, Path::new(t)))
             || around.protected.iter().any(|root| is_within(&entry, root));
         if hidden {

@@ -92,7 +92,7 @@ fn place(real: &Path, grants: &Grants<'_>) -> Place {
 }
 
 /// Whether `path` lies under a place the sandbox has its own of.
-fn sandbox_own(path: &Path) -> bool {
+pub(super) fn sandbox_own(path: &Path) -> bool {
     OWN_TMPFS
         .iter()
         .chain(OWN_MOUNTS)

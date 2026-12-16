@@ -485,6 +485,28 @@ fn a_deny_entry_inside_a_workspace_under_the_sandboxs_own_tmpfs_is_masked() {
     assert_eq!(c.bubblewrap.grant_masks.in_workspace, ["/tmp/proj/.env"]);
 }
 
+/// `~/work` may be a link to `/tmp/project`, which compile does not read:
+/// an entry under `/tmp` or `/var/tmp` is kept for `wrap` to mask after
+/// the bind of a workspace that holds it. One under `/run`, where no
+/// workspace may lead, needs no mask.
+#[test]
+fn a_deny_entry_under_a_tmpfs_that_may_hold_a_workspace_is_kept_for_wrap() {
+    let c = compiled(&policy(
+        &["~/work"],
+        &[
+            "/tmp/project/config.env",
+            "/var/tmp/other/.env",
+            "/run/user/1000/secret",
+        ],
+    ));
+    assert_eq!(
+        c.bubblewrap.grant_masks.in_workspace,
+        ["/tmp/project/config.env", "/var/tmp/other/.env"]
+    );
+    assert!(c.bubblewrap.root_masks.denied_elsewhere.is_empty());
+    assert!(c.bubblewrap.grant_masks.unmovable.is_empty());
+}
+
 /// `~/.cargo` granted: the login the host trusts must not be writable,
 /// whether or not it exists yet, and nothing here looks.
 #[test]

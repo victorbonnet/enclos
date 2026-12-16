@@ -46,17 +46,30 @@ impl Lab {
     /// Sets `lab`'s workspaces to `workspaces` in its `policy.toml`, then
     /// stores the file as `policy allow` does, and says what that said.
     fn grant(&self, workspaces: &[&Path]) -> Output {
+        self.grant_denying(workspaces, &[])
+    }
+
+    /// As `grant`, with `denied` added to the deny list.
+    fn grant_denying(&self, workspaces: &[&Path], denied: &[&Path]) -> Output {
         let file = self.root.path().join("sandboxes/lab/policy.toml");
-        let listed: Vec<String> = workspaces
-            .iter()
-            .map(|w| format!("\"{}\"", w.display()))
-            .collect();
+        let listed = |paths: &[&Path]| {
+            paths
+                .iter()
+                .map(|w| format!("\"{}\"", w.display()))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
         let edited: String = std::fs::read_to_string(&file)
             .unwrap()
             .lines()
-            .map(|line| match line.starts_with("write_add = ") {
-                true => format!("write_add = [{}]\n", listed.join(", ")),
-                false => format!("{line}\n"),
+            .map(|line| {
+                if line.starts_with("write_add = ") {
+                    format!("write_add = [{}]\n", listed(workspaces))
+                } else if line.starts_with("read_deny_add = ") {
+                    format!("read_deny_add = [{}]\n", listed(denied))
+                } else {
+                    format!("{line}\n")
+                }
             })
             .collect();
         std::fs::write(&file, edited).unwrap();
@@ -167,6 +180,89 @@ fn on_a_runner_a_workspace_named_by_an_absolute_link_starts_a_session() {
     assert!(text(&out.stdout).contains("WROTE"), "{out:?}");
     let through = std::fs::read_to_string(work.join("written")).unwrap();
     assert_eq!(through, "through\n");
+    let _ = std::fs::remove_file(&alias);
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// A folder of `/tmp`, the sandbox's own, for this test alone.
+fn in_tmp() -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix("enclos-ci-")
+        .tempdir_in("/tmp")
+        .unwrap()
+}
+
+/// A workspace named by an absolute link to a folder under `/tmp` that
+/// holds a denied file: `wrap` binds that folder over the sandbox's own
+/// `/tmp` and masks the file after the bind, so it reads as nothing and
+/// takes no write, through the link or where it leads, while the file
+/// beside it is written. The control: the host still reads the file.
+#[test]
+fn on_a_runner_a_denied_file_where_an_absolute_link_leads_stays_hidden() {
+    if !on_a_runner() {
+        return;
+    }
+    let lab = Lab::new();
+    let alias = home().join("enclos-ci-absolute-denied");
+    let tmp = in_tmp();
+    let work = tmp.path().canonicalize().unwrap();
+    let env = work.join("config.env");
+    std::fs::write(&env, "TOKEN=secret\n").unwrap();
+    point(&alias, &work);
+
+    let out = lab.grant_denying(&[&alias], &[&env]);
+    assert!(out.status.success(), "{out:?}");
+    let through = alias.join("config.env");
+    let beside = alias.join("beside");
+    let out = lab.connect(&format!(
+        "cat '{through}' '{env}'; \
+         echo x > '{through}' || echo REFUSED; \
+         echo x > '{env}' || echo REFUSED; \
+         echo beside > '{beside}' && echo WROTE",
+        through = through.display(),
+        env = env.display(),
+        beside = beside.display(),
+    ));
+    let said = text(&out.stdout);
+    assert!(!said.contains("secret"), "{out:?}");
+    assert_eq!(said.matches("REFUSED").count(), 2, "{out:?}");
+    assert!(said.contains("WROTE"), "{out:?}");
+    assert_eq!(std::fs::read_to_string(&env).unwrap(), "TOKEN=secret\n");
+    let written = std::fs::read_to_string(work.join("beside")).unwrap();
+    assert_eq!(written, "beside\n");
+    let _ = std::fs::remove_file(&alias);
+}
+
+/// `~/alias -> /tmp/…/link -> ~/work`: the workspace is bound at `~/work`,
+/// and the sandbox's own `/tmp` does not hold the link between, so the
+/// alias would lead nowhere there. The session is refused, naming the
+/// folder the links reach.
+#[test]
+fn on_a_runner_a_workspace_through_a_link_in_tmp_is_refused_naming_where_it_leads() {
+    if !on_a_runner() {
+        return;
+    }
+    let lab = Lab::new();
+    let alias = home().join("enclos-ci-chain");
+    let work = home().join("enclos-ci-chain-work");
+    std::fs::create_dir_all(&work).unwrap();
+    let work = work.canonicalize().unwrap();
+    let tmp = in_tmp();
+    let between = tmp.path().canonicalize().unwrap().join("link");
+    symlink(&work, &between).unwrap();
+    point(&alias, &between);
+
+    let out = lab.grant(&[&alias]);
+    assert!(out.status.success(), "{out:?}");
+    let out = lab.connect("echo RAN");
+    assert!(!out.status.success(), "{out:?}");
+    assert!(!text(&out.stdout).contains("RAN"), "{out:?}");
+    let said = format!(
+        "leads to {} through the link {},",
+        work.display(),
+        between.display()
+    );
+    assert!(text(&out.stderr).contains(&said), "{out:?}");
     let _ = std::fs::remove_file(&alias);
     let _ = std::fs::remove_dir_all(&work);
 }
