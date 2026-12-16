@@ -8,7 +8,9 @@ the Hermes profile of the same name (its socket's name): a held task is a
 `blocked` task whose creator (`created_by`, the profile Hermes recorded) is
 this agent, or a `triage` one whose latest move there was Hermes's
 `block_loop_detected` (`_TRIAGE_BOUNDS`); a task proposed in triage is not
-held. This is apart from the `tasks` capability (`tasks.py`, ADR 0068),
+held. The built-in `default` profile also reports unassigned CLI tasks
+recorded as `user` and blocked for input without a reason. This is apart
+from the `tasks` capability (`tasks.py`, ADR 0068),
 which reports the tasks assigned to the agent; both read the same boards.
 
 Every live board is read, as Hermes's gateway notifier reads them
@@ -144,7 +146,9 @@ WAKERS = "wakers"
 ALONE = "alone"
 # - SHOWN: True when a list the bridge acknowledged carried this hold.
 SHOWN = "shown"
-_PRIVATE = (WOKEN, HOLD, WAKERS, ALONE, SHOWN)
+# - DISPLAY_ONLY: the CLI hold is visible without granting the agent ask authority.
+DISPLAY_ONLY = "display_only"
+_PRIVATE = (WOKEN, HOLD, WAKERS, ALONE, SHOWN, DISPLAY_ONLY)
 
 
 class Unavailable(Exception):
@@ -384,9 +388,8 @@ class Board:
         self.current = True
         # Tasks already said to be unusable, said once.
         self._told: set[str] = set()
-        # By board: its tasks at its last good reading, which stand while it
-        # cannot be read, and since when (and when last said) it cannot be.
-        self._last: dict[str, list[dict[str, Any]]] = {}
+        # By profile and board: the tasks at the last good reading.
+        self._last: dict[tuple[str, str], list[dict[str, Any]]] = {}
         self._failing: dict[str, float] = {}
 
     def _tell(self, key: str, text: str, *args: Any) -> None:
@@ -404,7 +407,7 @@ class Board:
         return tuple(ref.split("/", 1)) if "/" in ref else (self.kb.DEFAULT_BOARD, ref)
 
     def read(self, profile: str) -> Reading:
-        """Every task held now that `profile` created, newest first, each
+        """Every task held now for `profile` to report, newest first, each
         once; one that Hermes wakes `profile` for carries `WOKEN`, and each
         its hold's event (`HOLD`). A board that cannot be read stands with
         its tasks at its last good reading, said in the log, and the reading
@@ -414,15 +417,16 @@ class Board:
         current = True
         cached = set()
         for slug, path in self._databases():
+            key = (profile, slug)
             try:
                 entries = self._read_board(slug, path, profile)
             except Exception as error:
                 current = False
-                entries = self._last.get(slug, [])
+                entries = self._last.get(key, [])
                 cached.update(entry["task"] for entry in entries)
                 self._cannot_read(slug, error, len(entries))
             else:
-                self._last[slug] = entries
+                self._last[key] = entries
                 if self._failing.pop(slug, None) is not None:
                     logger.warning("The kanban board %s reads again", slug)
             held.extend(entries)
@@ -459,20 +463,27 @@ class Board:
             subscriptions = _has_subscriptions(conn)
             for status in statuses:
                 for task in self.kb.list_tasks(conn, status=status):
-                    if _creator(task) != profile:
+                    creator = _creator(task)
+                    cli_hold = (creator == "user" and profile == "default" and status == "blocked"
+                                and not task.assignee)
+                    if not cli_hold and (creator in ("user", "dashboard") or creator != profile):
                         continue
-                    entry = self._describe(conn, slug, task, profile, subscriptions)
+                    entry = self._describe(conn, slug, task, profile, subscriptions, cli_hold=cli_hold)
                     if entry is not None:
                         entries.append(entry)
         return entries
 
     def _describe(self, conn: Any, slug: str, task: Any, profile: str,
-                  subscriptions: bool = False) -> Optional[dict[str, Any]]:
+                  subscriptions: bool = False, *, cli_hold: bool = False) -> Optional[dict[str, Any]]:
         task_id = _text(task.id)
         ref = self._ref(slug, task_id)
         looped = task.status == "triage"
         latest, bound = _events(conn, task_id, _TRIAGE_BOUNDS if looped else _BOUNDS)
         if looped and (bound is None or bound[0] != _LOOP):
+            return None
+        kind, payload, at, hold = bound if bound else ("", {}, None, None)
+        if cli_hold and (kind != "blocked" or _filed_kind(payload) != "needs_input"
+                         or _text(payload.get("reason")).strip()):
             return None
         revision = f"e:{latest}"
         why = unusable(ref) or unusable(revision)
@@ -481,13 +492,13 @@ class Board:
         if why:
             self._tell(f"task:{ref!r}", "Held task %r is not reported to the app: %s", ref, why)
             return None
-        kind, payload, at, hold = bound if bound else ("", {}, None, None)
         # A blocked status alone is not proof that the latest boundary event
         # began this hold: outside writers may change status without a `blocked`
         # event, leaving `created` or `unblocked` as a reused, ambiguous ID.
         if kind not in (*_HOLDS, _LOOP):
             hold = None
-        reason = _reason(kind, payload) if kind in (*_HOLDS, _LOOP) else ""
+        reason = _reason(kind, payload) if not cli_hold and kind in (*_HOLDS, _LOOP) else ""
+        resumable = not (looped or cli_hold)
         since = _epoch(at) if bound else None
         if since is None:
             if bound and at is not None:
@@ -500,8 +511,8 @@ class Board:
             "reason": _cut(reason, MAX_REASON_CHARS),
             "since": since,
             "revision": revision,
-            "resume": NOT_RESUMABLE if looped else RESUME,
-            "resumable": not looped,
+            "resume": RESUME if resumable else NOT_RESUMABLE,
+            "resumable": resumable,
             "waits_on": _waits_on(kind, payload),
             HOLD: hold,
         }
@@ -514,10 +525,12 @@ class Board:
         if assignee and assignee != profile:
             entry["assignee"] = assignee
         error = getattr(task, "last_failure_error", None) or (payload.get("error") if kind == "gave_up" else None)
-        if isinstance(error, (str, bytes)) and _text(error).strip():
+        if not cli_hold and isinstance(error, (str, bytes)) and _text(error).strip():
             entry["last_error"] = _cut(error, MAX_ERROR_CHARS)
         entry[ALONE] = (bound is None or _epoch(at) is not None) and _alone(conn, task_id, hold, since)
-        if subscriptions:
+        if cli_hold:
+            entry[DISPLAY_ONLY] = True
+        elif subscriptions:
             # A hold with no event of its own (an outside writer's) is no
             # hold a subscription can be shown to cover.
             entry[WAKERS] = _wakers(conn, task_id, profile, hold)
@@ -968,6 +981,9 @@ class Manager:
           withdrawn."""
         judged = []
         for entry in held:
+            if entry.get(DISPLAY_ONLY):
+                judged.append(entry)
+                continue
             entry = dict(entry)
             task, identity = entry["task"], _identity(entry)
             woken = entry.get(WOKEN) is True
