@@ -11850,15 +11850,23 @@ printf '%s\n' '{"sandbox":"lab","runtime":"hermes","installed":true,"login":"enc
             Err(NotTaken::Failed(_))
         ));
 
-        struct ObstructCleanup<'a>(&'a Path);
-        impl std::io::Read for ObstructCleanup<'_> {
+        let dir = rustix::fs::open(
+            folder.path(),
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::DIRECTORY
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .unwrap();
+        struct ObstructCleanup(std::os::fd::OwnedFd);
+        impl std::io::Read for ObstructCleanup {
             fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
-                std::fs::remove_file(self.0)?;
-                std::fs::create_dir(self.0)?;
+                rustix::fs::unlinkat(&self.0, "copy", rustix::fs::AtFlags::empty())?;
+                rustix::fs::mkdirat(&self.0, "copy", rustix::fs::Mode::RWXU)?;
                 Err(std::io::Error::other("synthetic read failure"))
             }
         }
-        assert!(matches!(copy_at_most(ObstructCleanup(&output), &output, 8),
+        assert!(matches!(copy_at_most(ObstructCleanup(dir), &output, 8),
             Err(NotTaken::Failed(why)) if why.contains("partial file cleanup failed")));
     }
 
