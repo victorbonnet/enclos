@@ -387,7 +387,7 @@ struct Hub {
     devices: Mutex<HashMap<String, Route>>,
     /// Authenticated `(noise_key, device_key, generation)` for each connected
     /// device, kept in lockstep with `devices` under the `devices` lock.
-    device_keys: Mutex<HashMap<String, (Vec<u8>, Vec<u8>, u64)>>,
+    device_keys: Mutex<HashMap<String, DeviceKeys>>,
     /// Revisions last observed by the cross-process presentation watcher.
     presentation_revisions: Mutex<HashMap<String, (u64, i64)>>,
     /// Connections not yet authenticated.
@@ -444,6 +444,9 @@ struct Hub {
 /// Where a connected device's messages go: the person it speaks for, its
 /// session's outbox, and that connection's number.
 type Route = (String, Sender<ToDevice>, u64);
+
+/// Authenticated `(noise_key, device_key, generation)` for a connected device.
+type DeviceKeys = (Vec<u8>, Vec<u8>, u64);
 
 /// One caller's place among its own waiting connections
 /// ([`MAX_WAITING_PER_CALLER`]), given back when dropped.
@@ -4047,6 +4050,14 @@ fn run_session(
     run_session_for_route(hub, store, link, device, person, None, outbox)
 }
 
+/// Authenticated identity and route generation for a connected session.
+#[derive(Clone, Copy)]
+struct SessionRoute<'a> {
+    device: &'a Device,
+    person: &'a str,
+    generation: Option<u64>,
+}
+
 fn run_session_for_route(
     hub: &Arc<Hub>,
     store: &Store,
@@ -4056,6 +4067,11 @@ fn run_session_for_route(
     generation: Option<u64>,
     outbox: &Receiver<ToDevice>,
 ) -> Result<(), String> {
+    let route = SessionRoute {
+        device,
+        person,
+        generation,
+    };
     // The newest `seq` of the person's messages this connection sent, once
     // its device synced; none before.
     let mut sent: Option<i64> = None;
@@ -4070,9 +4086,7 @@ fn run_session_for_route(
         if !still_paired(store, device)? {
             return Err(cut_off(link));
         }
-        drain(
-            hub, store, link, device, person, generation, outbox, &mut sent,
-        )?;
+        drain(hub, store, link, route, outbox, &mut sent)?;
         let message = match link.receive() {
             Ok(Some(message)) => message,
             Ok(None) => continue,
@@ -4278,9 +4292,7 @@ fn run_session_for_route(
                             link.send(ToDevice::Error(error))?;
                         } else {
                             // After the echo, which the outbox holds
-                            drain(
-                                hub, store, link, device, person, generation, outbox, &mut sent,
-                            )?;
+                            drain(hub, store, link, route, outbox, &mut sent)?;
                             link.send(ToDevice::HeldTaskResult {
                                 of: message.id,
                                 held_task: card,
@@ -4635,9 +4647,7 @@ fn run_session_for_route(
                     SendWait::ForRestart,
                 )? {
                     // After the echo, which the outbox holds
-                    drain(
-                        hub, store, link, device, person, generation, outbox, &mut sent,
-                    )?;
+                    drain(hub, store, link, route, outbox, &mut sent)?;
                     link.send(answer)?;
                 }
             }
@@ -4651,9 +4661,7 @@ fn run_session_for_route(
                 let answer = incoming::part(hub, store, device, &mut upload, message.id, part)?;
                 if let Some(answer) = answer {
                     // After the echo, which the outbox holds
-                    drain(
-                        hub, store, link, device, person, generation, outbox, &mut sent,
-                    )?;
+                    drain(hub, store, link, route, outbox, &mut sent)?;
                     link.send(answer)?;
                 }
             }
@@ -4681,9 +4689,7 @@ fn run_session_for_route(
                     Ok(()) => {
                         // Its `conversation.deleted`, in this device's outbox
                         // with the others', precede the `ack`.
-                        drain(
-                            hub, store, link, device, person, generation, outbox, &mut sent,
-                        )?;
+                        drain(hub, store, link, route, outbox, &mut sent)?;
                         link.send(ToDevice::Ack { of: message.id })?;
                     }
                     Err(mut error) => {
@@ -4834,9 +4840,7 @@ fn run_session_for_route(
                 };
                 sent = Some(sent.map_or(shown, |s| s.max(shown)));
                 if link.held_tasks_sync {
-                    send_held_tasks_sync(
-                        hub, store, link, device, person, generation, outbox, &mut sent,
-                    )?;
+                    send_held_tasks_sync(hub, store, link, route, outbox, &mut sent)?;
                 }
                 link.send(ToDevice::Synced { seq: cursor.synced })?;
             }
@@ -4913,9 +4917,7 @@ fn drain(
     hub: &Hub,
     store: &Store,
     link: &mut Link,
-    device: &Device,
-    person: &str,
-    generation: Option<u64>,
+    route: SessionRoute<'_>,
     outbox: &Receiver<ToDevice>,
     sent: &mut Option<i64>,
 ) -> Result<(), String> {
@@ -4930,8 +4932,8 @@ fn drain(
                             hub,
                             store,
                             link,
-                            &device.id,
-                            person,
+                            &route.device.id,
+                            route.person,
                             after,
                             !link.held_tasks_sync,
                         )?
@@ -4939,7 +4941,15 @@ fn drain(
                     );
                 }
             }
-            other => deliver_outbox_frame(hub, store, link, device, person, generation, other)?,
+            other => deliver_outbox_frame(
+                hub,
+                store,
+                link,
+                route.device,
+                route.person,
+                route.generation,
+                other,
+            )?,
         }
     }
     Ok(())
@@ -5303,13 +5313,11 @@ fn send_held_tasks_sync(
     hub: &Hub,
     store: &Store,
     link: &mut Link,
-    device: &Device,
-    person: &str,
-    generation: Option<u64>,
+    route: SessionRoute<'_>,
     outbox: &Receiver<ToDevice>,
     sent: &mut Option<i64>,
 ) -> Result<(), String> {
-    let cut = take_held_sync_cut(hub, store, device, person, outbox);
+    let cut = take_held_sync_cut(hub, store, route.device, route.person, outbox);
     let sync_id =
         MessageId::new(new_id().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     let (before, transaction, incomplete) = match plan_held_sync(cut, &sync_id, &HELD_SYNC_LIMITS)?
@@ -5330,18 +5338,38 @@ fn send_held_tasks_sync(
                     && m.seq > after
                 {
                     *sent = Some(
-                        send_history(hub, store, link, &device.id, person, after, false)?.sent,
+                        send_history(
+                            hub,
+                            store,
+                            link,
+                            &route.device.id,
+                            route.person,
+                            after,
+                            false,
+                        )?
+                        .sent,
                     );
                 }
             }
-            other => deliver_outbox_frame(hub, store, link, device, person, generation, other)?,
+            other => deliver_outbox_frame(
+                hub,
+                store,
+                link,
+                route.device,
+                route.person,
+                route.generation,
+                other,
+            )?,
         }
     }
     if let Some(why) = &incomplete {
-        eprintln!("enclos app: held_tasks.sync.v1 incomplete for {person}: {why}");
+        eprintln!(
+            "enclos app: held_tasks.sync.v1 incomplete for {}: {why}",
+            route.person
+        );
         let _ = store.log(
-            Some(&device.id),
-            Some(person),
+            Some(&route.device.id),
+            Some(route.person),
             "held_tasks_sync_incomplete",
             Some(why),
         );
