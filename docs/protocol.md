@@ -463,7 +463,7 @@ The bridge keeps what became of the last push to each device. When FCM no longer
 
 Every `type` of version 1, by who sends it. The sections above and below say what each carries; this list is the whole set, and a test holds it equal to the lists the protocol crate decodes by (`FROM_PLUGIN_TYPES`, `FROM_BRIDGE_TYPES`, `FROM_DEVICE_TYPES`, `TO_DEVICE_TYPES`). A type outside its list is answered `unknown_type`.
 
-**Plugin to bridge.** `ack`, `agent.activity`, `approval.request`, `commands`, `conversation.title`, `error`, `feature_progress`, `held_task.answered`, `held_task.resumed`, `held_tasks`, `held_tasks.snapshot`, `hello`, `message.out`, `model.response`, `question.ask`, `question.update`, `routine.response`, `task.detail`, `task.update`, `tasks`, `tool`, `typing`, `usage`, `usage.agent`.
+**Plugin to bridge.** `ack`, `agent.activity`, `approval.request`, `commands`, `conversation.title`, `error`, `feature_progress`, `held_task.answered`, `held_task.resumed`, `held_tasks`, `held_tasks.attachments`, `held_tasks.snapshot`, `hello`, `message.out`, `model.response`, `question.ask`, `question.update`, `routine.response`, `task.detail`, `task.update`, `tasks`, `tool`, `typing`, `usage`, `usage.agent`.
 
 **Bridge to plugin.** `ack`, `conversation.delete`, `conversation.rename`, `error`, `held_task.resume`, `hello`, `message.in`, `message.part`, `model.request`, `policy.context`, `question.answer`, `question.sync`, `routine.request`, `task.get`, `turn.abort`.
 
@@ -504,6 +504,7 @@ Three sets of words are called capabilities, one per place they are announced: t
 | `held_task_decisions` | It sends full, current hold snapshots with each hold's owner (`held_tasks.snapshot`); requires the bridge's matching hello capability. A device names the same word in its `auth` ([Device capabilities](#device-capabilities)). See [Negotiated decision snapshots](#negotiated-decision-snapshots) |
 | `hold_snapshot_limits` | Its hold snapshots say when a complete source read reached a limit; requires `held_task_decisions`. See [Negotiated decision snapshots](#negotiated-decision-snapshots) |
 | `hold_episodes` | Its hold snapshots carry a stable `episode` with a trusted start time; no plugin in this repository announces it yet |
+| `held_task_attachments.v1` | It submits files with a held ask. Both hellos must name it, alongside `held_tasks`, `held_task_decisions` and `hold_episodes`. See [Held ask files](#held-ask-files) |
 | `hold_reminders` | Its hold snapshots mark the episodes eligible for a reminder; requires `hold_episodes`; no plugin in this repository announces it yet |
 | `hold_answer_choice`, `hold_answer_text`, `hold_answer_agent` | Reserved names from earlier development builds, with no meaning: nothing announces them and the bridge ignores them |
 | `feature_progress` | It reports feature associations and stage observations (`feature_progress`); requires the bridge's matching hello capability; no plugin in this repository announces it yet. See [Reported feature progress](#reported-feature-progress) |
@@ -540,6 +541,7 @@ A bridge names what it offers a device in `authenticated`'s `capabilities`. Each
 | `pause` | the host's person, on a host that pauses | It takes `pause` and `resume` for the whole host, and sends `pause.state` to a device that names `pause` in its `auth` |
 | `pause.subset` | the host's person, on a host that pauses | It takes `pause` and `resume` with a `sandboxes` subset |
 | `held_tasks.sync.v1` | the host's person, when declared in `auth` | It emits connection-scoped `held_tasks.sync.begin`/`item`/`end` complete snapshots on `sync`. See [Complete held-task sync](#complete-held-task-sync-held_taskssyncv1) |
+| `held_task_attachments.v1` | the host's person, when declared in `auth` | It carries ordered files on the current held ask and serves them through `attachment.get` |
 
 ### Device capabilities
 
@@ -553,6 +555,7 @@ A device names what it draws or sends in `auth`'s `capabilities`, for that conne
 | `pause` | It draws the host's paused state, and is sent `pause.state` |
 | `pause.subset` | It may send `pause` and `resume` with a `sandboxes` subset, to a bridge whose host capabilities name `pause.subset` |
 | `held_tasks.sync.v1` | It opts into connection-scoped `held_tasks.sync.begin`/`item`/`end` complete snapshots on `sync` when confirmed by the bridge for the authenticated host person |
+| `held_task_attachments.v1` | It renders ordered held ask files and shows an explicit failure if a file cannot be fetched |
 
 ## Usage
 
@@ -871,6 +874,22 @@ Otherwise it writes an audit entry (`held_task.resume`, with the device, the per
 - **What it starts.** The answer is the agent's turn, nothing more. The agent decides what it means, with its own tools (resume, comment, specify, end the task), and it grants nothing the same message typed in the conversation would not.
 - **Repeats.** The same request sent again finds the card `answered` and is answered `conflict`, and the message is stored once per device request.
 - **Plugins.** Plugins need no capability for it.
+
+### Held ask files
+
+A plugin with the matching hello capabilities first reports a complete snapshot establishing the person-owned hold and waits for its acknowledgement. It can then send `held_tasks.attachments` with `base_revision` (the last acknowledged snapshot's revision on this connection), `task`, `files`, and `snapshot` (the next complete `held_tasks.snapshot` body). The named task must still have the same runtime revision and episode ID and start time as the bridge's current card. The snapshot supplies a nonblank ask with a new `asked` value for that task. The plugin checks the hold in the runtime and carries the identity captured with the queued ask. It must not rebind a queued ask to a newer hold.
+
+The ordered `files` list contains zero to four entries. Each staged entry is `{status:"ready",file,name,mime,size}` using the ordinary outgoing file descriptor. A known producer staging failure can be reported at its list position as `{status:"unavailable"}`, which refuses the complete submission. The bridge opens plain names in the sandbox's staging folder without following links and checks the actual bytes copied (at most 25 MiB per file, 100 MiB per submission). The producer owns its staged files and can release them after a correlated result. The bridge does not depend on the producer's declared size.
+
+The bridge publishes the snapshot and full file list together only after all copies succeed and the connection, snapshot and card checks pass. An empty list replaces the old list with no files. Ordinary snapshots repeating the same live ask in the same episode and source retain its list. They cannot supply IDs. A new or settled ask or a hold that leaves the current projection ends access to the prior list. A stale submission or ordinary failure preserves the previous projection and returns an `error` whose `of` names the request. File errors identify the one-based list position without the staging path. If removal of an uncommitted copy fails, the error says so. An `ack` confirms bridge publication. A timeout or disconnect before a correlated result leaves the outcome unknown. A producer should reconcile its source and bridge state before sending a different ask. Local queue admission and bridge acknowledgement give no evidence of delivery or viewing on a device.
+
+The bridge uses a private held-file directory and opaque IDs in a separate namespace from message attachments. A bridge process serializes intake and reclaims retired copies before staging another nonempty list. It allows up to 32 copied files (at most 800 MiB), including staged copies. If the prior list and its replacement would exceed the limit together, it refuses the submission. After publication the bridge attempts to remove retired copies and logs a cleanup failure while still acknowledging the committed ask. Copies retired by an ordinary report or answer can remain on disk until the next intake attempts reclamation. Attachment history and crash recovery are outside this contract. The runtime's hold observation, the file copies and the database publication do not form a cross-process transaction.
+
+On a negotiated host device session, `ask.attachments` contains ordered `{id,name,mime,size}` descriptors. Each `attachment.get` chunk checks the device's current pairing and keys, the host's current person and membership of the ID in the current held ask in one database read snapshot. The message attachment lookup cannot serve a held ID. Revocation, settlement or replacement affects checks that start after the corresponding database change. A chunk already authorized may finish, and bytes already downloaded cannot be recalled. Missing or incomplete files produce an explicit fetch error.
+
+A legacy device sees the line “Files cannot be shown with this question.” in the ask's blocked text, with space reserved before truncation, and in the generic notification for an ask with files. A plugin talking to an older bridge first stages every file successfully, then sends a text-only ask with that line first in `blocked` so older truncation retains it. Answers keep their existing semantics and remain possible without viewing files. Capability negotiation only controls representation and protocol support.
+
+The generic bridge and wire types are available. Runtime adapters and device rendering are separate work.
 
 **Expiry.** A plugin that connects without `held_tasks` can neither report nor resume: the bridge expires that agent's held and answered cards at once, each with its status message. A runtime with no such state does not announce the capability. Other actions (cancel, reassign, edit) are not part of this contract.
 

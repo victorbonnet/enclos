@@ -381,6 +381,7 @@ pub const PAUSE_SUBSET: &str = "pause.subset";
 /// snapshot transaction (`held_tasks.sync.begin`/`item`/`end`) for the
 /// authenticated host person.
 pub const HELD_TASKS_SYNC_V1: &str = "held_tasks.sync.v1";
+pub const HELD_TASK_ATTACHMENTS_V1: &str = "held_task_attachments.v1";
 /// Scope version for `held_tasks.sync.v1` (`held` + `answered` cards).
 pub const HELD_TASKS_SYNC_SCOPE_VERSION: u32 = 1;
 /// Exact fixed lifecycle states covered by `held_tasks.sync.v1` scope version 1.
@@ -446,6 +447,7 @@ pub const HOST_CAPABILITIES: &[&str] = &[
     PAUSE,
     PAUSE_SUBSET,
     HELD_TASKS_SYNC_V1,
+    HELD_TASK_ATTACHMENTS_V1,
 ];
 
 /// Every capability a device's `auth` may name that a bridge acts on: the
@@ -457,6 +459,7 @@ pub const DEVICE_CAPABILITIES: &[Capability] = &[
     Capability::Pause,
     Capability::PauseSubset,
     Capability::HeldTasksSyncV1,
+    Capability::HeldTaskAttachmentsV1,
 ];
 
 pub const FROM_DEVICE_TYPES: &[&str] = &[
