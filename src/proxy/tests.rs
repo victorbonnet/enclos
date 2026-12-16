@@ -2012,17 +2012,27 @@ fn diagnostic_provenance_keeps_private_probe_blocked_but_out_of_approvals() {
 /// server writes a banner and closes, and a `NameCheck`, over the same delay
 /// and gap combinations. The relay it runs is the real `tunnel::relay`,
 /// with its own `check_name` and `copy`, traced by `tunnel::probe`, in two
-/// variants: `Baseline` is the production relay as it is, and `Candidate`
-/// is the same relay with the probe's test-only switch on, which also shuts
-/// the client down for writing before shutting it down both ways at the
-/// relay's end. Every read, write and shutdown of the relay, and the app's
+/// variants. `Candidate` is the production relay, with the half-closed
+/// client fix: at the relay's end it shuts the client down for writing
+/// before shutting it down both ways, and its reads from the client wait at
+/// most `tunnel::READ_SLICE` each and stop once the copy down ended.
+/// `Baseline` is the relay as it was before that fix, which the probe's
+/// test-only switch restores: a shutdown both ways only, and reads from the
+/// client that wait all that is left of the idle limit or the check's
+/// deadline. Every read, write and shutdown of the relay, and the app's
 /// and the server's, is logged at its start and end, with its time from the
 /// iteration's start, how long it took, its result and the connection it is
 /// on. An iteration is clean only if the app reads exactly the banner and
 /// then end of file, and the relay returns within `RELAY_WINDOW`; the log of
 /// any other is printed. Each round's counts go straight to standard error,
-/// which the test harness does not capture. Production builds are
-/// unchanged: the tracing and the switch exist only under `cfg(test)`.
+/// which the test harness does not capture. The tracing and the switch to
+/// the baseline exist only under `cfg(test)`; production builds run the
+/// candidate.
+///
+/// On macOS CI, the traces of the runs that were not clean showed the app's
+/// shutdown for writing never reaching the relay's `check_name` read, which
+/// stayed blocked: the shutdown for writing at the relay's end gets the app
+/// its end of file anyway, and the reads in slices let the relay return.
 mod halfclose_probe {
     use std::io::{self, Read, Write};
     use std::net::{Ipv4Addr, Shutdown, TcpStream};
@@ -2745,8 +2755,9 @@ mod halfclose_probe {
     }
 
     /// The real relay, traced, logs its reads and shutdowns with the side
-    /// each is on, from both of its threads, and only the candidate shuts
-    /// the client down for writing at its end.
+    /// each is on, from both of its threads, and only the candidate, as
+    /// production, shuts the client down for writing at its end, before it
+    /// shuts it down both ways.
     #[cfg(not(target_os = "macos"))]
     #[test]
     fn halfclose_trace_logs_each_variants_shutdowns() {
@@ -2786,20 +2797,28 @@ mod halfclose_probe {
                 variant == Variant::Candidate,
                 "{variant:?}\n{dump}"
             );
+            if variant == Variant::Candidate {
+                let write_ended = trace.first("relay", Side::Client, "shutdown(Write)", true);
+                let both_started = trace.first("relay", Side::Client, "shutdown(Both)", false);
+                assert!(
+                    write_ended.unwrap() < both_started.unwrap(),
+                    "{variant:?}\n{dump}"
+                );
+            }
             assert!(dump.contains(" start"), "{dump}");
             assert!(dump.contains(" end +"), "{dump}");
             assert!(dump.contains(&format!("variant={variant:?}")), "{dump}");
         }
     }
 
-    /// A relay is traced, and runs the candidate's end, only while its
-    /// thread holds an installed probe: once dropped, the relay runs and is
-    /// not traced, as every other test's and production's.
+    /// A relay is traced, and runs as the baseline, only while its thread
+    /// holds an installed probe: once dropped, the relay runs as production
+    /// and is not traced, as every other test's.
     #[cfg(not(target_os = "macos"))]
     #[test]
     fn halfclose_probe_is_off_unless_installed() {
         let trace = Arc::new(Trace::new(Instant::now()));
-        drop(probe::install(Arc::clone(&trace), Variant::Candidate));
+        drop(probe::install(Arc::clone(&trace), Variant::Baseline));
         let (got, down) = one_relay(None);
         assert_eq!(got, BANNER);
         assert_eq!(down, BANNER.len() as u64);

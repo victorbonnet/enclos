@@ -31,6 +31,20 @@ macro_rules! traced {
     };
 }
 
+/// Whether this relay runs as it did before it told a half-closed client
+/// it was done writing and read from the client in [`READ_SLICE`]s: only
+/// in test builds, under the half-closed client probe's baseline
+/// ([`probe::Variant::Baseline`]). Every other relay runs as production.
+#[cfg(test)]
+fn as_before() -> bool {
+    probe::baseline()
+}
+
+#[cfg(not(test))]
+fn as_before() -> bool {
+    false
+}
+
 /// What a relay moved, whether the proxy ended it for the idle limit, and
 /// what the server name check made of the tunnel.
 pub(super) struct Relayed {
@@ -120,13 +134,34 @@ fn is_address(host: &str) -> bool {
 /// the check open, its bytes and its log record, for days.
 const HELLO_WAIT: Duration = Duration::from_secs(30);
 
+/// The longest one read from the client waits before the copy up looks
+/// again at the idle limit, the check's deadline and whether the copy down
+/// ended. Neither limit changes: a read that comes back empty only lets the
+/// loop wait again for what is left of them. The relay ends the client side
+/// once the copy down ends, which should wake that read, but macOS can leave
+/// a read blocked on a client that is already done (the half-closed client
+/// probe, `proxy::tests::halfclose_probe`), and the relay waits for the copy
+/// up before it returns.
+const READ_SLICE: Duration = Duration::from_millis(250);
+
+/// Which way a copy goes: up, from the client, whose reads wait at most
+/// [`READ_SLICE`] each and stop waiting once the copy down ended; or down,
+/// to it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Way {
+    Up,
+    Down,
+}
+
 /// When bytes last moved through a connection, either way, as both copies
-/// of a relay see it, and whether one of them closed it for the idle limit.
+/// of a relay see it, whether one of them closed it for the idle limit, and
+/// whether the copy down ended.
 struct Activity {
     start: Instant,
     /// Milliseconds from `start` to the last move.
     last: AtomicU64,
     went_idle: AtomicBool,
+    down_ended: AtomicBool,
 }
 
 impl Activity {
@@ -135,7 +170,18 @@ impl Activity {
             start: Instant::now(),
             last: AtomicU64::new(0),
             went_idle: AtomicBool::new(false),
+            down_ended: AtomicBool::new(false),
         }
+    }
+
+    /// The copy down ended: the relay is ending, and the copy up has
+    /// nothing more to wait for.
+    fn end_down(&self) {
+        self.down_ended.store(true, Ordering::Relaxed);
+    }
+
+    fn down_ended(&self) -> bool {
+        self.down_ended.load(Ordering::Relaxed)
     }
 
     fn moved(&self) {
@@ -159,7 +205,8 @@ impl Activity {
 }
 
 /// Copies bytes both ways. When the client is done, the server is told so
-/// and may still answer; when the server is done, the connection ends; when
+/// and may still answer; when the server is done, the client is told so and
+/// the connection ends, without waiting on a client still sending; when
 /// it hits the idle limit, both sides are closed, and a client that got no
 /// byte back is first sent `unanswered`, when given. At most `room` bytes
 /// go up, when given.
@@ -210,7 +257,7 @@ pub(super) fn relay(
                 }
             };
             if go_on {
-                moved += copy(client, upstream, &activity, limit, room);
+                moved += copy(client, upstream, &activity, limit, room, Way::Up);
             }
             // The server is told the client is done, and may still answer,
             // unless the proxy ends the tunnel.
@@ -239,9 +286,11 @@ pub(super) fn relay(
             (moved, checked)
         });
         let down = match up {
-            Ok(_) => copy(upstream, client, &activity, limit, None),
+            Ok(_) => copy(upstream, client, &activity, limit, None, Way::Down),
             Err(_) => 0,
         };
+        // The copy up stops waiting on the client at its next look.
+        activity.end_down();
         // Nothing went down yet, so the client's send buffer is empty and
         // this short answer does not wait on the client.
         if let Some(answer) = unanswered
@@ -250,10 +299,10 @@ pub(super) fn relay(
         {
             let _ = (&*client).write_all(answer.as_bytes());
         }
-        // Test builds only: the half-closed client probe's candidate also
-        // tells the client the relay is done writing before closing it.
-        #[cfg(test)]
-        if trace.candidate() {
+        // Tells the client the relay is done writing, before closing it:
+        // macOS can leave a client that half-closed its own side with no
+        // end of file from the shutdown both ways alone.
+        if !as_before() {
             let _ = traced!(
                 "relay",
                 "shutdown(Write)",
@@ -310,7 +359,9 @@ enum Held {
 /// Reads the client's first bytes until they show what server it asks
 /// for, or [`hello::MAX_HELLO`] of them do not, and sends them upstream
 /// unless the check refuses them; stopped, as idle, at `deadline` (the
-/// proxy's is [`HELLO_WAIT`]) whatever moved.
+/// proxy's is [`HELLO_WAIT`]) whatever moved. Each read waits at most
+/// [`READ_SLICE`]; once the copy down ended, the first that finds nothing
+/// stops the check, as the client's end does.
 fn check_name(
     mut client: &Stream,
     upstream: &Stream,
@@ -376,9 +427,14 @@ fn check_name(
             );
             return stopped;
         }
+        let before = as_before();
         // As `copy` waits: at most until the connection would turn idle, and
-        // never past the check's own deadline.
-        let waits = client.set_read_timeout(Some((limit - quiet).min(left)));
+        // never past the check's own deadline, nor longer than a slice.
+        let mut wait = (limit - quiet).min(left);
+        if !before {
+            wait = wait.min(READ_SLICE);
+        }
+        let waits = client.set_read_timeout(Some(wait));
         #[cfg(test)]
         if let Err(e) = &waits {
             probe::note(
@@ -405,6 +461,22 @@ fn check_name(
                 activity.moved();
                 held.extend_from_slice(&buf[..read]);
             }
+            // Nothing to read and the relay is ending: stops waiting, as
+            // at the end the relay gives the client side.
+            Err(e) if timed_out(&e) && !before && activity.down_ended() => {
+                #[cfg(test)]
+                probe::note(
+                    "check_name",
+                    probe::side_of(client),
+                    "down ended",
+                    format!("held={}", held.len()),
+                );
+                return if held.is_empty() {
+                    Held::ClientDone
+                } else {
+                    stopped
+                };
+            }
             Err(e) if e.kind() == io::ErrorKind::Interrupted || timed_out(&e) => {}
             Err(e) => {
                 if !matches!(
@@ -430,13 +502,19 @@ fn check_name(
 /// first; what `from` sends from then on is read and dropped, and is no
 /// activity. Read, so that closing `from` later does not reset it and lose
 /// the answer on its way.
+///
+/// Up, from the client, each read waits at most [`READ_SLICE`]; once the
+/// copy down ended, the first that finds nothing ends the copy, as the
+/// client's end does.
 fn copy(
     mut from: &Stream,
     to: &Stream,
     activity: &Activity,
     limit: Duration,
     mut room: Option<u64>,
+    way: Way,
 ) -> u64 {
+    let sliced = way == Way::Up && !as_before();
     let mut buf = [0u8; 16 * 1024];
     let mut moved = 0;
     // Whether `to` was told the client is done.
@@ -456,10 +534,15 @@ fn copy(
         }
         // Waits at most until the connection would turn idle; if the other
         // copy moved bytes meanwhile, the next turn of the loop waits again.
+        // Up, no longer than a slice either.
         // macOS refuses the option once the connection is closed both ways
         // (EINVAL), while what it received can still be read, and a read
         // then cannot wait: stopping here would lose a server's answer.
-        let waits = from.set_read_timeout(Some(limit - quiet));
+        let mut wait = limit - quiet;
+        if sliced {
+            wait = wait.min(READ_SLICE);
+        }
+        let waits = from.set_read_timeout(Some(wait));
         #[cfg(test)]
         if let Err(e) = &waits {
             probe::note(
@@ -500,6 +583,17 @@ fn copy(
                     told = true;
                 }
             }
+            // Nothing to read and the relay is ending: stops waiting.
+            Err(e) if timed_out(&e) && sliced && activity.down_ended() => {
+                #[cfg(test)]
+                probe::note(
+                    "copy",
+                    probe::side_of(from),
+                    "down ended",
+                    format!("moved={moved}"),
+                );
+                return moved;
+            }
             Err(e) if e.kind() == io::ErrorKind::Interrupted || timed_out(&e) => {}
             Err(_) => return moved,
         }
@@ -539,11 +633,11 @@ fn timed_out(e: &io::Error) -> bool {
 }
 
 /// Test builds only: a trace of what a relay does, step by step, and the
-/// switch for the half-closed client probe's candidate
+/// switch for the half-closed client probe's baseline
 /// (`proxy::tests::halfclose_probe`). A relay is traced only when the
 /// thread that calls it installed a trace with [`probe::install`]; the
 /// relay passes it on to its copy up. Every other relay, in production and
-/// in every other test, runs as it is.
+/// in every other test, runs as production does.
 #[cfg(test)]
 pub(super) mod probe {
     use std::cell::RefCell;
@@ -554,12 +648,19 @@ pub(super) mod probe {
 
     use super::{Relayed, Stream};
 
-    /// How the relay closes its client at its end.
+    /// How the relay ends its client, and how long its reads from the
+    /// client wait.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(in crate::proxy) enum Variant {
-        /// As production: shut down both ways.
+        /// As the relay was before the half-closed client fix: at its end,
+        /// it shuts the client down both ways only, and each read from the
+        /// client waits all that is left of the idle limit or the check's
+        /// deadline, whether or not the copy down ended.
         Baseline,
-        /// Shut down for writing, then both ways.
+        /// As production: at its end, it shuts the client down for
+        /// writing, then both ways; each read from the client waits at most
+        /// [`super::READ_SLICE`], and the copy up stops once the copy down
+        /// ended.
         Candidate,
     }
 
@@ -676,13 +777,35 @@ pub(super) mod probe {
             lines.join("\n")
         }
 
-        /// Whether `role` took a step `op` on `side`.
-        #[cfg(not(target_os = "macos"))]
-        pub(in crate::proxy) fn has(&self, role: &str, side: Side, op: &str) -> bool {
+        /// How many steps `op` that `role` started on `side`.
+        pub(in crate::proxy) fn starts(&self, role: &str, side: Side, op: &str) -> usize {
             let steps = self.steps.lock().unwrap();
             steps
                 .iter()
-                .any(|s| s.role == role && s.side == side && s.op == op)
+                .filter(|s| s.role == role && s.side == side && s.op == op && s.result.is_none())
+                .count()
+        }
+
+        /// Whether `role` took a step `op` on `side`.
+        #[cfg(not(target_os = "macos"))]
+        pub(in crate::proxy) fn has(&self, role: &str, side: Side, op: &str) -> bool {
+            self.first(role, side, op, false).is_some()
+        }
+
+        /// Where in time order the first start (or, with `ended`, end) of
+        /// a step `op` that `role` took on `side` is.
+        #[cfg(not(target_os = "macos"))]
+        pub(in crate::proxy) fn first(
+            &self,
+            role: &str,
+            side: Side,
+            op: &str,
+            ended: bool,
+        ) -> Option<usize> {
+            let steps = self.steps.lock().unwrap();
+            steps.iter().position(|s| {
+                s.role == role && s.side == side && s.op == op && (!ended || s.result.is_some())
+            })
         }
     }
 
@@ -748,13 +871,6 @@ pub(super) mod probe {
             put(self.0.clone())
         }
 
-        /// Whether the relay runs the candidate's end.
-        pub(super) fn candidate(&self) -> bool {
-            self.0
-                .as_ref()
-                .is_some_and(|p| p.variant == Variant::Candidate)
-        }
-
         /// Notes the relay's end and what it returns.
         pub(super) fn end(&self, relayed: &Relayed) {
             if let Some(p) = &self.0 {
@@ -773,6 +889,12 @@ pub(super) mod probe {
                 );
             }
         }
+    }
+
+    /// Whether the relay this thread runs is the probe's baseline, as the
+    /// relay was before the half-closed client fix.
+    pub(super) fn baseline() -> bool {
+        current().is_some_and(|p| p.variant == Variant::Baseline)
     }
 
     /// The connection `stream` is in the relay this thread traces.
@@ -965,11 +1087,246 @@ mod tests {
         std::thread::sleep(Duration::from_millis(100));
 
         let activity = super::Activity::new();
-        let moved = super::copy(&upstream, &client, &activity, Duration::from_secs(5), None);
+        let moved = super::copy(
+            &upstream,
+            &client,
+            &activity,
+            Duration::from_secs(5),
+            None,
+            super::Way::Down,
+        );
         assert_eq!(moved, 6);
         drop(client);
         let mut got = Vec::new();
         reader.read_to_end(&mut got).unwrap();
         assert_eq!(got, b"answer");
+    }
+
+    /// A Unix connection's two ends, as the proxy holds them.
+    fn unix_pair() -> (std::os::unix::net::UnixStream, Stream) {
+        let (near, far) = std::os::unix::net::UnixStream::pair().unwrap();
+        (near, Stream::Unix(far))
+    }
+
+    /// A client that half-closed its side gets the server's answer and its
+    /// end of file as soon as the copy down ends, while the copy up is still
+    /// held, writing the client's first bytes to a server that reads none
+    /// of them: the relay tells the client it is done writing without
+    /// waiting for the copy up. Linux delivers that end from the shutdown
+    /// both ways as well; that macOS did not, sometimes, is what the
+    /// half-closed client probe measured (`proxy::tests::halfclose_probe`).
+    #[test]
+    fn a_half_closed_client_gets_its_end_while_the_copy_up_is_held() {
+        use std::io::{Read, Write};
+        use std::net::Shutdown;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        const BANNER: &[u8] = b"220 banner\r\n";
+        let (mut app, client) = unix_pair();
+        let (mut server, upstream) = unix_pair();
+        app.shutdown(Shutdown::Write).unwrap();
+        app.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        // The server speaks first and is done, and never reads.
+        server.write_all(BANNER).unwrap();
+        server.shutdown(Shutdown::Write).unwrap();
+        // First bytes that are not TLS, so they go up at once, and far more
+        // than a Unix connection buffers, so their write is held.
+        let held = vec![b'x'; 8 << 20];
+        let returned = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let relay = s.spawn(|| {
+                let relayed = super::relay(
+                    &client,
+                    &upstream,
+                    Duration::from_secs(60),
+                    None,
+                    None,
+                    Some(super::NameCheck {
+                        host: "mail.example.com".into(),
+                        held,
+                    }),
+                );
+                returned.store(true, Ordering::SeqCst);
+                relayed
+            });
+            let mut got = Vec::new();
+            let read = app.read_to_end(&mut got);
+            let still_held = !returned.load(Ordering::SeqCst);
+            // Lets the write up fail, so the relay returns.
+            drop(server);
+            let relayed = relay.join().unwrap();
+            read.expect("the client gets its end of file");
+            assert_eq!(got, BANNER);
+            assert!(still_held, "the copy up was still held");
+            assert_eq!(relayed.down, BANNER.len() as u64);
+            assert!(!relayed.went_idle);
+        });
+    }
+
+    /// What a read from the client that stopped once the copy down ended
+    /// is compared with: the idle limit and the check's deadline, both far
+    /// past any of this test's waits.
+    const FAR: std::time::Duration = std::time::Duration::from_secs(60);
+    /// How long the copy down takes to end in these tests, and how much
+    /// longer than that a read from the client may outlive it: a few
+    /// [`super::READ_SLICE`]s, with room for a slow machine, and still far
+    /// short of [`FAR`].
+    const DOWN_ENDS: std::time::Duration = std::time::Duration::from_millis(100);
+    const OUTLIVES: std::time::Duration = std::time::Duration::from_secs(5);
+
+    /// A client that sends nothing and never closes, as one whose end the
+    /// proxy does not see: the check of its first bytes stops waiting once
+    /// the copy down ended, well before the idle limit or its deadline, and
+    /// the connection did not go idle.
+    #[test]
+    fn the_name_check_stops_reading_the_client_once_the_copy_down_ended() {
+        use std::time::Instant;
+
+        let (_app, client) = unix_pair();
+        let (_server, upstream) = unix_pair();
+        let activity = super::Activity::new();
+        let began = Instant::now();
+        let held = std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(DOWN_ENDS);
+                activity.end_down();
+            });
+            super::check_name(
+                &client,
+                &upstream,
+                super::NameCheck {
+                    host: "mail.example.com".into(),
+                    held: Vec::new(),
+                },
+                &activity,
+                FAR,
+                FAR,
+            )
+        });
+        let took = began.elapsed();
+        assert!(took >= DOWN_ENDS, "{took:?}");
+        assert!(took < DOWN_ENDS + OUTLIVES, "{took:?}");
+        // As at a client's end before it sent anything.
+        assert!(matches!(held, super::Held::ClientDone));
+        assert!(!activity.went_idle());
+    }
+
+    /// As for the name check: the copy up stops reading a client that sends
+    /// nothing once the copy down ended.
+    #[test]
+    fn the_copy_up_stops_reading_the_client_once_the_copy_down_ended() {
+        use std::time::Instant;
+
+        let (_app, client) = unix_pair();
+        let (_server, upstream) = unix_pair();
+        let activity = super::Activity::new();
+        let began = Instant::now();
+        let moved = std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(DOWN_ENDS);
+                activity.end_down();
+            });
+            super::copy(&client, &upstream, &activity, FAR, None, super::Way::Up)
+        });
+        let took = began.elapsed();
+        assert!(took >= DOWN_ENDS, "{took:?}");
+        assert!(took < DOWN_ENDS + OUTLIVES, "{took:?}");
+        assert_eq!(moved, 0);
+        assert!(!activity.went_idle());
+    }
+
+    /// Reading the client in slices changes neither limit: a client that
+    /// sends nothing is still stopped, as idle, at the idle limit or the
+    /// check's deadline, not sooner, and not much later, after more than
+    /// one read. The copy down never ends here.
+    #[test]
+    fn reads_in_slices_still_stop_at_the_idle_limit_and_the_deadline() {
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        use super::probe::{self, Side, Trace, Variant};
+
+        const SHORT: Duration = Duration::from_millis(700);
+        let check = |limit, deadline| {
+            let (_app, client) = unix_pair();
+            let (_server, upstream) = unix_pair();
+            let trace = Arc::new(Trace::new(Instant::now()));
+            // Production's reads, traced.
+            let installed = probe::install(Arc::clone(&trace), Variant::Candidate);
+            let began = Instant::now();
+            let activity = super::Activity::new();
+            let held = super::check_name(
+                &client,
+                &upstream,
+                super::NameCheck {
+                    host: "mail.example.com".into(),
+                    held: Vec::new(),
+                },
+                &activity,
+                limit,
+                deadline,
+            );
+            let took = began.elapsed();
+            drop(installed);
+            assert!(matches!(held, super::Held::Stopped { held: false }));
+            assert!(activity.went_idle());
+            assert!(took >= SHORT, "{took:?}");
+            assert!(took < SHORT + OUTLIVES, "{took:?}");
+            // A read waits at most a slice, shorter than either limit, so it
+            // took more than one; one waiting it all out would be one.
+            let reads = trace.starts("check_name", Side::Neither, "read");
+            assert!(reads >= 2, "{reads}\n{}", trace.dump());
+        };
+        check(SHORT, FAR);
+        check(FAR, SHORT);
+
+        let (_app, client) = unix_pair();
+        let (_server, upstream) = unix_pair();
+        let began = Instant::now();
+        let activity = super::Activity::new();
+        let moved = super::copy(&client, &upstream, &activity, SHORT, None, super::Way::Up);
+        let took = began.elapsed();
+        assert_eq!(moved, 0);
+        assert!(activity.went_idle());
+        assert!(took >= SHORT, "{took:?}");
+        assert!(took < SHORT + OUTLIVES, "{took:?}");
+    }
+
+    /// The half-closed client probe's baseline reads as the relay did
+    /// before the fix: it keeps waiting on a client that sends nothing
+    /// after the copy down ended, until the idle limit, so the probe still
+    /// compares the two on macOS.
+    #[test]
+    fn the_probe_baseline_reads_the_client_as_before() {
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        use super::probe::{self, Trace, Variant};
+
+        const SHORT: Duration = Duration::from_millis(700);
+        let (_app, client) = unix_pair();
+        let (_server, upstream) = unix_pair();
+        let trace = Arc::new(Trace::new(Instant::now()));
+        let installed = probe::install(trace, Variant::Baseline);
+        let began = Instant::now();
+        let activity = super::Activity::new();
+        activity.end_down();
+        let held = super::check_name(
+            &client,
+            &upstream,
+            super::NameCheck {
+                host: "mail.example.com".into(),
+                held: Vec::new(),
+            },
+            &activity,
+            SHORT,
+            FAR,
+        );
+        let took = began.elapsed();
+        drop(installed);
+        assert!(matches!(held, super::Held::Stopped { held: false }));
+        assert!(activity.went_idle());
+        assert!(took >= SHORT, "{took:?}");
     }
 }
