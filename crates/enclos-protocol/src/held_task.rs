@@ -169,13 +169,16 @@ impl HeldTaskAsk {
     /// (ADR 0094), either way round. Only for keeping the bridge's files
     /// with a question; to a person the line is still a change.
     pub fn same_question_apart_from_files_warning(&self, other: &Self) -> bool {
+        // The warned text as the bridge reads it from a plugin: the cut can
+        // leave a joiner at the end, which normalizing drops.
+        let warned = |blocked: &str| normalize_blocked(&blocked_with_warning(blocked));
         self.decision == other.decision
             && self.choices == other.choices
             && self.recommended == other.recommended
             && self.asked == other.asked
             && (self.blocked == other.blocked
-                || self.blocked == blocked_with_warning(&other.blocked)
-                || other.blocked == blocked_with_warning(&self.blocked))
+                || self.blocked == warned(&other.blocked)
+                || other.blocked == warned(&self.blocked))
     }
 
     /// The ask as readable text, for a history message and an older app.
@@ -1322,6 +1325,55 @@ mod tests {
             blocked: "b".repeat(MAX_BLOCKED_CHARS - 1),
             ..long.clone()
         }));
+    }
+
+    #[test]
+    fn the_files_warning_cut_inside_a_joined_emoji_keeps_the_question_for_its_files() {
+        let room = MAX_BLOCKED_CHARS - FILES_UNAVAILABLE.chars().count() - 1;
+        let prefix = "a".repeat(room - 2);
+        let asking = |blocked: &str| {
+            HeldTaskAsk {
+                blocked: blocked.into(),
+                asked: Some(7),
+                ..ask(&["A", "B"], Some(0))
+            }
+            .normalized()
+            .unwrap()
+        };
+        // As a plugin warns: the line, then the body cut to fit, which here
+        // leaves the joiner of 👩‍💻 at the end; the bridge drops it.
+        let warned = |body: &str| {
+            asking(&format!(
+                "{FILES_UNAVAILABLE}\n{}",
+                body.chars().take(room).collect::<String>()
+            ))
+        };
+        let body = format!("{prefix}\u{1F469}\u{200D}\u{1F4BB} Keep paused.");
+        let asked = asking(&body);
+        let with_line = warned(&body);
+        assert_eq!(asked.blocked, body);
+        assert_eq!(
+            with_line.blocked,
+            format!("{FILES_UNAVAILABLE}\n{prefix}\u{1F469}")
+        );
+        assert!(!asked.same_question(&with_line));
+        assert!(asked.same_question_apart_from_files_warning(&with_line));
+        assert!(with_line.same_question_apart_from_files_warning(&asked));
+        // A change before the cut is still another question, either way.
+        for other in [
+            format!("{prefix}\u{1F468}\u{200D}\u{1F4BB} Keep paused."),
+            format!("b{}\u{1F469}\u{200D}\u{1F4BB} Keep paused.", &prefix[1..]),
+        ] {
+            let other_warned = warned(&other);
+            let other = asking(&other);
+            assert!(!asked.same_question_apart_from_files_warning(&other_warned));
+            assert!(!other_warned.same_question_apart_from_files_warning(&asked));
+            assert!(!with_line.same_question_apart_from_files_warning(&other));
+            assert!(!other.same_question_apart_from_files_warning(&with_line));
+        }
+        // What the cut drops cannot be told apart.
+        let cut_short = asking(&format!("{prefix}\u{1F469}"));
+        assert!(with_line.same_question_apart_from_files_warning(&cut_short));
     }
 
     fn card(ask: Option<HeldTaskAsk>) -> HeldTaskInfo {

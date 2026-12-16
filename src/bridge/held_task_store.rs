@@ -3,11 +3,9 @@
 //! history messages that say when a task was held and when it no longer is,
 //! stored together.
 use super::*;
-#[cfg(test)]
-use enclos_protocol::held_task::HeldTaskAsk;
 use enclos_protocol::held_task::{
-    ANSWERED_IN_CONVERSATION, DecisionOwner, HeldTask, HeldTaskInfo, HeldTaskState, HoldEpisode,
-    WaitsOn,
+    ANSWERED_IN_CONVERSATION, DecisionOwner, HeldTask, HeldTaskAsk, HeldTaskInfo, HeldTaskState,
+    HoldEpisode, WaitsOn,
 };
 use enclos_protocol::{ConversationId, HeldTaskId, HeldTaskRevision};
 
@@ -947,13 +945,21 @@ impl Store {
                     let answered =
                         card.info.state == HeldTaskState::Answered || (omitted && has_answer);
                     // The agent asks, and not what the card already asked.
-                    let asks = task.ask.as_ref().is_some_and(|ask| {
-                        !ask.settled
-                            && !stored
-                                .as_ref()
-                                .and_then(|stored| stored.ask.as_ref())
-                                .is_some_and(|before| before.same_question(ask))
-                    });
+                    let asks_other = |same: fn(&HeldTaskAsk, &HeldTaskAsk) -> bool| {
+                        task.ask.as_ref().is_some_and(|ask| {
+                            !ask.settled
+                                && !stored
+                                    .as_ref()
+                                    .and_then(|stored| stored.ask.as_ref())
+                                    .is_some_and(|before| same(before, ask))
+                        })
+                    };
+                    let asks = asks_other(HeldTaskAsk::same_question);
+                    // The line saying its files cannot be shown, added or
+                    // taken away, is not a question the person has not
+                    // answered (ADR 0094): it does not hold an answered
+                    // card again, nor take its answer away.
+                    let asks_anew = asks_other(HeldTaskAsk::same_question_apart_from_files_warning);
                     let new_hold =
                         stored
                             .as_ref()
@@ -967,7 +973,9 @@ impl Store {
                                 _ if task.decision_owner.is_some() => false,
                                 _ => s.since != task.since,
                             });
-                    if answered && (asks || new_hold) && (!settled || task.decision_owner.is_none())
+                    if answered
+                        && (asks_anew || new_hold)
+                        && (!settled || task.decision_owner.is_none())
                     {
                         tx.execute(
                             "UPDATE held_tasks SET body = ?3, state = 'held', answer = NULL,
@@ -2133,6 +2141,110 @@ mod tests {
         assert_eq!(changes[0].message.as_ref().unwrap().kind, "notify");
         // A device reads neither `asked` nor `settled`.
         assert_eq!(changes[0].card.info.ask.as_ref().unwrap().asked, None);
+    }
+
+    /// ADR 0094: the line saying a question's files cannot be shown, added
+    /// or taken away, is the same question to an answered card: it stays
+    /// answered, with its answer, and tells no one. Another question, the
+    /// same words asked anew, or a new hold still asks the person again.
+    #[test]
+    fn the_files_warning_alone_does_not_reopen_an_answered_question() {
+        use enclos_protocol::held_task::FILES_UNAVAILABLE;
+
+        let (_dir, store, home) = store();
+        let plain = asked("t1", "Allow?", false);
+        let with = |blocked: String, asked: i64| HeldTask {
+            ask: Some(HeldTaskAsk {
+                blocked,
+                asked: Some(asked),
+                ..plain.ask.clone().unwrap()
+            }),
+            ..plain.clone()
+        };
+        let blocked = plain.ask.as_ref().unwrap().blocked.clone();
+        let warned = with(format!("{FILES_UNAVAILABLE}\n{blocked}"), 1);
+        store
+            .report_held_tasks(AGENT, &home, std::slice::from_ref(&plain))
+            .unwrap();
+        let answered = store
+            .answer_held_task(AGENT, "t1", 0, "Allow one fix")
+            .unwrap()
+            .unwrap();
+        assert_eq!(answered.card.info.revision, 1);
+        let seq = store.newest_seq().unwrap();
+
+        // Added, then taken away: answered at each, the answer kept, the
+        // card updated once each way, and no message.
+        for (step, report) in [(2, &warned), (3, &plain)] {
+            let changes = store
+                .report_held_tasks(AGENT, &home, std::slice::from_ref(report))
+                .unwrap();
+            assert_eq!(changes.len(), 1);
+            let card = &changes[0].card.info;
+            assert_eq!(card.state, HeldTaskState::Answered, "step {step}");
+            assert_eq!(card.answer.as_deref(), Some("Allow one fix"));
+            assert_eq!(card.revision, step);
+            assert_eq!(
+                card.ask.as_ref().unwrap().blocked,
+                report.ask.as_ref().unwrap().blocked
+            );
+            assert!(changes[0].message.is_none());
+            assert_eq!(store.newest_seq().unwrap(), seq);
+            // Not taken again at the revision the person answered, nor now.
+            for revision in [0, 1, step] {
+                assert!(
+                    store
+                        .answer_held_task(AGENT, "t1", revision, "Keep paused")
+                        .unwrap()
+                        .is_none()
+                );
+            }
+        }
+        assert!(store.held_tasks_for(OWNER).unwrap().is_empty());
+
+        // The same words asked anew, with the line: held, the answer gone.
+        let changes = store
+            .report_held_tasks(
+                AGENT,
+                &home,
+                &[with(format!("{FILES_UNAVAILABLE}\n{blocked}"), 2)],
+            )
+            .unwrap();
+        assert_eq!(changes[0].card.info.state, HeldTaskState::Held);
+        assert_eq!(changes[0].card.info.answer, None);
+        assert_eq!(changes[0].message.as_ref().unwrap().kind, "notify");
+
+        // Another question, line or not: held again.
+        let revision = changes[0].card.info.revision;
+        store
+            .answer_held_task(AGENT, "t1", revision, "Allow one fix")
+            .unwrap()
+            .unwrap();
+        let changes = store
+            .report_held_tasks(
+                AGENT,
+                &home,
+                &[with(format!("{FILES_UNAVAILABLE}\nSomething else."), 2)],
+            )
+            .unwrap();
+        assert_eq!(changes[0].card.info.state, HeldTaskState::Held);
+        assert_eq!(changes[0].card.info.answer, None);
+        assert_eq!(changes[0].message.as_ref().unwrap().kind, "notify");
+
+        // A new hold of the same question, with the line: held again.
+        let revision = changes[0].card.info.revision;
+        store
+            .answer_held_task(AGENT, "t1", revision, "Allow one fix")
+            .unwrap()
+            .unwrap();
+        let anew = HeldTask {
+            since: plain.since + 60,
+            ..with(format!("{FILES_UNAVAILABLE}\nSomething else."), 2)
+        };
+        let changes = store.report_held_tasks(AGENT, &home, &[anew]).unwrap();
+        assert_eq!(changes[0].card.info.state, HeldTaskState::Held);
+        assert_eq!(changes[0].card.info.answer, None);
+        assert_eq!(changes[0].message.as_ref().unwrap().kind, "notify");
     }
 
     #[test]
