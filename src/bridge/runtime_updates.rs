@@ -455,9 +455,12 @@ impl Hub {
                 }),
             );
             if let Ok(listed) = host.sandboxes() {
-                hub.log_release_notes(&person, &listed.notes);
                 let sandboxes = listed.sandboxes;
-                hub.deliver_fitting(&person, ToDevice::SandboxesList { sandboxes });
+                if let Some(host_person) =
+                    hub.deliver_host_fitting(ToDevice::SandboxesList { sandboxes })
+                {
+                    hub.log_release_notes(&host_person, &listed.notes);
+                }
             }
         });
         if let Err(why) = spawned {
