@@ -2,8 +2,9 @@
 
 Hermes asks the person to confirm some of their own commands before they run:
 `/new` (and its alias `/reset`) and `/undo` while `approvals.destructive_slash_confirm`
-is on, `/reload-mcp` while `approvals.mcp_reload_confirm` is, and a `/model` switch
-its guard warns about. It calls an adapter's `send_slash_confirm`, keeps one pending
+is on, `/reload mcp` (`/reload-mcp` on older Hermes) while
+`approvals.mcp_reload_confirm` is, and a `/model` switch its guard warns about. It
+calls an adapter's `send_slash_confirm`, keeps one pending
 confirmation per session key in `tools.slash_confirm`, and runs the command's handler
 when `resolve(session_key, confirm_id, choice)` is called with "once", "always" or
 "cancel", as its own button adapters (Telegram, Slack, Discord) do. A card is bound
@@ -69,22 +70,28 @@ def pending(native, session_key, confirm_id=None):
 
 
 def typed_choice(text, choices):
-    """The choice Hermes would take `text` for, typed as a reply to a confirmation
-    (`GatewayInboundMixin._hm_slash_confirm_reply`): its command spellings
-    (`_SLASH_CONFIRM_CMD_CHOICES`, `/approve`, `/always`, `/cancel`...) first, then its
-    words (`approval.inputs.confirm_*`, English and the active language), read as it
-    reads them. None when it reads none, it cannot be read, or `choices` lacks it."""
+    """Read a chat reply as Hermes does, then check that the card offers the choice."""
     try:
-        from gateway.run_inbound import GatewayInboundMixin
-        commands = GatewayInboundMixin._SLASH_CONFIRM_CMD_CHOICES
-        words = GatewayInboundMixin._slash_confirm_text_choices(GatewayInboundMixin)
+        from gateway.platforms.event import MessageEvent
+        command = MessageEvent(text=text).get_command()
+        words = text.strip().lstrip("!/").lower()
+        try:
+            from approval import slash_confirm
+        except ImportError:
+            slash_confirm = None
+        parser = getattr(slash_confirm, "typed_choice", None)
+        if parser is not None:
+            # Use chat parsing. Passing choices would enable numbered modal replies.
+            choice = parser(command) or parser(words)
+        else:
+            # Older Hermes keeps command aliases and words on the mixin.
+            from gateway.run_inbound import GatewayInboundMixin
+            commands = GatewayInboundMixin._SLASH_CONFIRM_CMD_CHOICES
+            spellings = GatewayInboundMixin._slash_confirm_text_choices(GatewayInboundMixin)
+            choice = commands.get(command) or spellings.get(words)
     except Exception:
         logger.warning("Hermes's typed replies to a confirmation could not be read", exc_info=True)
         return None
-    stripped = text.strip()
-    command = (stripped.split(maxsplit=1)[0][1:].lower().split("@", 1)[0]
-               if stripped.startswith("/") else None)
-    choice = commands.get(command) or words.get(stripped.lstrip("!/").lower())
     return choice if choice in choices else None
 
 

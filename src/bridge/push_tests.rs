@@ -748,3 +748,31 @@ fn a_token_endpoint_that_is_unavailable_is_not_a_refused_key() {
     );
     assert_eq!(failed(&mut fcm), "Google gave no access token (200)");
 }
+
+#[test]
+fn fcm_tls_config_explicitly_selects_rustls_ring_provider() {
+    let fcm = Fcm::new(PathBuf::from("app-push-key.json"));
+    let tls = fcm.agent.config().tls_config();
+    assert_eq!(tls.provider(), ureq::tls::TlsProvider::Rustls);
+    assert!(matches!(
+        tls.root_certs(),
+        ureq::tls::RootCerts::PlatformVerifier
+    ));
+    let provider = tls
+        .unversioned_rustls_crypto_provider()
+        .as_ref()
+        .expect("explicit rustls crypto provider is configured");
+    let expected = rustls_ring_provider();
+    assert_eq!(provider.cipher_suites, expected.cipher_suites);
+    assert_eq!(format!("{provider:?}"), format!("{expected:?}"));
+    assert!(
+        format!("{:?}", provider.key_provider).contains("Ring"),
+        "expected ring key provider, got {:?}",
+        provider.key_provider
+    );
+    assert!(
+        format!("{:?}", provider.secure_random).contains("Ring"),
+        "expected ring secure random, got {:?}",
+        provider.secure_random
+    );
+}

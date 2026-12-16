@@ -105,6 +105,7 @@ fn sent(id: &str, conversation: &str, kind: OutKind, event: Option<TaskEvent>) -
             reply_to: None,
             attachments: vec![],
             task_event: event,
+            routine: None,
         },
     ))
 }
@@ -219,6 +220,7 @@ fn a_device_that_does_not_draw_task_events_gets_the_runtimes_text_as_a_notify() 
         question: None,
         held_task: None,
         task_event: Some(event()),
+        routine: None,
         conversation: ConversationId::new("c-1").unwrap(),
         agent: "lab/main".into(),
         from: "agent".into(),
@@ -284,4 +286,107 @@ fn a_task_event_in_a_group_ends_no_turn_and_is_given_to_no_member() {
     // No news for the other member: a line about a task is not something
     // a member said.
     assert!(!store.news_for("g-1", "coder", 0).unwrap());
+}
+
+// A routine's result (`docs/protocol.md`, `message.out`): a `notify` that
+// names its routine keeps it, cleaned, live and at sync; any other kind of
+// message, or a routine with an unusable id, is kept without it.
+
+fn routine_sent(id: &str, kind: OutKind, routine: serde_json::Value) -> Vec<u8> {
+    let mut line = serde_json::to_value(Envelope::new(
+        MessageId::new(id).unwrap(),
+        FromPlugin::MessageOut {
+            spoken: false,
+            suggested_replies: vec![],
+            conversation: ConversationId::new("c-1").unwrap(),
+            text: "OpenClaw 2026.12.12 failed its runtime check.".into(),
+            kind,
+            reply_to: None,
+            attachments: vec![],
+            task_event: None,
+            routine: None,
+        },
+    ))
+    .unwrap();
+    line["routine"] = routine;
+    let mut bytes = serde_json::to_vec(&line).unwrap();
+    bytes.push(b'\n');
+    bytes
+}
+
+#[test]
+fn a_routines_result_keeps_its_routine_cleaned_live_and_at_sync() {
+    use enclos_protocol::routine::RoutineRef;
+    let (dir, hub, store) = fixture(&["main"]);
+    store.conversation("c-1", "lab", "main", "alice").unwrap();
+    let live = device(&hub);
+    let (mut out, mut lines, _) = connected(&hub, dir.path(), "main");
+    out.write_all(&routine_sent(
+        "out-1",
+        OutKind::Notify,
+        serde_json::json!({"id": "86bd7f8a34da", "name": "runtime-daily-check\n\u{202E}"}),
+    ))
+    .unwrap();
+    assert_eq!(
+        next_line(&mut lines),
+        Some(FromBridge::Ack {
+            of: MessageId::new("out-1").unwrap()
+        })
+    );
+    let expected = RoutineRef {
+        id: "86bd7f8a34da".into(),
+        name: Some("runtime-daily-check".into()),
+    };
+    let kept = store.since("alice", 0).unwrap();
+    assert_eq!(
+        (kept[0].kind.as_str(), kept[0].routine.as_ref()),
+        ("notify", Some(&expected))
+    );
+    let m = live_message(&live);
+    assert_eq!(m.routine.as_ref(), Some(&expected));
+    let ToDevice::Message(synced) = message_frame(&store, kept[0].clone()).unwrap() else {
+        panic!("not a message");
+    };
+    assert_eq!(synced.routine.as_ref(), Some(&expected));
+    // On the device leg, the field as the protocol names it.
+    assert_eq!(
+        serde_json::to_value(&synced).unwrap()["routine"],
+        serde_json::json!({"id": "86bd7f8a34da", "name": "runtime-daily-check"})
+    );
+}
+
+#[test]
+fn a_routine_is_kept_only_on_a_notify_with_a_usable_id() {
+    let (dir, hub, store) = fixture(&["main"]);
+    store.conversation("c-1", "lab", "main", "alice").unwrap();
+    let (mut out, mut lines, _) = connected(&hub, dir.path(), "main");
+    let routine = serde_json::json!({"id": "86bd7f8a34da", "name": "runtime-daily-check"});
+    out.write_all(&routine_sent("out-1", OutKind::Reply, routine.clone()))
+        .unwrap();
+    out.write_all(&routine_sent("out-2", OutKind::Status, routine))
+        .unwrap();
+    out.write_all(&routine_sent(
+        "out-3",
+        OutKind::Notify,
+        serde_json::json!({"id": "a\u{202E}b"}),
+    ))
+    .unwrap();
+    // One that does not parse: the message is still read.
+    out.write_all(&routine_sent(
+        "out-4",
+        OutKind::Notify,
+        serde_json::json!({"name": 7}),
+    ))
+    .unwrap();
+    for id in ["out-1", "out-2", "out-3", "out-4"] {
+        assert_eq!(
+            next_line(&mut lines),
+            Some(FromBridge::Ack {
+                of: MessageId::new(id).unwrap()
+            })
+        );
+    }
+    let kept = store.since("alice", 0).unwrap();
+    assert_eq!(kept.len(), 4);
+    assert!(kept.iter().all(|m| m.routine.is_none()));
 }

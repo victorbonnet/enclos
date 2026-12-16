@@ -412,6 +412,7 @@ fn echo(
         held_task: None,
         // A person's message is never a runtime's task event.
         task_event: None,
+        routine: None,
         conversation: conversation.clone(),
         agent: agent.to_owned(),
         from: person.to_owned(),

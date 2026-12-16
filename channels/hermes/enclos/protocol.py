@@ -8,6 +8,7 @@ an unknown `type` is told apart from a known one with bad fields.
 import hmac
 import json
 import re
+import unicodedata
 import uuid
 from typing import Any, Callable
 
@@ -105,6 +106,34 @@ NOTICE_STARTS = (
 )
 _notice_starts: tuple[str, ...] | None = None
 
+# Hermes's answer to a message that comes while a turn runs ("⚡ Interrupting
+# current task (iteration 2/60). I'll respond to your message shortly."): a
+# head, a detail it may add, and a tail. The agent's reply to that message is
+# still to come, so it is sent as `status`, never as the reply: a spoken turn
+# (ADR 0085, proposed) would take it for its answer. Hermes's refusals of such
+# a message are not among them: nothing follows those, so they stay replies.
+BUSY_KEYS = (
+    ("gateway.busy.interrupting_head", "gateway.busy.interrupting_tail"),
+    ("gateway.busy.queued_head", "gateway.busy.queued_tail"),
+    ("gateway.busy.compressing_head", "gateway.busy.demoted_tail"),
+    ("gateway.busy.subagent_working_head", "gateway.busy.demoted_tail"),
+    ("gateway.busy.redirected_head", "gateway.busy.redirected_tail"),
+    ("gateway.busy.steered_subagents_head", "gateway.busy.steered_subagents_tail"),
+    ("gateway.busy.steered_head", "gateway.busy.steered_tail"),
+)
+# Their English, for when Hermes's translations cannot be read.
+_DEMOTED = "— your message is queued for when it finishes (use /stop to cancel everything)."
+BUSY_TEXTS = (
+    ("⚡ Interrupting current task", ". I'll respond to your message shortly."),
+    ("⏳ Queued for the next turn", ". I'll respond once the current task finishes."),
+    ("⏳ Compressing context", _DEMOTED),
+    ("⏳ Subagent working", _DEMOTED),
+    ("↪ Redirected current run", ". I'll adjust using your correction."),
+    ("⏩ Steered into current run and its active subagent(s)", ". Your message arrives after their next tool call."),
+    ("⏩ Steered into current run", ". Your message arrives after the next tool call."),
+)
+_busy_texts: tuple[tuple[str, str], ...] | None = None
+
 # Hermes's "still working" heartbeat ("⏳ Working — 3 min — iteration 2/60, …"),
 # which its gateway sends every few minutes of a long turn and edits in place
 # where a platform can. The app cannot edit a message, so each would be a new
@@ -145,6 +174,40 @@ def is_notice(text: str) -> bool:
     return any(stripped.startswith(start) for start in _notice_starts)
 
 
+def _translated_busy() -> list[tuple[str, str]]:
+    """`BUSY_KEYS` in the gateway's own language, from Hermes's `t`."""
+    try:
+        from agent.i18n import t  # Hermes's; absent outside the gateway
+    except Exception:
+        return []
+    texts = []
+    for keys in BUSY_KEYS:
+        try:
+            head, tail = (str(t(key)).strip() for key in keys)
+        except Exception:
+            continue
+        if head and tail and (head, tail) != keys:
+            texts.append((head, tail))
+    return texts
+
+
+def is_busy_notice(text: str) -> bool:
+    """Whether `text` is Hermes saying what becomes of a message that came
+    while a turn runs, whose reply is still to come."""
+    global _busy_texts
+    if _busy_texts is None:
+        _busy_texts = tuple(dict.fromkeys([*_translated_busy(), *BUSY_TEXTS]))
+    stripped = text.strip()
+    for head, tail in _busy_texts:
+        if not stripped.startswith(head):
+            continue
+        # Between them nothing, or the detail in parentheses, on the first line: a hint may follow it.
+        rest = stripped[len(head):].split("\n", 1)[0].strip()
+        if rest == tail or (rest.startswith(("(", "（")) and rest.endswith(tail)):
+            return True
+    return False
+
+
 def is_heartbeat(text: str) -> bool:
     """Whether `text` is Hermes's "still working" heartbeat during a long turn."""
     global _heartbeat_starts
@@ -153,6 +216,89 @@ def is_heartbeat(text: str) -> bool:
     stripped = text.strip()
     return any(stripped.startswith(start) and _MINUTES.match(stripped[len(start):].lstrip())
                for start in _heartbeat_starts)
+
+
+# The agent's way to say nothing: a turn whose whole reply is a marker such
+# as `[SILENT]` or `NO_REPLY` (a cron job with nothing to report, a group
+# message not addressed to it). Hermes's gateway drops these before most
+# platforms (`gateway/response_filters.is_intentional_silence_response`);
+# the plugin drops them too, so the app never shows one as a message. Told
+# by the whole text, so a reply that only mentions a marker stays.
+#
+# The plugin's own reading carries Hermes's whole marker set
+# (`LIVE_GATEWAY_SILENT_MARKERS`): the English markers, the translated
+# sentinel (`静默`, `沉默`) a lane that does not think in English writes, and
+# the `审核` label a cron lane drifted to. Markers a later Hermes adds are
+# silent here only when its function can be imported.
+# The marker itself, once its wrapping is gone: `SILENT`, `NO` and `REPLY`
+# joined by at most two spaces, underscores or hyphens, or one of the Chinese
+# markers. Nothing else inside it is dropped, so text that only spells a
+# marker across a line break or a Markdown rule (`No\nReply`,
+# `No\n---\nReply`) stays text.
+_SILENCE_CORE = re.compile(r"SILENT|NO[ _\-]{0,2}REPLY|静默|沉默|审核")
+# What a model wraps a marker in, besides white space and punctuation
+# (brackets, fullwidth `【】`, emphasis, quotes, a closing `.` or `。`):
+# angle brackets, a strikethrough tilde and code backticks.
+_SILENCE_WRAPPING_SYMBOLS = "<>~`"
+_SILENCE_MAX_CHARS = 64
+_hermes_silence: Any = None
+
+
+def _is_silence_wrapping(ch: str) -> bool:
+    return ch.isspace() or ch in _SILENCE_WRAPPING_SYMBOLS or unicodedata.category(ch).startswith("P")
+
+
+def _local_silence(text: str) -> bool:
+    # Invisible format characters (zero-width space and joiners, BOM, bidi
+    # marks) are no part of a marker: `[SILENT]` with a zero-width space
+    # after the bracket is `[SILENT]`, as for Hermes.
+    visible = "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
+    if len(visible) > _SILENCE_MAX_CHARS:
+        return False
+    start, end = 0, len(visible)
+    while start < end and _is_silence_wrapping(visible[start]):
+        start += 1
+    while end > start and _is_silence_wrapping(visible[end - 1]):
+        end -= 1
+    core = visible[start:end]
+    return bool(core) and _SILENCE_CORE.fullmatch(core.upper()) is not None
+
+
+def _hermes_reading(text: str) -> bool:
+    """Hermes's own verdict on `text`, or False when its gateway function
+    cannot be imported or fails."""
+    global _hermes_silence
+    if _hermes_silence is None:
+        try:
+            from gateway.response_filters import is_intentional_silence_response  # Hermes's; may be absent
+            _hermes_silence = is_intentional_silence_response
+        except Exception:
+            _hermes_silence = False
+    if not _hermes_silence:
+        return False
+    try:
+        return bool(_hermes_silence(text))
+    except Exception:
+        return False
+
+
+def is_silence(text: str | None) -> bool:
+    """Whether `text` is the agent choosing not to reply (`[SILENT]`,
+    `SILENT`, `NO_REPLY`, `NO REPLY`, `[静默]`, `沉默`, `[审核]`, and damaged
+    forms of them such as `[SILENT`, `**no_reply**`, `NO-REPLY.`, `【静默】`
+    or `[SILENT]` with a zero-width space in it). The plugin's own reading
+    decides first, so these stay silent whatever Hermes release runs, or
+    none. Hermes's reading is asked next, for markers a later release adds,
+    and only for a reply on one line: it turns every run of white space into
+    one space before comparing, so for it `No\\nReply` is `NO REPLY`, and a
+    reply whose words sit on separate lines is the agent's words."""
+    if not isinstance(text, str) or not text.strip():
+        return False
+    if _local_silence(text):
+        return True
+    if len(text.strip().splitlines()) > 1:
+        return False
+    return _hermes_reading(text)
 
 
 def is_home_command(text: str) -> bool:
@@ -367,11 +513,12 @@ def commands(listed: list[tuple[str, str, str]]) -> dict[str, Any]:
 def message_out(conversation: str, text: str, reply_to: str | None = None,
                 attachments: list[dict[str, Any]] | None = None,
                 kind: str | None = None, task_event: dict[str, Any] | None = None,
-                spoken: bool = False) -> dict[str, Any]:
+                routine: dict[str, Any] | None = None, spoken: bool = False) -> dict[str, Any]:
     """A reply when it answers a message, `notify` otherwise (a cron job, background work),
     or the `kind` given (`status`: the runtime about itself); with the files it carries,
     each already in the channel's media folder (`attachment`). With `task_event` (the
-    runtime about one of its tasks, `task_events.py`), its kind is `task_event`. With
+    runtime about one of its tasks, `task_events.py`), its kind is `task_event`. A
+    `notify` may name the `routine` whose result it is (`routines.routine_ref`). With
     `spoken`, it is a spoken turn's answer, said: its one attachment is the audio."""
     fields: dict[str, Any] = {"conversation": conversation, "text": text,
                               "kind": "task_event" if task_event else kind or ("reply" if reply_to else "notify")}
@@ -381,6 +528,8 @@ def message_out(conversation: str, text: str, reply_to: str | None = None,
         fields["attachments"] = attachments
     if task_event:
         fields["task_event"] = task_event
+    if routine and fields["kind"] == "notify":
+        fields["routine"] = routine
     if spoken:
         fields["spoken"] = True
     return _message("message.out", **fields)

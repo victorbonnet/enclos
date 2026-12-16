@@ -114,6 +114,7 @@ def setUpModule():
 
 
 from enclos import held_tasks, protocol, questions, runtime_approvals, task_events, voice  # noqa: E402
+from test_protocol import hermes_like_silence  # noqa: E402
 
 TOKEN = "t" * 64
 
@@ -635,6 +636,11 @@ class AdapterTest(unittest.IsolatedAsyncioTestCase):
         review = json.loads(await asyncio.wait_for(reader.readline(), 5))
         self.assertEqual(review["kind"], "status")
         self.assertNotIn("suggested_replies", review)
+        # Said as an answer to the message, and not the reply to it: that one comes after.
+        await self.adapter.send("c-1", "⚡ Interrupting current task (iteration 2/60). I'll respond to your message shortly.", "m1")
+        busy = json.loads(await asyncio.wait_for(reader.readline(), 5))
+        self.assertEqual(busy["kind"], "status")
+        self.assertNotIn("suggested_replies", busy)
         await self.adapter.send("c-1", "Inbox filters reset. Allow a fix?", "m1")
         sent = json.loads(await asyncio.wait_for(reader.readline(), 5))
         self.assertEqual(sent["suggested_replies"], replies)
@@ -642,6 +648,38 @@ class AdapterTest(unittest.IsolatedAsyncioTestCase):
         await self.adapter.send("c-1", "Another message", "m1")
         following = json.loads(await asyncio.wait_for(reader.readline(), 5))
         self.assertNotIn("suggested_replies", following)
+        writer.close()
+
+    async def test_a_routines_result_goes_without_hermes_wrapper_and_names_its_routine(self):
+        reader, writer = await self.bridge()
+        await self.hello(reader, writer)
+        wrapped = ("Cronjob Response: runtime-daily-check\n(job_id: 86bd7f8a34da)\n-------------\n\n"
+                   "OpenClaw 2026.12.12 failed its runtime check.\n\n"
+                   "To stop or manage this job, send me a new message "
+                   "(e.g. \"stop reminder runtime-daily-check\").")
+        result = await self.adapter.send("c-1", wrapped, None, metadata={"job_id": "86bd7f8a34da", "notify": True})
+        self.assertTrue(result.success)
+        sent = json.loads(await asyncio.wait_for(reader.readline(), 5))
+        self.assertEqual(
+            (sent["kind"], sent["text"], sent["routine"]),
+            ("notify", "OpenClaw 2026.12.12 failed its runtime check.",
+             {"id": "86bd7f8a34da", "name": "runtime-daily-check"}))
+        # Delivered unwrapped (`cron.wrap_response: false`): its name from Hermes's store.
+        with patch.object(self.adapter._routines, "name_of", return_value="nightly") as name_of:
+            await self.adapter.send("c-1", "All clear.", None, metadata={"job_id": "j2"})
+        name_of.assert_called_once_with("j2")
+        sent = json.loads(await asyncio.wait_for(reader.readline(), 5))
+        self.assertEqual((sent["text"], sent["routine"]), ("All clear.", {"id": "j2", "name": "nightly"}))
+        # A header that names another job is the agent's own text, kept whole.
+        with patch.object(self.adapter._routines, "name_of", return_value=None):
+            await self.adapter.send("c-1", wrapped, None, metadata={"job_id": "other"})
+        sent = json.loads(await asyncio.wait_for(reader.readline(), 5))
+        self.assertEqual((sent["text"], sent["routine"]), (wrapped, {"id": "other"}))
+        # Without Hermes's job id, nothing is taken from the text.
+        await self.adapter.send("c-1", wrapped, None)
+        sent = json.loads(await asyncio.wait_for(reader.readline(), 5))
+        self.assertEqual(sent["text"], wrapped)
+        self.assertNotIn("routine", sent)
         writer.close()
 
     async def test_the_still_working_heartbeat_is_kept_back(self):
@@ -655,6 +693,80 @@ class AdapterTest(unittest.IsolatedAsyncioTestCase):
         await self.adapter.send("c-1", "Done.", "m1")
         sent = json.loads(await asyncio.wait_for(reader.readline(), 5))
         self.assertEqual(sent["text"], "Done.")
+        writer.close()
+
+    async def test_an_intentional_silence_reaches_no_app(self):
+        # The agent's `[SILENT]` or `NO_REPLY` (a cron job with nothing to say)
+        # is no message: not kept, not written, said sent with no id. The
+        # agent's next words go as ever, and are the next line the bridge reads.
+        # Read without Hermes's gateway: the plugin's own markers, among them
+        # one with a zero-width space a model pasted in.
+        no_hermes = patch.object(protocol, "_hermes_silence", False)
+        no_hermes.start()
+        self.addCleanup(no_hermes.stop)
+        reader, writer = await self.bridge()
+        await self.hello(reader, writer)
+        before = len(self.adapter._outbox.pending())
+        for text in ["[SILENT]", "SILENT", "NO_REPLY", "NO REPLY", "  **[silent**\n", "No-reply.",
+                     "[\N{ZERO WIDTH SPACE}SILENT]", "[静默]", "沉默。", "【审核】"]:
+            with self.subTest(text):
+                result = await self.adapter.send("c-1", text, "m1")
+                self.assertTrue(result.success)
+                self.assertIsNone(result.message_id)
+                self.assertEqual(len(self.adapter._outbox.pending()), before)
+        # Words, and Markdown whose letters alone spell a marker, go as written.
+        for n, text in enumerate(["Nothing new since 9:00; I stay silent.", "No\n---\nReply"], 1):
+            with self.subTest(text):
+                result = await self.adapter.send("c-1", text, "m1")
+                self.assertIsNotNone(result.message_id)
+                sent = json.loads(await asyncio.wait_for(reader.readline(), 5))
+                self.assertEqual(sent["text"], text)
+                self.assertEqual(len(self.adapter._outbox.pending()), before + n)
+        writer.close()
+
+    async def test_with_hermess_reading_words_on_separate_lines_still_go(self):
+        # Hermes's own reading in place, which takes `No\nReply` for
+        # `NO REPLY`: genuine silences, English and localized, are still not
+        # sent, and `No` and `Reply` on separate lines reach the app as written.
+        native = patch.object(protocol, "_hermes_silence", hermes_like_silence)
+        native.start()
+        self.addCleanup(native.stop)
+        self.assertTrue(hermes_like_silence("No\nReply"))
+        reader, writer = await self.bridge()
+        await self.hello(reader, writer)
+        before = len(self.adapter._outbox.pending())
+        for text in ["[SILENT]", "NO_REPLY", "[\nSILENT\n]", "[静默]", "[审核]"]:
+            with self.subTest(text):
+                result = await self.adapter.send("c-1", text, "m1")
+                self.assertTrue(result.success)
+                self.assertIsNone(result.message_id)
+                self.assertEqual(len(self.adapter._outbox.pending()), before)
+        for n, text in enumerate(["No\nReply", "No\n\nReply", "No\r\nReply"], 1):
+            with self.subTest(text):
+                result = await self.adapter.send("c-1", text, "m1")
+                self.assertIsNotNone(result.message_id)
+                sent = json.loads(await asyncio.wait_for(reader.readline(), 5))
+                self.assertEqual(sent["text"], text)
+                self.assertEqual(len(self.adapter._outbox.pending()), before + n)
+        writer.close()
+
+    async def test_a_files_silence_caption_goes_without_the_marker(self):
+        no_hermes = patch.object(protocol, "_hermes_silence", False)
+        no_hermes.start()
+        self.addCleanup(no_hermes.stop)
+        reader, writer = await self.bridge()
+        await self.hello(reader, writer)
+        path = os.path.join(self.dir, "report.txt")
+        with open(path, "w") as f:
+            f.write("synthetic report")
+        for caption, text in [("[SILENT]", ""), ("[\N{ZERO WIDTH SPACE}SILENT]", ""), ("[静默]", ""),
+                              ("No\n---\nReply", "No\n---\nReply")]:
+            with self.subTest(caption):
+                result = await self.adapter.send_document("c-1", path, caption=caption)
+                self.assertTrue(result.success)
+                sent = json.loads(await asyncio.wait_for(reader.readline(), 5))
+                self.assertEqual(sent["text"], text)
+                self.assertEqual(len(sent["attachments"]), 1)
         writer.close()
 
     def kanban_pings(self):

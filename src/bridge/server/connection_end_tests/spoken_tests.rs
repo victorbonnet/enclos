@@ -66,6 +66,7 @@ fn voice_plugin(socket: &Path, voice: bool, answers: Answers) -> Arc<Mutex<Vec<F
                                 of: message.id.clone(),
                             });
                             say(FromPlugin::MessageOut {
+                                routine: None,
                                 suggested_replies: vec![],
                                 conversation: conversation.clone(),
                                 text: "Sunny.".into(),

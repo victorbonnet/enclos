@@ -222,6 +222,8 @@ pub enum FromPlugin {
     },
     #[serde(rename = "held_tasks.snapshot")]
     HeldTaskSnapshot(crate::held_task::HoldSnapshot),
+    #[serde(rename = "held_tasks.attachments")]
+    HeldTaskAttachments(crate::held_task::HeldTaskAttachmentSnapshot),
     #[serde(rename = "feature_progress")]
     FeatureProgress(crate::feature_progress::Snapshot),
     /// The runtime resumed the task a `held_task.resume` named.
@@ -276,6 +278,15 @@ pub enum FromPlugin {
             skip_serializing_if = "Option::is_none"
         )]
         task_event: Option<crate::task_event::TaskEvent>,
+        /// With `kind: notify`, the routine whose result it is. A bridge
+        /// leaves it out with another kind, and when it does not parse or
+        /// its id is unusable: the message is then one sent on the agent's own.
+        #[serde(
+            default,
+            deserialize_with = "crate::routine::lenient_ref",
+            skip_serializing_if = "Option::is_none"
+        )]
+        routine: Option<crate::routine::RoutineRef>,
         /// The reply to a spoken turn, said aloud (ADR 0085, proposed):
         /// its one attachment is the audio of its runtime's speech
         /// synthesis.
@@ -339,6 +350,7 @@ pub enum FromPlugin {
 /// The `type`s of [`FromPlugin`].
 pub const FROM_PLUGIN_TYPES: &[&str] = &[
     "held_tasks.snapshot",
+    "held_tasks.attachments",
     "held_task.answered",
     "feature_progress",
     "question.ask",
@@ -528,6 +540,8 @@ pub enum Capability {
     /// authenticated host person.
     #[serde(rename = "held_tasks.sync.v1")]
     HeldTasksSyncV1,
+    #[serde(rename = "held_task_attachments.v1")]
+    HeldTaskAttachmentsV1,
     #[serde(other)]
     Unknown,
 }
@@ -572,6 +586,7 @@ impl Capability {
         Capability::Pause,
         Capability::PauseSubset,
         Capability::HeldTasksSyncV1,
+        Capability::HeldTaskAttachmentsV1,
     ];
 }
 
@@ -680,7 +695,8 @@ mod capability_list_tests {
                 | Capability::TaskEvents
                 | Capability::Pause
                 | Capability::PauseSubset
-                | Capability::HeldTasksSyncV1 => true,
+                | Capability::HeldTasksSyncV1
+                | Capability::HeldTaskAttachmentsV1 => true,
                 Capability::Unknown => false,
             }
         }

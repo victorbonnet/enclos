@@ -44,6 +44,8 @@ mod deletions;
 mod forget;
 #[path = "group_turns.rs"]
 mod group_turns;
+#[path = "held_attachments.rs"]
+mod held_attachments;
 #[path = "held_tasks.rs"]
 mod held_tasks;
 #[path = "incoming.rs"]
@@ -58,6 +60,8 @@ mod policy;
 mod questions;
 #[path = "routines.rs"]
 mod routines;
+#[path = "runtime_updates.rs"]
+mod runtime_updates;
 #[path = "runtime_usage.rs"]
 mod runtime_usage;
 #[path = "served.rs"]
@@ -278,6 +282,16 @@ fn known(capabilities: Vec<Capability>) -> Vec<Capability> {
 #[cfg(test)]
 type ReceivedHook = Box<dyn Fn(&FromDevice) + Send>;
 
+/// Test-only: what a test runs right after [`Hub::deliver_host_fitting`] takes
+/// its SQLite host+devices snapshot, before recipient selection and enqueue.
+#[cfg(test)]
+type HostSnapshotHook = Box<dyn Fn() + Send>;
+
+/// Test-only: what a test runs at host-scoped inventory delivery time on a
+/// connection's session thread, given `(device_id, generation)`.
+#[cfg(test)]
+type HostDeliveryHook = Arc<dyn Fn(&str, u64) + Send + Sync>;
+
 /// What every connection shares.
 struct Hub {
     transport: Transport,
@@ -296,6 +310,8 @@ struct Hub {
     watch: Option<AgentWatch>,
     provisioning: Option<Host>,
     provisioning_busy: Mutex<HashSet<String>>,
+    /// Runtime updates previewed and running for devices (ADR 0074).
+    runtime_updates: Mutex<runtime_updates::RuntimeUpdates>,
     /// Host pause/resume seam (slice A wire).
     pausing: Option<Arc<dyn Pausing>>,
     /// Single-flight guard for pause/resume operations per bridge.
@@ -371,6 +387,9 @@ struct Hub {
     /// Connected devices: who they speak for, where to send, and which
     /// connection that is (a phone that reconnects has two for a while).
     devices: Mutex<HashMap<String, Route>>,
+    /// Authenticated `(noise_key, device_key, generation)` for each connected
+    /// device, kept in lockstep with `devices` under the `devices` lock.
+    device_keys: Mutex<HashMap<String, DeviceKeys>>,
     /// Revisions last observed by the cross-process presentation watcher.
     presentation_revisions: Mutex<HashMap<String, (u64, i64)>>,
     /// Connections not yet authenticated.
@@ -399,6 +418,21 @@ struct Hub {
     /// what the bridge holds in exactly that window. `None` in a run.
     #[cfg(test)]
     received: Mutex<Option<ReceivedHook>>,
+    /// Test-only: called right after `Store::host_devices` inside
+    /// [`Hub::deliver_host_fitting`], so a test can probe whether the route
+    /// registry is already locked before the snapshot. `None` in a run.
+    #[cfg(test)]
+    after_host_snapshot: Mutex<Option<HostSnapshotHook>>,
+    /// Test-only: called in [`send_host_scoped_frame`] right after preparing
+    /// the plaintext frame and right before [`Hub::host_delivery_authorized`],
+    /// with no hub or SQLite locks held. `None` in a run.
+    #[cfg(test)]
+    before_host_delivery: Mutex<Option<HostDeliveryHook>>,
+    /// Test-only: called in [`send_host_scoped_frame`] right after
+    /// `link.send_prepared` succeeds, with no hub or SQLite locks held. `None`
+    /// in a run.
+    #[cfg(test)]
+    after_host_delivery: Mutex<Option<HostDeliveryHook>>,
     silence: Duration,
     /// The key the bridge signs each runtime-approval decision with (ADR
     /// 0060), which the plugin checks; without it the bridge
@@ -412,6 +446,9 @@ struct Hub {
 /// Where a connected device's messages go: the person it speaks for, its
 /// session's outbox, and that connection's number.
 type Route = (String, Sender<ToDevice>, u64);
+
+/// Authenticated `(noise_key, device_key, generation)` for a connected device.
+type DeviceKeys = (Vec<u8>, Vec<u8>, u64);
 
 /// One caller's place among its own waiting connections
 /// ([`MAX_WAITING_PER_CALLER`]), given back when dropped.
@@ -465,9 +502,12 @@ impl Hub {
             };
             match host.sandboxes_looked_up() {
                 Some(Ok(listed)) => {
-                    hub.log_release_notes(&person, &listed.notes);
                     let sandboxes = listed.sandboxes;
-                    hub.deliver_fitting(&person, ToDevice::SandboxesList { sandboxes });
+                    if let Some(host_person) =
+                        hub.deliver_host_fitting(ToDevice::SandboxesList { sandboxes })
+                    {
+                        hub.log_release_notes(&host_person, &listed.notes);
+                    }
                 }
                 // The device keeps the list it has; the host's log says why.
                 Some(Err(why)) => hub.log_release_notes(&person, &[why]),
@@ -581,9 +621,12 @@ impl Hub {
                 .expect("provisioning request checked")
                 .sandboxes()
             {
-                hub.log_release_notes(&person, &listed.notes);
                 let sandboxes = listed.sandboxes;
-                hub.deliver_fitting(&person, ToDevice::SandboxesList { sandboxes });
+                if let Some(host_person) =
+                    hub.deliver_host_fitting(ToDevice::SandboxesList { sandboxes })
+                {
+                    hub.log_release_notes(&host_person, &listed.notes);
+                }
             }
             if let Ok(store) = hub.store() {
                 let _ = store.log(
@@ -894,6 +937,7 @@ impl Hub {
             watch: None,
             provisioning: None,
             provisioning_busy: Mutex::new(HashSet::new()),
+            runtime_updates: Mutex::new(Default::default()),
             pausing: None,
             pausing_busy: AtomicBool::new(false),
             pause_devices: Mutex::new(HashMap::new()),
@@ -929,6 +973,7 @@ impl Hub {
             stops: Mutex::new(HashSet::new()),
             generations: AtomicU64::new(0),
             devices: Mutex::new(HashMap::new()),
+            device_keys: Mutex::new(HashMap::new()),
             presentation_revisions: Mutex::new(HashMap::new()),
             waiting: AtomicUsize::new(0),
             waiting_callers: Mutex::new(HashMap::new()),
@@ -940,6 +985,12 @@ impl Hub {
             audience: Mutex::new(None),
             #[cfg(test)]
             received: Mutex::new(None),
+            #[cfg(test)]
+            after_host_snapshot: Mutex::new(None),
+            #[cfg(test)]
+            before_host_delivery: Mutex::new(None),
+            #[cfg(test)]
+            after_host_delivery: Mutex::new(None),
             silence,
             approval_key: None,
             push: None,
@@ -1208,6 +1259,125 @@ impl Hub {
                 let _ = sender.send(message.clone());
             }
         }
+    }
+
+    /// Sends `body` to the currently authorized connected devices of the
+    /// then-current host person when it fits one device-leg message; else
+    /// none. Fails closed when the store or host authority snapshot cannot be
+    /// read. Returns the resolved host person from that same snapshot.
+    ///
+    /// Enqueue ordering: `self.devices` and `self.device_keys` are locked in
+    /// that order (matching connection registration and teardown) BEFORE the
+    /// single SQLite statement in [`Store::host_devices`] reads host identity
+    /// and all paired devices (including `noise_key` and `device_key`) from
+    /// one committed snapshot, and both locks are retained through recipient
+    /// selection and enqueue so routes registered after the snapshot do not
+    /// receive the earlier refresh.
+    ///
+    /// Delivery ordering: queuing into a session's outbox is not delivery.
+    /// Before writing any queued host-scoped inventory frame (`SandboxesList`)
+    /// to the transport, [`send_host_scoped_frame`] re-checks both route
+    /// generation/keys and a fresh single-statement SQLite snapshot via
+    /// [`Hub::host_delivery_authorized`] immediately before encrypting and
+    /// sending the prepared frame, suppressing the frame if host or device
+    /// authority or route generation changed before the delivery-time snapshot.
+    pub(super) fn deliver_host_fitting(&self, body: ToDevice) -> Option<String> {
+        let Ok(store) = self.store() else {
+            return None;
+        };
+        let devices = self.devices.lock().unwrap_or_else(crate::bridge::poisoned);
+        let device_keys = self
+            .device_keys
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned);
+        let Ok(Some((host_person, paired))) = store.host_devices() else {
+            return None;
+        };
+        #[cfg(test)]
+        if let Some(hook) = self
+            .after_host_snapshot
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned)
+            .as_ref()
+        {
+            hook();
+        }
+        if !agent_names::agent_message_fits(&body).unwrap_or(false) {
+            return Some(host_person);
+        }
+        for (device_id, (owner, sender, generation)) in devices.iter() {
+            if owner == &host_person
+                && device_keys
+                    .get(device_id)
+                    .is_some_and(|(noise_key, device_key, key_gen)| {
+                        key_gen == generation
+                            && paired.iter().any(|d| {
+                                d.id == *device_id
+                                    && d.person == host_person
+                                    && d.noise_key == *noise_key
+                                    && d.device_key == *device_key
+                            })
+                    })
+            {
+                let _ = sender.send(body.clone());
+            }
+        }
+        Some(host_person)
+    }
+
+    /// Rechecks host identity, paired device keys, and active route generation
+    /// at actual delivery time, immediately before writing a queued
+    /// host-scoped inventory frame to the transport.
+    ///
+    /// Locks `self.devices` then `self.device_keys` (matching connection
+    /// registration, teardown, and [`Hub::deliver_host_fitting`]) before
+    /// reading the single-statement SQLite snapshot in
+    /// [`Store::host_device_authority`], and releases all locks before socket
+    /// I/O so stalled transport never holds a global lock or blocks SQLite
+    /// writers. Fails closed on missing generation, store error, or any
+    /// mismatch in host person, device person, `noise_key`, `device_key`, or
+    /// route generation.
+    fn host_delivery_authorized(
+        &self,
+        store: &Store,
+        device: &Device,
+        person: &str,
+        generation: Option<u64>,
+    ) -> bool {
+        let Some(generation) = generation else {
+            return false;
+        };
+        let devices = self.devices.lock().unwrap_or_else(crate::bridge::poisoned);
+        let device_keys = self
+            .device_keys
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned);
+        let route_matches = devices
+            .get(&device.id)
+            .is_some_and(|(owner, _, route_gen)| owner == person && *route_gen == generation);
+        if !route_matches {
+            return false;
+        }
+        let keys_match =
+            device_keys
+                .get(&device.id)
+                .is_some_and(|(noise_key, device_key, key_gen)| {
+                    *key_gen == generation
+                        && *noise_key == device.noise_key
+                        && *device_key == device.device_key
+                });
+        if !keys_match {
+            return false;
+        }
+        let Ok((host_person, paired)) = store.host_device_authority(&device.id) else {
+            return false;
+        };
+        host_person.as_deref() == Some(person)
+            && paired.is_some_and(|d| {
+                d.person == person
+                    && d.noise_key == device.noise_key
+                    && d.device_key == device.device_key
+            })
     }
 
     /// Sends `message`, which is about `agent`, to the connected devices of
@@ -1645,6 +1815,16 @@ impl Hub {
                         }
                         held_tasks::acknowledge_report(&mut acks, &message.id, result);
                     }
+                    FromPlugin::HeldTaskAttachments(submission) => {
+                        let result = hub.held_attachment_report(
+                            &store,
+                            &agent,
+                            &routine_connection,
+                            generation,
+                            submission,
+                        );
+                        held_tasks::acknowledge_report(&mut acks, &message.id, result);
+                    }
                     FromPlugin::FeatureProgress(snapshot) => {
                         if !hub.agents().contains(&endpoint) {
                             break;
@@ -1688,6 +1868,7 @@ impl Hub {
                         attachments,
                         reply_to,
                         task_event,
+                        routine,
                         spoken,
                     } => {
                         // A spoken reply is its audio, one file (ADR 0085,
@@ -1755,6 +1936,11 @@ impl Hub {
                             OutKind::TaskEvent if task_event.is_some() => "task_event",
                             OutKind::TaskEvent => "notify",
                         };
+                        // A routine's result names its routine: only a
+                        // `notify`, the agent's own, is one.
+                        let routine = routine
+                            .filter(|_| kind == "notify")
+                            .and_then(enclos_protocol::routine::RoutineRef::cleaned);
                         // A group this agent is a member of: its reply may end
                         // its turn, or pass, or come too late to be kept.
                         let member = agent
@@ -1835,6 +2021,7 @@ impl Hub {
                             question: None,
                             held_task: None,
                             task_event,
+                            routine,
                             conversation: conversation.clone(),
                             agent: agent.clone(),
                             from: "agent".to_owned(),
@@ -2196,6 +2383,7 @@ impl Hub {
             &stored,
             &whole.suggested_replies,
             whole.task_event.as_ref(),
+            whole.routine.as_ref(),
         ) {
             Ok(Some(seqs)) => seqs,
             // Stored meanwhile, with copies of its own: the plugin's are
@@ -2725,6 +2913,7 @@ pub(super) fn message_frame(store: &Store, m: super::store::Message) -> Result<T
         question: m.question,
         held_task: m.held_task,
         task_event: m.task_event,
+        routine: m.routine,
         conversation: ConversationId::new(m.conversation).map_err(|e| e.to_string())?,
         agent,
         from: match m.from {
@@ -3280,6 +3469,7 @@ struct Link {
     pause_subset: bool,
     /// Whether this authenticated host session negotiated `held_tasks.sync.v1`.
     held_tasks_sync: bool,
+    held_task_attachments: bool,
 }
 
 impl Link {
@@ -3292,7 +3482,10 @@ impl Link {
     }
 
     fn send(&mut self, body: ToDevice) -> Result<(), String> {
-        let body = for_device(body, self.task_events);
+        let mut body = for_device(body, self.task_events);
+        if !self.held_task_attachments {
+            held_attachments::legacy_frame(&mut body);
+        }
         let id = MessageId::new(new_id().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
         let plain = encode_line(&Envelope::new(id, body));
         self.send_prepared(&plain)
@@ -3623,6 +3816,7 @@ fn connection(
         pause_state: false,
         pause_subset: false,
         held_tasks_sync: false,
+        held_task_attachments: false,
     };
     let known = store
         .device_by_noise_key(&noise_key)
@@ -3771,6 +3965,11 @@ fn connection(
     if held_tasks_sync {
         capabilities.push(enclos_protocol::device::HELD_TASKS_SYNC_V1.to_owned());
     }
+    link.held_task_attachments =
+        is_host && device_capabilities.contains(&Capability::HeldTaskAttachmentsV1);
+    if link.held_task_attachments {
+        capabilities.push(enclos_protocol::device::HELD_TASK_ATTACHMENTS_V1.to_owned());
+    }
     link.send(ToDevice::Authenticated {
         person: person.clone(),
         capabilities,
@@ -3792,6 +3991,13 @@ fn connection(
         let mut devices = hub.devices.lock().unwrap_or_else(crate::bridge::poisoned);
         hub.question_device_capabilities(&device.id, &device_capabilities);
         devices.insert(device.id.clone(), (person.clone(), sender, this));
+        hub.device_keys
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned)
+            .insert(
+                device.id.clone(),
+                (device.noise_key.clone(), device.device_key.clone(), this),
+            );
         let mut pause_devices = hub
             .pause_devices
             .lock()
@@ -3806,12 +4012,27 @@ fn connection(
         .get_ref()
         .set_read_timeout(Some(Duration::from_millis(200)))
         .map_err(|e| e.to_string())?;
-    let ended = run_session(hub, &store, &mut link, &device, &person, &outbox);
+    let ended = run_session_for_route(
+        hub,
+        &store,
+        &mut link,
+        &device,
+        &person,
+        Some(this),
+        &outbox,
+    );
     {
         // Only this connection's route: the device may have connected again
         let mut devices = hub.devices.lock().unwrap_or_else(crate::bridge::poisoned);
         if devices.get(&device.id).map(|d| d.2) == Some(this) {
             devices.remove(&device.id);
+            let mut device_keys = hub
+                .device_keys
+                .lock()
+                .unwrap_or_else(crate::bridge::poisoned);
+            if device_keys.get(&device.id).map(|k| k.2) == Some(this) {
+                device_keys.remove(&device.id);
+            }
             hub.question_device_capabilities(&device.id, &[]);
             let mut pause_devices = hub
                 .pause_devices
@@ -4003,6 +4224,7 @@ fn cut_off(link: &mut Link) -> String {
     UNPAIRED.to_owned()
 }
 
+#[cfg(test)]
 fn run_session(
     hub: &Arc<Hub>,
     store: &Store,
@@ -4011,6 +4233,31 @@ fn run_session(
     person: &str,
     outbox: &Receiver<ToDevice>,
 ) -> Result<(), String> {
+    run_session_for_route(hub, store, link, device, person, None, outbox)
+}
+
+/// Authenticated identity and route generation for a connected session.
+#[derive(Clone, Copy)]
+struct SessionRoute<'a> {
+    device: &'a Device,
+    person: &'a str,
+    generation: Option<u64>,
+}
+
+fn run_session_for_route(
+    hub: &Arc<Hub>,
+    store: &Store,
+    link: &mut Link,
+    device: &Device,
+    person: &str,
+    generation: Option<u64>,
+    outbox: &Receiver<ToDevice>,
+) -> Result<(), String> {
+    let route = SessionRoute {
+        device,
+        person,
+        generation,
+    };
     // The newest `seq` of the person's messages this connection sent, once
     // its device synced; none before.
     let mut sent: Option<i64> = None;
@@ -4025,7 +4272,7 @@ fn run_session(
         if !still_paired(store, device)? {
             return Err(cut_off(link));
         }
-        drain(hub, store, link, &device.id, person, outbox, &mut sent)?;
+        drain(hub, store, link, route, outbox, &mut sent)?;
         let message = match link.receive() {
             Ok(Some(message)) => message,
             Ok(None) => continue,
@@ -4231,7 +4478,7 @@ fn run_session(
                             link.send(ToDevice::Error(error))?;
                         } else {
                             // After the echo, which the outbox holds
-                            drain(hub, store, link, &device.id, person, outbox, &mut sent)?;
+                            drain(hub, store, link, route, outbox, &mut sent)?;
                             link.send(ToDevice::HeldTaskResult {
                                 of: message.id,
                                 held_task: card,
@@ -4445,6 +4692,26 @@ fn run_session(
                     }))?,
                 }
             }
+            FromDevice::RuntimeUpdatePreview { sandbox } => {
+                if let Err(error) =
+                    hub.begin_update_preview(store, &sandbox, message.id, device, person)
+                {
+                    link.send(ToDevice::Error(error))?;
+                }
+            }
+            FromDevice::RuntimeUpdate { sandbox, preview } => {
+                match hub.begin_update(store, &sandbox, &preview, message.id, device, person) {
+                    Ok(Some(state)) => link.send(ToDevice::RuntimeUpdateState(state))?,
+                    Ok(None) => {}
+                    Err(error) => link.send(ToDevice::Error(error))?,
+                }
+            }
+            FromDevice::RuntimeUpdateStatus { sandbox, operation } => {
+                match hub.update_status(store, &sandbox, operation, message.id, device, person) {
+                    Ok(state) => link.send(ToDevice::RuntimeUpdateState(state))?,
+                    Err(error) => link.send(ToDevice::Error(error))?,
+                }
+            }
             FromDevice::Pause {
                 revision,
                 sandboxes,
@@ -4584,7 +4851,7 @@ fn run_session(
                 };
                 if let Some(answer) = answered? {
                     // After the echo, which the outbox holds
-                    drain(hub, store, link, &device.id, person, outbox, &mut sent)?;
+                    drain(hub, store, link, route, outbox, &mut sent)?;
                     link.send(answer)?;
                 }
             }
@@ -4598,7 +4865,7 @@ fn run_session(
                 let answer = incoming::part(hub, store, device, &mut upload, message.id, part)?;
                 if let Some(answer) = answer {
                     // After the echo, which the outbox holds
-                    drain(hub, store, link, &device.id, person, outbox, &mut sent)?;
+                    drain(hub, store, link, route, outbox, &mut sent)?;
                     link.send(answer)?;
                 }
             }
@@ -4626,7 +4893,7 @@ fn run_session(
                     Ok(()) => {
                         // Its `conversation.deleted`, in this device's outbox
                         // with the others', precede the `ack`.
-                        drain(hub, store, link, &device.id, person, outbox, &mut sent)?;
+                        drain(hub, store, link, route, outbox, &mut sent)?;
                         link.send(ToDevice::Ack { of: message.id })?;
                     }
                     Err(mut error) => {
@@ -4777,12 +5044,12 @@ fn run_session(
                 };
                 sent = Some(sent.map_or(shown, |s| s.max(shown)));
                 if link.held_tasks_sync {
-                    send_held_tasks_sync(hub, store, link, device, person, outbox, &mut sent)?;
+                    send_held_tasks_sync(hub, store, link, route, outbox, &mut sent)?;
                 }
                 link.send(ToDevice::Synced { seq: cursor.synced })?;
             }
             FromDevice::AttachmentGet { attachment, offset } => {
-                send_attachment(hub, store, link, person, &attachment, offset, message.id)?;
+                send_attachment(hub, store, link, route, &attachment, offset, message.id)?;
             }
             FromDevice::Artefacts { sandbox } => {
                 // As for a fetch below: pairing is read again now the
@@ -4854,8 +5121,7 @@ fn drain(
     hub: &Hub,
     store: &Store,
     link: &mut Link,
-    device: &str,
-    person: &str,
+    route: SessionRoute<'_>,
     outbox: &Receiver<ToDevice>,
     sent: &mut Option<i64>,
 ) -> Result<(), String> {
@@ -4870,8 +5136,8 @@ fn drain(
                             hub,
                             store,
                             link,
-                            device,
-                            person,
+                            &route.device.id,
+                            route.person,
                             after,
                             !link.held_tasks_sync,
                         )?
@@ -4879,7 +5145,85 @@ fn drain(
                     );
                 }
             }
-            other => link.send(other)?,
+            other => deliver_outbox_frame(
+                hub,
+                store,
+                link,
+                route.device,
+                route.person,
+                route.generation,
+                other,
+            )?,
+        }
+    }
+    Ok(())
+}
+
+/// Sends a non-message frame drained from a connection's outbox, re-authorizing
+/// host-scoped inventory frames at actual delivery time.
+fn deliver_outbox_frame(
+    hub: &Hub,
+    store: &Store,
+    link: &mut Link,
+    device: &Device,
+    person: &str,
+    generation: Option<u64>,
+    frame: ToDevice,
+) -> Result<(), String> {
+    match frame {
+        body @ ToDevice::SandboxesList { .. } => {
+            send_host_scoped_frame(hub, store, link, device, person, generation, body)
+        }
+        other => link.send(other),
+    }
+}
+
+/// Authorizes a queued host-scoped inventory frame at the delivery-time
+/// snapshot before sending.
+///
+/// The plaintext envelope is prepared before the delivery-time authority check
+/// so a rejected delivery mutates no Noise transport state and writes no bytes.
+/// [`Hub::host_delivery_authorized`] checks the registered route generation,
+/// authenticated device keys, and a single-statement SQLite snapshot of host
+/// identity and paired device keys, then releases all locks before
+/// `link.send_prepared` so stalled transport never holds a global lock or
+/// blocks SQLite writers.
+fn send_host_scoped_frame(
+    hub: &Hub,
+    store: &Store,
+    link: &mut Link,
+    device: &Device,
+    person: &str,
+    generation: Option<u64>,
+    body: ToDevice,
+) -> Result<(), String> {
+    let body = for_device(body, link.task_events);
+    let id = MessageId::new(new_id().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    let plain = encode_line(&Envelope::new(id, body));
+    #[cfg(test)]
+    if let Some(generation) = generation {
+        let hook = hub
+            .before_host_delivery
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned)
+            .clone();
+        if let Some(hook) = hook {
+            hook(&device.id, generation);
+        }
+    }
+    if !hub.host_delivery_authorized(store, device, person, generation) {
+        return Ok(());
+    }
+    link.send_prepared(&plain)?;
+    #[cfg(test)]
+    if let Some(generation) = generation {
+        let hook = hub
+            .after_host_delivery
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned)
+            .clone();
+        if let Some(hook) = hook {
+            hook(&device.id, generation);
         }
     }
     Ok(())
@@ -5173,12 +5517,23 @@ fn send_held_tasks_sync(
     hub: &Hub,
     store: &Store,
     link: &mut Link,
-    device: &Device,
-    person: &str,
+    route: SessionRoute<'_>,
     outbox: &Receiver<ToDevice>,
     sent: &mut Option<i64>,
 ) -> Result<(), String> {
-    let cut = take_held_sync_cut(hub, store, device, person, outbox);
+    let mut cut = take_held_sync_cut(hub, store, route.device, route.person, outbox);
+    if !link.held_task_attachments {
+        for card in &mut cut.fallback {
+            held_attachments::legacy_card(card);
+        }
+        if let Ok(crate::bridge::store::CompleteHeldTasksSnapshot::Complete(cards)) =
+            &mut cut.snapshot
+        {
+            for card in cards {
+                held_attachments::legacy_card(&mut card.info);
+            }
+        }
+    }
     let sync_id =
         MessageId::new(new_id().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     let (before, transaction, incomplete) = match plan_held_sync(cut, &sync_id, &HELD_SYNC_LIMITS)?
@@ -5199,18 +5554,38 @@ fn send_held_tasks_sync(
                     && m.seq > after
                 {
                     *sent = Some(
-                        send_history(hub, store, link, &device.id, person, after, false)?.sent,
+                        send_history(
+                            hub,
+                            store,
+                            link,
+                            &route.device.id,
+                            route.person,
+                            after,
+                            false,
+                        )?
+                        .sent,
                     );
                 }
             }
-            other => link.send(other)?,
+            other => deliver_outbox_frame(
+                hub,
+                store,
+                link,
+                route.device,
+                route.person,
+                route.generation,
+                other,
+            )?,
         }
     }
     if let Some(why) = &incomplete {
-        eprintln!("enclos app: held_tasks.sync.v1 incomplete for {person}: {why}");
+        eprintln!(
+            "enclos app: held_tasks.sync.v1 incomplete for {}: {why}",
+            route.person
+        );
         let _ = store.log(
-            Some(&device.id),
-            Some(person),
+            Some(&route.device.id),
+            Some(route.person),
             "held_tasks_sync_incomplete",
             Some(why),
         );
@@ -5632,6 +6007,12 @@ fn plain_file_name(file: &str) -> bool {
 fn copy_at_most(mut source: impl std::io::Read, to: &Path, max: u64) -> Result<u64, NotTaken> {
     use std::io::{ErrorKind, Write};
     use std::os::unix::fs::OpenOptionsExt;
+    #[cfg(test)]
+    let fault = held_attachments::test_copy_fault(to);
+    #[cfg(test)]
+    if matches!(fault, Some(held_attachments::CopyFault::Create)) {
+        return Err(NotTaken::Failed("synthetic create failure".into()));
+    }
     let mut target = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -5641,7 +6022,14 @@ fn copy_at_most(mut source: impl std::io::Read, to: &Path, max: u64) -> Result<u
     let mut buffer = vec![0; 64 * 1024];
     let mut size = 0u64;
     let copied = loop {
-        let read = match source.read(&mut buffer) {
+        let length = buffer
+            .len()
+            .min(max.saturating_sub(size).saturating_add(1) as usize);
+        #[cfg(test)]
+        if matches!(fault, Some(held_attachments::CopyFault::ReadAfterPartial)) && size > 0 {
+            break Err(NotTaken::Refused("synthetic read failure".into()));
+        }
+        let read = match source.read(&mut buffer[..length]) {
             Ok(0) => break Ok(size),
             Ok(read) => read,
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
@@ -5651,13 +6039,22 @@ fn copy_at_most(mut source: impl std::io::Read, to: &Path, max: u64) -> Result<u
         if size > max {
             break Err(NotTaken::Refused(format!("longer than {max} bytes")));
         }
+        #[cfg(test)]
+        if matches!(fault, Some(held_attachments::CopyFault::WriteAfterPartial)) {
+            let _ = target.write_all(&buffer[..read.min(1)]);
+            break Err(NotTaken::Failed("synthetic write failure".into()));
+        }
         if let Err(e) = target.write_all(&buffer[..read]) {
             break Err(NotTaken::Failed(e.to_string()));
         }
     };
     drop(target);
-    if copied.is_err() {
-        let _ = std::fs::remove_file(to);
+    if copied.is_err()
+        && let Err(e) = std::fs::remove_file(to)
+    {
+        return Err(NotTaken::Failed(format!(
+            "copy failed and partial file cleanup failed: {e}"
+        )));
     }
     copied
 }
@@ -5679,16 +6076,39 @@ fn take_attachment(
     conversation: &str,
     a: &OutAttachment,
 ) -> Result<Taken, NotTaken> {
+    take_attachment_into(home, &media.join(INCOMING), conversation, a, false)
+}
+
+fn take_attachment_into(
+    home: &Path,
+    incoming: &Path,
+    conversation: &str,
+    a: &OutAttachment,
+    held: bool,
+) -> Result<Taken, NotTaken> {
     use rustix::fs::{Mode, OFlags};
     use std::os::unix::fs::DirBuilderExt;
     if !plain_file_name(&a.file) {
+        if held {
+            return Err(NotTaken::Refused("invalid staged name".into()));
+        }
         return Err(NotTaken::Refused(format!(
             "{:?} is not a file name of the media folder",
             a.file
         )));
     }
-    let inbox = open_inbox(home).map_err(NotTaken::Refused)?;
-    let from = format!("~/{}/{}", INBOX.join("/"), a.file);
+    let inbox = open_inbox(home).map_err(|why| {
+        NotTaken::Refused(if held {
+            "staging folder unavailable".into()
+        } else {
+            why
+        })
+    })?;
+    let from = if held {
+        "staged file".into()
+    } else {
+        format!("~/{}/{}", INBOX.join("/"), a.file)
+    };
     let fd = rustix::fs::openat(
         &inbox,
         a.file.as_str(),
@@ -5708,17 +6128,39 @@ fn take_attachment(
         return Err(NotTaken::Refused(format!("{from} is larger than 25 MiB")));
     }
     let source = std::fs::File::from(fd);
-    let id = new_id().map_err(|e| NotTaken::Failed(e.to_string()))?;
-    let incoming = media.join(INCOMING);
+    let mut id = new_id().map_err(|e| NotTaken::Failed(e.to_string()))?;
+    if held {
+        id.insert_str(0, held_attachments::ID_PREFIX);
+    }
+    #[cfg(test)]
+    if held && held_attachments::test_fail_dir_create(incoming) {
+        return Err(NotTaken::Failed(
+            "synthetic directory creation failure".into(),
+        ));
+    }
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
-        .create(&incoming)
-        .map_err(|e| NotTaken::Failed(format!("{}: {e}", incoming.display())))?;
+        .create(incoming)
+        .map_err(|e| {
+            NotTaken::Failed(if held {
+                e.to_string()
+            } else {
+                format!("{}: {e}", incoming.display())
+            })
+        })?;
     let copy = incoming.join(&id);
     // The sandbox may write on while the bridge reads.
-    let size = copy_at_most(source, &copy, MAX_ATTACHMENT_BYTES).map_err(|e| e.of(&from))?;
-    let (mime, name) = stored_details(a);
+    let size = copy_at_most(source, &copy, MAX_ATTACHMENT_BYTES).map_err(|e| match e {
+        NotTaken::Refused(_) => e.of(&from),
+        NotTaken::Failed(_) if held => e,
+        NotTaken::Failed(_) => e.of(&from),
+    })?;
+    let (mime, name) = if held {
+        (attachment_mime(&a.mime), attachment_name(&a.name, "file"))
+    } else {
+        stored_details(a)
+    };
     if mime != a.mime.to_ascii_lowercase() {
         eprintln!(
             "enclos app: {}: its media type ({} bytes) is not a plain one, kept as {mime}",
@@ -5765,7 +6207,7 @@ fn send_attachment(
     hub: &Arc<Hub>,
     store: &Store,
     link: &mut Link,
-    person: &str,
+    route: SessionRoute<'_>,
     id: &str,
     offset: u64,
     asked: MessageId,
@@ -5778,28 +6220,56 @@ fn send_attachment(
             message: why.to_owned(),
         }))
     };
-    let Some(a) = store.attachment(id).map_err(|e| e.to_string())? else {
-        return refuse(link, "no such attachment");
+    let (id, path, expected_size) = if id.starts_with(held_attachments::ID_PREFIX) {
+        if !plain_file_name(id) || !link.held_task_attachments {
+            return refuse(link, "no such attachment");
+        }
+        let expected_size = match store.held_attachment_size(id, route.device, route.person) {
+            Ok(Some(size)) => size,
+            Ok(None) => return refuse(link, "no such attachment"),
+            Err(_) => return refuse(link, "could not check attachment access"),
+        };
+        (
+            id.to_owned(),
+            held_attachments::directory(hub).join(id),
+            Some(expected_size),
+        )
+    } else {
+        let Some(a) = store.attachment(id).map_err(|e| e.to_string())? else {
+            return refuse(link, "no such attachment");
+        };
+        if store
+            .owner(&a.conversation)
+            .map_err(|e| e.to_string())?
+            .as_deref()
+            != Some(route.person)
+        {
+            return refuse(link, "no such attachment");
+        }
+        let path = hub.media().join(&a.id);
+        (a.id, path, None)
     };
-    if store
-        .owner(&a.conversation)
-        .map_err(|e| e.to_string())?
-        .as_deref()
-        != Some(person)
-    {
-        return refuse(link, "no such attachment");
-    }
     // The id is the bridge's own (a UUID), never a path from a device.
-    let Ok(mut file) = std::fs::File::open(hub.media().join(&a.id)) else {
+    let Ok(mut file) = std::fs::File::open(path) else {
         return refuse(link, "the attachment's file is gone");
     };
-    let size = file.metadata().map_err(|e| e.to_string())?.len();
+    let Ok(metadata) = file.metadata() else {
+        return refuse(link, "the attachment's file could not be read");
+    };
+    let size = metadata.len();
+    if expected_size.is_some_and(|expected| size != expected) {
+        return refuse(link, "the attachment's file is incomplete");
+    }
     let mut chunk = vec![0; ATTACHMENT_CHUNK.min(size.saturating_sub(offset) as usize)];
-    file.seek(SeekFrom::Start(offset))
-        .map_err(|e| e.to_string())?;
-    file.read_exact(&mut chunk).map_err(|e| e.to_string())?;
+    if file
+        .seek(SeekFrom::Start(offset))
+        .and_then(|_| file.read_exact(&mut chunk))
+        .is_err()
+    {
+        return refuse(link, "the attachment's file could not be read");
+    }
     link.send(ToDevice::AttachmentData {
-        attachment: a.id,
+        attachment: id,
         offset,
         size,
         data: encode(&chunk),
@@ -6295,6 +6765,7 @@ fn send_written(
         question: None,
         held_task: None,
         task_event: None,
+        routine: None,
         conversation: conversation.clone(),
         // A group is its sandbox's
         agent: if group { sandbox } else { name.clone() },
@@ -6422,6 +6893,7 @@ mod connection_end_tests {
     mod artefacts_tests;
     mod incoming_tests;
     mod restart_tests;
+    mod runtime_update_tests;
     mod spoken_tests;
 
     /// A bridge on a free port of the loopback, serving `lab/main`, whose
@@ -6836,6 +7308,7 @@ mod connection_end_tests {
                                     reply_to: None,
                                     attachments: vec![],
                                     task_event: None,
+                                    routine: None,
                                 });
                             }
                         }
@@ -6935,6 +7408,7 @@ mod connection_end_tests {
                 &[],
                 &[],
                 Some(&event),
+                None,
             )
             .unwrap()
             .unwrap()[0];
@@ -6984,6 +7458,7 @@ mod connection_end_tests {
                 &[],
                 &[],
                 Some(&event),
+                None,
             )
             .unwrap()
             .unwrap()[0];
@@ -8217,8 +8692,11 @@ printf '%s\n' '{"sandbox":"lab","runtime":"hermes","installed":true,"login":"enc
         let quiet: Vec<_> = (0..MAX_WAITING)
             .map(|_| TcpStream::connect(("127.0.0.1", bridge.port)).unwrap())
             .collect();
-        std::thread::sleep(Duration::from_millis(200));
-        // One more is closed at once
+        assert!(eventually(
+            || bridge.hub.waiting.load(Ordering::Relaxed) == MAX_WAITING
+        ));
+        // One more is closed at once (intentional limit handling: the accept
+        // loop drops excess streams past MAX_WAITING)
         let stream = TcpStream::connect(("127.0.0.1", bridge.port)).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
@@ -8226,10 +8704,33 @@ printf '%s\n' '{"sandbox":"lab","runtime":"hermes","installed":true,"login":"enc
         let request = format!("ws://127.0.0.1:{}/", bridge.port)
             .into_client_request()
             .unwrap();
-        assert!(tungstenite::client(request, stream).is_err());
+        match tungstenite::client(request, stream) {
+            Err(tungstenite::HandshakeError::Failure(tungstenite::Error::Io(ref io))) => {
+                assert!(
+                    !matches!(
+                        io.kind(),
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                    ),
+                    "expected overflow connection to be closed by MAX_WAITING limit, not timed out: {io:?}"
+                );
+            }
+            Err(tungstenite::HandshakeError::Failure(
+                tungstenite::Error::ConnectionClosed
+                | tungstenite::Error::AlreadyClosed
+                | tungstenite::Error::Protocol(_),
+            )) => {}
+            other => {
+                panic!(
+                    "expected overflow connection to be closed by MAX_WAITING limit, got {other:?}"
+                )
+            }
+        }
+        assert_eq!(bridge.hub.waiting.load(Ordering::Relaxed), MAX_WAITING);
         // Once they leave, the device gets in
         drop(quiet);
-        std::thread::sleep(Duration::from_millis(500));
+        assert!(eventually(
+            || bridge.hub.waiting.load(Ordering::Relaxed) == 0
+        ));
         assert!(matches!(
             connect(&bridge, &phone).1,
             Some(ToDevice::Authenticated { .. })
@@ -8550,6 +9051,7 @@ printf '%s\n' '{"sandbox":"lab","runtime":"hermes","installed":true,"login":"enc
                 reply_to: None,
                 attachments: vec![],
                 task_event: None,
+                routine: None,
             };
             out.write_all(&encode_line(&Envelope::new(
                 MessageId::new("o-1").unwrap(),
@@ -11191,6 +11693,1261 @@ printf '%s\n' '{"sandbox":"lab","runtime":"hermes","installed":true,"login":"enc
     }
 
     #[test]
+    fn held_attachment_submission_and_chunk_authority() {
+        use enclos_protocol::held_task::{
+            DecisionOwner, FILES_UNAVAILABLE, HeldTaskAsk, HeldTaskAttachmentSnapshot,
+            HeldTaskFile, HoldEpisode, HoldSnapshot,
+        };
+        use enclos_protocol::plugin::ErrorCode;
+
+        let folder = tempfile::tempdir().unwrap();
+        let inbox = folder.path().join(".enclos-app/media");
+        std::fs::create_dir_all(&inbox).unwrap();
+        let bridge = bridge(inbox.parent().unwrap());
+        let store = Store::open(&bridge.store).unwrap();
+        store.set_host(PERSON).unwrap();
+        let (mut reports, mut writer) = held_sync_reporter(
+            &bridge,
+            vec![
+                Capability::HeldTasks,
+                Capability::HeldTaskDecisions,
+                Capability::HoldEpisodes,
+                Capability::HeldTaskAttachmentsV1,
+            ],
+        );
+        let mut task = held_task_fixture("t_files", "Review files");
+        task.decision_owner = Some(DecisionOwner::Person);
+        task.episode = Some(Ok(HoldEpisode {
+            id: task.revision.clone(),
+            started_at: now(),
+            reminder_eligible: false,
+        }));
+        let snapshot = |revision, tasks| HoldSnapshot {
+            revision,
+            observed_at: now(),
+            truncated: false,
+            tasks,
+        };
+        report_held_sync_tasks(
+            &mut writer,
+            "base",
+            FromPlugin::HeldTaskSnapshot(snapshot(1, vec![task.clone()])),
+        );
+        expect_held_sync_report_ack(&mut reports, "base");
+
+        let task_with_ask = |asked| {
+            let mut task = task.clone();
+            task.ask = Some(HeldTaskAsk {
+                decision: "Which option?".into(),
+                blocked: "é".repeat(900),
+                choices: vec!["First".into(), "Second".into()],
+                recommended: None,
+                settled: false,
+                asked: Some(asked),
+                attachments: vec![],
+            });
+            task
+        };
+        let submit = |writer: &mut UnixStream, id, base_revision, revision, files| {
+            report_held_sync_tasks(
+                writer,
+                id,
+                FromPlugin::HeldTaskAttachments(HeldTaskAttachmentSnapshot {
+                    base_revision,
+                    task: task.task.clone(),
+                    files,
+                    snapshot: snapshot(revision, vec![task_with_ask(revision as i64)]),
+                }),
+            );
+        };
+        let ready = |name: &str| {
+            HeldTaskFile::Ready(OutAttachment {
+                file: name.into(),
+                mime: "text/plain".into(),
+                name: format!("/private/staged/{name}"),
+                size: 0,
+            })
+        };
+        let names = ["third.txt", "first.txt", "fourth.txt", "second.txt"];
+        for name in names {
+            std::fs::write(inbox.join(name), name.repeat(ATTACHMENT_CHUNK)).unwrap();
+        }
+        let current = || {
+            store
+                .held_task("lab/main", task.task.as_str())
+                .unwrap()
+                .unwrap()
+                .info
+        };
+        let files = || current().ask.unwrap().attachments;
+        let mut before = vec![];
+        for count in 0..=4 {
+            let revision = count as u64 + 2;
+            submit(
+                &mut writer,
+                "ordered",
+                revision - 1,
+                revision,
+                names[..count].iter().map(|name| ready(name)).collect(),
+            );
+            expect_held_sync_report_ack(&mut reports, "ordered");
+            let attachments = files();
+            assert_eq!(
+                attachments
+                    .iter()
+                    .map(|a| a.name.as_str())
+                    .collect::<Vec<_>>(),
+                names[..count]
+            );
+            assert!(attachments.iter().all(|a| !before.contains(&a.id)));
+            before = attachments.into_iter().map(|a| a.id).collect();
+        }
+        let report = task_with_ask(6);
+        report_held_sync_tasks(
+            &mut writer,
+            "repeat",
+            FromPlugin::HeldTaskSnapshot(snapshot(7, vec![report])),
+        );
+        expect_held_sync_report_ack(&mut reports, "repeat");
+        let prior = current();
+        assert_eq!(
+            files().iter().map(|a| a.id.clone()).collect::<Vec<_>>(),
+            before
+        );
+
+        let held_dir = held_attachments::directory(&bridge.hub);
+        std::fs::File::create(inbox.join("large"))
+            .unwrap()
+            .set_len(MAX_ATTACHMENT_BYTES + 1)
+            .unwrap();
+        std::os::unix::fs::symlink("/private/missing", inbox.join("link")).unwrap();
+        for (request, staged, base, expected) in [
+            ("count", vec![ready(names[0]); 5], 7, ErrorCode::BadMessage),
+            (
+                "producer",
+                vec![ready(names[0]), HeldTaskFile::Unavailable],
+                7,
+                ErrorCode::BadMessage,
+            ),
+            (
+                "missing",
+                vec![ready(names[0]), ready("missing")],
+                7,
+                ErrorCode::BadMessage,
+            ),
+            (
+                "large",
+                vec![ready(names[0]), ready("large")],
+                7,
+                ErrorCode::BadMessage,
+            ),
+            (
+                "link",
+                vec![ready(names[0]), ready("link")],
+                7,
+                ErrorCode::BadMessage,
+            ),
+            ("stale", vec![ready(names[0])], 6, ErrorCode::Conflict),
+        ] {
+            submit(&mut writer, request, base, 8, staged);
+            let mut line = Vec::new();
+            reports.read_until(b'\n', &mut line).unwrap();
+            let FromBridge::Error(error) = decode_from_bridge(&line).unwrap().body else {
+                panic!("expected correlated refusal for {request}");
+            };
+            assert_eq!(error.of.as_ref().unwrap().as_str(), request);
+            assert_eq!(error.code, expected);
+            if matches!(request, "producer" | "missing" | "large" | "link") {
+                assert!(error.message.starts_with("File 2:"), "{error:?}");
+            }
+            assert!(!error.message.contains("/private"));
+            assert_eq!(current(), prior);
+        }
+        assert_eq!(std::fs::read_dir(&held_dir).unwrap().count(), 4);
+        let saved = held_dir.with_extension("saved");
+        std::fs::rename(&held_dir, &saved).unwrap();
+        std::fs::write(&held_dir, "storage obstruction").unwrap();
+        for (request, staged, expected_prefix) in [
+            ("disk", vec![ready(names[0])], "File 1:"),
+            (
+                "disk-multi",
+                vec![ready(names[0]), ready(names[1])],
+                "Files 1-2:",
+            ),
+        ] {
+            submit(&mut writer, request, 7, 8, staged);
+            let mut line = Vec::new();
+            reports.read_until(b'\n', &mut line).unwrap();
+            let FromBridge::Error(error) = decode_from_bridge(&line).unwrap().body else {
+                panic!("expected correlated refusal for {request}");
+            };
+            assert_eq!(error.of.as_ref().unwrap().as_str(), request);
+            assert_eq!(error.code, ErrorCode::Internal);
+            assert!(
+                error.message.starts_with(expected_prefix),
+                "expected affected file prefix {expected_prefix:?}, got {error:?}"
+            );
+            assert!(
+                error.message.contains("shared held file storage failed"),
+                "expected shared storage attribution, got {error:?}"
+            );
+            assert!(!error.message.contains("/private"));
+            assert_eq!(current(), prior);
+        }
+        std::fs::remove_file(&held_dir).unwrap();
+        std::fs::rename(saved, &held_dir).unwrap();
+
+        let phone = paired(&bridge, "n-pixel");
+        let (mut capable, auth) = connect_with(
+            &bridge,
+            &phone,
+            PERSON,
+            vec![Capability::HeldTaskAttachmentsV1],
+        );
+        assert!(
+            matches!(auth, Some(ToDevice::Authenticated { capabilities, .. })
+            if capabilities.iter().any(|c| c == enclos_protocol::device::HELD_TASK_ATTACHMENTS_V1))
+        );
+        let (mut legacy, _) = connect_with(
+            &bridge,
+            &paired(&bridge, "n-pixel"),
+            PERSON,
+            vec![Capability::HeldTasksSyncV1],
+        );
+        request_held_sync(&mut legacy, 0);
+        let frames = collect_until_synced(&mut legacy);
+        assert!(frames.iter().any(
+            |frame| matches!(frame, ToDevice::HeldTasksSyncItem { held_task, .. }
+            if held_task.ask.as_ref().is_some_and(|ask| ask.attachments.is_empty()
+                && ask.blocked.lines().next() == Some(FILES_UNAVAILABLE) && ask.choices.len() == 2))
+        ));
+        let id = &before[0];
+        let fetch = |phone: &mut PhoneLink, offset| {
+            phone.send(
+                "fetch",
+                FromDevice::AttachmentGet {
+                    attachment: id.clone(),
+                    offset,
+                },
+            );
+            loop {
+                match phone.receive() {
+                    Some(frame @ ToDevice::AttachmentData { .. }) => break Some(frame),
+                    Some(frame @ ToDevice::Error(_)) => break Some(frame),
+                    Some(_) => (),
+                    None => break None,
+                }
+            }
+        };
+        assert!(
+            matches!(fetch(&mut capable, 0), Some(ToDevice::AttachmentData { attachment, offset: 0, .. }) if &attachment == id)
+        );
+        assert!(matches!(fetch(&mut legacy, 0), Some(ToDevice::Error(_))));
+        let guest_login = "guest@example.com";
+        *bridge.whois_login.lock().unwrap() = guest_login.into();
+        let (mut guest, guest_auth) = connect_with(
+            &bridge,
+            &paired_as(&bridge, "n-pixel", guest_login),
+            guest_login,
+            vec![Capability::HeldTaskAttachmentsV1],
+        );
+        assert!(
+            matches!(guest_auth, Some(ToDevice::Authenticated { capabilities, .. })
+            if !capabilities.iter().any(|c| c == enclos_protocol::device::HELD_TASK_ATTACHMENTS_V1))
+        );
+        assert!(matches!(fetch(&mut guest, 0), Some(ToDevice::Error(_))));
+        *bridge.whois_login.lock().unwrap() = PERSON.into();
+        let paired_device = store
+            .devices()
+            .unwrap()
+            .into_iter()
+            .find(|d| d.id == phone.id)
+            .unwrap();
+        assert_eq!(
+            store
+                .held_attachment_size(id, &paired_device, "foreign@example.com")
+                .unwrap(),
+            None
+        );
+        let mut unpaired = paired_device.clone();
+        unpaired.id = "unpaired".into();
+        assert_eq!(
+            store.held_attachment_size(id, &unpaired, PERSON).unwrap(),
+            None
+        );
+        store.remove_device(&phone.id).unwrap();
+        assert_eq!(
+            store
+                .held_attachment_size(id, &paired_device, PERSON)
+                .unwrap(),
+            None
+        );
+        assert!(!matches!(
+            fetch(&mut capable, ATTACHMENT_CHUNK as u64),
+            Some(ToDevice::AttachmentData { .. })
+        ));
+
+        // Even a message row and an ordinary file with the same ID cannot
+        // redirect the shared endpoint after the held ask replaces it.
+        let notice = store
+            .held_notice_seq("home.lab.main", task.task.as_str())
+            .unwrap()
+            .unwrap();
+        let message: String = store
+            .db
+            .query_row("SELECT id FROM messages WHERE seq=?1", [notice], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        store
+            .add_attachment(
+                &StoredAttachment {
+                    id: id.clone(),
+                    conversation: "home.lab.main".into(),
+                    mime: "text/plain".into(),
+                    name: "ordinary.txt".into(),
+                    size: 8,
+                },
+                &message,
+            )
+            .unwrap();
+        std::fs::write(bridge.hub.media().join(id), b"ordinary").unwrap();
+        submit(&mut writer, "empty", 7, 8, vec![]);
+        expect_held_sync_report_ack(&mut reports, "empty");
+        assert!(files().is_empty());
+        assert_eq!(std::fs::read_dir(&held_dir).unwrap().count(), 0);
+        let (mut fresh, _) = connect_with(
+            &bridge,
+            &paired(&bridge, "n-pixel"),
+            PERSON,
+            vec![Capability::HeldTaskAttachmentsV1],
+        );
+        assert!(matches!(
+            fetch(&mut fresh, ATTACHMENT_CHUNK as u64),
+            Some(ToDevice::Error(_))
+        ));
+
+        submit(&mut writer, "again", 8, 9, vec![ready(names[0])]);
+        expect_held_sync_report_ack(&mut reports, "again");
+        let answered_id = files()[0].id.clone();
+        store
+            .answer_held_task("lab/main", task.task.as_str(), current().revision, "First")
+            .unwrap()
+            .unwrap();
+        report_held_sync_tasks(
+            &mut writer,
+            "repeat-after-answer",
+            FromPlugin::HeldTaskSnapshot(snapshot(10, vec![task_with_ask(9)])),
+        );
+        expect_held_sync_report_ack(&mut reports, "repeat-after-answer");
+        assert_eq!(
+            current().state,
+            enclos_protocol::held_task::HeldTaskState::Answered
+        );
+        assert!(files().is_empty());
+
+        submit(&mut writer, "reask", 10, 11, vec![ready(names[0])]);
+        expect_held_sync_report_ack(&mut reports, "reask");
+        let settled_id = files()[0].id.clone();
+        let mut settled = task_with_ask(11);
+        settled.ask.as_mut().unwrap().settled = true;
+        report_held_sync_tasks(
+            &mut writer,
+            "settled",
+            FromPlugin::HeldTaskSnapshot(snapshot(12, vec![settled])),
+        );
+        expect_held_sync_report_ack(&mut reports, "settled");
+        let phone = store
+            .devices()
+            .unwrap()
+            .into_iter()
+            .find(|d| d.person == PERSON && d.id != paired_device.id)
+            .unwrap();
+        assert_eq!(
+            store
+                .held_attachment_size(&answered_id, &phone, PERSON)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            store
+                .held_attachment_size(&settled_id, &phone, PERSON)
+                .unwrap(),
+            None
+        );
+        let mut next_hold = task.clone();
+        next_hold.episode.as_mut().unwrap().as_mut().unwrap().id =
+            enclos_protocol::HeldTaskRevision::new("new-episode").unwrap();
+        report_held_sync_tasks(
+            &mut writer,
+            "new-hold",
+            FromPlugin::HeldTaskSnapshot(snapshot(13, vec![next_hold])),
+        );
+        expect_held_sync_report_ack(&mut reports, "new-hold");
+        let replacement_hold = current();
+        submit(&mut writer, "old-episode", 13, 14, vec![ready(names[0])]);
+        let mut line = Vec::new();
+        reports.read_until(b'\n', &mut line).unwrap();
+        assert!(
+            matches!(decode_from_bridge(&line).unwrap().body, FromBridge::Error(error)
+            if error.of.as_ref().is_some_and(|id| id.as_str() == "old-episode")
+                && error.code == ErrorCode::Conflict)
+        );
+        assert_eq!(current(), replacement_hold);
+    }
+
+    #[test]
+    fn held_attachment_bounded_copy_removes_failed_output() {
+        struct ReadFailure(bool);
+        impl std::io::Read for ReadFailure {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if std::mem::replace(&mut self.0, true) {
+                    return Err(std::io::Error::other("synthetic read failure"));
+                }
+                buf[0] = 9;
+                Ok(1)
+            }
+        }
+        let folder = tempfile::tempdir().unwrap();
+        let output = folder.path().join("copy");
+        assert!(
+            matches!(copy_at_most(ReadFailure(false), &output, 8), Err(NotTaken::Refused(why))
+            if why.contains("synthetic read failure"))
+        );
+        assert!(!output.exists());
+        assert!(matches!(
+            copy_at_most(&[0; 9][..], &output, 8),
+            Err(NotTaken::Refused(_))
+        ));
+        assert!(!output.exists());
+        assert!(matches!(
+            copy_at_most(&[0][..], &output.join("missing-parent"), 8),
+            Err(NotTaken::Failed(_))
+        ));
+
+        let dir = rustix::fs::open(
+            folder.path(),
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::DIRECTORY
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .unwrap();
+        struct ObstructCleanup(std::os::fd::OwnedFd);
+        impl std::io::Read for ObstructCleanup {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                rustix::fs::unlinkat(&self.0, "copy", rustix::fs::AtFlags::empty())?;
+                rustix::fs::mkdirat(&self.0, "copy", rustix::fs::Mode::RWXU)?;
+                Err(std::io::Error::other("synthetic read failure"))
+            }
+        }
+        assert!(matches!(copy_at_most(ObstructCleanup(dir), &output, 8),
+            Err(NotTaken::Failed(why)) if why.contains("partial file cleanup failed")));
+    }
+
+    #[test]
+    fn held_attachment_submission_read_failure_after_first_copy_discards_and_preserves_prior() {
+        use enclos_protocol::held_task::{
+            DecisionOwner, HeldTaskAsk, HeldTaskAttachmentSnapshot, HeldTaskFile, HoldEpisode,
+            HoldSnapshot,
+        };
+        use enclos_protocol::plugin::ErrorCode;
+
+        let folder = tempfile::tempdir().unwrap();
+        let inbox = folder.path().join(".enclos-app/media");
+        std::fs::create_dir_all(&inbox).unwrap();
+        let bridge = bridge(inbox.parent().unwrap());
+        let store = Store::open(&bridge.store).unwrap();
+        store.set_host(PERSON).unwrap();
+        let (mut reports, mut writer) = held_sync_reporter(
+            &bridge,
+            vec![
+                Capability::HeldTasks,
+                Capability::HeldTaskDecisions,
+                Capability::HoldEpisodes,
+                Capability::HeldTaskAttachmentsV1,
+            ],
+        );
+        let mut task = held_task_fixture("t_read_fail", "Read failure");
+        task.decision_owner = Some(DecisionOwner::Person);
+        task.episode = Some(Ok(HoldEpisode {
+            id: task.revision.clone(),
+            started_at: now(),
+            reminder_eligible: false,
+        }));
+        let snapshot = |revision, tasks| HoldSnapshot {
+            revision,
+            observed_at: now(),
+            truncated: false,
+            tasks,
+        };
+        report_held_sync_tasks(
+            &mut writer,
+            "base",
+            FromPlugin::HeldTaskSnapshot(snapshot(1, vec![task.clone()])),
+        );
+        expect_held_sync_report_ack(&mut reports, "base");
+
+        let task_with_ask = |asked, decision: &str| {
+            let mut task = task.clone();
+            task.ask = Some(HeldTaskAsk {
+                decision: decision.into(),
+                blocked: "Waiting on review".into(),
+                choices: vec!["First".into(), "Second".into()],
+                recommended: None,
+                settled: false,
+                asked: Some(asked),
+                attachments: vec![],
+            });
+            task
+        };
+        let ready = |name: &str| {
+            HeldTaskFile::Ready(OutAttachment {
+                file: name.into(),
+                mime: "text/plain".into(),
+                name: format!("/private/staged/{name}"),
+                size: 0,
+            })
+        };
+        for name in ["prior.txt", "first.txt", "second.txt"] {
+            std::fs::write(inbox.join(name), name.repeat(128)).unwrap();
+        }
+        report_held_sync_tasks(
+            &mut writer,
+            "prior",
+            FromPlugin::HeldTaskAttachments(HeldTaskAttachmentSnapshot {
+                base_revision: 1,
+                task: task.task.clone(),
+                files: vec![ready("prior.txt")],
+                snapshot: snapshot(2, vec![task_with_ask(2, "Prior question?")]),
+            }),
+        );
+        expect_held_sync_report_ack(&mut reports, "prior");
+        let current = || {
+            store
+                .held_task("lab/main", task.task.as_str())
+                .unwrap()
+                .unwrap()
+                .info
+        };
+        let held_dir = held_attachments::directory(&bridge.hub);
+        let dir_entries = || -> std::collections::BTreeSet<String> {
+            std::fs::read_dir(&held_dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect()
+        };
+        let prior = current();
+        let before_files = dir_entries();
+        assert_eq!(before_files.len(), 1);
+
+        let phone = paired(&bridge, "n-pixel");
+        let (mut device, _) = connect_with(
+            &bridge,
+            &phone,
+            PERSON,
+            vec![
+                Capability::HeldTasksSyncV1,
+                Capability::HeldTaskAttachmentsV1,
+            ],
+        );
+        request_held_sync(&mut device, 0);
+        let initial_frames = collect_until_synced(&mut device);
+        let synced_seq = initial_frames
+            .iter()
+            .find_map(|frame| match frame {
+                ToDevice::Synced { seq } => Some(*seq),
+                _ => None,
+            })
+            .expect("initial sync seq");
+
+        let _hook = held_attachments::install_test_hook(
+            &held_dir,
+            held_attachments::TestHook::FailRead {
+                target_index: 1,
+                seen: 0,
+            },
+        );
+        report_held_sync_tasks(
+            &mut writer,
+            "read-fail",
+            FromPlugin::HeldTaskAttachments(HeldTaskAttachmentSnapshot {
+                base_revision: 2,
+                task: task.task.clone(),
+                files: vec![ready("first.txt"), ready("second.txt")],
+                snapshot: snapshot(3, vec![task_with_ask(3, "New question?")]),
+            }),
+        );
+        let mut line = Vec::new();
+        reports.read_until(b'\n', &mut line).unwrap();
+        let FromBridge::Error(error) = decode_from_bridge(&line).unwrap().body else {
+            panic!("expected correlated refusal for read-fail");
+        };
+        assert_eq!(error.of.as_ref().unwrap().as_str(), "read-fail");
+        assert_eq!(error.code, ErrorCode::BadMessage);
+        assert!(error.message.starts_with("File 2:"), "{error:?}");
+        assert!(
+            error.message.contains("staged file:"),
+            "expected staged-input attribution for source read failure, got {error:?}"
+        );
+        assert!(
+            !error.message.contains("shared held file storage failed"),
+            "source read failure must not blame shared storage: {error:?}"
+        );
+        assert!(
+            error.message.contains("synthetic read failure"),
+            "{error:?}"
+        );
+        assert!(!error.message.contains("/private"));
+        assert_eq!(current(), prior);
+        assert_eq!(dir_entries(), before_files);
+
+        request_held_sync(&mut device, synced_seq);
+        let frames = collect_until_synced(&mut device);
+        assert!(
+            !frames
+                .iter()
+                .any(|frame| matches!(frame, ToDevice::HeldTask { .. } | ToDevice::Message(_))),
+            "failed submission must not publish a held ask: {frames:?}"
+        );
+        assert!(
+            frames
+                .iter()
+                .any(|frame| matches!(frame, ToDevice::Synced { seq } if *seq == synced_seq)),
+            "failed submission must not advance sync seq: {frames:?}"
+        );
+        assert!(
+            frames.iter().any(|frame| matches!(
+                frame,
+                ToDevice::HeldTasksSyncItem { held_task, .. } if held_task == &prior
+            )),
+            "sync must preserve prior held ask: {frames:?}"
+        );
+    }
+
+    #[test]
+    fn held_attachment_submission_write_failure_after_first_copy_discards_and_preserves_prior() {
+        use enclos_protocol::held_task::{
+            DecisionOwner, HeldTaskAsk, HeldTaskAttachmentSnapshot, HeldTaskFile, HoldEpisode,
+            HoldSnapshot,
+        };
+        use enclos_protocol::plugin::ErrorCode;
+
+        let folder = tempfile::tempdir().unwrap();
+        let inbox = folder.path().join(".enclos-app/media");
+        std::fs::create_dir_all(&inbox).unwrap();
+        let bridge = bridge(inbox.parent().unwrap());
+        let store = Store::open(&bridge.store).unwrap();
+        store.set_host(PERSON).unwrap();
+        let (mut reports, mut writer) = held_sync_reporter(
+            &bridge,
+            vec![
+                Capability::HeldTasks,
+                Capability::HeldTaskDecisions,
+                Capability::HoldEpisodes,
+                Capability::HeldTaskAttachmentsV1,
+            ],
+        );
+        let mut task = held_task_fixture("t_write_fail", "Write failure");
+        task.decision_owner = Some(DecisionOwner::Person);
+        task.episode = Some(Ok(HoldEpisode {
+            id: task.revision.clone(),
+            started_at: now(),
+            reminder_eligible: false,
+        }));
+        let snapshot = |revision, tasks| HoldSnapshot {
+            revision,
+            observed_at: now(),
+            truncated: false,
+            tasks,
+        };
+        report_held_sync_tasks(
+            &mut writer,
+            "base",
+            FromPlugin::HeldTaskSnapshot(snapshot(1, vec![task.clone()])),
+        );
+        expect_held_sync_report_ack(&mut reports, "base");
+
+        let task_with_ask = |asked, decision: &str| {
+            let mut task = task.clone();
+            task.ask = Some(HeldTaskAsk {
+                decision: decision.into(),
+                blocked: "Waiting on review".into(),
+                choices: vec!["First".into(), "Second".into()],
+                recommended: None,
+                settled: false,
+                asked: Some(asked),
+                attachments: vec![],
+            });
+            task
+        };
+        let ready = |name: &str| {
+            HeldTaskFile::Ready(OutAttachment {
+                file: name.into(),
+                mime: "text/plain".into(),
+                name: format!("/private/staged/{name}"),
+                size: 0,
+            })
+        };
+        for name in ["prior.txt", "first.txt", "second.txt"] {
+            std::fs::write(inbox.join(name), name.repeat(128)).unwrap();
+        }
+        report_held_sync_tasks(
+            &mut writer,
+            "prior",
+            FromPlugin::HeldTaskAttachments(HeldTaskAttachmentSnapshot {
+                base_revision: 1,
+                task: task.task.clone(),
+                files: vec![ready("prior.txt")],
+                snapshot: snapshot(2, vec![task_with_ask(2, "Prior question?")]),
+            }),
+        );
+        expect_held_sync_report_ack(&mut reports, "prior");
+        let current = || {
+            store
+                .held_task("lab/main", task.task.as_str())
+                .unwrap()
+                .unwrap()
+                .info
+        };
+        let held_dir = held_attachments::directory(&bridge.hub);
+        let dir_entries = || -> std::collections::BTreeSet<String> {
+            std::fs::read_dir(&held_dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect()
+        };
+        let prior = current();
+        let before_files = dir_entries();
+        assert_eq!(before_files.len(), 1);
+
+        let phone = paired(&bridge, "n-pixel");
+        let (mut device, _) = connect_with(
+            &bridge,
+            &phone,
+            PERSON,
+            vec![
+                Capability::HeldTasksSyncV1,
+                Capability::HeldTaskAttachmentsV1,
+            ],
+        );
+        request_held_sync(&mut device, 0);
+        let initial_frames = collect_until_synced(&mut device);
+        let synced_seq = initial_frames
+            .iter()
+            .find_map(|frame| match frame {
+                ToDevice::Synced { seq } => Some(*seq),
+                _ => None,
+            })
+            .expect("initial sync seq");
+
+        let _hook = held_attachments::install_test_hook(
+            &held_dir,
+            held_attachments::TestHook::FailWrite {
+                target_index: 1,
+                seen: 0,
+            },
+        );
+        report_held_sync_tasks(
+            &mut writer,
+            "write-fail",
+            FromPlugin::HeldTaskAttachments(HeldTaskAttachmentSnapshot {
+                base_revision: 2,
+                task: task.task.clone(),
+                files: vec![ready("first.txt"), ready("second.txt")],
+                snapshot: snapshot(3, vec![task_with_ask(3, "New question?")]),
+            }),
+        );
+        let mut line = Vec::new();
+        reports.read_until(b'\n', &mut line).unwrap();
+        let FromBridge::Error(error) = decode_from_bridge(&line).unwrap().body else {
+            panic!("expected correlated refusal for write-fail");
+        };
+        assert_eq!(error.of.as_ref().unwrap().as_str(), "write-fail");
+        assert_eq!(error.code, ErrorCode::Internal);
+        assert!(
+            error.message.starts_with("Files 1-2:"),
+            "expected affected file range for shared destination write failure, got {error:?}"
+        );
+        assert!(
+            error.message.contains("shared held file storage failed"),
+            "expected shared storage attribution for destination write failure, got {error:?}"
+        );
+        assert!(
+            !error.message.contains("staged file"),
+            "destination write failure must not blame staged input: {error:?}"
+        );
+        assert!(
+            error.message.contains("synthetic write failure"),
+            "{error:?}"
+        );
+        assert!(!error.message.contains("/private"));
+        assert_eq!(current(), prior);
+        assert_eq!(dir_entries(), before_files);
+        drop(_hook);
+
+        let _single_write_hook = held_attachments::install_test_hook(
+            &held_dir,
+            held_attachments::TestHook::FailWrite {
+                target_index: 0,
+                seen: 0,
+            },
+        );
+        report_held_sync_tasks(
+            &mut writer,
+            "write-fail-single",
+            FromPlugin::HeldTaskAttachments(HeldTaskAttachmentSnapshot {
+                base_revision: 2,
+                task: task.task.clone(),
+                files: vec![ready("first.txt")],
+                snapshot: snapshot(3, vec![task_with_ask(3, "New single question?")]),
+            }),
+        );
+        let mut line = Vec::new();
+        reports.read_until(b'\n', &mut line).unwrap();
+        let FromBridge::Error(error) = decode_from_bridge(&line).unwrap().body else {
+            panic!("expected correlated refusal for write-fail-single");
+        };
+        assert_eq!(error.of.as_ref().unwrap().as_str(), "write-fail-single");
+        assert_eq!(error.code, ErrorCode::Internal);
+        assert!(error.message.starts_with("File 1:"), "{error:?}");
+        assert!(
+            error.message.contains("shared held file storage failed"),
+            "{error:?}"
+        );
+        assert!(!error.message.contains("staged file"), "{error:?}");
+        assert!(
+            error.message.contains("synthetic write failure"),
+            "{error:?}"
+        );
+        assert!(!error.message.contains("/private"));
+        assert_eq!(current(), prior);
+        assert_eq!(dir_entries(), before_files);
+        drop(_single_write_hook);
+
+        let _create_hook = held_attachments::install_test_hook(
+            &held_dir,
+            held_attachments::TestHook::FailCreate {
+                target_index: 1,
+                seen: 0,
+            },
+        );
+        report_held_sync_tasks(
+            &mut writer,
+            "create-fail",
+            FromPlugin::HeldTaskAttachments(HeldTaskAttachmentSnapshot {
+                base_revision: 2,
+                task: task.task.clone(),
+                files: vec![ready("first.txt"), ready("second.txt")],
+                snapshot: snapshot(3, vec![task_with_ask(3, "New create question?")]),
+            }),
+        );
+        let mut line = Vec::new();
+        reports.read_until(b'\n', &mut line).unwrap();
+        let FromBridge::Error(error) = decode_from_bridge(&line).unwrap().body else {
+            panic!("expected correlated refusal for create-fail");
+        };
+        assert_eq!(error.of.as_ref().unwrap().as_str(), "create-fail");
+        assert_eq!(error.code, ErrorCode::Internal);
+        assert!(error.message.starts_with("Files 1-2:"), "{error:?}");
+        assert!(
+            error.message.contains("shared held file storage failed"),
+            "{error:?}"
+        );
+        assert!(!error.message.contains("staged file"), "{error:?}");
+        assert!(
+            error.message.contains("synthetic create failure"),
+            "{error:?}"
+        );
+        assert!(!error.message.contains("/private"));
+        assert_eq!(current(), prior);
+        assert_eq!(dir_entries(), before_files);
+        drop(_create_hook);
+
+        request_held_sync(&mut device, synced_seq);
+        let frames = collect_until_synced(&mut device);
+        assert!(
+            !frames
+                .iter()
+                .any(|frame| matches!(frame, ToDevice::HeldTask { .. } | ToDevice::Message(_))),
+            "failed submission must not publish a held ask: {frames:?}"
+        );
+        assert!(
+            frames
+                .iter()
+                .any(|frame| matches!(frame, ToDevice::Synced { seq } if *seq == synced_seq)),
+            "failed submission must not advance sync seq: {frames:?}"
+        );
+        assert!(
+            frames.iter().any(|frame| matches!(
+                frame,
+                ToDevice::HeldTasksSyncItem { held_task, .. } if held_task == &prior
+            )),
+            "sync must preserve prior held ask: {frames:?}"
+        );
+    }
+
+    #[test]
+    fn held_attachment_submission_missing_dir_create_failure_reports_shared_storage() {
+        use enclos_protocol::held_task::{
+            DecisionOwner, HeldTaskAsk, HeldTaskAttachmentSnapshot, HeldTaskFile, HoldEpisode,
+            HoldSnapshot,
+        };
+        use enclos_protocol::plugin::ErrorCode;
+
+        let folder = tempfile::tempdir().unwrap();
+        let inbox = folder.path().join(".enclos-app/media");
+        std::fs::create_dir_all(&inbox).unwrap();
+        let bridge = bridge(inbox.parent().unwrap());
+        let store = Store::open(&bridge.store).unwrap();
+        store.set_host(PERSON).unwrap();
+        let (mut reports, mut writer) = held_sync_reporter(
+            &bridge,
+            vec![
+                Capability::HeldTasks,
+                Capability::HeldTaskDecisions,
+                Capability::HoldEpisodes,
+                Capability::HeldTaskAttachmentsV1,
+            ],
+        );
+        let mut task = held_task_fixture("t_dir_fail", "Dir create failure");
+        task.decision_owner = Some(DecisionOwner::Person);
+        task.episode = Some(Ok(HoldEpisode {
+            id: task.revision.clone(),
+            started_at: now(),
+            reminder_eligible: false,
+        }));
+        let snapshot = |revision, tasks| HoldSnapshot {
+            revision,
+            observed_at: now(),
+            truncated: false,
+            tasks,
+        };
+        let task_with_ask = |asked, decision: &str| {
+            let mut task = task.clone();
+            task.ask = Some(HeldTaskAsk {
+                decision: decision.into(),
+                blocked: "Waiting on review".into(),
+                choices: vec!["First".into(), "Second".into()],
+                recommended: None,
+                settled: false,
+                asked: Some(asked),
+                attachments: vec![],
+            });
+            task
+        };
+        report_held_sync_tasks(
+            &mut writer,
+            "prior",
+            FromPlugin::HeldTaskSnapshot(snapshot(1, vec![task_with_ask(1, "Prior question?")])),
+        );
+        expect_held_sync_report_ack(&mut reports, "prior");
+        let current = || {
+            store
+                .held_task("lab/main", task.task.as_str())
+                .unwrap()
+                .unwrap()
+                .info
+        };
+        let prior = current();
+        let held_dir = held_attachments::directory(&bridge.hub);
+        assert!(!held_dir.exists());
+
+        let phone = paired(&bridge, "n-pixel");
+        let (mut device, _) = connect_with(
+            &bridge,
+            &phone,
+            PERSON,
+            vec![
+                Capability::HeldTasksSyncV1,
+                Capability::HeldTaskAttachmentsV1,
+            ],
+        );
+        request_held_sync(&mut device, 0);
+        let initial_frames = collect_until_synced(&mut device);
+        let synced_seq = initial_frames
+            .iter()
+            .find_map(|frame| match frame {
+                ToDevice::Synced { seq } => Some(*seq),
+                _ => None,
+            })
+            .expect("initial sync seq");
+
+        let ready = |name: &str| {
+            HeldTaskFile::Ready(OutAttachment {
+                file: name.into(),
+                mime: "text/plain".into(),
+                name: format!("/private/staged/{name}"),
+                size: 0,
+            })
+        };
+        for name in ["first.txt", "second.txt"] {
+            std::fs::write(inbox.join(name), name.repeat(128)).unwrap();
+        }
+        let _hook = held_attachments::install_test_hook(
+            &held_dir,
+            held_attachments::TestHook::FailDirCreate,
+        );
+        for (request, staged, expected_prefix) in [
+            ("dir-create-single", vec![ready("first.txt")], "File 1:"),
+            (
+                "dir-create-multi",
+                vec![ready("first.txt"), ready("second.txt")],
+                "Files 1-2:",
+            ),
+        ] {
+            report_held_sync_tasks(
+                &mut writer,
+                request,
+                FromPlugin::HeldTaskAttachments(HeldTaskAttachmentSnapshot {
+                    base_revision: 1,
+                    task: task.task.clone(),
+                    files: staged,
+                    snapshot: snapshot(2, vec![task_with_ask(2, "New question?")]),
+                }),
+            );
+            let mut line = Vec::new();
+            reports.read_until(b'\n', &mut line).unwrap();
+            let FromBridge::Error(error) = decode_from_bridge(&line).unwrap().body else {
+                panic!("expected correlated refusal for {request}");
+            };
+            assert_eq!(error.of.as_ref().unwrap().as_str(), request);
+            assert_eq!(error.code, ErrorCode::Internal);
+            assert!(
+                error.message.starts_with(expected_prefix),
+                "expected affected file prefix {expected_prefix:?}, got {error:?}"
+            );
+            assert!(
+                error.message.contains("shared held file storage failed"),
+                "expected shared storage attribution, got {error:?}"
+            );
+            assert!(
+                !error.message.contains("staged file"),
+                "directory creation failure must not blame staged input: {error:?}"
+            );
+            assert!(
+                error
+                    .message
+                    .contains("synthetic directory creation failure"),
+                "{error:?}"
+            );
+            assert!(!error.message.contains("/private"));
+            assert!(!held_dir.exists());
+            assert_eq!(current(), prior);
+        }
+
+        request_held_sync(&mut device, synced_seq);
+        let frames = collect_until_synced(&mut device);
+        assert!(
+            !frames
+                .iter()
+                .any(|frame| matches!(frame, ToDevice::HeldTask { .. } | ToDevice::Message(_))),
+            "failed submission must not publish a held ask: {frames:?}"
+        );
+        assert!(
+            frames
+                .iter()
+                .any(|frame| matches!(frame, ToDevice::Synced { seq } if *seq == synced_seq)),
+            "failed submission must not advance sync seq: {frames:?}"
+        );
+        assert!(
+            frames.iter().any(|frame| matches!(
+                frame,
+                ToDevice::HeldTasksSyncItem { held_task, .. } if held_task == &prior
+            )),
+            "sync must preserve prior held ask: {frames:?}"
+        );
+    }
+
+    #[test]
+    fn held_attachment_submission_hold_change_during_copy_discards_and_preserves_newer() {
+        use enclos_protocol::held_task::{
+            DecisionOwner, HeldTaskAsk, HeldTaskAttachmentSnapshot, HeldTaskFile, HoldEpisode,
+            HoldSnapshot,
+        };
+        use enclos_protocol::plugin::ErrorCode;
+
+        let folder = tempfile::tempdir().unwrap();
+        let inbox = folder.path().join(".enclos-app/media");
+        std::fs::create_dir_all(&inbox).unwrap();
+        let bridge = bridge(inbox.parent().unwrap());
+        let store = Store::open(&bridge.store).unwrap();
+        store.set_host(PERSON).unwrap();
+        let (mut reports, mut writer) = held_sync_reporter(
+            &bridge,
+            vec![
+                Capability::HeldTasks,
+                Capability::HeldTaskDecisions,
+                Capability::HoldEpisodes,
+                Capability::HeldTaskAttachmentsV1,
+            ],
+        );
+        let mut task = held_task_fixture("t_mid_copy", "Hold change during copy");
+        task.decision_owner = Some(DecisionOwner::Person);
+        task.episode = Some(Ok(HoldEpisode {
+            id: task.revision.clone(),
+            started_at: now(),
+            reminder_eligible: false,
+        }));
+        let snapshot = |revision, tasks| HoldSnapshot {
+            revision,
+            observed_at: now(),
+            truncated: false,
+            tasks,
+        };
+        report_held_sync_tasks(
+            &mut writer,
+            "base",
+            FromPlugin::HeldTaskSnapshot(snapshot(1, vec![task.clone()])),
+        );
+        expect_held_sync_report_ack(&mut reports, "base");
+
+        let task_with_ask = |asked, decision: &str| {
+            let mut task = task.clone();
+            task.ask = Some(HeldTaskAsk {
+                decision: decision.into(),
+                blocked: "Waiting on review".into(),
+                choices: vec!["First".into(), "Second".into()],
+                recommended: None,
+                settled: false,
+                asked: Some(asked),
+                attachments: vec![],
+            });
+            task
+        };
+        let ready = |name: &str| {
+            HeldTaskFile::Ready(OutAttachment {
+                file: name.into(),
+                mime: "text/plain".into(),
+                name: format!("/private/staged/{name}"),
+                size: 0,
+            })
+        };
+        for name in ["prior.txt", "first.txt", "second.txt"] {
+            std::fs::write(inbox.join(name), name.repeat(128)).unwrap();
+        }
+        report_held_sync_tasks(
+            &mut writer,
+            "prior",
+            FromPlugin::HeldTaskAttachments(HeldTaskAttachmentSnapshot {
+                base_revision: 1,
+                task: task.task.clone(),
+                files: vec![ready("prior.txt")],
+                snapshot: snapshot(2, vec![task_with_ask(2, "Prior question?")]),
+            }),
+        );
+        expect_held_sync_report_ack(&mut reports, "prior");
+        let current = || {
+            store
+                .held_task("lab/main", task.task.as_str())
+                .unwrap()
+                .unwrap()
+                .info
+        };
+        let held_dir = held_attachments::directory(&bridge.hub);
+        let dir_entries = || -> std::collections::BTreeSet<String> {
+            std::fs::read_dir(&held_dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect()
+        };
+        let before_files = dir_entries();
+        assert_eq!(before_files.len(), 1);
+
+        let phone = paired(&bridge, "n-pixel");
+        let (mut device, _) = connect_with(
+            &bridge,
+            &phone,
+            PERSON,
+            vec![
+                Capability::HeldTasksSyncV1,
+                Capability::HeldTaskAttachmentsV1,
+            ],
+        );
+        request_held_sync(&mut device, 0);
+        let initial_frames = collect_until_synced(&mut device);
+        let synced_seq = initial_frames
+            .iter()
+            .find_map(|frame| match frame {
+                ToDevice::Synced { seq } => Some(*seq),
+                _ => None,
+            })
+            .expect("initial sync seq");
+
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let release = Arc::new(std::sync::Barrier::new(2));
+        let _hook = held_attachments::install_test_hook(
+            &held_dir,
+            held_attachments::TestHook::PauseAfterCopy {
+                after_copies: 1,
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+            },
+        );
+        report_held_sync_tasks(
+            &mut writer,
+            "hold-changed",
+            FromPlugin::HeldTaskAttachments(HeldTaskAttachmentSnapshot {
+                base_revision: 2,
+                task: task.task.clone(),
+                files: vec![ready("first.txt"), ready("second.txt")],
+                snapshot: snapshot(3, vec![task_with_ask(3, "Stale question?")]),
+            }),
+        );
+        // Wait deterministically until File 1 has been copied into held_dir.
+        entered.wait();
+        assert_eq!(dir_entries().len(), before_files.len() + 1);
+
+        // Replace the hold while copying is paused mid-submission.
+        let home = store.home_of("lab/main").unwrap().unwrap();
+        let mut replacement = task.clone();
+        replacement.title = "Replacement hold".into();
+        replacement.revision = enclos_protocol::HeldTaskRevision::new("rev-during-copy").unwrap();
+        replacement.episode.as_mut().unwrap().as_mut().unwrap().id =
+            enclos_protocol::HeldTaskRevision::new("episode-during-copy").unwrap();
+        store
+            .project_held_report("lab/main", &home, &[replacement], false, None)
+            .unwrap();
+        let newer = current();
+        assert_eq!(newer.title, "Replacement hold");
+
+        release.wait();
+
+        let mut line = Vec::new();
+        reports.read_until(b'\n', &mut line).unwrap();
+        let FromBridge::Error(error) = decode_from_bridge(&line).unwrap().body else {
+            panic!("expected correlated refusal for hold-changed");
+        };
+        assert_eq!(error.of.as_ref().unwrap().as_str(), "hold-changed");
+        assert_eq!(error.code, ErrorCode::Conflict);
+        assert!(!error.message.contains("/private"));
+        assert_eq!(current(), newer);
+        assert_eq!(dir_entries(), before_files);
+
+        request_held_sync(&mut device, synced_seq);
+        let frames = collect_until_synced(&mut device);
+        assert!(
+            !frames
+                .iter()
+                .any(|frame| matches!(frame, ToDevice::HeldTask { .. } | ToDevice::Message(_))),
+            "stale submission must not publish a held ask: {frames:?}"
+        );
+        assert!(
+            frames
+                .iter()
+                .any(|frame| matches!(frame, ToDevice::Synced { seq } if *seq == synced_seq)),
+            "stale submission must not advance sync seq: {frames:?}"
+        );
+        assert!(
+            frames.iter().any(|frame| matches!(
+                frame,
+                ToDevice::HeldTasksSyncItem { held_task, .. } if held_task == &newer
+            )),
+            "sync must preserve newer hold state: {frames:?}"
+        );
+    }
+
+    #[test]
     fn held_tasks_sync_v1_omits_a_card_released_while_offline() {
         use enclos_protocol::held_task::{DecisionOwner, HeldTaskState, HoldSnapshot};
 
@@ -11802,6 +13559,7 @@ printf '%s\n' '{"sandbox":"lab","runtime":"hermes","installed":true,"login":"enc
                 recommended: Some(0),
                 settled: false,
                 asked: None,
+                attachments: vec![],
             }),
             ..held_task_fixture(id, id)
         };

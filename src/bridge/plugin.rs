@@ -291,6 +291,7 @@ fn open_on(
                 Capability::HeldTaskDecisions,
                 Capability::HoldSnapshotLimits,
                 Capability::HoldEpisodes,
+                Capability::HeldTaskAttachmentsV1,
                 Capability::HoldReminders,
                 Capability::FeatureProgress,
                 Capability::AgentUsage,
@@ -710,6 +711,7 @@ mod tests {
                             reply_to: Some(message.id),
                             attachments: Vec::new(),
                             task_event: None,
+                            routine: None,
                         },
                     );
                 }
@@ -865,6 +867,7 @@ mod tests {
             reply_to: None,
             attachments: vec![],
             task_event: None,
+            routine: None,
         };
         encode_line(&Envelope::new(MessageId::new(id).unwrap(), body))
     }

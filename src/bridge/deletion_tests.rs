@@ -446,6 +446,7 @@ fn kept_message(conversation: &str) -> Vec<u8> {
             reply_to: None,
             attachments: vec![],
             task_event: None,
+            routine: None,
         },
     ))
 }

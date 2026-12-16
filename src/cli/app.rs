@@ -822,6 +822,7 @@ fn chat(
             question: None,
             held_task: None,
             task_event: None,
+            routine: None,
             conversation: conversation.clone(),
             agent: format!("{sandbox}/{agent}"),
             from: person.to_string(),
@@ -955,6 +956,7 @@ fn read_agent(
                         question: None,
                         held_task: None,
                         task_event: None,
+                        routine: None,
                         conversation: conversation.clone(),
                         agent: format!("{sandbox}/{agent}"),
                         from: "agent".to_owned(),
@@ -1099,6 +1101,7 @@ mod tests {
                         reply_to: None,
                         attachments: vec![],
                         task_event: None,
+                        routine: None,
                     },
                 );
             }

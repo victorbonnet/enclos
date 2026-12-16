@@ -204,6 +204,22 @@ pub enum FromDevice {
     SandboxCreate { sandbox: String, template: String },
     #[serde(rename = "runtime.install")]
     RuntimeInstall { sandbox: String, runtime: String },
+    /// Reads what updating the sandbox's runtime would interrupt, and
+    /// changes nothing (ADR 0074).
+    #[serde(rename = "runtime.update.preview")]
+    RuntimeUpdatePreview { sandbox: String },
+    /// The person confirmed the update `preview` showed. This message's id
+    /// is the operation's: sent again with the same fields, it is answered
+    /// with what became of the operation and starts nothing.
+    #[serde(rename = "runtime.update")]
+    RuntimeUpdate { sandbox: String, preview: String },
+    /// Asks what became of the update this device started with message
+    /// `operation`.
+    #[serde(rename = "runtime.update.status")]
+    RuntimeUpdateStatus {
+        sandbox: String,
+        operation: MessageId,
+    },
     /// Pause the named sandboxes, or every sandbox of this host when
     /// `sandboxes` is absent. Live and correlated; never queued offline.
     #[serde(rename = "pause")]
@@ -369,6 +385,7 @@ pub const PAUSE_SUBSET: &str = "pause.subset";
 /// snapshot transaction (`held_tasks.sync.begin`/`item`/`end`) for the
 /// authenticated host person.
 pub const HELD_TASKS_SYNC_V1: &str = "held_tasks.sync.v1";
+pub const HELD_TASK_ATTACHMENTS_V1: &str = "held_task_attachments.v1";
 /// Scope version for `held_tasks.sync.v1` (`held` + `answered` cards).
 pub const HELD_TASKS_SYNC_SCOPE_VERSION: u32 = 1;
 /// Exact fixed lifecycle states covered by `held_tasks.sync.v1` scope version 1.
@@ -404,6 +421,9 @@ pub const HELD_TASK_DECISIONS: &str = "held_task_decisions";
 pub const FEATURE_PROGRESS_GET: &str = "feature_progress.get";
 /// The bridge creates sandboxes and installs runtimes for the host's person.
 pub const SANDBOXES: &str = "sandboxes";
+/// The bridge previews, runs and reports runtime updates for the host's
+/// person (ADR 0074).
+pub const RUNTIME_UPDATE: &str = "runtime.update";
 
 /// Every word a bridge may put in `authenticated`'s `capabilities`: the
 /// host capabilities. docs/protocol.md's table of them is checked against
@@ -427,9 +447,11 @@ pub const HOST_CAPABILITIES: &[&str] = &[
     APPROVAL_CLOSE,
     AGENT_FORGET,
     SANDBOXES,
+    RUNTIME_UPDATE,
     PAUSE,
     PAUSE_SUBSET,
     HELD_TASKS_SYNC_V1,
+    HELD_TASK_ATTACHMENTS_V1,
 ];
 
 /// Every capability a device's `auth` may name that a bridge acts on: the
@@ -441,6 +463,7 @@ pub const DEVICE_CAPABILITIES: &[Capability] = &[
     Capability::Pause,
     Capability::PauseSubset,
     Capability::HeldTasksSyncV1,
+    Capability::HeldTaskAttachmentsV1,
 ];
 
 pub const FROM_DEVICE_TYPES: &[&str] = &[
@@ -474,6 +497,9 @@ pub const FROM_DEVICE_TYPES: &[&str] = &[
     "runtimes",
     "sandbox.create",
     "runtime.install",
+    "runtime.update.preview",
+    RUNTIME_UPDATE,
+    "runtime.update.status",
     "pause",
     "resume",
     "audit",
@@ -710,6 +736,13 @@ pub enum ToDevice {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         note: Option<String>,
     },
+    /// What updating the sandbox's runtime would interrupt, as read now.
+    #[serde(rename = "runtime.update.previewed")]
+    RuntimeUpdatePreviewed(RuntimeUpdatePreviewed),
+    /// Where a runtime update stands: sent to the device that asked, once
+    /// the host took it, once it ended, and for each status asked.
+    #[serde(rename = "runtime.update.state")]
+    RuntimeUpdateState(RuntimeUpdateState),
     /// Canonical host pause state, sent to devices that declared `pause` at
     /// `sync` and after a pause/resume the bridge ran. Carries no `of`.
     #[serde(rename = "pause.state")]
@@ -915,6 +948,8 @@ pub const TO_DEVICE_TYPES: &[&str] = &[
     "operation.progress",
     "sandbox.created",
     "runtime.installed",
+    "runtime.update.previewed",
+    "runtime.update.state",
     "pause.state",
     "pause.result",
     "conversation",
@@ -1148,6 +1183,128 @@ pub struct RuntimeRelease {
     pub checked: bool,
 }
 
+/// The body of `runtime.update.previewed`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeUpdatePreviewed {
+    /// The `runtime.update.preview` answered.
+    pub of: MessageId,
+    pub sandbox: String,
+    /// What `runtime.update` confirms: opaque, for this device alone, and
+    /// good for a few minutes and one update.
+    pub preview: String,
+    pub runtime: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_release: Option<RuntimeRelease>,
+    /// How many of the sandbox's agents reported work in progress: none
+    /// when the host cannot tell, which is not zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity: Option<u64>,
+    /// Destinations the runtime uses that the sandbox's policy does not
+    /// allow, so the updater may fail.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub policy_missing: Vec<String>,
+}
+
+/// The body of `runtime.update.state`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeUpdateState {
+    /// The message answered: the `runtime.update`, or the
+    /// `runtime.update.status` that asked.
+    pub of: MessageId,
+    /// The `runtime.update` message that started it.
+    pub operation: MessageId,
+    pub sandbox: String,
+    #[serde(flatten)]
+    pub progress: RuntimeUpdateProgress,
+}
+
+/// Where a runtime update stands, each part as the host observed it: an
+/// updater that succeeded says nothing of the version, the services or the
+/// audit log.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeUpdateProgress {
+    pub state: UpdateState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<UpdateReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_before: Option<String>,
+    /// The version read after the update: none when it was not read or
+    /// could not be.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_after: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub services: Option<UpdateServices>,
+    /// Whether the host's audit log holds this update's end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit_recorded: Option<bool>,
+}
+
+impl RuntimeUpdateProgress {
+    /// `state`, and nothing observed beyond it.
+    pub fn only(state: UpdateState, reason: Option<UpdateReason>) -> Self {
+        Self {
+            state,
+            reason,
+            version_before: None,
+            version_after: None,
+            services: None,
+            audit_recorded: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateState {
+    /// The host took the update, which has not ended.
+    Running,
+    /// The updater succeeded.
+    Finished,
+    Failed,
+    /// A `sandbox stop` on the host cancelled it.
+    Cancelled,
+    /// Not started, with nothing changed: `reason` says why.
+    Refused,
+    /// The host cannot say. The update may have run, or still run.
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateReason {
+    /// The sandbox is no longer as the preview showed it.
+    PreviewChanged,
+    /// The bridge no longer holds the preview.
+    PreviewExpired,
+    /// The host could not start it, with nothing changed.
+    NotStarted,
+    UpdaterFailed,
+    /// The updater was stopped at the host's time limit.
+    TimedOut,
+    /// The update ended early on the host, whose log says why.
+    NotCompleted,
+    #[serde(other)]
+    Unknown,
+}
+
+/// The sandbox's services after an update.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateServices {
+    /// The host's service manager was seen to keep each running for a few
+    /// seconds, which does not say that the runtime answers.
+    Running,
+    /// A pause in force keeps the runtime's services down.
+    Paused,
+    /// The sandbox has none installed now.
+    None,
+    #[serde(other)]
+    Unknown,
+}
+
 /// A runtime this host can install.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeInfo {
@@ -1232,6 +1389,14 @@ pub struct ConversationMessage {
     /// `notify`, its text alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_event: Option<crate::task_event::TaskEvent>,
+    /// With `kind: notify`, the routine whose result it is, as its runtime
+    /// named it then; none for anything else the agent sent on its own.
+    #[serde(
+        default,
+        deserialize_with = "crate::routine::lenient_ref",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub routine: Option<crate::routine::RoutineRef>,
     /// Its files, which the device fetches with `attachment.get`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<Attachment>,
@@ -1334,6 +1499,7 @@ mod tests {
             question: None,
             held_task: None,
             task_event: None,
+            routine: None,
             conversation: ConversationId::new("c-1").unwrap(),
             agent: "lab/main".into(),
             from: "agent".into(),
@@ -1634,6 +1800,7 @@ mod tests {
             question: None,
             held_task: None,
             task_event: None,
+            routine: None,
             attachments: vec![Attachment {
                 id: "a-1".into(),
                 mime: "image/png".into(),
@@ -1839,6 +2006,27 @@ mod tests {
                 of: id.clone(),
                 sandbox: "lab".into(),
             },
+            ToDevice::RuntimeUpdatePreviewed(RuntimeUpdatePreviewed {
+                of: id.clone(),
+                sandbox: "lab".into(),
+                preview: "p-1".into(),
+                runtime: "hermes".into(),
+                runtime_version: Some("0.23.1".into()),
+                runtime_release: None,
+                activity: Some(0),
+                policy_missing: vec!["github.com".into()],
+            }),
+            ToDevice::RuntimeUpdateState(RuntimeUpdateState {
+                of: id.clone(),
+                operation: id.clone(),
+                sandbox: "lab".into(),
+                progress: RuntimeUpdateProgress {
+                    version_after: Some("0.23.2".into()),
+                    services: Some(UpdateServices::Paused),
+                    audit_recorded: Some(true),
+                    ..RuntimeUpdateProgress::only(UpdateState::Finished, None)
+                },
+            }),
             ToDevice::RuntimeInstalled {
                 of: id.clone(),
                 sandbox: "lab".into(),

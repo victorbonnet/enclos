@@ -7,6 +7,7 @@ import json
 import os
 import sys
 import tempfile
+import unicodedata
 import unittest
 from unittest.mock import patch
 
@@ -15,6 +16,59 @@ sys.path.insert(0, os.path.join(HERE, ".."))
 FIXTURES = os.path.join(HERE, "..", "..", "..", "crates", "enclos-protocol", "tests", "fixtures", "plugin")
 
 from enclos import protocol  # noqa: E402
+
+
+# The agent's markers for "no reply", as written and as a model damages them.
+SILENCES = ["[SILENT]", "SILENT", "NO_REPLY", "NO REPLY", "  [SILENT]\n", "silent", "[silent]",
+            "[SILENT", "SILENT]", "[ SILENT ]", "**[SILENT]**", "`[SILENT]`", "SILENT.", "no_reply",
+            "No reply.", "NO-REPLY", "NOREPLY", "[NO_REPLY]", "*NO_REPLY*", "\"NO_REPLY\"", "NO__REPLY",
+            "[\N{ZERO WIDTH SPACE}SILENT]", "\N{ZERO WIDTH NO-BREAK SPACE}NO_REPLY",
+            "NO\N{ZERO WIDTH JOINER}_REPLY", "[\nSILENT\n]", "[\n\nSILENT]"]
+# Hermes's localized markers (`LIVE_GATEWAY_SILENT_MARKERS` in its
+# gateway/response_filters.py: the translated sentinel and the drifted `审核`
+# label), in the forms its own tests read as silence.
+LOCALIZED_SILENCES = ["静默", "[静默]", "沉默", "[沉默]", "审核", "[审核]", "**沉默**", "【静默】", "静默。",
+                      "【沉默】", "沉默。", "**[静默]**", "[ 审核 ]", "[ 沉默 ]",
+                      "[\N{ZERO WIDTH SPACE}静默\N{ZERO WIDTH SPACE}]。"]
+# Replies that mention a marker, or are near one, and are the agent's words:
+# among them Markdown whose letters alone would spell one (`No`, a rule,
+# `Reply`), and `No` and `Reply` on separate lines, which Hermes's own reading
+# takes for `NO REPLY`.
+NOT_SILENCES = ["", "   ", None, "Silent night", "[SILENT] nothing new since 9:00", "I stayed silent.",
+                "No reply from the server yet.", "NO_REPLY_YET", "SILENTLY", "Reply", "no", "OK",
+                "No\n---\nReply", "No\n\nReply", "No\nReply", "**No**\n\n---\n\n**Reply**", "NO---REPLY",
+                "No\r\nReply", "NO\nREPLY", "No \n Reply", "No\n \nReply", "No\N{LINE SEPARATOR}Reply",
+                "SI LENT", "S-I-L-E-N-T", "\N{ZERO WIDTH SPACE}",
+                "status: 静默 means the lane is quiet", "audit status: 审核 means the mailbox was reviewed",
+                "静\n默", "审\n\n核"]
+
+
+def hermes_like_silence(text):
+    """Hermes's `is_intentional_silence_response` as far as these tests need
+    it, for runs without a Hermes checkout: format characters go, every run of
+    white space, line breaks included, becomes one space, edge punctuation
+    other than brackets goes, and what is left is compared with its markers."""
+    markers = {"[SILENT]", "SILENT", "NO_REPLY", "NO REPLY", "[静默]", "静默", "[沉默]", "沉默", "[审核]", "审核"}
+    visible = "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
+    canonical = " ".join(visible.upper().split())
+    bare = canonical.strip("".join(ch for ch in canonical if ch not in "[]" and unicodedata.category(ch)[0] == "P"))
+    return canonical in markers or bare.strip() in markers
+
+
+def hermes_silence():
+    """The real Hermes function when `ENCLOS_HERMES_SOURCE` names a checkout
+    that has it, else the stand-in above."""
+    source = os.environ.get("ENCLOS_HERMES_SOURCE")
+    if source:
+        sys.path.insert(0, source)
+        try:
+            from gateway.response_filters import is_intentional_silence_response
+            return is_intentional_silence_response
+        except ImportError:
+            pass
+        finally:
+            sys.path.remove(source)
+    return hermes_like_silence
 
 
 def fixture(name: str) -> bytes:
@@ -94,6 +148,22 @@ class Home(unittest.TestCase):
         self.assertTrue(protocol.is_notice(
             "\u267b\ufe0f Gateway online \u2014 that is what the log said at 9:00."))
 
+    def test_a_message_that_comes_while_a_turn_runs_is_told_about_in_a_notice(self):
+        tail = "— your message is queued for when it finishes (use /stop to cancel everything)."
+        for text in ["⚡ Interrupting current task (iteration 2/60). I'll respond to your message shortly.",
+                     "⚡ Interrupting current task. I'll respond to your message shortly.\n\nChange this with /busy queue.",
+                     "⏳ Compressing context (1 min elapsed, iteration 2/60) " + tail, "⏳ Subagent working " + tail,
+                     "⏳ Queued for the next turn (running: terminal). I'll respond once the current task finishes.",
+                     "⏩ Steered into current run and its active subagent(s). Your message arrives after their next tool call."]:
+            with self.subTest(text[:40]):
+                self.assertTrue(protocol.is_busy_notice(text))
+        # The agent's own words, and Hermes's refusals, which nothing follows.
+        for text in ["⚡ Interrupting current task: I stopped the build, as asked.", "Interrupting current task.",
+                     "⏳ Queued for the next turn", "⏳ Gateway is restarting and is not accepting another turn right now.",
+                     "⏳ Another turn is still running on this session.", ""]:
+            with self.subTest(text[:40]):
+                self.assertFalse(protocol.is_busy_notice(text))
+
     def test_the_still_working_heartbeat_is_told_apart(self):
         for text in ["⏳ Working — 3 min — iteration 2/60, receiving stream response",
                      "⏳ Working — 0 min", "  ⏳ Working — 12 min — terminal  "]:
@@ -104,6 +174,61 @@ class Home(unittest.TestCase):
                      "⏳ Working —", ""]:
             with self.subTest(text[:24]):
                 self.assertFalse(protocol.is_heartbeat(text))
+
+    def test_an_intentional_silence_is_told_apart(self):
+        # Without Hermes's gateway, the plugin's own reading alone: the
+        # English markers and the localized ones.
+        with patch.object(protocol, "_hermes_silence", False):
+            for text in SILENCES + LOCALIZED_SILENCES:
+                with self.subTest(text):
+                    self.assertTrue(protocol.is_silence(text))
+            for text in NOT_SILENCES:
+                with self.subTest(text):
+                    self.assertFalse(protocol.is_silence(text))
+
+    def test_hermess_reading_keeps_words_on_separate_lines(self):
+        # Hermes's reading in place (the stand-in, or a real one): it takes
+        # `No\nReply` for `NO REPLY`, and the plugin still delivers it.
+        hermes = hermes_silence()
+        self.assertTrue(hermes("[SILENT]"))
+        with patch.object(protocol, "_hermes_silence", hermes):
+            for text in SILENCES + LOCALIZED_SILENCES:
+                with self.subTest(text):
+                    self.assertTrue(protocol.is_silence(text))
+            for text in NOT_SILENCES:
+                with self.subTest(text):
+                    self.assertFalse(protocol.is_silence(text))
+
+    def test_hermess_own_markers_count_on_one_line_only(self):
+        # A marker only a later Hermes knows is silent as one line; across
+        # lines, or after the plugin's own reading says no to more words, it
+        # is not, whatever Hermes says.
+        asked = []
+
+        def hermes(text):
+            asked.append(text)
+            return True
+
+        with patch.object(protocol, "_hermes_silence", hermes):
+            self.assertTrue(protocol.is_silence("[QUIET]"))
+            self.assertTrue(protocol.is_silence("  [QUIET]\n"))
+            self.assertFalse(protocol.is_silence("[QUIET]\nnothing new"))
+            self.assertFalse(protocol.is_silence("No\nReply"))
+            self.assertFalse(protocol.is_silence("   "))
+            # The plugin's own markers need no word from Hermes.
+            self.assertTrue(protocol.is_silence("[SILENT]"))
+            self.assertTrue(protocol.is_silence("[审核]"))
+        self.assertEqual(asked, ["[QUIET]", "  [QUIET]\n"])
+
+    def test_a_failing_hermes_reading_leaves_the_plugins(self):
+        def hermes(text):
+            raise RuntimeError("synthetic")
+
+        with patch.object(protocol, "_hermes_silence", hermes):
+            self.assertTrue(protocol.is_silence("[\N{ZERO WIDTH SPACE}SILENT]"))
+            self.assertTrue(protocol.is_silence("静默"))
+            self.assertFalse(protocol.is_silence("No\n---\nReply"))
+            self.assertFalse(protocol.is_silence("[QUIET]"))
 
     def test_sethome_is_caught_however_written(self):
         for text in ["/sethome", "  /SetHome ", "/set-home now"]:
@@ -131,8 +256,39 @@ class NativeHermesNotices(unittest.TestCase):
         for key, start, fallback in zip(protocol.NOTICE_KEYS, starts, protocol.NOTICE_STARTS):
             with self.subTest(key):
                 self.assertTrue(start.startswith(fallback), (start, fallback))
+        self.assertEqual(protocol._translated_busy(), list(protocol.BUSY_TEXTS))
         heartbeat = protocol._translated_starts((protocol.HEARTBEAT_KEY,))
         self.assertEqual(heartbeat, [protocol.HEARTBEAT_START])
+
+
+@unittest.skipUnless(os.environ.get("ENCLOS_HERMES_SOURCE"), "optional real Hermes checkout")
+class NativeHermesSilence(unittest.TestCase):
+    """What a real Hermes reads as an intentional silence, the plugin reads as
+    one too, and the agent's own words stay words for both."""
+
+    def test_the_plugins_markers_cover_hermess(self):
+        sys.path.insert(0, os.environ["ENCLOS_HERMES_SOURCE"])
+        self.addCleanup(sys.path.remove, os.environ["ENCLOS_HERMES_SOURCE"])
+        try:
+            from gateway import response_filters
+        except ImportError as e:
+            self.skipTest(f"this Hermes has no gateway.response_filters: {e}")
+        native = response_filters.is_intentional_silence_response
+        # Each of Hermes's markers is one of the plugin's own.
+        for marker in getattr(response_filters, "LIVE_GATEWAY_SILENT_MARKERS", ()):
+            with self.subTest(marker):
+                self.assertTrue(protocol._local_silence(marker))
+        for text in ["[SILENT]", "NO_REPLY", "[\N{ZERO WIDTH SPACE}SILENT]"] + LOCALIZED_SILENCES:
+            with self.subTest(text):
+                self.assertTrue(native(text))
+        # On one line, what Hermes reads as silence the plugin reads as
+        # silence by itself. Across lines Hermes may take words for a marker
+        # (`No\nReply`), which the plugin does not.
+        for text in SILENCES + LOCALIZED_SILENCES + [t for t in NOT_SILENCES if t is not None]:
+            if len(text.strip().splitlines()) <= 1 and native(text):
+                with self.subTest(text):
+                    self.assertTrue(protocol._local_silence(text))
+        self.assertEqual(hermes_silence(), native)
 
 
 class ToTheBridge(unittest.TestCase):

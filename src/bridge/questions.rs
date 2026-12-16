@@ -418,6 +418,7 @@ impl Hub {
                 question: Some(question.id.clone()),
                 held_task: None,
                 task_event: None,
+                routine: None,
             })
         };
         if !bounded(&introduction()) {
@@ -966,6 +967,7 @@ impl Hub {
                 question: message.question,
                 held_task: None,
                 task_event: None,
+                routine: None,
                 conversation: current.info.conversation.clone(),
                 agent: current.info.agent.clone(),
                 from: "agent".into(),

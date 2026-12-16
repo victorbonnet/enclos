@@ -20,7 +20,8 @@ pub use forget_store::{Forget, setup_home};
 #[path = "held_task_store.rs"]
 mod held_task_store;
 pub use held_task_store::{
-    CompleteHeldTasksSnapshot, HeldAlertAdmission, HeldTaskChange, StoredHeldTask, held_text,
+    CompleteHeldTasksSnapshot, HeldAlertAdmission, HeldAttachmentAdmission, HeldTaskChange,
+    StoredHeldTask, held_text,
 };
 #[path = "question_store.rs"]
 mod question_store;
@@ -52,6 +53,9 @@ pub struct Message {
     /// none when it was not kept or can no longer be read, and
     /// the message then reaches devices as a `notify`.
     pub task_event: Option<enclos_protocol::task_event::TaskEvent>,
+    /// For an agent's `notify`, the routine whose result it is; none when
+    /// it was not given or can no longer be read.
+    pub routine: Option<enclos_protocol::routine::RoutineRef>,
     pub seq: i64,
     pub id: String,
     pub conversation: String,
@@ -69,7 +73,7 @@ pub struct Message {
 }
 
 /// The columns [`message_row`] reads, in its order.
-const MESSAGE_COLUMNS: &str = "SELECT seq, id, conversation, person, text, kind, at, speaker, question, held_task, suggested_replies, task_event, spoken, heard FROM messages";
+const MESSAGE_COLUMNS: &str = "SELECT seq, id, conversation, person, text, kind, at, speaker, question, held_task, suggested_replies, task_event, spoken, heard, routine FROM messages";
 
 fn message_row(row: &rusqlite::Row) -> rusqlite::Result<Message> {
     let person: Option<String> = row.get(3)?;
@@ -92,6 +96,10 @@ fn message_row(row: &rusqlite::Row) -> rusqlite::Result<Message> {
                 })
                 .ok()
         }),
+        routine: row
+            .get::<_, Option<String>>(14)?
+            .and_then(|s| serde_json::from_str::<enclos_protocol::routine::RoutineRef>(&s).ok())
+            .and_then(enclos_protocol::routine::RoutineRef::cleaned),
         held_task: row
             .get::<_, Option<String>>(9)?
             .map(|id| {
@@ -612,6 +620,8 @@ fn upgrade(db: &Connection) -> rusqlite::Result<()> {
     // still reads and inserts its own columns.
     add_column(db, "messages", "spoken", "INTEGER NOT NULL DEFAULT 0")?;
     add_column(db, "messages", "heard", "TEXT")?;
+    // A routine's result names its routine.
+    add_column(db, "messages", "routine", "TEXT")?;
     // A question's owner is its conversation's, read from there: the copy
     // an earlier build kept went stale when a Home was claimed.
     let mut query = db.prepare("SELECT name FROM pragma_table_info('questions')")?;
@@ -765,7 +775,8 @@ CREATE TABLE IF NOT EXISTS messages (
     question TEXT,
     held_task TEXT,
     suggested_replies TEXT,
-    task_event TEXT
+    task_event TEXT,
+    routine TEXT
 );
 CREATE TABLE IF NOT EXISTS open_item_dismissals (person TEXT NOT NULL, kind TEXT NOT NULL, agent TEXT NOT NULL, item TEXT NOT NULL, version TEXT NOT NULL, request TEXT NOT NULL, PRIMARY KEY(person,kind,agent,item), UNIQUE(person,request));
 -- Reminder state follows its source through deletion/agent forgetting.
@@ -860,6 +871,10 @@ CREATE TABLE IF NOT EXISTS agent_usage_hours (
     PRIMARY KEY (agent, hour)
 );
 CREATE TABLE IF NOT EXISTS agent_usage_reporters (agent TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS runtime_updates (
+    person TEXT NOT NULL, device TEXT NOT NULL, operation TEXT NOT NULL,
+    sandbox TEXT NOT NULL, preview TEXT NOT NULL, at INTEGER NOT NULL,
+    result TEXT, PRIMARY KEY(person, device, operation));
 CREATE TABLE IF NOT EXISTS log (
     at INTEGER NOT NULL,
     device TEXT,
@@ -2335,11 +2350,11 @@ impl Store {
         files: &[StoredAttachment],
         replies: &[String],
     ) -> rusqlite::Result<Option<Vec<i64>>> {
-        self.add_agent_pieces(pieces, conversation, from, kind, files, replies, None)
+        self.add_agent_pieces(pieces, conversation, from, kind, files, replies, None, None)
     }
 
     /// As [`Store::add_pieces_with_replies`], with a runtime's task event
-    /// kept on each piece (ADR 0071).
+    /// (ADR 0071) and the routine whose result it is kept on each piece.
     #[allow(clippy::too_many_arguments)]
     pub fn add_agent_pieces(
         &self,
@@ -2350,6 +2365,7 @@ impl Store {
         files: &[StoredAttachment],
         replies: &[String],
         task_event: Option<&enclos_protocol::task_event::TaskEvent>,
+        routine: Option<&enclos_protocol::routine::RoutineRef>,
     ) -> rusqlite::Result<Option<Vec<i64>>> {
         let transaction = self.db.unchecked_transaction()?;
         let mut seqs = Vec::new();
@@ -2371,6 +2387,15 @@ impl Store {
                 self.db.execute(
                     "UPDATE messages SET task_event=?2 WHERE id=?1",
                     params![id, event],
+                )?;
+            }
+        }
+        if let Some(routine) = routine {
+            let routine = serde_json::to_string(routine).expect("a routine reference serializes");
+            for (id, _) in pieces {
+                self.db.execute(
+                    "UPDATE messages SET routine=?2 WHERE id=?1",
+                    params![id, routine],
                 )?;
             }
         }
@@ -2835,7 +2860,7 @@ impl Store {
     /// The messages of `owner`'s conversations after `since`, in order.
     pub fn since(&self, owner: &str, since: i64) -> rusqlite::Result<Vec<Message>> {
         let mut query = self.db.prepare(
-            "SELECT m.seq, m.id, m.conversation, m.person, m.text, m.kind, m.at, m.speaker, m.question, m.held_task, m.suggested_replies, m.task_event, m.spoken, m.heard FROM messages m
+            "SELECT m.seq, m.id, m.conversation, m.person, m.text, m.kind, m.at, m.speaker, m.question, m.held_task, m.suggested_replies, m.task_event, m.spoken, m.heard, m.routine FROM messages m
              JOIN conversations c ON c.id = m.conversation
              WHERE c.owner = ?1 AND m.seq > ?2 ORDER BY m.seq",
         )?;
@@ -2881,7 +2906,7 @@ impl Store {
         owner: &str,
     ) -> rusqlite::Result<Vec<Message>> {
         let mut query = self.db.prepare(
-            "SELECT m.seq, m.id, m.conversation, m.person, m.text, m.kind, m.at, m.speaker, m.question, m.held_task, m.suggested_replies, m.task_event, m.spoken, m.heard
+            "SELECT m.seq, m.id, m.conversation, m.person, m.text, m.kind, m.at, m.speaker, m.question, m.held_task, m.suggested_replies, m.task_event, m.spoken, m.heard, m.routine
              FROM withheld_questions w
              JOIN questions q ON q.id = w.question
              JOIN conversations c ON c.id = q.conversation
@@ -2904,7 +2929,7 @@ impl Store {
     /// The messages of conversation `id` after `since`, in order.
     pub fn messages_after(&self, id: &str, since: i64) -> rusqlite::Result<Vec<Message>> {
         let mut query = self.db.prepare(
-            "SELECT seq, id, conversation, person, text, kind, at, speaker, question, held_task, suggested_replies, task_event, spoken, heard FROM messages
+            "SELECT seq, id, conversation, person, text, kind, at, speaker, question, held_task, suggested_replies, task_event, spoken, heard, routine FROM messages
              WHERE conversation = ?1 AND seq > ?2 ORDER BY seq",
         )?;
         let rows = query.query_map(params![id, since], message_row)?;
@@ -2921,7 +2946,7 @@ impl Store {
         at_most: usize,
     ) -> rusqlite::Result<Vec<Message>> {
         let mut query = self.db.prepare(
-            "SELECT seq, id, conversation, person, text, kind, at, speaker, question, held_task, suggested_replies, task_event, spoken, heard FROM messages
+            "SELECT seq, id, conversation, person, text, kind, at, speaker, question, held_task, suggested_replies, task_event, spoken, heard, routine FROM messages
              WHERE conversation = ?1 AND seq > ?2 ORDER BY seq DESC LIMIT ?3",
         )?;
         let rows = query.query_map(params![id, since, at_most as i64], message_row)?;
@@ -3201,6 +3226,81 @@ impl Store {
                 Self::device_from,
             )
             .optional()
+    }
+
+    /// Reads the host's person and the paired row for `device_id` in one
+    /// SQLite statement, so host identity and paired device keys come from a
+    /// single committed snapshot.
+    pub fn host_device_authority(
+        &self,
+        device_id: &str,
+    ) -> rusqlite::Result<(Option<String>, Option<Device>)> {
+        self.db.query_row(
+            "SELECT (SELECT value FROM settings WHERE name = ?1),
+                    d.id, d.name, d.person, d.noise_key, d.device_key,
+                    d.push_key, d.push_token, d.paired, d.seen, d.node
+             FROM (SELECT 1)
+             LEFT JOIN devices AS d ON d.id = ?2",
+            params![HOST_PERSON, device_id],
+            |row| {
+                let host_person: Option<String> = row.get(0)?;
+                let device = match row.get::<_, Option<String>>(1)? {
+                    Some(id) => Some(Device {
+                        id,
+                        name: row.get(2)?,
+                        person: row.get(3)?,
+                        noise_key: row.get(4)?,
+                        device_key: row.get(5)?,
+                        push_key: row.get(6)?,
+                        push_token: row.get(7)?,
+                        paired: row.get(8)?,
+                        seen: row.get(9)?,
+                        node: row.get(10)?,
+                    }),
+                    None => None,
+                };
+                Ok((host_person, device))
+            },
+        )
+    }
+
+    /// Reads the host's person and every device currently paired for that
+    /// person in one SQLite statement, so host identity and paired device keys
+    /// come from a single committed snapshot. Returns `Ok(None)` when no host
+    /// person is set.
+    pub fn host_devices(&self) -> rusqlite::Result<Option<(String, Vec<Device>)>> {
+        let mut query = self.db.prepare(
+            "SELECT s.value,
+                    d.id, d.name, d.person, d.noise_key, d.device_key,
+                    d.push_key, d.push_token, d.paired, d.seen, d.node
+             FROM settings AS s
+             LEFT JOIN devices AS d ON d.person = s.value
+             WHERE s.name = ?1
+             ORDER BY d.paired, d.rowid",
+        )?;
+        let mut rows = query.query(params![HOST_PERSON])?;
+        let mut host_person: Option<String> = None;
+        let mut devices = Vec::new();
+        while let Some(row) = rows.next()? {
+            if host_person.is_none() {
+                host_person = Some(row.get(0)?);
+            }
+            if let Some(id) = row.get::<_, Option<String>>(1)? {
+                devices.push(Device {
+                    id,
+                    name: row.get(2)?,
+                    person: row.get(3)?,
+                    noise_key: row.get(4)?,
+                    device_key: row.get(5)?,
+                    push_key: row.get(6)?,
+                    push_token: row.get(7)?,
+                    paired: row.get(8)?,
+                    seen: row.get(9)?,
+                    node: row.get(10)?,
+                });
+            }
+        }
+        Ok(host_person.map(|host| (host, devices)))
     }
 
     pub fn devices(&self) -> rusqlite::Result<Vec<Device>> {
@@ -3872,6 +3972,7 @@ mod tests {
                 &[],
                 &[],
                 Some(&event),
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -5327,6 +5428,106 @@ My answer: yes', 'message', 2, 'd-1/m-1', 1);
                 .unwrap()
                 .map(|c| c.0),
             Some("lab".to_owned())
+        );
+    }
+
+    #[test]
+    fn host_authority_queries_read_host_identity_and_devices_from_one_snapshot() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("app.db");
+        let reader = Store::open(&path).unwrap();
+        assert_eq!(reader.host_devices().unwrap(), None);
+        assert_eq!(reader.host_device_authority("d-1").unwrap(), (None, None));
+
+        let alice_device = Device {
+            id: "d-1".to_owned(),
+            name: "Alice Pixel".to_owned(),
+            person: "alice@example.com".to_owned(),
+            noise_key: vec![1; 32],
+            device_key: vec![2; 32],
+            push_key: vec![3; 32],
+            push_token: None,
+            paired: 10,
+            seen: None,
+            node: None,
+        };
+        let bob_device = Device {
+            id: "d-2".to_owned(),
+            name: "Bob Pixel".to_owned(),
+            person: "bob@example.com".to_owned(),
+            noise_key: vec![4; 32],
+            device_key: vec![5; 32],
+            push_key: vec![6; 32],
+            push_token: None,
+            paired: 20,
+            seen: None,
+            node: None,
+        };
+        reader.add_device(&alice_device).unwrap();
+        reader.add_device(&bob_device).unwrap();
+        reader.set_host("alice@example.com").unwrap();
+
+        assert_eq!(
+            reader.host_devices().unwrap(),
+            Some(("alice@example.com".to_owned(), vec![alice_device.clone()]))
+        );
+        assert_eq!(
+            reader.host_device_authority("d-1").unwrap(),
+            (
+                Some("alice@example.com".to_owned()),
+                Some(alice_device.clone())
+            )
+        );
+
+        // Start a multi-table host + device mutation on a second connection.
+        let writer = Store::open(&path).unwrap();
+        let tx = rusqlite::Transaction::new_unchecked(
+            &writer.db,
+            rusqlite::TransactionBehavior::Immediate,
+        )
+        .unwrap();
+        tx.execute(
+            "UPDATE settings SET value = ?1 WHERE name = ?2",
+            params!["bob@example.com", HOST_PERSON],
+        )
+        .unwrap();
+        tx.execute("DELETE FROM devices WHERE id = ?1", params!["d-1"])
+            .unwrap();
+        tx.execute(
+            "UPDATE devices SET device_key = ?1 WHERE id = ?2",
+            params![vec![9u8; 32], "d-2"],
+        )
+        .unwrap();
+
+        // Before commit, the reader observes the coherent pre-commit snapshot.
+        assert_eq!(
+            reader.host_devices().unwrap(),
+            Some(("alice@example.com".to_owned(), vec![alice_device.clone()]))
+        );
+        assert_eq!(
+            reader.host_device_authority("d-2").unwrap(),
+            (
+                Some("alice@example.com".to_owned()),
+                Some(bob_device.clone())
+            )
+        );
+
+        tx.commit().unwrap();
+
+        // After commit, the reader observes the coherent post-commit snapshot.
+        let mut rekeyed_bob = bob_device;
+        rekeyed_bob.device_key = vec![9u8; 32];
+        assert_eq!(
+            reader.host_devices().unwrap(),
+            Some(("bob@example.com".to_owned(), vec![rekeyed_bob.clone()]))
+        );
+        assert_eq!(
+            reader.host_device_authority("d-1").unwrap(),
+            (Some("bob@example.com".to_owned()), None)
+        );
+        assert_eq!(
+            reader.host_device_authority("d-2").unwrap(),
+            (Some("bob@example.com".to_owned()), Some(rekeyed_bob))
         );
     }
 

@@ -14,6 +14,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from enclos import asks, held_tasks  # noqa: E402
+from test_held_tasks import FakeKanban, StatusesHidden  # noqa: E402
 
 
 def entry(task="t_1", since=100, **more):
@@ -55,6 +56,25 @@ class Validate(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, said):
                     asks.validate({**GOOD, **bad})
 
+    def test_overlong_decision_and_choice_name_field_and_length(self):
+        with self.assertRaises(ValueError) as decision_err:
+            asks.validate({**GOOD, "decision": "a" * 121})
+        self.assertIn("decision", str(decision_err.exception).lower())
+        self.assertIn("120", str(decision_err.exception))
+        self.assertIn("121", str(decision_err.exception))
+
+        with self.assertRaises(ValueError) as choice_err:
+            asks.validate({**GOOD, "choices": ["Keep paused", "x" * 85]})
+        self.assertIn("choices[1]", str(choice_err.exception))
+        self.assertIn("80", str(choice_err.exception))
+        self.assertIn("85", str(choice_err.exception))
+
+        with self.assertRaises(ValueError) as blocked_err:
+            asks.validate({**GOOD, "blocked": "b" * 401})
+        self.assertIn("blocked", str(blocked_err.exception))
+        self.assertIn("400", str(blocked_err.exception))
+        self.assertIn("401", str(blocked_err.exception))
+
 
 class Store(unittest.TestCase):
     def setUp(self):
@@ -95,6 +115,12 @@ class Store(unittest.TestCase):
         self.assertIsInstance(sent.pop("asked"), int)
         self.assertEqual(sent, ask)
         self.assertNotIn("ask", listed[1])
+
+    def test_a_stored_ask_does_not_attach_to_a_display_only_hold(self):
+        _, ask = asks.validate(GOOD)
+        self.asks.put("t_1", 100, ask, hold=7)
+        display_only = entry(**{held_tasks.HOLD: 7, held_tasks.DISPLAY_ONLY: True})
+        self.assertEqual(self.asks.attach([display_only], prune=False), [display_only])
 
     def test_the_same_words_asked_again_carry_a_new_stamp(self):
         _, ask = asks.validate(GOOD)
@@ -207,6 +233,28 @@ class Store(unittest.TestCase):
         self.assertEqual((listed["ask"]["decision"], listed["ask"]["settled"]), ("Task t_1", True))
         self.assertNotIn("asked", listed["ask"])
 
+    def test_an_ask_naming_an_event_no_longer_read_as_its_hold_is_kept_not_attached(self):
+        # Synthetic, as an earlier plugin wrote it: `hold` names the
+        # `unblocked` event (id 4) a blocked status was read from. That hold
+        # now has no event (`HOLD` None).
+        _, ask = asks.validate(GOOD)
+        legacy = {"t_1": {"since": 100, "hold": 4, "at": 1.0, "ask": {**ask, "asked": 5}, "shown": True}}
+        Path(self.path).write_text(json.dumps(legacy))
+        later = time.time() + 1
+        [listed] = self.asks.attach([entry("t_1", 100, hold=None, **{held_tasks.ALONE: True})], read_at=later)
+        self.assertEqual({key for key in listed if key in (held_tasks.SHOWN, "ask")}, set())
+        self.assertEqual(json.loads(Path(self.path).read_text()), legacy)
+        # Recording that hold as shown does not take the legacy record for it.
+        self.asks.record({"t_1": (100, None)})
+        self.assertEqual(json.loads(Path(self.path).read_text()), legacy)
+        # Forgotten once a hold with an event (even of that second), another
+        # `since`, or no hold at all is read.
+        for held in ([entry("t_1", 100, hold=9)], [entry("t_1", 200, hold=None)], []):
+            with self.subTest(held=held):
+                Path(self.path).write_text(json.dumps(legacy))
+                self.assertEqual([("ask" in e) for e in self.asks.attach(held, read_at=later)], [False] * len(held))
+                self.assertEqual(json.loads(Path(self.path).read_text()), {})
+
     def test_what_is_recorded_for_a_hold_rides_it_and_goes_with_it(self):
         # The shown marker is kept with the hold, survives
         # an ask, and are forgotten with the hold; a file that does not read
@@ -282,7 +330,7 @@ class Context:
 class Tools(unittest.TestCase):
     def setUp(self):
         self.folder = tempfile.TemporaryDirectory()
-        held = {"main": [entry("t_1", 100)], "other": [entry("t_9", 100)]}
+        held = {"main": [entry("t_1", 100, hold=7)], "other": [entry("t_9", 100)]}
         self.main = Channel("main", held, self.folder.name)
         self.other = Channel("other", held, self.folder.name)
         self.agent = "main"
@@ -296,22 +344,42 @@ class Tools(unittest.TestCase):
         return json.loads(self.ctx.tools[tool][0](args))
 
     def test_the_tools_are_described_for_the_agent(self):
-        self.assertEqual(set(self.ctx.tools), {"enclos_ask_person", "enclos_person_answered"})
+        self.assertEqual(set(self.ctx.tools), {"enclos_ask_person", "enclos_person_answered", "enclos_ask_status"})
         schema = self.ctx.tools["enclos_ask_person"][1]
         self.assertEqual(schema["parameters"]["required"], ["task", "decision", "blocked"])
 
     def test_an_ask_for_a_task_held_now_is_kept_and_the_list_read_again(self):
         said = self.call("enclos_ask_person", GOOD)
         self.assertEqual(said["status"], "asked")
+        self.assertIn("Question queued; delivery is not confirmed.", said["message"])
         self.assertEqual(self.main._loop.called, [self.main._held.poke])
-        listed = self.main._asks.attach([entry("t_1", 100)])
+        self.assertEqual(json.loads(Path(self.main._asks.path).read_text())["t_1"]["hold"], 7)
+        listed = self.main._asks.attach([entry("t_1", 100, hold=7)])
         self.assertEqual(listed[0]["ask"]["decision"], GOOD["decision"])
         self.assertEqual(self.other._loop.called, [])
+
+    def test_an_ask_without_a_valid_hold_event_id_is_refused_before_saving(self):
+        readings = [entry()] + [entry(hold=hold) for hold in (None, True, 0, -1, "7", 7.0)]
+        for current in readings:
+            with self.subTest(current=current):
+                self.main._held.board.held["main"] = [current]
+                said = self.call("enclos_ask_person", GOOD)
+                self.assertIn("valid event ID for the task's current hold", said["error"])
+                self.assertIn("No new question was sent.", said["error"])
+                self.assertFalse(Path(self.main._asks.path).exists())
+                self.assertEqual(self.main._loop.called, [])
+
+    def test_an_answer_without_a_hold_event_id_is_refused_before_saving(self):
+        self.main._held.board.held["main"] = [entry()]
+        said = self.call("enclos_person_answered", {"task": "t_1"})
+        self.assertIn("valid event ID for the task's current hold", said["error"])
+        self.assertFalse(Path(self.main._asks.path).exists())
+        self.assertEqual(self.main._loop.called, [])
 
     def test_a_task_not_held_or_another_agent_s_is_refused_and_nothing_kept(self):
         for task in ("t_2", "t_9"):
             said = self.call("enclos_ask_person", {**GOOD, "task": task})
-            self.assertIn("not held now", said["error"])
+            self.assertIn("Could not verify the task's current hold or your authority", said["error"])
         self.agent = "nobody"
         self.assertIn("not connected", self.call("enclos_ask_person", GOOD)["error"])
         self.assertEqual(self.main._asks.attach([entry("t_1", 100)]), [entry("t_1", 100)])
@@ -319,9 +387,10 @@ class Tools(unittest.TestCase):
     def test_an_ask_for_a_hold_left_with_the_agent_is_kept(self):
         # A task the agent created blocked, or one Hermes wakes it for, is read
         # but not listed until it asks: the tool finds it all the same.
-        self.main._held.board.held["main"] = [entry("t_1", 100, **{held_tasks.WOKEN: True})]
+        current = entry("t_1", 100, hold=7, **{held_tasks.WOKEN: True})
+        self.main._held.board.held["main"] = [current]
         self.assertEqual(self.call("enclos_ask_person", GOOD)["status"], "asked")
-        listed = self.main._asks.attach([entry("t_1", 100, **{held_tasks.WOKEN: True})])
+        listed = self.main._asks.attach([current])
         self.assertEqual(listed[0]["ask"]["decision"], GOOD["decision"])
 
     def test_an_ask_that_cannot_be_saved_tells_the_agent_and_keeps_nothing(self):
@@ -330,16 +399,520 @@ class Tools(unittest.TestCase):
         Path(self.main._asks.path).write_text("not json")
         said = self.call("enclos_ask_person", GOOD)
         self.assertIn("cannot be read", said["error"])
+        self.assertIn("No new question was sent.", said["error"])
         self.assertEqual(self.main._loop.called, [])
         self.assertEqual(Path(self.main._asks.path).read_text(), "not json")
         Path(self.main._asks.path).write_text("{}")
         self.assertEqual(self.main._asks.attach([entry("t_1", 100)]), [entry("t_1", 100)])
 
+    def test_failed_replacement_preserves_the_prior_ask_and_recovers(self):
+        self.assertEqual(self.call("enclos_ask_person", GOOD)["status"], "asked")
+        path = Path(self.main._asks.path)
+        previous = path.read_bytes()
+        held = self.main._held.board.read("main")
+        replacement = {**GOOD, "decision": "Try again tomorrow?"}
+        with mock.patch.object(asks.os, "replace", side_effect=OSError("disk unavailable")):
+            said = self.call("enclos_ask_person", replacement)
+        self.assertIn("No new question was sent.", said["error"])
+        self.assertEqual(path.read_bytes(), previous)
+        self.assertEqual(self.main._held.board.read("main"), held)
+        self.assertEqual(self.main._asks.attach(held)[0]["ask"]["decision"], GOOD["decision"])
+        self.assertEqual(self.main._loop.called, [self.main._held.poke])
+        self.assertEqual(self.call("enclos_ask_person", replacement)["status"], "asked")
+        self.assertEqual(self.main._asks.attach(held)[0]["ask"]["decision"], replacement["decision"])
+
+    def test_closing_loop_after_the_write_still_reports_local_acceptance(self):
+        with mock.patch.object(self.main._loop, "call_soon_threadsafe", side_effect=RuntimeError("loop closed")):
+            with self.assertLogs(asks.logger, level="WARNING"):
+                said = self.call("enclos_ask_person", GOOD)
+        self.assertEqual(said["status"], "asked")
+        self.assertIn("delivery is not confirmed", said["message"])
+        self.assertEqual(self.main._asks.attach([entry(hold=7)])[0]["ask"]["decision"], GOOD["decision"])
+
     def test_the_person_answered_in_the_conversation(self):
         self.call("enclos_ask_person", GOOD)
         said = self.call("enclos_person_answered", {"task": "t_1"})
         self.assertEqual(said["status"], "answered")
-        self.assertTrue(self.main._asks.attach([entry("t_1", 100)])[0]["ask"]["settled"])
+        self.assertTrue(self.main._asks.attach([entry("t_1", 100, hold=7)])[0]["ask"]["settled"])
+
+
+class CreatorAuthorization(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.kb = FakeKanban(Path(folder.name))
+        self.kb.add_board("project")
+        self.channel = Channel("main", {}, folder.name)
+        self.channel._held.board = held_tasks.Board(self.kb, self.kb.connect)
+        target = Path(folder.name, "main.sock")
+        target.touch()
+        self.channel._path = str(target)
+        self.ctx = Context()
+        asks.register(self.ctx, [], lambda: "main", lambda: str(target), lambda: self.channel._held.board)
+        self.queue = target.with_suffix(".sock.asks")
+
+    def ask(self, task, **context):
+        return json.loads(self.ctx.tools["enclos_ask_person"][0]({**GOOD, "task": task}, **context))
+
+    def test_a_board_without_valid_statuses_refuses_only_a_confirmed_ended_hold(self):
+        board = self.channel._held.board
+        board.kb = StatusesHidden(self.kb)
+        board.kb.hidden = True
+        self.assertFalse(hasattr(board.kb, "VALID_STATUSES"))
+        self.kb.create_blocked("t_1", board="project")
+        submission = self.ask("project/t_1")["submission_id"]
+
+        def status():
+            return json.loads(self.ctx.tools["enclos_ask_status"][0]({"submission_id": submission}))["status"]
+
+        with self.kb.db("project") as conn, conn:
+            conn.execute("UPDATE tasks SET status = 'unknown' WHERE id = 't_1'")
+        asyncio.run(asks.apply_kept(self.channel))
+        self.assertEqual(status(), "deferred")
+        self.assertEqual(len(list(self.queue.glob("*.json"))), 1)
+
+        self.kb.move("t_1", "scheduled", "unblocked", board="project")
+        asyncio.run(asks.apply_kept(self.channel))
+        self.assertEqual(status(), "refused")
+        self.assertEqual(list(self.queue.glob("*.json")), [])
+        self.assertFalse(Path(self.channel._asks.path).exists())
+        self.assertEqual(self.kb.opened, [])
+
+    def test_a_missing_database_does_not_prove_the_hold_ended(self):
+        self.kb.create_blocked("t_1", board="project")
+        submission = self.ask("project/t_1")["submission_id"]
+
+        def status():
+            return json.loads(self.ctx.tools["enclos_ask_status"][0]({"submission_id": submission}))["status"]
+
+        board = self.channel._held.board
+        with mock.patch.object(board, "_databases", return_value=[]):
+            asyncio.run(asks.apply_kept(self.channel))
+        self.assertEqual(status(), "deferred")
+        asyncio.run(asks.apply_kept(self.channel))
+        self.assertEqual(status(), "applied")
+
+    def test_consecutive_holds_with_a_reused_unblock_time_are_refused(self):
+        board = self.channel._held.board
+        # A writer can change status without recording hold boundaries. A
+        # preceding `unblocked` event must not be reused as either new hold's ID.
+        self.kb.create("t_1", at=1_000)
+        self.kb.event("t_1", "unblocked", None, at=1_500)
+        revisions = []
+        for attempt in range(2):
+            with self.subTest(attempt=attempt):
+                with self.kb.db() as conn, conn:
+                    conn.execute("UPDATE tasks SET status = 'blocked' WHERE id = 't_1'")
+                reading = board.read("main")
+                self.assertTrue(reading.current)
+                [current] = reading
+                self.assertEqual(current["since"], 1_500)
+                self.assertIsNone(current[held_tasks.HOLD])
+                revisions.append(current["revision"])
+                said = self.ask("t_1")
+                self.assertIn("valid event ID for the task's current hold", said["error"])
+                self.assertIn("No new question was sent.", said["error"])
+                self.assertFalse(self.queue.exists())
+                self.assertFalse(Path(self.channel._asks.path).exists())
+                with self.kb.db() as conn, conn:
+                    conn.execute("UPDATE tasks SET status = 'ready' WHERE id = 't_1'")
+        self.assertEqual(len(set(revisions)), 1)
+
+    def test_a_stored_ask_naming_an_unblocked_event_survives_a_complete_read_unattached(self):
+        # Synthetic fixture of an earlier plugin's ask: it named the
+        # `unblocked` event a blocked status was read from as the hold's.
+        board, path = self.channel._held.board, Path(self.channel._asks.path)
+        self.kb.create("t_1", at=1_000)
+        self.kb.event("t_1", "unblocked", None, at=1_500)
+        with self.kb.db() as conn, conn:
+            conn.execute("UPDATE tasks SET status = 'blocked' WHERE id = 't_1'")
+            [(unblocked,)] = conn.execute(
+                "SELECT id FROM task_events WHERE task_id = 't_1' AND kind = 'unblocked'").fetchall()
+        _, ask = asks.validate(GOOD)
+        legacy = {"t_1": {"since": 1_500, "hold": unblocked, "at": 1.0, "ask": {**ask, "asked": 5}}}
+        path.write_text(json.dumps(legacy))
+        reading = board.read("main")
+        self.assertTrue(reading.current)
+        [current] = reading
+        self.assertEqual((current["since"], current[held_tasks.HOLD]), (1_500, None))
+        [listed] = self.channel._asks.attach(reading, read_at=time.time() + 1)
+        self.assertNotIn("ask", listed)
+        self.assertEqual(json.loads(path.read_text()), legacy)
+        # Its old event does not make that hold one an ask can be given for.
+        said = self.ask("t_1")
+        self.assertIn("valid event ID for the task's current hold", said["error"])
+        self.assertFalse(self.queue.exists())
+        self.assertEqual(json.loads(path.read_text()), legacy)
+        # A real block, even in the same second, is another hold: forgotten.
+        self.kb.hold("t_1", at=1_500)
+        reading = board.read("main")
+        [current] = reading
+        self.assertGreater(current[held_tasks.HOLD], unblocked)
+        [listed] = self.channel._asks.attach(reading, read_at=time.time() + 1)
+        self.assertNotIn("ask", listed)
+        self.assertEqual(json.loads(path.read_text()), {})
+
+    def test_a_past_hold_id_is_not_reused_after_a_non_hold_boundary(self):
+        board = self.channel._held.board
+        for index, boundary in enumerate(("completed", "scheduled", "reclaimed")):
+            task = f"t_{index}"
+            with self.subTest(boundary=boundary):
+                self.kb.create_blocked(task)
+                self.kb.event(task, boundary, None, at=1_500)
+                with self.kb.db() as conn, conn:
+                    conn.execute("UPDATE tasks SET status = 'blocked' WHERE id = ?", (task,))
+                [current] = [row for row in board.read("main") if row["task"] == task]
+                self.assertIsNone(current[held_tasks.HOLD])
+                said = self.ask(task)
+                self.assertIn("valid event ID for the task's current hold", said["error"])
+                self.assertFalse(self.queue.exists())
+                self.assertFalse(Path(self.channel._asks.path).exists())
+
+    def test_own_target_in_a_foreign_created_parent_run(self):
+        self.kb.create_blocked("parent", created_by="other", assignee="main")
+        self.kb.create("target", board="project", payload={"parents": ["parent"]})
+        # An unusable event time falls back to task creation time even when
+        # the board can identify the hold by its event.
+        self.kb.block("target", at=-1, board="project")
+        [current] = self.channel._held.board.read("main")
+        self.assertEqual(current["since"], 1_000)
+        self.assertGreater(current[held_tasks.HOLD], 0)
+        self.assertEqual(self.ask("project/target", task_id="parent")["status"], "asked")
+        [record] = self.queue.glob("*.json")
+        kept = json.loads(record.read_text())
+        self.assertEqual((kept["task"], kept["since"], kept["hold"]),
+                         ("project/target", 1_000, current[held_tasks.HOLD]))
+        self.assertFalse(Path(self.channel._asks.path).exists())
+        self.assertEqual(self.kb.opened, [])
+
+    def test_foreign_and_host_targets_give_the_right_routes_without_writes(self):
+        self.kb.create_blocked("foreign", created_by="other", assignee="main", board="project")
+        self.kb.create_blocked("host", created_by="dashboard", assignee="main", board="project")
+        # A same-id task created by the caller on another board grants no authority.
+        self.kb.create_blocked("foreign")
+        with self.kb.db("project") as conn:
+            before = list(conn.iterdump())
+        for task in ("foreign", "host"):
+            with self.subTest(task=task):
+                said = self.ask(f"project/{task}")["error"]
+                self.assertIn("No new question was sent.", said)
+                self.assertIn("responsible agent can create a separate question and ask on it", said)
+                self.assertIn("hand the complete question to the responsible agent without creating a blocked card", said)
+                self.assertNotIn("not held", said)
+                if task == "foreign":
+                    self.assertIn("did not create the target task", said)
+                    self.assertIn("ask on the original card", said)
+                else:
+                    self.assertIn("created from the host", said)
+                    self.assertNotIn("original card", said)
+        with self.kb.db("project") as conn:
+            self.assertEqual(list(conn.iterdump()), before)
+        self.assertFalse(self.queue.exists())
+        self.assertFalse(Path(self.channel._asks.path).exists())
+        self.assertEqual(self.kb.opened, [])
+
+    def test_visible_cli_hold_refuses_both_tools_in_gateway_and_worker(self):
+        self.kb.create("host", created_by="user")
+        self.kb.hold("host", payload={"kind": "needs_input", "reason": ""})
+        board = self.channel._held.board
+        [visible] = board.read("default")
+        self.assertEqual(visible["task"], "host")
+        self.assertIs(visible[held_tasks.DISPLAY_ONLY], True)
+        sock = Path(self.channel._path).with_name("default.sock")
+        sock.touch()
+        gateway = Channel("default", {}, str(sock.parent))
+        gateway._held.board = board
+        with self.kb.db() as conn:
+            before = list(conn.iterdump())
+        for adapters in ([gateway], []):
+            ctx = Context()
+            asks.register(ctx, adapters, lambda: "default", lambda: str(sock), lambda: board)
+            for tool, args in (
+                ("enclos_ask_person", {**GOOD, "task": "host"}),
+                ("enclos_person_answered", {"task": "host"}),
+            ):
+                with self.subTest(gateway=bool(adapters), tool=tool):
+                    result = json.loads(ctx.tools[tool][0](args))
+                    self.assertEqual(set(result), {"error"})
+                    self.assertIn("The target task was created from the host.", result["error"])
+                    if tool == "enclos_ask_person":
+                        self.assertIn("No new question was sent.", result["error"])
+                        self.assertNotIn("original card", result["error"])
+                    self.assertFalse(Path(gateway._asks.path).exists())
+                    self.assertFalse(sock.with_suffix(".sock.asks").exists())
+                    self.assertEqual(gateway._loop.called, [])
+        with self.kb.db() as conn:
+            self.assertEqual(list(conn.iterdump()), before)
+        self.assertEqual(self.kb.opened, [])
+
+    def test_only_a_verified_release_or_triage_proposal_says_not_held(self):
+        self.kb.create_blocked("released")
+        self.kb.move("released", "ready", "unblocked")
+        self.kb.create("proposal", status="triage")
+        for task in ("default/released", "default/proposal"):
+            with self.subTest(task=task):
+                said = self.ask(task)["error"]
+                self.assertIn("The task is not held now.", said)
+                self.assertIn("No new question was sent.", said)
+        self.assertIn("Could not verify", self.ask("default/missing")["error"])
+        self.assertFalse(self.queue.exists())
+        self.assertEqual(self.kb.opened, [])
+
+    def test_unreadable_listing_partial_and_cached_reads_then_recovery(self):
+        self.kb.create_blocked("t_1")
+        self.kb.create_blocked("t_2", board="project")
+        board = self.channel._held.board
+        board.read("main")  # Populate the board's cache independently of the ask tool.
+        self.kb.listing_error = OSError("listing unavailable")
+        self.assertIn("Could not verify", self.ask("t_1")["error"])
+        self.kb.listing_error = None
+
+        def partial_read(slug, path, profile):
+            if slug == "default":
+                raise OSError("board unavailable")
+            return read_board(slug, path, profile)
+
+        read_board = board._read_board
+        with mock.patch.object(board, "_read_board", side_effect=partial_read):
+            for task in ("t_1", "unknown"):
+                with self.subTest(task=task):
+                    said = self.ask(task)["error"]
+                    self.assertIn("Could not verify", said)
+                    self.assertIn("No new question was sent.", said)
+            self.assertFalse(self.queue.exists())
+            self.assertEqual(self.ask("project/t_2")["status"], "asked")
+        self.assertEqual(self.ask("t_1")["status"], "asked")
+        self.assertEqual({json.loads(p.read_text())["task"] for p in self.queue.glob("*.json")},
+                         {"t_1", "project/t_2"})
+        self.assertEqual(self.kb.opened, [])
+
+    def test_bare_id_resolves_unique_fresh_held_entry(self):
+        self.kb.create_blocked("t_unique", board="project")
+        said = self.ask("t_unique")
+        self.assertEqual(said["status"], "asked")
+        submission = said["submission_id"]
+        status = json.loads(self.ctx.tools["enclos_ask_status"][0]({"submission_id": submission}))
+        self.assertEqual(status["task"], "project/t_unique")
+        self.assertEqual(status["status"], "queued")
+        [record] = self.queue.glob("*.json")
+        self.assertEqual(json.loads(record.read_text())["task"], "project/t_unique")
+        asyncio.run(asks.apply_kept(self.channel))
+        status = json.loads(self.ctx.tools["enclos_ask_status"][0]({"submission_id": submission}))
+        self.assertEqual(status["status"], "applied")
+        [attached] = self.channel._asks.attach(self.channel._held.board.read("main"))
+        self.assertEqual(attached["task"], "project/t_unique")
+        self.assertEqual(attached["ask"]["decision"], GOOD["decision"])
+
+        # Worker answered path also resolves bare id to canonical board/id.
+        ans = json.loads(self.ctx.tools["enclos_person_answered"][0]({"task": "t_unique"}))
+        self.assertEqual(ans["status"], "answered")
+        [ans_record] = self.queue.glob("*.json")
+        self.assertEqual(json.loads(ans_record.read_text())["task"], "project/t_unique")
+        asyncio.run(asks.apply_kept(self.channel))
+        [settled] = self.channel._asks.attach(self.channel._held.board.read("main"))
+        self.assertTrue(settled["ask"]["settled"])
+
+        # Gateway (connected adapter) path also resolves bare id.
+        gateway_ctx = Context()
+        asks.register(gateway_ctx, [self.channel], lambda: "main",
+                      lambda: self.channel._path, lambda: self.channel._held.board)
+        gw = json.loads(gateway_ctx.tools["enclos_ask_person"][0]({**GOOD, "task": "t_unique"}))
+        self.assertEqual(gw["status"], "asked")
+        [reasked] = self.channel._asks.attach(self.channel._held.board.read("main"))
+        self.assertEqual(reasked["task"], "project/t_unique")
+        self.assertFalse(reasked["ask"].get("settled", False))
+
+    def test_bare_id_with_no_matches_or_cached_only_instructs_board_slash_id(self):
+        said = self.ask("missing")
+        self.assertIn("Could not verify", said["error"])
+        self.assertIn("board/id", said["error"])
+        self.assertFalse(self.queue.exists())
+
+        # A cached entry from an unreadable board cannot authorize a bare id.
+        self.kb.create_blocked("t_cached", board="project")
+        board = self.channel._held.board
+        board.read("main")
+        read_board = board._read_board
+
+        def fail_project(slug, path, profile):
+            if slug == "project":
+                raise OSError("project unavailable")
+            return read_board(slug, path, profile)
+
+        with mock.patch.object(board, "_read_board", side_effect=fail_project):
+            cached_err = self.ask("t_cached")["error"]
+            self.assertIn("Could not verify", cached_err)
+            self.assertIn("board/id", cached_err)
+        self.assertFalse(self.queue.exists())
+
+    def test_bare_id_zero_match_default_board_does_not_distinguish_foreign_missing_or_non_held(self):
+        self.kb.create_blocked("foreign_def", created_by="other")
+        self.kb.create_blocked("host_def", created_by="dashboard")
+        self.kb.create_blocked("owned_ready")
+        self.kb.move("owned_ready", "ready", "unblocked")
+        self.kb.create("owned_triage", status="triage")
+        self.kb.create_blocked("t_proj", board="project")
+
+        ask_errors = {}
+        ans_errors = {}
+        for task in ("foreign_def", "host_def", "owned_ready", "owned_triage", "absent_def"):
+            ask_errors[task] = self.ask(task)["error"]
+            ans_errors[task] = json.loads(self.ctx.tools["enclos_person_answered"][0]({"task": task}))["error"]
+            self.assertIn("Could not verify", ask_errors[task])
+            self.assertIn("board/id", ask_errors[task])
+            self.assertNotIn("did not create", ask_errors[task])
+            self.assertNotIn("not held", ask_errors[task])
+            self.assertNotIn("created from the host", ask_errors[task])
+            self.assertIn("Could not verify", ans_errors[task])
+            self.assertIn("board/id", ans_errors[task])
+
+        # All zero-match bare-ID responses must be identical across default-board states.
+        self.assertEqual(len(set(ask_errors.values())), 1)
+        self.assertEqual(len(set(ans_errors.values())), 1)
+        self.assertFalse(self.queue.exists())
+
+        # Qualified default/id preserves existing authorization and non-held diagnostics.
+        self.assertIn("did not create the target task", self.ask("default/foreign_def")["error"])
+        self.assertIn("created from the host", self.ask("default/host_def")["error"])
+        self.assertIn("The task is not held now.", self.ask("default/owned_ready")["error"])
+        self.assertIn("The task is not held now.", self.ask("default/owned_triage")["error"])
+        self.assertIn("Could not verify", self.ask("default/absent_def")["error"])
+
+        # Malformed qualified default-board refs cannot alias named-board tasks.
+        self.assertIn("Could not verify", self.ask("default/project/t_proj")["error"])
+        self.assertIn("Could not verify", self.ask("default/")["error"])
+        self.assertFalse(self.queue.exists())
+
+    def test_bare_id_two_board_collision_with_default_supports_explicit_default_and_named_routes(self):
+        self.kb.create_blocked("t_col")
+        self.kb.create_blocked("t_col", board="project")
+
+        ask_err = self.ask("t_col")["error"]
+        self.assertIn("board/id", ask_err)
+        self.assertIn("default/t_col", ask_err)
+        self.assertIn("No new question was sent.", ask_err)
+        ans_err = json.loads(self.ctx.tools["enclos_person_answered"][0]({"task": "t_col"}))["error"]
+        self.assertIn("board/id", ans_err)
+        self.assertIn("default/t_col", ans_err)
+        self.assertFalse(self.queue.exists())
+
+        # Explicit default/id targets only the default-board hold.
+        default_ask = self.ask("default/t_col")
+        self.assertEqual(default_ask["status"], "asked")
+        [record] = self.queue.glob("*.json")
+        self.assertEqual(json.loads(record.read_text())["task"], "t_col")
+        asyncio.run(asks.apply_kept(self.channel))
+
+        # Explicit project/id targets only the named-board hold.
+        project_ask = self.ask("project/t_col")
+        self.assertEqual(project_ask["status"], "asked")
+        [record] = self.queue.glob("*.json")
+        self.assertEqual(json.loads(record.read_text())["task"], "project/t_col")
+        asyncio.run(asks.apply_kept(self.channel))
+
+        attached = {row["task"]: row for row in self.channel._asks.attach(self.channel._held.board.read("main"))}
+        self.assertEqual(set(attached), {"t_col", "project/t_col"})
+        self.assertEqual(attached["t_col"]["ask"]["decision"], GOOD["decision"])
+        self.assertEqual(attached["project/t_col"]["ask"]["decision"], GOOD["decision"])
+
+        # Settling default/t_col settles only the default-board card.
+        ans_default = json.loads(self.ctx.tools["enclos_person_answered"][0]({"task": "default/t_col"}))
+        self.assertEqual(ans_default["status"], "answered")
+        asyncio.run(asks.apply_kept(self.channel))
+        attached = {row["task"]: row for row in self.channel._asks.attach(self.channel._held.board.read("main"))}
+        self.assertTrue(attached["t_col"]["ask"]["settled"])
+        self.assertFalse(attached["project/t_col"]["ask"].get("settled", False))
+
+        # Gateway (connected adapter) path also accepts explicit default/id.
+        gateway_ctx = Context()
+        asks.register(gateway_ctx, [self.channel], lambda: "main",
+                      lambda: self.channel._path, lambda: self.channel._held.board)
+        gw = json.loads(gateway_ctx.tools["enclos_ask_person"][0]({**GOOD, "task": "default/t_col"}))
+        self.assertEqual(gw["status"], "asked")
+        attached = {row["task"]: row for row in self.channel._asks.attach(self.channel._held.board.read("main"))}
+        self.assertFalse(attached["t_col"]["ask"].get("settled", False))
+
+    def test_bare_id_incomplete_read_before_and_after_cache_refuses_rather_than_choosing(self):
+        self.kb.create_blocked("t_col")
+        self.kb.create_blocked("t_col", board="project")
+        self.kb.create_blocked("t_only_proj", board="project")
+        board = self.channel._held.board
+        read_board = board._read_board
+
+        def fail_default(slug, path, profile):
+            if slug == "default":
+                raise OSError("default unavailable")
+            return read_board(slug, path, profile)
+
+        # Before any cached read: default board is unread and uncached.
+        with mock.patch.object(board, "_read_board", side_effect=fail_default):
+            for bare in ("t_col", "t_only_proj"):
+                with self.subTest(phase="before_cache", bare=bare):
+                    err = self.ask(bare)["error"]
+                    self.assertIn("Could not verify", err)
+                    self.assertIn("board/id", err)
+                    ans_err = json.loads(self.ctx.tools["enclos_person_answered"][0]({"task": bare}))["error"]
+                    self.assertIn("Could not verify", ans_err)
+                    self.assertIn("board/id", ans_err)
+            self.assertFalse(self.queue.exists())
+            # Explicit qualified id on the freshly read board still works.
+            self.assertEqual(self.ask("project/t_col")["status"], "asked")
+
+        # Populate the cache with a complete read, then fail default again.
+        board.read("main")
+        with mock.patch.object(board, "_read_board", side_effect=fail_default):
+            before_files = set(self.queue.glob("*.json"))
+            for bare in ("t_col", "t_only_proj"):
+                with self.subTest(phase="after_cache", bare=bare):
+                    err = self.ask(bare)["error"]
+                    self.assertIn("Could not verify", err)
+                    self.assertIn("board/id", err)
+            self.assertEqual(set(self.queue.glob("*.json")), before_files)
+
+    def test_bare_id_ambiguous_across_boards_refuses_and_instructs_board_slash_id(self):
+        self.kb.add_board("second")
+        self.kb.create_blocked("t_dup", board="project")
+        self.kb.create_blocked("t_dup", board="second")
+
+        ask_err = self.ask("t_dup")["error"]
+        self.assertIn("board/id", ask_err)
+        self.assertIn("No new question was sent.", ask_err)
+        ans_err = json.loads(self.ctx.tools["enclos_person_answered"][0]({"task": "t_dup"}))["error"]
+        self.assertIn("board/id", ans_err)
+        self.assertFalse(self.queue.exists())
+
+        # Disambiguating with board/id succeeds.
+        self.assertEqual(self.ask("project/t_dup")["status"], "asked")
+
+    def test_bare_id_refuses_and_does_not_reveal_another_agents_private_card(self):
+        self.kb.add_board("secret")
+        self.kb.create_blocked("priv_1", created_by="other", board="secret")
+
+        said = self.ask("priv_1")
+        self.assertIn("Could not verify", said["error"])
+        self.assertIn("board/id", said["error"])
+        self.assertNotIn("secret", said["error"])
+        self.assertNotIn("did not create", said["error"])
+        self.assertFalse(self.queue.exists())
+
+        # Another agent's card with the same bare id does not collide with this agent's unique hold.
+        self.kb.create_blocked("shared_id", created_by="other", board="secret")
+        self.kb.create_blocked("shared_id", created_by="main", board="project")
+        ok = self.ask("shared_id")
+        self.assertEqual(ok["status"], "asked")
+        [record] = self.queue.glob("*.json")
+        self.assertEqual(json.loads(record.read_text())["task"], "project/shared_id")
+
+        # Display-only host card on a named board is still refused as host-created via bare id.
+        self.kb.create("host_named", created_by="user", board="project")
+        self.kb.hold("host_named", payload={"kind": "needs_input", "reason": ""}, board="project")
+        sock = Path(self.channel._path).with_name("default.sock")
+        sock.touch()
+        default_ctx = Context()
+        asks.register(default_ctx, [], lambda: "default", lambda: str(sock), lambda: self.channel._held.board)
+        host_err = json.loads(default_ctx.tools["enclos_ask_person"][0]({**GOOD, "task": "host_named"}))["error"]
+        self.assertIn("The target task was created from the host.", host_err)
+        self.assertFalse(sock.with_suffix(".sock.asks").exists())
 
 
 class List(unittest.TestCase):
@@ -450,10 +1023,10 @@ class Hint(unittest.TestCase):
         self.assertIn("enclos_person_answered", text)
         self.assertLess(len(text), 700)
 
-    def test_the_hint_says_a_task_created_blocked_for_the_person_reaches_them_at_once(self):
+    def test_the_hint_routes_worker_refusals_to_the_director(self):
         self.assertIn("initial_status blocked", asks.HINT)
-        self.assertIn("at once", asks.HINT)
-        self.assertNotIn("minutes", asks.HINT)
+        self.assertIn("hands the complete question to the responsible agent", asks.HINT)
+        self.assertIn("delivery unconfirmed", asks.HINT)
 
 
 class BoardRun(unittest.TestCase):
@@ -494,10 +1067,141 @@ class BoardRun(unittest.TestCase):
     def apply(self):
         asyncio.run(asks.apply_kept(self.main))
 
+    def submit(self):
+        said = self.call("enclos_ask_person", GOOD)
+        self.assertEqual(said["status"], "asked")
+        self.assertEqual(said["submission_status"], "queued")
+        return said["submission_id"]
+
+    def status(self, submission):
+        return self.call("enclos_ask_status", {"submission_id": submission})
+
+    def restart(self):
+        self.main._asks = asks.Asks(self.main._asks.path)
+
+    def test_queued_ask_and_answer_cannot_apply_to_a_display_only_hold(self):
+        submission = self.submit()
+        self.assertEqual(self.call("enclos_person_answered", {"task": "t_1"})["status"], "answered")
+        self.held["main"][0][held_tasks.DISPLAY_ONLY] = True
+        self.apply()
+        self.assertEqual(self.status(submission)["status"], "refused")
+        self.assertEqual(self.kept(), [])
+        self.assertFalse(Path(self.main._asks.path).exists())
+        self.assertEqual(self.pokes, 0)
+
+    def test_pull_status_is_scoped_to_the_profile_and_works_without_a_socket(self):
+        submission = self.submit()
+        Path(self.main._path).unlink()
+        self.assertEqual(self.status(submission)["status"], "queued")
+        self.agent = "other"
+        Path(self.folder.name, "other.sock.asks").mkdir()
+        self.assertEqual(self.status(submission)["error"], "Unknown submission ID.")
+        self.assertIn("error", self.status("../main"))
+        self.assertIn("error", self.status(submission + "\n"))
+
+    def test_only_the_applied_ask_projects_as_a_question(self):
+        self.held["main"][0][held_tasks.WOKEN] = True
+        submission = self.submit()
+        self.assertEqual(self.status(submission)["status"], "queued")
+        self.assertEqual(held_tasks.for_the_person(self.main._asks.attach(self.held["main"])), [])
+        self.apply()
+        [projected] = held_tasks.for_the_person(self.main._asks.attach(self.held["main"]))
+        self.assertEqual(projected["ask"]["decision"], GOOD["decision"])
+        self.assertNotIn("submission_id", projected["ask"])
+        self.assertNotIn("submission_id", projected)
+        result = self.status(submission)
+        self.assertEqual((result["status"], result["since"], result["hold"]), ("applied", 100, 7))
+        self.assertIn("pull-only", result["message"])
+
+    def test_ask_write_failure_is_deferred_and_recovers_after_restart(self):
+        submission = self.submit()
+        with mock.patch.object(self.main._asks, "_write", side_effect=OSError("ask write failed")):
+            self.apply()
+        self.assertEqual(self.status(submission)["status"], "deferred")
+        self.assertEqual(len(self.kept()), 1)
+        self.restart()
+        self.apply()
+        self.assertEqual(self.status(submission)["status"], "applied")
+
+    def test_status_commit_failure_replays_without_rewriting_the_question(self):
+        submission = self.submit()
+        original = asks.drops.write
+
+        def write(path, record, **kwargs):
+            if record["status"] == "applied":
+                raise OSError("status commit failed")
+            return original(path, record, **kwargs)
+
+        with mock.patch.object(asks.drops, "write", side_effect=write):
+            self.apply()
+        self.assertEqual(self.status(submission)["status"], "deferred")
+        first = self.main._asks.attach(self.held["main"])[0]["ask"]
+        self.assertEqual(len(self.kept()), 1)
+        self.restart()
+        with mock.patch.object(self.main._asks, "put", side_effect=AssertionError("duplicate apply")):
+            self.apply()
+        self.assertEqual(self.main._asks.attach(self.held["main"])[0]["ask"], first)
+        self.assertEqual(self.status(submission)["status"], "applied")
+        self.assertEqual(self.kept(), [])
+
+    def test_apply_receipt_survives_pruning_before_terminal_status(self):
+        submission = self.submit()
+        with mock.patch.object(asks.drops, "write", side_effect=OSError("status commit failed")):
+            self.apply()
+        self.held["main"] = [entry("t_1", 100, hold=9)]
+        self.assertNotIn("ask", self.main._asks.attach(self.held["main"], read_at=float("inf"))[0])
+        self.restart()
+        self.apply()
+        self.assertEqual(self.status(submission)["status"], "applied")
+        self.assertNotIn("ask", self.main._asks.attach(self.held["main"])[0])
+
+    def test_terminal_status_survives_queue_delete_failure(self):
+        for expected in ("applied", "refused"):
+            with self.subTest(expected=expected):
+                submission = self.submit()
+                if expected == "refused":
+                    self.held["main"] = [entry("t_1", 100, hold=9)]
+                with mock.patch.object(asks.drops, "_remove", side_effect=OSError("delete failed")):
+                    self.apply()
+                self.assertEqual(self.status(submission)["status"], expected)
+                self.assertEqual(len(self.kept()), 1)
+                self.restart()
+                with mock.patch.object(self.main._asks, "put", side_effect=AssertionError("duplicate apply")):
+                    self.apply()
+                self.assertEqual(self.status(submission)["status"], expected)
+                self.assertEqual(self.kept(), [])
+
+    def test_same_event_id_with_different_since_cannot_apply(self):
+        submission = self.submit()
+        self.held["main"] = [entry("t_1", 101, hold=7)]
+        self.apply()
+        self.assertEqual(self.status(submission)["status"], "refused")
+        self.assertNotIn("ask", self.main._asks.attach(self.held["main"])[0])
+
+    def test_capacity_retains_pending_and_recent_terminal_statuses(self):
+        with mock.patch.object(asks, "MAX_SUBMISSIONS", 1), mock.patch.object(asks.time, "time") as now:
+            now.return_value = 100
+            submission = self.submit()
+            now.return_value += asks.STATUS_RETENTION
+            self.assertIn("status store is full", self.call("enclos_ask_person", GOOD)["error"])
+            self.apply()
+            self.assertIn("status store is full", self.call("enclos_ask_person", GOOD)["error"])
+            now.return_value += asks.STATUS_RETENTION
+            self.assertEqual(self.status(submission)["error"], "Unknown submission ID.")
+            self.assertNotEqual(self.submit(), submission)
+        self.assertFalse(Path(self.main._path + ".asks", submission + ".status").exists())
+
+    def test_corrupt_status_store_fails_admission(self):
+        submission = self.submit()
+        self.apply()
+        Path(self.main._path + ".asks", submission + ".status").write_text("not JSON")
+        self.assertIn("submission store", self.call("enclos_ask_person", GOOD)["error"])
+        self.assertEqual(self.kept(), [])
+
     def test_an_ask_is_kept_in_the_agent_s_own_folder_for_its_hold(self):
         said = self.call("enclos_ask_person", GOOD)
         self.assertEqual(said["status"], "asked")
-        self.assertIn("within seconds", said["message"])
+        self.assertIn("Question queued; delivery is not confirmed.", said["message"])
         [kept] = self.kept()
         self.assertEqual((kept["op"], kept["task"], kept["since"], kept["hold"]), ("ask", "t_1", 100, 7))
         self.assertEqual(kept["ask"]["decision"], GOOD["decision"])
@@ -508,11 +1212,22 @@ class BoardRun(unittest.TestCase):
         # Nothing is written to the asks file from the worker.
         self.assertFalse(os.path.exists(self.main._asks.path))
 
+    def test_worker_queue_write_failure_says_nothing_was_sent_and_recovers(self):
+        with mock.patch.object(asks.drops, "put", side_effect=OSError("queue storage unavailable")):
+            said = self.call("enclos_ask_person", GOOD)
+        self.assertIn("No new question was sent.", said["error"])
+        self.assertNotIn("responsible agent", said["error"])
+        self.assertEqual(self.kept(), [])
+        self.assertFalse(os.path.exists(self.main._asks.path))
+        self.assertEqual(self.call("enclos_ask_person", GOOD)["status"], "asked")
+        self.assertEqual(len(self.kept()), 1)
+
     def test_the_connection_applies_it_and_reads_the_held_tasks_again(self):
-        self.call("enclos_ask_person", GOOD)
+        self.assertEqual(self.call("enclos_ask_person", GOOD)["status"], "asked")
         self.apply()
         self.assertEqual(self.kept(), [])
         self.assertEqual(self.pokes, 1)
+        self.assertEqual(json.loads(Path(self.main._asks.path).read_text())["t_1"]["hold"], 7)
         listed = self.main._asks.attach(self.held["main"])
         self.assertEqual(listed[0]["ask"]["decision"], GOOD["decision"])
         self.assertEqual(listed[0]["ask"]["recommended"], 0)
@@ -537,20 +1252,38 @@ class BoardRun(unittest.TestCase):
         self.apply()
         self.assertEqual(self.pokes, 1)
 
-    def test_partial_read_skips_cached_hold_and_applies_next_fresh_ask(self):
-        self.call("enclos_ask_person", GOOD)
+    def test_partial_read_defers_cached_and_fresh_submissions(self):
+        first = self.submit()
         self.held["main"].append(entry("other/t_2", 101, **{held_tasks.HOLD: 8}))
-        self.call("enclos_ask_person", {**GOOD, "task": "other/t_2"})
+        second = self.call("enclos_ask_person", {**GOOD, "task": "other/t_2"})["submission_id"]
         partial = held_tasks.Reading(self.held["main"])
         partial.current = False
         partial.cached = frozenset(["t_1"])
         with mock.patch.object(self.main._held.board, "read", return_value=partial):
             self.apply()
-        self.assertEqual([r["task"] for r in self.kept()], ["t_1"])
+        self.assertEqual(len(self.kept()), 1)
+        self.assertEqual([self.status(s)["status"] for s in (first, second)], ["deferred", "applied"])
         self.assertEqual(self.pokes, 1)
         self.apply()
         self.assertEqual(self.kept(), [])
         self.assertEqual(self.pokes, 2)
+        self.assertEqual([self.status(s)["status"] for s in (first, second)], ["applied", "applied"])
+
+    def test_partial_read_preserves_order_between_submission_and_answer(self):
+        submission = self.submit()
+        self.call("enclos_person_answered", {"task": "t_1"})
+        partial = held_tasks.Reading(self.held["main"])
+        partial.current = False
+        partial.cached = frozenset(["t_1"])
+        with mock.patch.object(self.main._held.board, "read", return_value=partial):
+            self.apply()
+        self.assertEqual(self.status(submission)["status"], "deferred")
+        self.assertEqual(len(self.kept()), 2)
+        self.apply()
+        self.assertEqual(self.status(submission)["status"], "applied")
+        self.assertEqual(self.kept(), [])
+        projected = self.main._asks.attach(self.held["main"])[0]
+        self.assertTrue(projected["ask"]["settled"])
 
     def test_incomplete_board_read_defers_a_worker_ask_until_recovery(self):
         self.call("enclos_ask_person", GOOD)
@@ -586,28 +1319,40 @@ class BoardRun(unittest.TestCase):
         # The bridge was away while the task was resumed, held again and
         # asked about in the conversation: the record left from the first
         # hold must not replace the second hold's ask.
-        self.call("enclos_ask_person", GOOD)
+        submission = self.submit()
         self.call("enclos_person_answered", {"task": "t_1"})
-        self.held["main"] = [entry("t_1", 200, **{held_tasks.HOLD: 9})]
+        self.held["main"] = [entry("t_1", 100, hold=9)]
         _, fresh = asks.validate({**GOOD, "decision": "Ship it now?"})
-        self.main._asks.put("t_1", 200, fresh, hold=9)
+        self.main._asks.put("t_1", 100, fresh, hold=9)
         self.apply()
         self.assertEqual(self.kept(), [])
         self.assertEqual(self.pokes, 0)
+        self.assertEqual(self.status(submission)["status"], "refused")
         listed = self.main._asks.attach(self.held["main"])
         self.assertEqual(listed[0]["ask"]["decision"], "Ship it now?")
         self.assertNotIn("settled", listed[0]["ask"])
+
+    def test_queued_records_without_an_event_id_are_discarded(self):
+        folder = asks.drops.folder(self.main._path, "asks")
+        for op in ("ask", "answered"):
+            asks.drops.put(folder, {"op": op, "task": "t_1", "since": 100, "ask": GOOD}, asks.MAX_KEPT)
+        self.held["main"] = [entry("t_1", 100)]
+        self.apply()
+        self.assertEqual(self.kept(), [])
+        self.assertEqual(self.pokes, 0)
+        self.assertFalse(Path(self.main._asks.path).exists())
 
     def test_the_person_answered_is_applied_the_same_way(self):
         self.call("enclos_ask_person", GOOD)
         said = self.call("enclos_person_answered", {"task": "t_1"})
         self.assertEqual(said["status"], "answered")
+        self.assertIn("not confirmed", said["message"])
         self.apply()
         self.assertTrue(self.main._asks.attach(self.held["main"])[0]["ask"]["settled"])
 
     def test_a_task_not_held_or_another_agent_s_keeps_nothing(self):
         for task in ("t_2", "t_9"):
-            self.assertIn("not held now", self.call("enclos_ask_person", {**GOOD, "task": task})["error"])
+            self.assertIn("Could not verify", self.call("enclos_ask_person", {**GOOD, "task": task})["error"])
         self.assertIn("error", self.call("enclos_ask_person", {**GOOD, "decision": ""}))
         self.assertEqual(self.kept(), [])
         # The board is read once per process, not once per call.
@@ -632,12 +1377,17 @@ class BoardRun(unittest.TestCase):
         self.assertEqual(self.kept(), [])
         self.assertEqual(self.kept("other"), [])
 
-    def test_a_connection_without_a_board_removes_what_it_cannot_check(self):
-        self.call("enclos_ask_person", GOOD)
+    def test_a_connection_without_a_board_defers_until_it_can_check(self):
+        submission = self.submit()
+        board = self.main._held.board
         self.main._held.board = None
         self.apply()
-        self.assertEqual(self.kept(), [])
+        self.assertEqual(len(self.kept()), 1)
+        self.assertEqual(self.status(submission)["status"], "deferred")
         self.assertEqual(self.pokes, 0)
+        self.main._held.board = board
+        self.apply()
+        self.assertEqual(self.status(submission)["status"], "applied")
 
     def test_a_full_folder_refuses_the_ask(self):
         with mock.patch.object(asks, "MAX_KEPT", 1):
@@ -657,7 +1407,7 @@ class BoardRun(unittest.TestCase):
             (folder / (f"{n:x}" * 32)[:32].ljust(32, "0")).with_suffix(".json").write_text(json.dumps(record))
         (folder / "notes.txt").write_text("left alone")
         self.apply()
-        self.assertEqual(sorted(os.listdir(folder)), ["notes.txt"])
+        self.assertEqual(sorted(p.name for p in folder.iterdir() if p.suffix != ".status"), ["notes.txt"])
         self.assertEqual(self.main._asks.attach(self.held["main"])[0]["ask"]["decision"], GOOD["decision"])
 
     def test_an_ask_that_cannot_be_saved_waits_for_the_next_pass(self):
