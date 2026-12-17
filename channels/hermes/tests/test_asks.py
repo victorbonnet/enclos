@@ -2,8 +2,10 @@
 checks, the asks kept per hold, the two tools, and the list that carries them."""
 
 import asyncio
+import fcntl
 import json
 import os
+import socket
 import stat
 import sys
 import tempfile
@@ -25,6 +27,14 @@ def entry(task="t_1", since=100, **more):
 GOOD = {"task": "t_1", "decision": "Allow one more hour to fix backups?",
         "blocked": "Both reviews found chat text can stop a backup. The two coding runs are used up.",
         "choices": ["Allow one 60-min fix", "Keep paused"], "recommended": 0}
+
+
+def worker_readiness(test, path):
+    fd = asks.open_worker_readiness(path)
+    test.assertIsNotNone(fd)
+    marker = os.fdopen(fd, "rb")
+    test.addCleanup(marker.close)
+    return marker
 
 
 def bridge_cards(frames, taken):
@@ -493,6 +503,7 @@ class CreatorAuthorization(unittest.TestCase):
         self.channel._held.board = held_tasks.Board(self.kb, self.kb.connect)
         target = Path(folder.name, "main.sock")
         target.touch()
+        worker_readiness(self, str(target))
         self.channel._path = str(target)
         self.ctx = Context()
         asks.register(self.ctx, [], lambda: "main", lambda: str(target), lambda: self.channel._held.board)
@@ -1076,6 +1087,40 @@ class Hint(unittest.TestCase):
         self.assertIn("delivery unconfirmed", asks.HINT)
 
 
+class WorkerReadiness(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.socket = os.path.join(folder.name, "main.sock")
+        self.marker = self.socket + ".held-ready"
+
+    def test_a_worker_check_in_progress_is_reported_as_busy_not_as_failure(self):
+        fd = os.open(self.marker, os.O_CREAT | os.O_RDONLY, 0o600)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        with self.assertNoLogs("enclos.asks", "WARNING"):
+            with self.assertRaises(BlockingIOError):
+                asks.open_worker_readiness(self.socket)
+        # Workers stay refused while the gateway has not taken the lock.
+        with self.assertRaisesRegex(OSError, asks._STATUS_UNAVAILABLE):
+            asks._require_worker_ready(self.socket)
+
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        held = worker_readiness(self, self.socket)
+        asks._require_worker_ready(self.socket)
+        held.close()
+        with self.assertRaisesRegex(OSError, asks._STATUS_UNAVAILABLE):
+            asks._require_worker_ready(self.socket)
+
+    def test_an_unusable_readiness_file_is_a_logged_failure(self):
+        os.mkdir(self.marker)
+        with self.assertLogs("enclos.asks", "WARNING") as logged:
+            self.assertIsNone(asks.open_worker_readiness(self.socket))
+        self.assertIn("Could not record held-task availability", logged.output[0])
+        with self.assertRaisesRegex(OSError, asks._STATUS_UNAVAILABLE):
+            asks._require_worker_ready(self.socket)
+
+
 class BoardRun(unittest.TestCase):
     """Hermes runs a board task's turn in a worker process of its own: the
     tools find no connection there, read the board themselves and keep the
@@ -1103,6 +1148,7 @@ class BoardRun(unittest.TestCase):
         self.main._held.poke = lambda: setattr(self, "pokes", self.pokes + 1)
         # The agent's socket, which its connection listens on.
         Path(self.main._path).touch()
+        self.readiness = worker_readiness(self, self.main._path)
 
     def call(self, tool, args):
         return json.loads(self.ctx.tools[tool][0](args))
@@ -1125,6 +1171,24 @@ class BoardRun(unittest.TestCase):
 
     def restart(self):
         self.main._asks = asks.Asks(self.main._asks.path)
+
+    def test_worker_refuses_ask_and_answer_after_listener_loss(self):
+        path = self.main._path
+        os.unlink(path)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            listener.bind(path)
+            listener.listen()
+            self.submit()
+            self.assertEqual(self.call("enclos_person_answered", {"task": "t_1"})["status"], "answered")
+            before = self.kept()
+
+        # Model gateway exit: its descriptors close without removing either path.
+        self.readiness.close()
+        self.assertTrue(Path(path).is_socket())
+        self.assertTrue(Path(path + ".held-ready").is_file())
+        for tool, args in (("enclos_ask_person", GOOD), ("enclos_person_answered", {"task": "t_1"})):
+            self.assertIn(asks._STATUS_UNAVAILABLE, self.call(tool, args)["error"])
+        self.assertEqual(self.kept(), before)
 
     def test_queued_ask_and_answer_cannot_apply_to_a_display_only_hold(self):
         submission = self.submit()
@@ -1507,6 +1571,7 @@ class Attachments(unittest.IsolatedAsyncioTestCase):
         self.root = Path(folder.name)
         self.socket = str(self.root / "main.sock")
         Path(self.socket).touch()
+        worker_readiness(self, self.socket)
         self.media = self.root / "media"
         self.entries = {"main": [entry(**{held_tasks.HOLD: 7}, decision_owner="person", waits_on="person")]}
         self.frames = []
@@ -1710,6 +1775,28 @@ class Attachments(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(baseline["tasks"], normal)
         self.assertEqual(request["type"], "held_tasks.attachments")
         self.assertTrue(self.entries["main"][0][held_tasks.WOKEN])
+
+    async def test_failed_terminal_notice_does_not_starve_another_tasks_file_ask(self):
+        self.entries["main"].append(entry("other/t_2", 101, **{held_tasks.HOLD: 9},
+                                          decision_owner="person", waits_on="person"))
+        first = self.call(self.paths[:1])["submission_id"]
+        second = self.call(self.paths[1:2], task="other/t_2")["submission_id"]
+        self.failure = "File 1: staged file was not found."
+        self.adapter.handle_message.side_effect = RuntimeError("Hermes is unavailable")
+
+        with self.assertLogs("enclos.asks", "WARNING") as logged:
+            await asks.apply_kept(self.adapter)
+        self.assertIn(first, logged.output[0])
+        self.assertEqual(self.status(first)["status"], "refused")
+        self.assertIn(self.failure, self.status(first)["message"])
+        self.assertEqual(self.status(second)["status"], "queued")
+
+        self.failure = None
+        await asks.apply_kept(self.adapter)
+        self.assertEqual(self.status(second)["status"], "applied")
+        self.assertEqual(self.status(first)["status"], "refused")
+        self.adapter.handle_message.assert_awaited_once()
+        self.assertEqual(self.staged(), [])
 
     async def test_reconnect_after_commit_replays_before_reporting(self):
         await self.check_reconnect(committed=True)

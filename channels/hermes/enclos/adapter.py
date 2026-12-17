@@ -53,6 +53,12 @@ logger = logging.getLogger(__name__)
 
 PLATFORM = "enclos"
 HELLO_TIMEOUT_SECONDS = 10
+# Leave room to send the reply before the bridge's 10-second hello deadline.
+SUBMISSION_LOCK_TIMEOUT_SECONDS = 1.0
+# A worker's readiness check holds a shared lock for an instant: the
+# connection's exclusive lock is tried again after it, backing off to the cap.
+WORKER_READINESS_RETRY_SECONDS = 0.05
+WORKER_READINESS_MAX_RETRY_SECONDS = 1.0
 _APPROVAL_SEND = contextvars.ContextVar("enclos_runtime_approval_send", default=False)
 # The bridge sends a message again, with its id, until it has the ack: the
 # ids of the last ones the runtime had, to drop one that comes again
@@ -86,6 +92,8 @@ class EnclosAdapter(BasePlatformAdapter):
     # bridge that does not take task events (ADR 0071).
     _pings: Optional["task_events.Recogniser"] = None
     _bridge_task_events = False
+    _worker_readiness: Optional[int] = None
+    _worker_readiness_retry: Optional[asyncio.Task] = None
     # By conversation: the session keys Hermes sent its runtime approvals with, so
     # that a bare approval word is refused while one of them blocks.
     _approval_sessions: Optional[dict[str, set[str]]] = None
@@ -234,6 +242,7 @@ class EnclosAdapter(BasePlatformAdapter):
             os.makedirs(os.path.dirname(self._path), mode=0o700, exist_ok=True)
             if os.path.exists(self._path):
                 os.unlink(self._path)
+            asks.clear_worker_readiness(self._path)
             # Bound and made the user's alone before it listens, so no
             # connection gets in under the mode the process's umask gives
             listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -399,6 +408,7 @@ class EnclosAdapter(BasePlatformAdapter):
         await self._held.close()
         self._mark_disconnected()
         if self._bridge:
+            self._clear_worker_readiness()
             self._bridge.close()
             self._bridge = None
             self._bridge_usage = False
@@ -475,6 +485,43 @@ class EnclosAdapter(BasePlatformAdapter):
         finally:
             self._connections = self._connections - {writer}
 
+    def _clear_worker_readiness(self) -> None:
+        retry, self._worker_readiness_retry = self._worker_readiness_retry, None
+        if retry is not None:
+            retry.cancel()
+        fd, self._worker_readiness = self._worker_readiness, None
+        asks.clear_worker_readiness(self._path, fd)
+
+    def _open_worker_readiness(self, writer: asyncio.StreamWriter) -> None:
+        """Takes the lock board workers check before they submit. When a
+        worker's momentary check holds it off, it is tried again while this
+        connection holds the slot; workers are refused meanwhile."""
+        try:
+            self._worker_readiness = asks.open_worker_readiness(self._path)
+        except BlockingIOError:
+            logger.info("[%s] Held-task readiness for board workers is busy; trying again", self.name)
+            retry = asyncio.create_task(self._retry_worker_readiness(writer))
+            self._worker_readiness_retry = retry
+            self._routine_tasks.add(retry)
+            retry.add_done_callback(self._routine_tasks.discard)
+
+    async def _retry_worker_readiness(self, writer: asyncio.StreamWriter) -> None:
+        delay = WORKER_READINESS_RETRY_SECONDS
+        while True:
+            await asyncio.sleep(delay)
+            # A connection that ended, or a clear, cancels this; checked again
+            # so nothing is opened for a connection that no longer holds the slot.
+            if self._bridge is not writer or self._worker_readiness_retry is not asyncio.current_task():
+                return
+            try:
+                fd = asks.open_worker_readiness(self._path)
+            except BlockingIOError:
+                delay = min(delay * 2, WORKER_READINESS_MAX_RETRY_SECONDS)
+                continue
+            self._worker_readiness_retry = None
+            self._worker_readiness = fd
+            return
+
     def _accepts_bridge(self) -> bool:
         """Whether a connection may become the bridge: none holds the slot, the channel
         serves (`connect`, not yet stopped) and no stop is under way."""
@@ -512,7 +559,6 @@ class EnclosAdapter(BasePlatformAdapter):
         self._adopt_home(hello.get("home"))
         self._questions.bridge_supports = "questions" in hello.get("capabilities", [])
         self._questions.bridge_runtime_supports = "runtime_approvals" in hello.get("capabilities", [])
-        self._held.bridge_supports = "held_tasks" in hello.get("capabilities", [])
         self._held.decision_snapshots = "held_task_decisions" in hello.get("capabilities", [])
         self._held.snapshot_limits = "hold_snapshot_limits" in hello.get("capabilities", [])
         self._reporter.bridge = frozenset(hello.get("capabilities", []))
@@ -521,6 +567,29 @@ class EnclosAdapter(BasePlatformAdapter):
         self._bridge_agent_usage = "agent_usage" in hello.get("capabilities", [])
         self._bridge_task_events = "task_events" in hello.get("capabilities", [])
         try:
+            # Recover uncertain submissions before advertising or reporting
+            # held tasks. A busy lock or failed restore disables that feature for this
+            # connection while the rest of the bridge can serve.
+            status_available = True
+            if isinstance(self._held, asks.AttachmentManager):
+                try:
+                    async with asyncio.timeout(SUBMISSION_LOCK_TIMEOUT_SECONDS):
+                        await self._held.submission_lock.acquire()
+                except TimeoutError:
+                    status_available = False
+                    logger.warning("[%s] Held tasks are unavailable: timed out waiting for the submission lock",
+                                   self.name)
+                else:
+                    try:
+                        await asyncio.to_thread(self._held.restore_submissions, self._path)
+                    except OSError:
+                        status_available = False
+                        logger.warning("[%s] Held tasks are unavailable: submission status could not be restored",
+                                       self.name, exc_info=True)
+                    finally:
+                        self._held.submission_lock.release()
+                self._held.status_available = status_available
+            self._held.bridge_supports = status_available and "held_tasks" in bridge_capabilities
             listed = _hermes_commands()
             capabilities = ["commands"] if listed else []
             if _USAGE_HOOKS:
@@ -539,7 +608,7 @@ class EnclosAdapter(BasePlatformAdapter):
                 capabilities.append("runtime_approvals")
             if self._interrupts.available:
                 capabilities.append("abort")
-            if self._held.native:
+            if status_available and self._held.native:
                 capabilities.append("held_tasks")
                 if self._held.decision_snapshots:
                     capabilities.append("held_task_decisions")
@@ -555,7 +624,7 @@ class EnclosAdapter(BasePlatformAdapter):
                 capabilities.append("incoming_files")
                 if await asyncio.to_thread(self._images_available):
                     capabilities.append("incoming_images")
-            await self._write(protocol.hello("hermes", self._agent, tuple(capabilities)))
+            hello_sent = await self._write(protocol.hello("hermes", self._agent, tuple(capabilities)))
             if listed:
                 await self._write(protocol.commands(listed))
             for message in self._questions.prepare_replay():
@@ -582,9 +651,6 @@ class EnclosAdapter(BasePlatformAdapter):
             report.add_done_callback(self._routine_tasks.discard)
             # The agent's held tasks, the whole list now when the bridge takes
             # them, then on changes.
-            if isinstance(self._held, asks.AttachmentManager):
-                async with self._held.submission_lock:
-                    await asyncio.to_thread(self._held.restore_submissions, self._path)
             self._held.start()
             # What the agent's turns kept where this connection is not (a
             # task's worker process): policy requests and asks on held tasks,
@@ -592,6 +658,8 @@ class EnclosAdapter(BasePlatformAdapter):
             kept = asyncio.create_task(drops.watch(self, writer, (approvals.send_kept, asks.apply_kept)))
             self._routine_tasks.add(kept)
             kept.add_done_callback(self._routine_tasks.discard)
+            if hello_sent and self._bridge is writer and self._held.bridge_supports and "held_tasks" in capabilities:
+                self._open_worker_readiness(writer)
             while True:
                 try:
                     line = await lines.read_line(reader)
@@ -615,6 +683,7 @@ class EnclosAdapter(BasePlatformAdapter):
         finally:
             # Only the connection that holds the slot gives it back
             if self._bridge is writer:
+                self._clear_worker_readiness()
                 # A message whose bytes did not all come: the bridge sends it again
                 self._incoming.drop()
                 self._held.stop()

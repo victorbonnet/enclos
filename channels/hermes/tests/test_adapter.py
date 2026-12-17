@@ -3,6 +3,7 @@ it uses: long messages, one bridge at a time, bad lines, and messages the
 bridge cannot read."""
 
 import asyncio
+import fcntl
 import json
 import os
 import sys
@@ -112,7 +113,7 @@ def setUpModule():
     from gateway.config import PlatformConfig
 
 
-from enclos import held_tasks, protocol, questions, runtime_approvals, task_events  # noqa: E402
+from enclos import asks, drops, held_tasks, protocol, questions, runtime_approvals, task_events  # noqa: E402
 from test_protocol import hermes_like_silence  # noqa: E402
 
 TOKEN = "t" * 64
@@ -1606,6 +1607,347 @@ class HeldTasksOverTheSocket(unittest.IsolatedAsyncioTestCase):
         # Nothing changed on the board: the next line is the message's ack
         self.assertEqual((await self.next(reader))["type"], "ack")
         self.assertEqual(self.adapter._outbox.pending(), [])
+        writer.close()
+
+    def worker_tools(self):
+        ctx = Mock()
+        asks.register(ctx, [], lambda: "main", lambda: self.path, lambda: self.board)
+        return {call.kwargs["name"]: call.kwargs["handler"] for call in ctx.register_tool.call_args_list}
+
+    async def test_failed_readiness_unlink_refuses_workers_until_healthy_reconnect(self):
+        self.board.current = True
+        self.board.tasks[0][held_tasks.HOLD] = 2
+        worker = self.worker_tools()
+        answer = {"task": "t_1"}
+        question = {**answer, "decision": "Proceed?", "blocked": "Waiting for a decision."}
+        marker = self.path + ".held-ready"
+        remove = drops._remove
+
+        def fail_marker_unlink(path):
+            if path == marker:
+                raise PermissionError("could not unlink readiness file")
+            return remove(path)
+
+        reader, writer = await self.connect(["held_tasks"])
+        self.addAsyncCleanup(writer.wait_closed)
+        self.addCleanup(writer.close)
+        self.assertEqual((await self.next(reader))["type"], "held_tasks")
+        await self.acknowledged_in_order(reader, writer)
+        asks._require_worker_ready(self.path)
+        with patch.object(drops, "_remove", side_effect=fail_marker_unlink):
+            with self.assertLogs("enclos.asks", "WARNING") as logged:
+                writer.write_eof()
+                self.assertEqual(await asyncio.wait_for(reader.read(), 5), b"")
+            self.assertIn("Could not remove held-task readiness file", logged.output[0])
+            self.assertTrue(Path(marker).is_file())
+            self.assertTrue(Path(self.path).is_socket())
+            for name, args in (("enclos_ask_person", question), ("enclos_person_answered", answer)):
+                self.assertIn(asks._STATUS_UNAVAILABLE, json.loads(worker[name](args))["error"])
+            folder = Path(drops.folder(self.path, "asks"))
+            self.assertEqual(list(folder.glob("*.json")), [])
+
+            # The next healthy hello can reuse the file even while unlink fails.
+            reader, writer = await self.connect(["held_tasks"])
+            self.addAsyncCleanup(writer.wait_closed)
+            self.addCleanup(writer.close)
+            self.assertEqual((await self.next(reader))["type"], "held_tasks")
+            await self.acknowledged_in_order(reader, writer)
+            self.assertEqual(json.loads(worker["enclos_ask_person"](question))["submission_status"], "queued")
+            self.assertEqual(json.loads(worker["enclos_person_answered"](answer))["status"], "answered")
+        writer.write_eof()
+        self.assertEqual(await asyncio.wait_for(reader.read(), 5), b"")
+        self.assertFalse(Path(marker).exists())
+
+    async def test_corrupt_submission_status_disables_held_tasks_across_hellos(self):
+        folder = drops.folder(self.path, "asks")
+        damaged = "a" * 32
+        pending = "b" * 32
+        self.board.tasks[0][held_tasks.HOLD] = 2
+        drops.put(folder, {"op": "ask", "task": "t_1", "since": 1, "hold": 2,
+                           "ask": {"decision": "Continue?", "blocked": "Waiting for a decision."},
+                           "submission_id": pending, "status": "queued"}, asks.MAX_KEPT,
+                  submission=pending)
+        queued = Path(folder, pending + drops.SUBMISSION_SUFFIX)
+        before = queued.read_bytes()
+        status = Path(folder, damaged + ".status")
+        status.write_bytes(b"not JSON")
+        ctx = Mock()
+        asks.register(ctx, [self.adapter], lambda: "main")
+        handlers = {call.kwargs["name"]: call.kwargs["handler"] for call in ctx.register_tool.call_args_list}
+        worker = self.worker_tools()
+
+        for _ in range(2):
+            reader, writer = await asyncio.open_unix_connection(self.path)
+            self.addAsyncCleanup(writer.wait_closed)
+            self.addCleanup(writer.close)
+            with self.assertLogs("enclos.adapter", "WARNING") as logged:
+                writer.write(line("hello", token=TOKEN, capabilities=sorted(asks.ATTACHMENT_CAPABILITIES)))
+                await writer.drain()
+                hello = await self.next(reader)
+            self.assertEqual(hello["type"], "hello")
+            self.assertTrue(asks.ATTACHMENT_CAPABILITIES.isdisjoint(hello["capabilities"]))
+            self.assertIn("submission status could not be restored", logged.output[0])
+
+            resume = line("held_task.resume", task="t_1", revision="e:2", person="alice@example.com", device="d-1")
+            writer.write(resume)
+            await writer.drain()
+            answer = await self.next(reader)
+            self.assertEqual((answer["type"], answer["code"], answer["of"]),
+                             ("error", "unsupported", json.loads(resume)["id"]))
+            await self.acknowledged_in_order(reader, writer)
+
+            result = json.loads(handlers["enclos_ask_status"]({"submission_id": damaged}))
+            self.assertEqual(result, {"error": "The local submission status store is unavailable."})
+            for tools in (handlers, worker):
+                refused = json.loads(tools["enclos_ask_person"](
+                    {"task": "t_1", "decision": "Continue?", "blocked": "Waiting for a decision."}))
+                self.assertIn("status store is unavailable", refused["error"])
+            self.assertEqual(self.board.resumed, [])
+            self.assertEqual(status.read_bytes(), b"not JSON")
+            self.assertEqual(queued.read_bytes(), before)
+            self.assertFalse(Path(folder, pending + ".status").exists())
+            writer.write_eof()
+            self.assertEqual(await asyncio.wait_for(reader.read(), 5), b"")
+            writer.close()
+
+    async def test_hello_with_a_busy_submission_lock_disables_held_tasks_until_reconnect(self):
+        manager = self.adapter._held
+        folder = drops.folder(self.path, "asks")
+        submission = "a" * 32
+        identity = {"task": "t_1", "since": 1, "hold": 2, "submission_id": submission}
+        self.board.current = True
+        self.board.tasks[0][held_tasks.HOLD] = 2
+        drops.put(folder, {**identity, "op": "ask", "status": "queued",
+                           "ask": {"decision": "Continue?", "blocked": "Waiting for a decision."}},
+                  asks.MAX_KEPT, submission=submission)
+        pending = Path(folder, submission + drops.SUBMISSION_SUFFIX)
+        status = Path(folder, submission + ".status")
+        drops.write(str(status), {**identity, "status": "deferred"})
+        pending_before, status_before = pending.read_bytes(), status.read_bytes()
+        capabilities = sorted(asks.ATTACHMENT_CAPABILITIES | {"hold_snapshot_limits"})
+        worker = self.worker_tools()
+        question = {"task": "t_1", "decision": "Proceed?", "blocked": "Waiting for a decision."}
+
+        reader, writer = await asyncio.open_unix_connection(self.path)
+        self.addAsyncCleanup(writer.wait_closed)
+        self.addCleanup(writer.close)
+        async with manager.submission_lock:
+            writer.write(line("hello", token=TOKEN, capabilities=capabilities))
+            await writer.drain()
+            hello = json.loads(await asyncio.wait_for(reader.readline(), 3))
+            self.assertEqual(hello["type"], "hello")
+            self.assertTrue(set(capabilities).isdisjoint(hello["capabilities"]))
+
+        # Releasing the lock does not enable held tasks on this connection.
+        await self.acknowledged_in_order(reader, writer)
+        refused = json.loads(await asyncio.to_thread(worker["enclos_ask_person"], question))
+        self.assertIn("status store is unavailable", refused["error"])
+        refused = json.loads(await asyncio.to_thread(worker["enclos_person_answered"], {"task": "t_1"}))
+        self.assertIn("status store is unavailable", refused["error"])
+        self.assertEqual(list(Path(folder).glob("*.ask.json")), [pending])
+        await asks.apply_kept(self.adapter)
+        self.assertEqual(pending.read_bytes(), pending_before)
+        self.assertEqual(status.read_bytes(), status_before)
+        writer.write_eof()
+        self.assertEqual(await asyncio.wait_for(reader.read(), 5), b"")
+        writer.close()
+
+        # A healthy hello reopens admission and the live watcher drains both
+        # the preserved record and the worker's new submission.
+        with patch.object(drops, "SECONDS", 0.01):
+            reader, writer = await self.connect(capabilities)
+            self.addAsyncCleanup(writer.wait_closed)
+            self.addCleanup(writer.close)
+            self.assertEqual((await self.next(reader))["type"], "held_tasks.snapshot")
+            queued = json.loads(await asyncio.to_thread(worker["enclos_ask_person"], question))
+            self.assertEqual((queued["status"], queued["submission_status"]), ("asked", "queued"))
+            async with asyncio.timeout(5):
+                while True:
+                    result = json.loads(await asyncio.to_thread(
+                        worker["enclos_ask_status"], {"submission_id": queued["submission_id"]}))
+                    if result["status"] != "queued":
+                        break
+                    await asyncio.sleep(0.01)
+            self.assertEqual(result["status"], "applied")
+            self.assertEqual(json.loads(status.read_bytes())["status"], "applied")
+            self.assertFalse(pending.exists())
+
+    def hold_shared_readiness(self):
+        """A worker's shared readiness check (`asks._require_worker_ready`),
+        kept open across the hello: the moment it overlaps the gateway's
+        exclusive open, made to last until the test closes it."""
+        fd = os.open(self.path + ".held-ready", os.O_CREAT | os.O_RDONLY | os.O_NOFOLLOW, 0o600)
+        marker = os.fdopen(fd, "rb")
+        self.addCleanup(marker.close)
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        return marker
+
+    def quick_readiness_retries(self):
+        module = sys.modules[EnclosAdapter.__module__]
+        for name, seconds in (("WORKER_READINESS_RETRY_SECONDS", 0.01),
+                              ("WORKER_READINESS_MAX_RETRY_SECONDS", 0.02)):
+            patcher = patch.object(module, name, seconds)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def assert_workers_refused(self, worker, error=asks._STATUS_UNAVAILABLE):
+        """Worker ask and answer refused, and nothing more kept for the gateway."""
+        folder = Path(drops.folder(self.path, "asks"))
+        kept = sorted(folder.glob("*.json"))
+        answer = {"task": "t_1"}
+        question = {**answer, "decision": "Proceed?", "blocked": "Waiting for a decision."}
+        for name, args in (("enclos_ask_person", question), ("enclos_person_answered", answer)):
+            self.assertIn(error, json.loads(worker[name](args))["error"])
+        self.assertEqual(sorted(folder.glob("*.json")), kept)
+
+    def assert_workers_admitted(self, worker):
+        answer = {"task": "t_1"}
+        question = {**answer, "decision": "Proceed?", "blocked": "Waiting for a decision."}
+        self.assertEqual(json.loads(worker["enclos_ask_person"](question))["submission_status"], "queued")
+        self.assertEqual(json.loads(worker["enclos_person_answered"](answer))["status"], "answered")
+
+    async def readiness_taken(self):
+        async with asyncio.timeout(5):
+            while self.adapter._worker_readiness is None:
+                await asyncio.sleep(0.01)
+
+    async def test_healthy_hello_takes_readiness_at_once(self):
+        self.board.current = True
+        self.board.tasks[0][held_tasks.HOLD] = 2
+        worker = self.worker_tools()
+        reader, writer = await self.connect(["held_tasks"])
+        self.addAsyncCleanup(writer.wait_closed)
+        self.addCleanup(writer.close)
+        self.assertEqual((await self.next(reader))["type"], "held_tasks")
+        await self.acknowledged_in_order(reader, writer)
+        self.assertIsNotNone(self.adapter._worker_readiness)
+        self.assertIsNone(self.adapter._worker_readiness_retry)
+        self.assert_workers_admitted(worker)
+        writer.write_eof()
+        self.assertEqual(await asyncio.wait_for(reader.read(), 5), b"")
+        self.assertIsNone(self.adapter._worker_readiness)
+        self.assert_workers_refused(worker)
+
+    async def test_worker_check_overlapping_the_readiness_open_recovers_on_the_same_connection(self):
+        self.board.current = True
+        self.board.tasks[0][held_tasks.HOLD] = 2
+        self.quick_readiness_retries()
+        worker = self.worker_tools()
+        shared = self.hold_shared_readiness()
+
+        with self.assertLogs("enclos.adapter", "INFO") as logged:
+            reader, writer = await self.connect(["held_tasks"])
+            self.addAsyncCleanup(writer.wait_closed)
+            self.addCleanup(writer.close)
+            self.assertEqual((await self.next(reader))["type"], "held_tasks")
+            await self.acknowledged_in_order(reader, writer)
+        self.assertTrue(any("readiness for board workers is busy" in entry for entry in logged.output))
+        self.assertIsNone(self.adapter._worker_readiness)
+        self.assertIsNotNone(self.adapter._worker_readiness_retry)
+        # While readiness is uncertain, workers are refused and nothing is kept,
+        # however many retries meet the same lock.
+        self.assert_workers_refused(worker)
+        await asyncio.sleep(0.1)
+        self.assertIsNone(self.adapter._worker_readiness)
+        self.assert_workers_refused(worker)
+
+        shared.close()
+        await self.readiness_taken()
+        self.assertIsNone(self.adapter._worker_readiness_retry)
+        self.assertIsNotNone(self.adapter._bridge)
+        self.assert_workers_admitted(worker)
+        writer.write_eof()
+        self.assertEqual(await asyncio.wait_for(reader.read(), 5), b"")
+        self.assertIsNone(self.adapter._worker_readiness)
+        self.assertFalse(Path(self.path + ".held-ready").exists())
+
+    async def test_listener_loss_while_readiness_is_held_off_keeps_workers_refused(self):
+        self.board.current = True
+        self.board.tasks[0][held_tasks.HOLD] = 2
+        self.quick_readiness_retries()
+        worker = self.worker_tools()
+        marker = self.path + ".held-ready"
+        shared = self.hold_shared_readiness()
+        remove = drops._remove
+
+        def fail_marker_unlink(path):
+            if path == marker:
+                raise PermissionError("could not unlink readiness file")
+            return remove(path)
+
+        reader, writer = await self.connect(["held_tasks"])
+        self.addAsyncCleanup(writer.wait_closed)
+        self.addCleanup(writer.close)
+        self.assertEqual((await self.next(reader))["type"], "held_tasks")
+        await self.acknowledged_in_order(reader, writer)
+        retry = self.adapter._worker_readiness_retry
+        self.assertIsNotNone(retry)
+        with patch.object(drops, "_remove", side_effect=fail_marker_unlink):
+            with self.assertLogs("enclos.asks", "WARNING") as logged:
+                writer.write_eof()
+                self.assertEqual(await asyncio.wait_for(reader.read(), 5), b"")
+            self.assertIn("Could not remove held-task readiness file", logged.output[0])
+            await asyncio.wait({retry}, timeout=5)
+            self.assertTrue(retry.cancelled())
+
+            # The worker's check ends after the connection: nothing reopens readiness.
+            shared.close()
+            await asyncio.sleep(0.1)
+            self.assertIsNone(self.adapter._worker_readiness)
+            self.assertIsNone(self.adapter._worker_readiness_retry)
+            self.assertTrue(Path(marker).is_file())
+            self.assert_workers_refused(worker)
+
+            # The next healthy hello takes readiness at once, reusing the file.
+            reader, writer = await self.connect(["held_tasks"])
+            self.addAsyncCleanup(writer.wait_closed)
+            self.addCleanup(writer.close)
+            self.assertEqual((await self.next(reader))["type"], "held_tasks")
+            await self.acknowledged_in_order(reader, writer)
+            self.assertIsNotNone(self.adapter._worker_readiness)
+            self.assert_workers_admitted(worker)
+        writer.write_eof()
+        self.assertEqual(await asyncio.wait_for(reader.read(), 5), b"")
+        self.assertFalse(Path(marker).exists())
+
+    async def test_stop_while_readiness_is_held_off_opens_nothing_later(self):
+        self.board.current = True
+        self.board.tasks[0][held_tasks.HOLD] = 2
+        self.quick_readiness_retries()
+        worker = self.worker_tools()
+        shared = self.hold_shared_readiness()
+        reader, writer = await self.connect(["held_tasks"])
+        self.addAsyncCleanup(writer.wait_closed)
+        self.addCleanup(writer.close)
+        self.assertEqual((await self.next(reader))["type"], "held_tasks")
+        await self.acknowledged_in_order(reader, writer)
+        retry = self.adapter._worker_readiness_retry
+        self.assertIsNotNone(retry)
+        await asyncio.wait_for(self.adapter.disconnect(), 5)
+        await asyncio.wait({retry}, timeout=5)
+        self.assertTrue(retry.cancelled())
+        shared.close()
+        await asyncio.sleep(0.1)
+        self.assertIsNone(self.adapter._worker_readiness)
+        self.assertFalse(Path(self.path + ".held-ready").exists())
+        # With the socket gone too, workers meet the not-connected refusal.
+        self.assert_workers_refused(worker, "not connected")
+
+    async def test_unusable_readiness_file_is_not_retried_and_refuses_workers(self):
+        self.board.current = True
+        self.board.tasks[0][held_tasks.HOLD] = 2
+        worker = self.worker_tools()
+        os.mkdir(self.path + ".held-ready")
+        with self.assertLogs("enclos.asks", "WARNING") as logged:
+            reader, writer = await self.connect(["held_tasks"])
+            self.addAsyncCleanup(writer.wait_closed)
+            self.addCleanup(writer.close)
+            self.assertEqual((await self.next(reader))["type"], "held_tasks")
+            await self.acknowledged_in_order(reader, writer)
+        self.assertIn("Could not record held-task availability", logged.output[0])
+        self.assertIsNone(self.adapter._worker_readiness)
+        self.assertIsNone(self.adapter._worker_readiness_retry)
+        self.assert_workers_refused(worker)
         writer.close()
 
     async def acknowledged_in_order(self, reader, writer):
