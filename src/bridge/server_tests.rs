@@ -3462,7 +3462,11 @@ mod refusal_collection {
             hub.request_access(&store, &agent, None, access.clone(), "Request access")
                 .unwrap();
             let requests = store.approvals().unwrap();
-            let stored = requests.iter().find(|a| a.access == access).unwrap();
+            let expected_access = crate::engine::normalized(&access);
+            let stored = requests
+                .iter()
+                .find(|a| a.access == expected_access)
+                .unwrap();
             assert_eq!(stored.state, "pending");
             assert!(!stored.available);
             assert!(
