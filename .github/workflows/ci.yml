@@ -481,30 +481,53 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: python3 -I -m unittest discover -s scripts/tests -v
 
-  # The same tests against the latest Hermes, its default branch, never
-  # pinned: every test that needs a real Hermes runs (`ENCLOS_HERMES_SOURCE`,
-  # and `ENCLOS_HERMES_APPROVAL_SOURCE` for the native runtime approvals),
-  # and one that skips fails the job, so a Hermes change the plugin relies on
-  # shows here rather than in a gateway. It is in `ci-ok` on purpose: an
-  # upstream change that breaks the plugin blocks every PR until enclos is
-  # changed to fit it, since enclos follows the latest Hermes rather than
-  # pinning one. It runs Hermes's code, so no checkout keeps the token.
+  # The same tests against a real Hermes, never pinned: every test that needs
+  # one runs (`ENCLOS_HERMES_SOURCE`, and `ENCLOS_HERMES_APPROVAL_SOURCE` for
+  # the native runtime approvals), and one that skips fails the run, so a
+  # Hermes change the plugin relies on shows here rather than in a gateway.
+  # `release` is Hermes's latest stable release, and is in `ci-ok` on
+  # purpose: a release that breaks the plugin blocks every PR until enclos is
+  # changed to fit it. `next` is Hermes's default branch, not released yet:
+  # its failure is a warning on the run and blocks nothing. `ci-ok` wants
+  # every job to succeed, so `next` continues past its failing steps rather
+  # than fail as a job. It runs Hermes's code, so no checkout keeps the token.
   hermes-latest:
+    strategy:
+      fail-fast: false
+      matrix:
+        hermes: [release, next]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # GitHub's latest release leaves out drafts and pre-releases. An empty
+      # `ref` is the default branch, so a release without a tag stops here.
+      - name: Find the Hermes to test
+        id: hermes
+        if: matrix.hermes == 'release'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(gh api repos/NousResearch/hermes-agent/releases/latest --jq .tag_name)
+          if [[ ! "$tag" =~ ^v[0-9]+(\.[0-9]+)+$ ]]; then
+            echo "::error::Expected a stable Hermes release tag"
+            exit 1
+          fi
+          echo "Hermes release $tag"
+          echo "ref=refs/tags/$tag" >>"$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: NousResearch/hermes-agent
+          ref: ${{ steps.hermes.outputs.ref }}
           path: hermes-agent
           persist-credentials: false
       # The one fixed revision, and on purpose: the last Hermes without the
       # exact approval API (`resolve_gateway_approval_card`, added by the
       # commit after it), for the test that an older runtime's approvals go
       # as text (`ENCLOS_HERMES_LEGACY_SOURCE`). Only its source is read, with
-      # the latest Hermes's packages.
+      # the tested Hermes's packages.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: NousResearch/hermes-agent
@@ -516,7 +539,9 @@ jobs:
       # the overrides in its `[tool.uv]` (pip cannot resolve its pins without
       # them), with the Python its `.python-version` names.
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-      - run: uv sync --frozen --no-dev --project hermes-agent
+      - id: install
+        continue-on-error: ${{ matrix.hermes == 'next' }}
+        run: uv sync --frozen --no-dev --project hermes-agent
       # `shell: bash` adds pipefail: without it the step took tee's status,
       # and passed while tests failed. No test may skip here: the summary
       # unittest writes after `Ran N tests` must be a bare `OK`, not
@@ -524,6 +549,9 @@ jobs:
       # be a line reading `OK`; the per-test `skipped` lines are only listed,
       # since a test writing to stderr splits its line.
       - name: Run every test, the real-Hermes ones included
+        id: tests
+        if: steps.install.outcome == 'success'
+        continue-on-error: ${{ matrix.hermes == 'next' }}
         shell: bash
         env:
           ENCLOS_HERMES_SOURCE: ${{ github.workspace }}/hermes-agent
@@ -537,6 +565,9 @@ jobs:
             echo "::error::the run is not a bare OK: a test skipped although Hermes is installed, or failed as expected"
             exit 1
           fi
+      - name: Warn that unreleased Hermes breaks the plugin
+        if: matrix.hermes == 'next' && (steps.install.outcome == 'failure' || steps.tests.outcome == 'failure')
+        run: echo "::warning title=Hermes next::the tests fail with Hermes's default branch. It blocks nothing until a stable release has the change"
 
   openclaw-launchers:
     strategy:
