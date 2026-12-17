@@ -207,10 +207,14 @@ def answered(answers: dict, message: dict) -> None:
 
     The bridge sends an `error` before the `ack` of a request it refused, so
     the first answer wins: the error's text, or None when it kept it.
+    Unrecognized message types are ignored so they never count as an `ack`.
     """
-    future = answers.pop(message.get("of"), None) if message["type"] == "ack" else answers.get(message.get("of"))
+    kind = message.get("type")
+    if kind not in ("ack", "error"):
+        return
+    future = answers.pop(message.get("of"), None) if kind == "ack" else answers.get(message.get("of"))
     if future is not None and not future.done():
-        future.set_result(message["message"] if message["type"] == "error" else None)
+        future.set_result(message["message"] if kind == "error" else None)
 
 
 def outcome(answers: list) -> dict:
@@ -221,6 +225,8 @@ def outcome(answers: list) -> dict:
     refused = [a for a in answers if isinstance(a, str)]
     if refused and len(refused) == len(answers):
         return {"error": "The request was not filed: " + " ".join(dict.fromkeys(refused))}
+    if any(not isinstance(a, (TimeoutError, str)) for a in answers):
+        return {"status": "unconfirmed", "message": "The bridge returned an unrecognized answer. No access is granted; do not retry until the active policy context grants it."}
     return {"status": "queued", "message": "The request is saved, but the bridge has not answered yet, so it may not be in the person's inbox. Access has not been granted. Do not retry until the active policy context grants it."}
 
 

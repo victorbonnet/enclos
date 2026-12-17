@@ -3,8 +3,9 @@ import assert from 'node:assert/strict';
 import { generateKeyPairSync, sign } from 'node:crypto';
 import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createChannel, resolveAccount, sessionPeer, TESTED_OPENCLAW } from '../channel.js';
-import { message } from '../protocol.js';
+import { decode, encode, message, ProtocolError } from '../protocol.js';
 import { mediaFolder } from '../media.js';
 import { accountFixture, bridge, waitFor } from './helpers.js';
 
@@ -358,7 +359,7 @@ test('typing, exact tool events, native commands and policy requests keep their 
   owner.send(message('approval.result', { of: request.id, status: 'pending' }));
   const result = await pending;
   assert.deepEqual(result.details, { request: request.id, status: 'pending' });
-  assert.match(result.content[0].text, /grants no access/);
+  assert.match(result.content[0].text, /Access has not been granted/);
   const refusal = await refused;
   assert.deepEqual(refusal.details, { request: other.id, status: 'rejected' });
   assert.match(refusal.content[0].text, /rejected.*Too many pending policy requests/);
@@ -681,4 +682,195 @@ test('model calls report usage to the app conversation, or outside it on their a
   const home = await again.next('usage');
   assert.deepEqual([home.conversation, home.tokens.input], [transport.home, 9]);
   assert.equal(JSON.stringify(transport.state.routes), routes);
+});
+
+test('enclos_request_access covers every shared policy-answer case with truthful agent guidance', async t => {
+  const policyCases = JSON.parse(readFileSync(fileURLToPath(new URL('../../policy-answer-cases.json', import.meta.url)), 'utf8'));
+  const expectedIds = new Set([
+    'already-allowed',
+    'cannot-be-approved-as-asked',
+    'waiting-for-person',
+    'needs-host',
+    'bridge-unreachable-sent-later',
+    'unknown-answer',
+  ]);
+  assert.equal(policyCases.length, expectedIds.size);
+  assert.deepEqual(new Set(policyCases.map(item => item.id)), expectedIds);
+
+  const account = accountFixture(t);
+  const cfg = configured(account);
+  const channel = createChannel();
+  const native = nativeHarness(cfg);
+  const hooks = new Map();
+  let toolFactory;
+  channel.setRuntime(native.api);
+  channel.registerFull({
+    on(name, callback) { hooks.set(name, callback); },
+    registerTool(factory) { toolFactory = factory; },
+  });
+  await start(t, channel, cfg, account);
+  let owner = await bridge(account.socket);
+  t.after(() => owner.close());
+  await owner.hello();
+
+  const policy = message('policy.context', { text: 'Active policy allows api.example.com:443.' });
+  owner.send(policy);
+  await owner.next('ack', policy.id);
+  const input = message('message.in', { conversation: 'c', person: 'alice', text: 'hello' });
+  owner.send(input);
+  await owner.next('ack', input.id);
+
+  const ctx = { sessionKey: native.calls.dispatch[0].route.sessionKey, agentId: 'main' };
+  const tool = toolFactory.create({ ...ctx, messageChannel: 'enclos', assertInvocationCurrent() {} });
+  assert.equal(tool.name, 'enclos_request_access');
+  const transport = channel.running.get('main').transport;
+  const requestedPath = path.join(path.dirname(account.socket), 'requested');
+  const handled = new Set();
+
+  for (const policyCase of policyCases) {
+    assert.equal(typeof policyCase.trigger, 'string', `${policyCase.id} trigger`);
+    assert.ok(policyCase.trigger.trim().length > 0, `${policyCase.id} trigger nonempty`);
+    assert.equal(typeof policyCase.plugin_outcome, 'boolean', `${policyCase.id} plugin_outcome`);
+    handled.add(policyCase.id);
+
+    if (policyCase.id === 'waiting-for-person') {
+      assert.equal(policyCase.plugin_outcome, true);
+      assert.equal(policyCase.boundary, 'bridge-intake');
+      assert.equal(typeof policyCase.agent_must_be_told, 'string');
+      assert.ok(policyCase.agent_must_be_told.trim().length > 0);
+      const call = tool.execute('call-waiting', { kind: 'network', target: 'example.com:443', action: 'Fetch docs' });
+      const req = await owner.next('approval.request');
+      assert.equal(req.reply, true);
+      owner.send(message('approval.result', { of: req.id, status: 'pending' }));
+      owner.send(message('ack', { of: req.id }));
+      const result = await call;
+      assert.deepEqual(result.details, { request: req.id, status: 'pending' });
+      assert.equal(result.content[0].text, policyCase.agent_must_be_told);
+    } else if (policyCase.id === 'cannot-be-approved-as-asked') {
+      assert.equal(policyCase.plugin_outcome, true);
+      assert.equal(policyCase.boundary, 'bridge-intake');
+      assert.equal(typeof policyCase.bridge_reason, 'string');
+      assert.ok(policyCase.bridge_reason.trim().length > 0);
+      assert.equal(typeof policyCase.agent_must_be_told, 'string');
+      assert.ok(policyCase.agent_must_be_told.trim().length > 0);
+
+      // Modern approval.result(rejected) frame
+      const modernCall = tool.execute('call-refused-modern', { kind: 'network', target: '*.example.com:443', action: 'Fetch wildcard' });
+      const modernReq = await owner.next('approval.request');
+      owner.send(message('approval.result', { of: modernReq.id, status: 'rejected', reason: policyCase.bridge_reason }));
+      owner.send(message('ack', { of: modernReq.id }));
+      const modernResult = await modernCall;
+      assert.deepEqual(modernResult.details, { request: modernReq.id, status: 'rejected' });
+      assert.equal(modernResult.content[0].text, `The bridge rejected the sandbox access request. ${policyCase.agent_must_be_told}`);
+      assert.ok(modernResult.content[0].text.includes(policyCase.agent_must_be_told));
+
+      // Legacy error(not_allowed) frame
+      const legacyCall = tool.execute('call-refused-legacy', { kind: 'network', target: '*.example.com:443', action: 'Fetch wildcard' });
+      const legacyReq = await owner.next('approval.request');
+      owner.send(message('error', { of: legacyReq.id, code: 'not_allowed', message: policyCase.bridge_reason }));
+      owner.send(message('ack', { of: legacyReq.id }));
+      const legacyResult = await legacyCall;
+      assert.deepEqual(legacyResult.details, { request: legacyReq.id, status: 'rejected' });
+      assert.equal(legacyResult.content[0].text, `The bridge rejected the sandbox access request. ${policyCase.agent_must_be_told}`);
+      assert.ok(legacyResult.content[0].text.includes(policyCase.agent_must_be_told));
+    } else if (policyCase.id === 'already-allowed') {
+      assert.equal(policyCase.plugin_outcome, true);
+      assert.equal(policyCase.boundary, 'bridge-intake');
+      assert.equal(typeof policyCase.bridge_reason, 'string');
+      assert.ok(policyCase.bridge_reason.trim().length > 0);
+      assert.equal(typeof policyCase.agent_must_be_told, 'string');
+      assert.ok(policyCase.agent_must_be_told.trim().length > 0);
+
+      // Modern approval.result(rejected) frame from bridge intake
+      const modernCall = tool.execute('call-allowed-modern', { kind: 'network', target: 'api.example.com:443', action: 'Fetch docs' });
+      const modernReq = await owner.next('approval.request');
+      owner.send(message('approval.result', { of: modernReq.id, status: 'rejected', reason: policyCase.bridge_reason }));
+      owner.send(message('ack', { of: modernReq.id }));
+      const modernResult = await modernCall;
+      assert.deepEqual(modernResult.details, { request: modernReq.id, status: 'rejected' });
+      assert.equal(modernResult.content[0].text, `The bridge rejected the sandbox access request. ${policyCase.agent_must_be_told}`);
+      assert.ok(modernResult.content[0].text.includes(policyCase.agent_must_be_told));
+
+      // Legacy error(not_allowed) frame from bridge intake
+      const legacyCall = tool.execute('call-allowed-legacy', { kind: 'network', target: 'api.example.com:443', action: 'Fetch docs' });
+      const legacyReq = await owner.next('approval.request');
+      owner.send(message('error', { of: legacyReq.id, code: 'not_allowed', message: policyCase.bridge_reason }));
+      owner.send(message('ack', { of: legacyReq.id }));
+      const legacyResult = await legacyCall;
+      assert.deepEqual(legacyResult.details, { request: legacyReq.id, status: 'rejected' });
+      assert.equal(legacyResult.content[0].text, `The bridge rejected the sandbox access request. ${policyCase.agent_must_be_told}`);
+      assert.ok(legacyResult.content[0].text.includes(policyCase.agent_must_be_told));
+    } else if (policyCase.id === 'unknown-answer') {
+      assert.equal(policyCase.plugin_outcome, true);
+      assert.equal(policyCase.boundary, 'plugin-protocol');
+      assert.equal(policyCase.agent_must_be_told, undefined);
+      assert.equal(typeof policyCase.agent_fallback, 'string');
+      assert.ok(policyCase.agent_fallback.trim().length > 0);
+
+      // Over the live socket, an invalid approval.result frame yields bad_message and times out to the safe fallback.
+      const wireCall = tool.execute('call-unknown-wire', { kind: 'read', target: requestedPath, action: 'Read file' });
+      const wireReq = await owner.next('approval.request');
+      const badReply = message('approval.result', { of: wireReq.id, status: 'deferred' });
+      owner.send(badReply);
+      const wireErr = await owner.next('error', badReply.id);
+      assert.equal(wireErr.code, 'bad_message');
+      const wireResult = await wireCall;
+      assert.deepEqual(wireResult.details, { request: wireReq.id, status: 'unconfirmed' });
+      assert.equal(wireResult.content[0].text, policyCase.agent_fallback);
+      owner.send(message('ack', { of: wireReq.id }));
+      await waitFor(() => transport.state.outbox.every(item => item.id !== wireReq.id));
+    } else if (policyCase.id === 'needs-host') {
+      // Phone/host-side outcome when a pending policy change waits on the host; not a plugin reply.
+      assert.equal(policyCase.plugin_outcome, false);
+      assert.equal(policyCase.boundary, 'phone-host');
+      assert.equal(policyCase.agent_must_be_told, undefined);
+      assert.equal(typeof policyCase.phone_must_be_told, 'string');
+      assert.ok(policyCase.phone_must_be_told.trim().length > 0);
+      assert.equal(typeof policyCase.agent_fallback, 'string');
+      assert.ok(policyCase.agent_fallback.trim().length > 0);
+      // Plugin-side truthful fallback when a request is filed is pending; phone-only guidance is not a bridge reply.
+      const call = tool.execute('call-needs-host', { kind: 'write', target: requestedPath, action: 'Write host file' });
+      const req = await owner.next('approval.request');
+      owner.send(message('approval.result', { of: req.id, status: 'pending' }));
+      owner.send(message('ack', { of: req.id }));
+      const result = await call;
+      assert.deepEqual(result.details, { request: req.id, status: 'pending' });
+      assert.equal(result.content[0].text, policyCase.agent_fallback);
+      assert.ok(!result.content[0].text.includes(policyCase.phone_must_be_told));
+    } else if (policyCase.id === 'bridge-unreachable-sent-later') {
+      assert.equal(policyCase.plugin_outcome, true);
+      assert.equal(policyCase.boundary, 'plugin-transport');
+      assert.equal(typeof policyCase.agent_must_be_told, 'string');
+      assert.ok(policyCase.agent_must_be_told.trim().length > 0);
+
+      // Offline: request stays saved in outbox and replays when the bridge reconnects.
+      await owner.close();
+      await waitFor(() => transport.peer === null);
+      const offlineResult = await tool.execute('call-offline', { kind: 'read', target: requestedPath, action: 'Read while offline' });
+      assert.equal(offlineResult.details.status, 'unconfirmed');
+      assert.equal(offlineResult.content[0].text, policyCase.agent_must_be_told);
+      assert.ok(transport.state.outbox.some(item => item.id === offlineResult.details.request));
+      // Reconnect so subsequent cases run with a live bridge regardless of fixture order.
+      owner = await bridge(account.socket);
+      await owner.hello();
+      const replayed = await owner.next('approval.request');
+      assert.equal(replayed.id, offlineResult.details.request);
+      owner.send(message('ack', { of: replayed.id }));
+      await waitFor(() => transport.state.outbox.every(item => item.id !== replayed.id));
+
+      // ACK without approval.result retires the outbox entry; unconfirmed wording must not claim it is saved.
+      const ackOnlyCall = tool.execute('call-ack-only', { kind: 'read', target: requestedPath, action: 'Read with ack only' });
+      const ackOnlyReq = await owner.next('approval.request');
+      owner.send(message('ack', { of: ackOnlyReq.id }));
+      await waitFor(() => transport.state.outbox.every(item => item.id !== ackOnlyReq.id));
+      const ackOnlyResult = await ackOnlyCall;
+      assert.deepEqual(ackOnlyResult.details, { request: ackOnlyReq.id, status: 'unconfirmed' });
+      assert.equal(ackOnlyResult.content[0].text, policyCase.agent_must_be_told);
+      assert.doesNotMatch(ackOnlyResult.content[0].text, /\bsaved\b/i);
+    } else {
+      assert.fail(`Unhandled shared policy-answer case: ${policyCase.id}`);
+    }
+  }
+
+  assert.deepEqual(handled, expectedIds);
 });
