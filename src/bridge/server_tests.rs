@@ -961,26 +961,66 @@ fn a_write_request_inside_the_sandbox_home_is_answered_to_the_agent_not_sent() {
 #[test]
 fn a_read_request_for_a_path_no_read_denial_covers_is_answered_to_the_agent_not_sent() {
     use enclos_protocol::approval::{Access, AccessKind};
-    let (_dir, engine, name, hub, store, _device) = sandbox_approval_hub();
+    let (dir, engine, name, hub, store, _device) = sandbox_approval_hub();
     let agent = format!("{name}/main");
-    let read = |path: std::path::PathBuf| Access {
+    let read = |target: String| Access {
         kind: AccessKind::Read,
-        target: path.display().to_string(),
+        target,
         private: false,
     };
-    let report = engine
-        .sandbox_home(&name)
-        .join("org/reports/security/t_5e1dadca/assessment.md");
-    let told = hub
-        .request_access(&store, &agent, None, read(report), "Read the assessment")
-        .unwrap_err();
-    assert!(
-        told.ends_with(&format!(
-            " is not covered by any read denial in {name}'s policy, so there is nothing for the person to approve and no request was sent. This is all the policy check shows: it does not tell whether the sandbox can read the path, nor the cause of any failed read."
-        )),
-        "{told}"
+    let ask = |target| hub.request_access(&store, &agent, None, read(target), "Read notes");
+    // Apply the 512-character approval rejection limit from the reviewed base.
+    let bounded_reply = |reason: &str| -> String {
+        enclos_protocol::visible::stripped(reason, false)
+            .chars()
+            .take(512)
+            .collect()
+    };
+    let home = engine.sandbox_home(&name);
+    let short = home.join("notes.txt").display().to_string();
+    let nested = format!("{}/", "a".repeat(100)).repeat(41);
+    let long = format!(
+        "{}/{}",
+        home.display(),
+        &nested[..4096 - home.as_os_str().len() - 1]
     );
+    assert_eq!(long.len(), 4096);
+
+    for target in [short, long.clone()] {
+        let told = ask(target).unwrap_err();
+        let reply = bounded_reply(&told);
+        assert_eq!(reply, told);
+        assert!(
+            reply.contains("no read denial covering the requested path"),
+            "{reply}"
+        );
+        assert!(reply.contains("no approval request was sent"), "{reply}");
+        assert!(
+            reply.ends_with("The policy check does not tell whether the sandbox can read the path or why a read failed."),
+            "{reply}"
+        );
+    }
+
+    let refused = ask(format!("{long}x")).unwrap_err();
+    assert_eq!(bounded_reply(&refused), "invalid access target");
     assert!(store.approvals().unwrap().is_empty());
+
+    let layout = crate::layout::Layout::at(dir.path().join("enclos"));
+    let denied = layout.user_home().join(".ssh/id_ed25519");
+    for target in [denied.display().to_string(), "relative/notes.txt".into()] {
+        ask(target).unwrap();
+    }
+    let requests = store.approvals().unwrap();
+    assert_eq!(requests.len(), 2);
+    for request in requests {
+        assert!(!request.available);
+        assert!(
+            request
+                .reason
+                .unwrap()
+                .contains("Read denials protect sensitive paths")
+        );
+    }
 }
 
 #[test]

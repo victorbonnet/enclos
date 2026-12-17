@@ -490,14 +490,7 @@ fn a_write_request_inside_what_the_sandbox_writes_has_nothing_to_approve() {
     );
 }
 
-/// What an agent is told when no read denial covers the path it asks to
-/// read: what the policy check shows, in the same words for every path.
-fn read_advice(path: &std::path::Path, name: &SandboxName) -> String {
-    format!(
-        "{} is not covered by any read denial in {name}'s policy, so there is nothing for the person to approve and no request was sent. This is all the policy check shows: it does not tell whether the sandbox can read the path, nor the cause of any failed read.",
-        crate::policy::paths::real_path(path).display()
-    )
-}
+const EXPECTED_READ_ADVICE: &str = "The sandbox policy has no read denial covering the requested path, so no approval request was sent. The policy check does not tell whether the sandbox can read the path or why a read failed.";
 
 #[test]
 fn a_read_request_for_a_path_no_denial_covers_has_nothing_to_approve() {
@@ -509,7 +502,7 @@ fn a_read_request_for_a_path_no_denial_covers_has_nothing_to_approve() {
         dir.path().join("notes.txt"),
     ] {
         let told = e.already_allowed(&name, &read(&path)).unwrap().unwrap();
-        assert_eq!(told, read_advice(&path, &name));
+        assert_eq!(told, EXPECTED_READ_ADVICE);
         // The plan refuses every read request, which is why it could never
         // be approved.
         assert!(e.access_plan(&name, &read(&path)).is_err());
@@ -562,7 +555,7 @@ fn read_advice_is_consistent_across_paths_without_a_read_denial() {
     let before = e.policy(&name).unwrap();
     for path in &paths {
         let told = e.already_allowed(&name, &read(path)).unwrap().unwrap();
-        assert_eq!(told, read_advice(path, &name));
+        assert_eq!(told, EXPECTED_READ_ADVICE);
         // The plan refuses every read request, which is why it could never
         // be approved.
         let refused = e

@@ -124,16 +124,9 @@ pub(crate) fn write_risk(
     None
 }
 
-/// What an agent is told when it asks to read `path`, which no read denial
-/// in sandbox `name`'s policy covers. It states what the policy check
-/// shows and no more: the same words for every such path, whatever else
-/// may decide whether a read of it succeeds.
-fn read_advice(path: &std::path::Path, name: &SandboxName) -> String {
-    format!(
-        "{} is not covered by any read denial in {name}'s policy, so there is nothing for the person to approve and no request was sent. This is all the policy check shows: it does not tell whether the sandbox can read the path, nor the cause of any failed read.",
-        path.display()
-    )
-}
+/// Keep the policy result and its qualification within the reply limit,
+/// regardless of the requested path's length.
+const READ_ADVICE: &str = "The sandbox policy has no read denial covering the requested path, so no approval request was sent. The policy check does not tell whether the sandbox can read the path or why a read failed.";
 
 /// The host's `PATH`, each folder as a real path.
 fn host_path() -> Vec<std::path::PathBuf> {
@@ -201,7 +194,7 @@ impl Engine {
             return Ok(None);
         }
         if access.kind == AccessKind::Read {
-            return Ok(Some(read_advice(&real, name)));
+            return Ok(Some(READ_ADVICE.into()));
         }
         if held(&paths.read_only) || held(&paths.program) || held(&paths.links) {
             return Ok(None);
