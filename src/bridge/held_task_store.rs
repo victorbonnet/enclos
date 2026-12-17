@@ -534,6 +534,17 @@ impl Store {
         Ok(card_in(&self.db, agent, task)?.filter(|card| card.visible_to(&card.owner)))
     }
 
+    /// The stored report retains the producer's ask stamp, which the card omits.
+    pub fn held_report(&self, agent: &str, task: &str) -> rusqlite::Result<HeldTask> {
+        let body: String = self.db.query_row(
+            "SELECT body FROM held_tasks WHERE agent=?1 AND task=?2",
+            params![agent, task],
+            |row| row.get(0),
+        )?;
+        serde_json::from_str(&body)
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
+    }
+
     /// The card a history message of conversation `conversation` links to.
     pub fn held_task_in(
         &self,

@@ -11848,6 +11848,148 @@ printf '%s\n' '{"sandbox":"lab","runtime":"hermes","installed":true,"login":"enc
     }
 
     #[test]
+    fn held_attachment_replay_after_commit_preserves_the_answer() {
+        check_held_attachment_replay(true);
+    }
+
+    #[test]
+    fn held_attachment_replay_before_commit_refuses_and_preserves_the_prior_answer() {
+        check_held_attachment_replay(false);
+    }
+
+    fn check_held_attachment_replay(committed: bool) {
+        use enclos_protocol::held_task::{
+            DecisionOwner, HeldTaskAsk, HeldTaskAttachmentSnapshot, HeldTaskFile, HoldEpisode,
+            HoldSnapshot,
+        };
+
+        let folder = tempfile::tempdir().unwrap();
+        let home = folder.path().join(".enclos-app");
+        let inbox = home.join("media");
+        std::fs::create_dir_all(&inbox).unwrap();
+        std::fs::write(inbox.join("draft.txt"), "Draft").unwrap();
+        let bridge = bridge(&home);
+        let store = Store::open(&bridge.store).unwrap();
+        store.set_host(PERSON).unwrap();
+        let (connected, connection) = std::sync::mpsc::channel();
+        plugin_with_capabilities(
+            &bridge.socket,
+            vec![
+                Capability::HeldTasks,
+                Capability::HeldTaskDecisions,
+                Capability::HoldEpisodes,
+                Capability::HeldTaskAttachmentsV1,
+            ],
+            move |reader, writer| connected.send((reader, writer)).unwrap(),
+        );
+        let receive = || {
+            let (reader, writer) = connection.recv_timeout(Duration::from_secs(5)).unwrap();
+            reader
+                .get_ref()
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            (reader, writer)
+        };
+        bridge.hub.plugin("lab/main").unwrap();
+        let (mut reports, mut writer) = receive();
+        let mut task = held_task_fixture("t_replay", "Review draft");
+        task.decision_owner = Some(DecisionOwner::Person);
+        task.episode = Some(Ok(HoldEpisode {
+            id: task.revision.clone(),
+            started_at: now(),
+            reminder_eligible: false,
+        }));
+        task.ask = Some(HeldTaskAsk {
+            decision: "Keep the first draft?".into(),
+            blocked: String::new(),
+            choices: vec!["Keep".into(), "Revise".into()],
+            recommended: None,
+            settled: false,
+            asked: Some(1),
+            attachments: vec![],
+        });
+        let snapshot = |revision, tasks| HoldSnapshot {
+            revision,
+            observed_at: now(),
+            truncated: false,
+            tasks,
+        };
+        report_held_sync_tasks(
+            &mut writer,
+            "base",
+            FromPlugin::HeldTaskSnapshot(snapshot(1, vec![task.clone()])),
+        );
+        expect_held_sync_report_ack(&mut reports, "base");
+        let mut replacement = task.clone();
+        let ask = replacement.ask.as_mut().unwrap();
+        ask.asked = Some(2);
+        ask.decision = "Use the revised draft?".into();
+        let submission = HeldTaskAttachmentSnapshot {
+            base_revision: 1,
+            task: task.task.clone(),
+            files: vec![HeldTaskFile::Ready(OutAttachment {
+                file: "draft.txt".into(),
+                mime: "text/plain".into(),
+                name: "draft.txt".into(),
+                size: 5,
+            })],
+            snapshot: snapshot(2, vec![replacement]),
+        };
+        let report = |writer: &mut UnixStream| {
+            report_held_sync_tasks(
+                writer,
+                "same-request",
+                FromPlugin::HeldTaskAttachments(submission.clone()),
+            );
+        };
+        let current = || {
+            store
+                .held_task("lab/main", task.task.as_str())
+                .unwrap()
+                .unwrap()
+        };
+        if committed {
+            report(&mut writer);
+            expect_held_sync_report_ack(&mut reports, "same-request");
+        }
+        store
+            .answer_held_task(
+                "lab/main",
+                task.task.as_str(),
+                current().info.revision,
+                "Keep",
+            )
+            .unwrap()
+            .unwrap();
+        let before = current();
+        let stored = || store.held_report("lab/main", task.task.as_str()).unwrap();
+        let before_body = serde_json::to_value(stored()).unwrap();
+        assert_eq!(
+            stored().ask.unwrap().attachments.len(),
+            usize::from(committed)
+        );
+        writer.shutdown(std::net::Shutdown::Both).unwrap();
+        let (mut reports, mut writer) = receive();
+        // A replay must settle without copying, even if the staged source is gone.
+        std::fs::remove_file(inbox.join("draft.txt")).unwrap();
+        report(&mut writer);
+        if committed {
+            expect_held_sync_report_ack(&mut reports, "same-request");
+        } else {
+            let mut line = Vec::new();
+            reports.read_until(b'\n', &mut line).unwrap();
+            assert!(matches!(
+                decode_from_bridge(&line).unwrap().body,
+                FromBridge::Error(error)
+                    if error.of.as_ref().is_some_and(|id| id.as_str() == "same-request")
+                        && error.code == ErrorCode::Conflict
+            ));
+        }
+        assert_eq!(current(), before);
+        assert_eq!(serde_json::to_value(stored()).unwrap(), before_body);
+    }
+
+    #[test]
     fn held_attachment_bounded_copy_removes_failed_output() {
         struct ReadFailure(bool);
         impl std::io::Read for ReadFailure {

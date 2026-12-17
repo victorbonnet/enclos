@@ -968,6 +968,53 @@ class AdapterTest(unittest.IsolatedAsyncioTestCase):
                 teardown.assert_called_once()
             self.assertIsNone(self.adapter._incoming_cleanup_pass)
 
+    async def test_staged_held_question_copies_expire_after_the_bridge_left(self):
+        # The kept-asks watcher runs only while a bridge is connected; the
+        # channel's own periodic expiry releases staged copies without one.
+        import time
+        import uuid
+        asks = sys.modules[EnclosAdapter.__module__].asks
+        reader, writer = await self.bridge()
+        await self.hello(reader, writer)
+        writer.close()
+        for _ in range(500):
+            if self.adapter._bridge is None:
+                break
+            await asyncio.sleep(0.01)
+        self.assertIsNone(self.adapter._bridge)
+        media = Path(self.path).parent / "media"
+        media.mkdir(mode=0o700, exist_ok=True)
+        copy = media / f"{uuid.uuid4()}.txt"
+        copy.write_text("x")
+        submission = "a" * 32
+        self.adapter._asks.stage(submission, {"task": "t_1", "since": 100, "hold": 7}, [copy.name])
+        staged_at = time.time()
+
+        async def expiry_pass(now):
+            self.adapter._incoming_cleanup.cancel()
+            await asyncio.gather(self.adapter._incoming_cleanup, return_exceptions=True)
+            before = self.adapter._incoming_cleanup_pass
+            with patch.object(asks, "time", types.SimpleNamespace(time=lambda: now)):
+                self.adapter._incoming_cleanup = asyncio.create_task(self.adapter._expire_incoming())
+                for _ in range(500):
+                    await asyncio.sleep(0.01)
+                    done = self.adapter._incoming_cleanup_pass
+                    if done is not None and done is not before and done.done():
+                        break
+                self.assertIsNot(self.adapter._incoming_cleanup_pass, before)
+                self.assertTrue(self.adapter._incoming_cleanup_pass.done())
+
+        await expiry_pass(staged_at + asks.STAGED_RETENTION_SECONDS - 5)
+        self.assertTrue(copy.exists())
+        self.assertEqual(self.adapter._asks.staged(submission), [copy.name])
+        await expiry_pass(staged_at + asks.STAGED_RETENTION_SECONDS + 5)
+        self.assertFalse(copy.exists())
+        self.assertIsNone(self.adapter._asks.staged(submission))
+        # The stop cancels and joins the periodic expiry it owns.
+        await self.adapter.disconnect()
+        self.assertIsNone(self.adapter._incoming_cleanup)
+        self.assertIsNone(self.adapter._incoming_cleanup_pass)
+
     async def test_a_message_with_files_reaches_the_runtime_whole_with_its_media(self):
         # Transport fixture; native capture has separate public-runtime tests.
         self.adapter._admit_files = self.adapter.handle_message

@@ -27,6 +27,53 @@ GOOD = {"task": "t_1", "decision": "Allow one more hour to fix backups?",
         "choices": ["Allow one 60-min fix", "Keep paused"], "recommended": 0}
 
 
+def bridge_cards(frames, taken):
+    """The asks the bridge keeps by task after it took `frames` in order, as
+    `held_task_store` projects them: a snapshot's ask keeps the files the
+    bridge stored with the task's previous ask only when it is the same
+    question (`HeldTaskAsk::same_question`: the same bytes, the previous ask
+    not settled), and otherwise has none; a file request
+    (`held_tasks.attachments`) is applied only when its id is in `taken`, its
+    task then holding its files."""
+    cards = {}
+    for frame in frames:
+        if frame["type"] == "held_tasks.snapshot":
+            tasks, replaced, files = frame["tasks"], None, []
+        elif frame["type"] == "held_tasks.attachments" and frame["id"] in taken:
+            tasks, replaced = frame["snapshot"]["tasks"], frame["task"]
+            files = [file["file"] for file in frame["files"]]
+        else:
+            continue
+        kept = {}
+        for task in tasks:
+            ask, old = task.get("ask"), cards.get(task["task"])
+            if ask is None:
+                kept[task["task"]] = None
+                continue
+            ask = {**ask, "attachments": []}
+            if task["task"] == replaced:
+                ask["attachments"] = files
+            elif old is not None and not old.get("settled") and {**old, "attachments": []} == ask:
+                ask["attachments"] = old["attachments"]
+            kept[task["task"]] = ask
+        cards = kept
+    return cards
+
+
+def publications(frames, taken, task="t_1"):
+    """Each question the bridge newly shows for `task` as it takes `frames`
+    in order (`bridge_cards`): every change of the question, which tells the
+    person and leaves an answer given to the one before behind."""
+    shown, published = None, []
+    for end in range(1, len(frames) + 1):
+        card = bridge_cards(frames[:end], taken).get(task)
+        ask = None if card is None else {key: value for key, value in card.items() if key != "attachments"}
+        if ask is not None and ask != shown:
+            published.append(ask)
+        shown = ask
+    return published
+
+
 class Validate(unittest.TestCase):
     def test_a_good_ask_is_kept_as_given(self):
         task, ask = asks.validate(GOOD)
@@ -1440,6 +1487,1046 @@ class BoardRun(unittest.TestCase):
             asyncio.run(run())
         self.assertEqual(self.pokes, 1)
         self.assertEqual(self.kept(), [])
+
+
+class Attachments(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        from test_adapter import _hermes_stand_ins
+        import importlib.util
+        from enclos import protocol
+
+        # Use the real adapter's bridge dispatch with isolated Hermes stand-ins.
+        spec = importlib.util.find_spec("enclos.adapter")
+        adapter_module = importlib.util.module_from_spec(spec)
+        with mock.patch.dict(sys.modules, _hermes_stand_ins()):
+            spec.loader.exec_module(adapter_module)
+        self.protocol = protocol
+        self.adapter_module = adapter_module
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.socket = str(self.root / "main.sock")
+        Path(self.socket).touch()
+        self.media = self.root / "media"
+        self.entries = {"main": [entry(**{held_tasks.HOLD: 7}, decision_owner="person", waits_on="person")]}
+        self.frames = []
+        self.failure = None
+        self.on_baseline = None
+        self.notices = []
+        adapter = self.adapter = mock.Mock()
+        adapter.name = "enclos"
+        adapter._agent = "main"
+        adapter._path = self.socket
+        adapter._loop = asyncio.get_running_loop()
+        adapter._asks = asks.Asks(self.socket + ".held-asks.json")
+        adapter._held = asks.AttachmentManager("main", self.write, board=Board(self.entries))
+        adapter._held.board.current = True
+        adapter._held.asks = adapter._asks
+        adapter._held.bridge_supports = adapter._held.decision_snapshots = True
+        # Noted beside the socket as the adapter notes it, for board runs.
+        adapter._held.files_marker = self.socket + ".held-files"
+        adapter._held.files_supported = adapter._asks.episodes = True
+        adapter._routines.home_channel = "profile-home"
+        adapter.build_source.side_effect = lambda **fields: fields
+        adapter.handle_message = mock.AsyncMock(side_effect=self.notices.append)
+
+        async def failure(*args):
+            await adapter_module.EnclosAdapter._held_file_failure(adapter, *args)
+
+        adapter._held_file_failure = failure
+        adapter._questions.refused = mock.AsyncMock()
+        adapter._questions.outbox_freed = mock.AsyncMock()
+        adapter._outbox.acknowledge.return_value = False
+        adapter._outbox.set_aside.return_value = False
+        self.ctx = Context()
+        self.gateway = Context()
+        asks.register(self.ctx, [], lambda: "main", lambda: self.socket, lambda: adapter._held.board)
+        asks.register(self.gateway, [adapter], lambda: "main")
+        self.paths = []
+        for name in ("third.txt", "first.txt", "fourth.txt", "second.txt"):
+            path = self.root / name
+            path.write_text(name)
+            self.paths.append(str(path))
+
+    def call(self, files, ctx=None, **changes):
+        return json.loads((ctx or self.ctx).tools["enclos_ask_person"][0]({**GOOD, **changes, "files": files}))
+
+    def status(self, submission):
+        return json.loads(self.ctx.tools["enclos_ask_status"][0]({"submission_id": submission}))
+
+    def staged(self):
+        return sorted(self.media.glob("*"))
+
+    def current(self):
+        return self.adapter._asks.attach(self.entries["main"], prune=False)[0].get("ask")
+
+    async def reply(self, of, error=None):
+        reply = (self.protocol.ack(of) if error is None else self.protocol.error("bad_message", error, of))
+        await self.adapter_module.EnclosAdapter._on_line(self.adapter, self.protocol.encode_line(reply))
+
+    async def write(self, frame):
+        self.frames.append(frame)
+        if frame["type"] == "held_tasks.snapshot":
+            if self.on_baseline:
+                self.on_baseline()
+            await self.reply(frame["id"])
+        else:
+            # An unrelated refusal cannot complete this request.
+            await self.reply("unrelated", "File 1: unrelated rejection")
+            if self.failure == "silent":
+                pass          # The bridge is still taking it in.
+            elif self.failure != "disconnect":
+                await self.reply(frame["id"], self.failure)
+            else:
+                self.adapter._held.stop()
+        return True
+
+    async def test_ordered_zero_to_four_replaces_the_full_list(self):
+        for count in (1, 2, 3, 4, 0):
+            with self.subTest(count=count):
+                prior = self.current()
+                result = self.call(self.paths[:count], ctx=self.gateway if count == 1 else self.ctx)
+                sub = result["submission_id"]
+                self.assertIn("delivery is not confirmed", result["message"])
+                self.assertEqual(self.status(sub)["status"], "queued")
+                self.assertEqual(self.current(), prior)
+                self.assertEqual(len(self.staged()), count)
+                await asks.apply_kept(self.adapter)
+                self.assertEqual(self.status(sub)["status"], "applied")
+                baseline, update = self.frames[-2:]
+                self.assertEqual(update["type"], "held_tasks.attachments")
+                self.assertEqual(update["base_revision"], baseline["revision"])
+                self.assertEqual(update["snapshot"]["revision"], baseline["revision"] + 1)
+                self.assertEqual(baseline["tasks"][0].get("ask"), prior)
+                self.assertEqual(baseline["tasks"][0].get("decision_owner"),
+                                 self.entries["main"][0].get("decision_owner") if prior is None else "person")
+                self.assertEqual(baseline["tasks"][0]["episode"],
+                                 {"id": "e:7", "started_at": 100, "reminder_eligible": False})
+                self.assertEqual(update["snapshot"]["tasks"][0]["ask"], self.current())
+                self.assertEqual([file["name"] for file in update["files"]],
+                                 [Path(path).name for path in self.paths[:count]])
+                self.assertTrue(all(file["status"] == "ready" for file in update["files"]))
+                self.assertEqual(self.staged(), [])
+                self.assertEqual(self.notices, [])
+
+    async def test_refused_inputs_keep_prior_question_and_remove_all_staging(self):
+        self.adapter._asks.put("t_1", 100, {"decision": "Earlier?", "blocked": "Earlier", "choices": []}, hold=7)
+        prior = self.current()
+        large = self.root / "large"
+        with large.open("wb") as file:
+            file.truncate(asks.MAX_FILE_BYTES + 1)
+        for files, reason in ((self.paths + self.paths[:1], "at most 4"),
+                              ([self.paths[0], str(self.root / "missing")], "'missing': missing"),
+                              ([self.paths[0], str(large)], "'large': larger than 25 MiB")):
+            with self.subTest(reason=reason):
+                self.assertIn(reason, self.call(files)["error"])
+                self.assertEqual(self.staged(), [])
+        original_open = os.open
+
+        def read_denied(path, *args):
+            if path == self.paths[1]:
+                raise PermissionError
+            return original_open(path, *args)
+
+        with mock.patch.object(asks.os, "open", side_effect=read_denied):
+            self.assertIn("'first.txt': could not be read", self.call(self.paths[:2])["error"])
+        self.assertEqual(self.staged(), [])
+        with mock.patch.object(asks.os, "fsync", side_effect=[None, OSError("disk full")]):
+            self.assertIn("'first.txt': could not be saved", self.call(self.paths[:2])["error"])
+        self.assertEqual(self.staged(), [])
+        with mock.patch.object(asks.drops, "put", side_effect=OSError("queue write failed")):
+            self.assertIn("No new question was sent", self.call(self.paths[:2])["error"])
+        self.assertEqual(self.staged(), [])
+        await asks.apply_kept(self.adapter)
+        self.assertEqual(self.frames, [])
+        self.assertEqual(self.current(), prior)
+
+    async def test_growth_while_reading_is_bounded_and_partial_copy_is_removed(self):
+        path = self.paths[0]
+        real_fstat = os.fstat
+
+        def grow(fd):
+            info = real_fstat(fd)
+            with open(path, "ab") as file:
+                file.truncate(asks.MAX_FILE_BYTES + 1)
+            return info
+
+        with mock.patch.object(asks.os, "fstat", side_effect=grow):
+            self.assertIn("larger than 25 MiB", self.call([path])["error"])
+        self.assertEqual(self.staged(), [])
+        self.assertEqual(self.frames, [])
+
+    async def test_old_bridge_uses_exact_warning_and_removes_copies(self):
+        self.adapter._held.files_supported = self.adapter._asks.episodes = False
+        sub = self.call(self.paths[:2], blocked="x" * asks.MAX_BLOCKED_CHARS)["submission_id"]
+        await asks.apply_kept(self.adapter)
+        self.assertEqual(self.status(sub)["status"], "applied")
+        blocked = self.current()["blocked"]
+        self.assertEqual(blocked.splitlines()[0], "Files cannot be shown with this question.")
+        self.assertEqual(len(blocked), asks.MAX_BLOCKED_CHARS)
+        self.assertEqual(self.frames, [])
+        self.assertEqual(self.staged(), [])
+
+    async def test_hold_replacement_after_baseline_refuses_without_submitting_files(self):
+        sub = self.call(self.paths)["submission_id"]
+
+        def replace():
+            self.entries["main"] = [entry(**{held_tasks.HOLD: 8})]
+            self.adapter._asks.put("t_1", 100, {"decision": "New hold?", "blocked": "New", "choices": []}, hold=8)
+
+        self.on_baseline = replace
+        await asks.apply_kept(self.adapter)
+        self.assertEqual(self.status(sub)["status"], "refused")
+        # No file request. The next ordinary report follows the new hold.
+        self.assertEqual([frame["type"] for frame in self.frames], ["held_tasks.snapshot"])
+        await self.adapter._held.refresh(force=True)
+        self.assertEqual(self.frames[1]["tasks"][0]["ask"]["decision"], "New hold?")
+        self.assertEqual(self.frames[1]["tasks"][0]["episode"]["id"], "e:8")
+        self.assertEqual(self.current()["decision"], "New hold?")
+        self.assertEqual(self.staged(), [])
+
+    async def test_correlated_bridge_error_preserves_prior_and_reports_failure(self):
+        self.call(self.paths[:1])
+        await asks.apply_kept(self.adapter)
+        prior = self.current()
+        self.entries["main"][0][held_tasks.WOKEN] = True
+        await self.adapter._held.refresh(force=True)
+        normal = self.frames[-1]["tasks"]
+        before = len(self.frames)
+        sub = self.call(self.paths[:2], decision="Replace?")["submission_id"]
+        self.failure = "File 2: staged file was not found."
+        await asks.apply_kept(self.adapter)
+        self.assertEqual(self.status(sub)["status"], "refused")
+        self.assertIn(self.failure, self.status(sub)["message"])
+        self.assertEqual(len(self.notices), 1)
+        event = self.notices[0]
+        self.assertEqual(event.source["chat_id"], "profile-home")
+        self.assertEqual(event.message_id, sub)
+        self.assertIn("Failed to publish the question. " + self.failure, event.text)
+        self.assertFalse(event.allow_gateway_control)
+        self.assertEqual(self.current(), prior)
+        self.assertEqual(self.staged(), [])
+        baseline, request = self.frames[before:]
+        self.assertEqual(baseline["tasks"], normal)
+        self.assertEqual(request["type"], "held_tasks.attachments")
+        self.assertTrue(self.entries["main"][0][held_tasks.WOKEN])
+
+    async def test_reconnect_after_commit_replays_before_reporting(self):
+        await self.check_reconnect(committed=True)
+
+    async def test_reconnect_before_commit_reports_the_prior_question_after_refusal(self):
+        await self.check_reconnect(committed=False)
+
+    async def test_restart_after_commit_replays_before_reporting(self):
+        # A full frame can be larger than an ordinary queued ask record.
+        for i in range(10):
+            task = entry(f"other/t_large_{i}", 101, **{held_tasks.HOLD: 100 + i})
+            task["reason"] = "r" * held_tasks.MAX_REASON_CHARS
+            self.entries["main"].append(task)
+        await self.check_reconnect(committed=True, restart=True)
+
+    async def check_reconnect(self, committed, restart=False):
+        prior, sub, request = await self.uncertain_replacement()
+        if restart:
+            self.assertGreater(len(self.protocol.encode_line(request)), asks.drops.MAX_BYTES)
+        taken, files = self.published_files()
+        asked = request["snapshot"]["tasks"][0]["ask"]
+        if committed:
+            taken.add(request["id"])
+            files = [file["file"] for file in request["files"]]
+        self.adapter._held.stop()
+        await asyncio.sleep(0)
+        if restart:
+            self.adapter._asks = asks.Asks(self.socket + ".held-asks.json")
+            self.adapter._held = asks.AttachmentManager("main", self.write, board=Board(self.entries))
+            self.adapter._held.board.current = True
+            self.adapter._held.asks = self.adapter._asks
+            self.adapter._held.bridge_supports = self.adapter._held.decision_snapshots = True
+            self.adapter._held.files_supported = self.adapter._asks.episodes = True
+        self.adapter._held.restore_submissions(self.socket)
+        before = len(self.frames)
+        await self.adapter._held.refresh(force=True)
+        self.assertEqual(self.frames[before:], [])
+        self.failure = None if committed else "The held task changed."
+        await asks.apply_kept(self.adapter)
+        self.assertEqual(self.frames[before:], [request])
+        self.assertEqual(self.status(sub)["status"], "applied" if committed else "refused")
+        self.assertEqual(self.staged(), [])
+        expected = asked if committed else prior
+        self.assertEqual(self.current(), expected)
+        await self.adapter._held.refresh(force=True)
+        self.assertEqual(self.frames[before + 1]["tasks"][0]["ask"], expected)
+        self.assertEqual(bridge_cards(self.frames, taken)["t_1"], {**expected, "attachments": files})
+        self.assertEqual(publications(self.frames, taken), [prior, asked] if committed else [prior])
+
+    async def test_an_unknown_outcome_is_refused_rather_than_sent_again_with_other_text(self):
+        prior = {"decision": "Earlier?", "blocked": "Earlier", "choices": []}
+        self.adapter._asks.put("t_1", 100, prior, hold=7)
+        prior = self.current()
+        sub = self.call(self.paths[:1], decision="Replace?")["submission_id"]
+        self.failure = "disconnect"
+        await asks.apply_kept(self.adapter)
+        self.assertEqual(self.status(sub)["status"], "sending")
+        asked = self.frames[-1]["snapshot"]["tasks"][0]["ask"]
+        # The bridge comes back unable to show files: the question already
+        # sent cannot gain the line saying so, so it is not sent again.
+        self.failure = None
+        self.adapter._held.files_supported = self.adapter._asks.episodes = False
+        await asks.apply_kept(self.adapter)
+        self.assertEqual(self.status(sub)["status"], "refused")
+        self.assertIn("cannot be changed", self.status(sub)["message"])
+        self.assertEqual(len(self.notices), 1)
+        self.assertIn("cannot be changed", self.notices[0].text)
+        self.assertEqual(self.current(), prior)
+        self.assertEqual(self.staged(), [])
+        self.assertEqual([frame["type"] for frame in self.frames].count("held_tasks.attachments"), 1)
+        for frame in self.frames:
+            for task in frame["snapshot"]["tasks"] if frame["type"] == "held_tasks.attachments" else frame["tasks"]:
+                self.assertIn(task["ask"], (prior, asked))
+
+    async def test_bridge_support_gained_or_lost_never_changes_an_open_question(self):
+        sub = self.call(self.paths[:1], decision="With a file?")["submission_id"]
+        await asks.apply_kept(self.adapter)
+        self.assertEqual(self.status(sub)["status"], "applied")
+        request = self.frames[-1]
+        published = request["snapshot"]["tasks"][0]["ask"]
+        self.assertEqual(published, self.current())
+        # The bridge reconnects without file support, then with it again: the
+        # question reads the same each time, so the bridge keeps it (and any
+        # answer given to it) as the same question.
+        for supported in (False, True):
+            with self.subTest(supported=supported):
+                self.adapter._held.files_supported = self.adapter._asks.episodes = supported
+                self.adapter._held.stop()
+                before = len(self.frames)
+                await self.adapter._held.refresh()
+                self.assertEqual(self.frames[before]["tasks"][0]["ask"], published)
+                restarted = asks.Asks(self.socket + ".held-asks.json")
+                restarted.episodes = supported
+                self.assertEqual(restarted.attach(self.entries["main"], prune=False)[0]["ask"], published)
+        self.assertEqual(bridge_cards(self.frames, {request["id"]})["t_1"],
+                         {**published, "attachments": [file["file"] for file in request["files"]]})
+        # Asked while the bridge cannot show files, the line is fixed with the
+        # question then, and stays when the bridge later can.
+        self.adapter._held.files_supported = self.adapter._asks.episodes = False
+        legacy = self.call(self.paths[1:2], decision="Without its file?")["submission_id"]
+        await asks.apply_kept(self.adapter)
+        self.assertEqual(self.status(legacy)["status"], "applied")
+        warned = self.current()
+        self.assertEqual(warned["blocked"].splitlines()[0], asks.LEGACY_FILES_WARNING)
+        for supported in (True, False):
+            with self.subTest(warned=supported):
+                self.adapter._held.files_supported = self.adapter._asks.episodes = supported
+                self.adapter._held.stop()
+                before = len(self.frames)
+                await self.adapter._held.refresh()
+                self.assertEqual(self.frames[before]["tasks"][0]["ask"], warned)
+
+    async def test_an_answered_file_question_is_reported_unchanged_after_its_replacement_fails(self):
+        """Security's answer-retention case: a question published with a file
+        and answered on the bridge, then replacements the bridge refuses or
+        whose outcome is unknown. Every later report carries the published
+        question byte for byte, which the bridge reads as the same question,
+        keeping its answer and its file."""
+        first = self.call(self.paths[:1], decision="With a file?")["submission_id"]
+        await asks.apply_kept(self.adapter)
+        self.assertEqual(self.status(first)["status"], "applied")
+        request = self.frames[-1]
+        published = self.current()
+        refused = self.call(self.paths[1:2], decision="Replace?")["submission_id"]
+        self.failure = "File 1: staged file was not found."
+        await asks.apply_kept(self.adapter)
+        self.assertEqual(self.status(refused)["status"], "refused")
+        unknown = self.call(self.paths[2:3], decision="Replace again?")["submission_id"]
+        self.failure = "disconnect"
+        await asks.apply_kept(self.adapter)
+        self.assertEqual(self.status(unknown)["status"], "sending")
+        self.entries["main"].append(entry("other/t_2", 101, **{held_tasks.HOLD: 9}))
+        self.adapter._asks.put("other/t_2", 101, {"decision": "Unrelated?", "blocked": "Other", "choices": []},
+                               hold=9)
+        before = len(self.frames)
+        await self.adapter._held.refresh()
+        self.assertEqual(self.frames[before:], [])
+        self.failure = "The held task changed."
+        await asks.apply_kept(self.adapter)
+        self.assertEqual(self.status(unknown)["status"], "refused")
+        self.assertEqual(self.frames[before]["type"], "held_tasks.attachments")
+        await self.adapter._held.refresh()
+        sent = {task["task"]: task.get("ask") for task in self.frames[before + 1]["tasks"]}
+        self.assertEqual(sent["t_1"], published)
+        self.assertEqual(sent["other/t_2"]["decision"], "Unrelated?")
+        self.assertEqual(bridge_cards(self.frames, {request["id"]})["t_1"],
+                         {**published, "attachments": [file["file"] for file in request["files"]]})
+        restarted = asks.Asks(self.socket + ".held-asks.json")
+        restarted.episodes = True
+        self.assertEqual(restarted.attach(self.entries["main"], prune=False)[0]["ask"], published)
+
+    async def test_other_queued_asks_progress_while_a_file_result_is_pending(self):
+        prior, sub, request = await self.uncertain_replacement()
+        self.entries["main"].append(entry("other/t_2", 101, **{held_tasks.HOLD: 9}))
+        other = json.loads(self.ctx.tools["enclos_ask_person"][0](
+            {**GOOD, "task": "other/t_2", "decision": "Second?"}))["submission_id"]
+        later = self.call(self.paths[:2], decision="Again?")["submission_id"]
+        before = len(self.frames)
+        await asks.apply_kept(self.adapter)
+        await self.adapter._held.refresh(force=True)
+        self.assertEqual(self.frames[before:], [])
+        self.assertEqual(self.status(other)["status"], "applied")
+        self.assertEqual(self.status(later)["status"], "queued")
+        self.assertEqual(self.current(), prior)
+        await self.reply(request["id"])
+        await asyncio.sleep(0)
+        await asks.apply_kept(self.adapter)
+        self.assertEqual(self.status(sub)["status"], "applied")
+        self.assertEqual(self.status(later)["status"], "queued")
+        await self.adapter._held.refresh(force=True)
+        tasks = {item["task"]: item for item in self.frames[before]["tasks"]}
+        self.assertEqual(tasks["t_1"]["ask"], request["snapshot"]["tasks"][0]["ask"])
+        self.assertEqual(tasks["other/t_2"]["ask"]["decision"], "Second?")
+        self.failure = None
+        await asks.apply_kept(self.adapter)
+        self.assertEqual(self.status(later)["status"], "applied")
+        self.assertEqual(self.current()["decision"], "Again?")
+
+    async def test_timeout_keeps_staged_copies_until_the_late_correlated_reply(self):
+        sub = self.call(self.paths[:2])["submission_id"]
+        staged = self.staged()
+        self.failure = "silent"
+        with mock.patch.object(asks, "_REPLY_SECONDS", 0.05):
+            await asks.apply_kept(self.adapter)
+        self.assertEqual(self.status(sub)["status"], "sending")
+        request = self.frames[-1]
+        self.assertEqual(request["type"], "held_tasks.attachments")
+        # Delayed intake: the bridge opens the copies after the plugin gave up waiting.
+        self.assertEqual(self.staged(), staged)
+        for file in request["files"]:
+            self.assertEqual((self.media / file["file"]).read_text(), file["name"])
+        # While its correlated result may still come, it is not sent again.
+        await asks.apply_kept(self.adapter)
+        self.assertEqual(self.staged(), staged)
+        self.assertEqual(self.status(sub)["status"], "sending")
+        # The bridge's correlated answer comes late, on the same connection,
+        # before any report could have replaced what it took.
+        await self.reply(request["id"])
+        await asyncio.sleep(0)
+        self.assertEqual(self.staged(), [])
+        await asks.apply_kept(self.adapter)
+        self.assertEqual(self.status(sub)["status"], "applied")
+        self.assertEqual(self.current(), request["snapshot"]["tasks"][0]["ask"])
+        self.assertEqual(self.notices, [])
+        self.assertEqual(self.staged(), [])
+        self.assertEqual([frame["type"] for frame in self.frames].count("held_tasks.attachments"), 1)
+
+    async def test_disconnect_keeps_staged_copies_for_the_bounded_retention_only(self):
+        started = time.time()
+        sub = self.call(self.paths[:1])["submission_id"]
+        staged = self.staged()
+        self.failure = "disconnect"
+        await asks.apply_kept(self.adapter)
+        self.assertEqual(self.status(sub)["status"], "sending")
+        # No correlated answer can come on the closed connection; the copy
+        # stays while the bridge may still be taking it in, and for the same
+        # submission sent again, which keeps the bound of the first sending.
+        self.assertEqual(self.staged(), staged)
+        with mock.patch.object(asks.time, "time", return_value=started + asks.STAGED_RETENTION_SECONDS - 5):
+            await asks.apply_kept(self.adapter)
+        self.assertEqual(self.staged(), staged)
+        self.assertEqual([frame["type"] for frame in self.frames].count("held_tasks.attachments"), 2)
+        # Expiry releases the file but the remaining frame can still resolve
+        # a commit, since a replay acknowledgement needs no staged copy.
+        self.failure = None
+        with mock.patch.object(asks.time, "time", return_value=started + asks.STAGED_RETENTION_SECONDS + 5):
+            asks.sweep_staged(self.adapter)
+            self.assertEqual(self.staged(), [])
+            await asks.apply_kept(self.adapter)
+        self.assertEqual(self.status(sub)["status"], "applied")
+        self.assertEqual(self.notices, [])
+        requests = [frame for frame in self.frames if frame["type"] == "held_tasks.attachments"]
+        self.assertEqual(len(requests), 3)
+        self.assertEqual(requests, [requests[0]] * 3)
+
+    async def test_failed_staged_deletion_stays_tracked_until_a_later_sweep(self):
+        sub = self.call(self.paths[:1])["submission_id"]
+        staged = self.staged()
+        record = Path(self.socket + ".held-asks.json")
+        original_unlink = os.unlink
+        denied = []
+
+        def unlink_denied(path, *args, **kwargs):
+            if Path(path).parent == self.media:
+                denied.append(path)
+                raise PermissionError("transient")
+            return original_unlink(path, *args, **kwargs)
+
+        started = time.time()
+        # The correlated ack releases the copy, but its deletion fails for this pass.
+        with mock.patch.object(asks.os, "unlink", side_effect=unlink_denied):
+            await asks.apply_kept(self.adapter)
+        self.assertEqual(self.status(sub)["status"], "applied")
+        self.assertTrue(denied)
+        self.assertEqual(self.staged(), staged)
+        self.assertIn("\nstaged:" + sub, json.loads(record.read_text()))
+        # Before the bound nothing retries it; at the bound the sweep does.
+        with mock.patch.object(asks.time, "time", return_value=started + asks.STAGED_RETENTION_SECONDS - 5):
+            await asks.apply_kept(self.adapter)
+        self.assertEqual(self.staged(), staged)
+        self.assertIn("\nstaged:" + sub, json.loads(record.read_text()))
+        with mock.patch.object(asks.time, "time", return_value=started + asks.STAGED_RETENTION_SECONDS + 5):
+            await asks.apply_kept(self.adapter)
+        self.assertEqual(self.staged(), [])
+        self.assertNotIn("\nstaged:" + sub, json.loads(record.read_text()))
+
+    def unlink_denied(self):
+        """Every removal of a staged copy fails with PermissionError while patched."""
+        original_unlink = os.unlink
+
+        def unlink(path, *args, **kwargs):
+            if Path(path).parent == self.media:
+                raise PermissionError("transient")
+            return original_unlink(path, *args, **kwargs)
+
+        return mock.patch.object(asks.os, "unlink", side_effect=unlink)
+
+    async def assert_copies_tracked_until_the_sweep(self, sub, staged, started):
+        """`sub`'s queue record is gone but its copies, whose removal failed,
+        stay recorded, count against the staging budget, and are removed by
+        the expiry sweep at the bound."""
+        record = Path(self.socket + ".held-asks.json")
+        folder = Path(asks.drops.folder(self.socket, "asks"))
+        self.assertFalse(list(folder.glob(sub + asks.drops.SUBMISSION_SUFFIX)))
+        self.assertEqual(self.staged(), staged)
+        self.assertEqual(sorted(self.adapter._asks.staged(sub)), sorted(path.name for path in staged))
+        with mock.patch.object(asks, "MAX_STAGED_FILES", len(staged)):
+            self.assertIn("local limit", self.call(self.paths[:1])["error"])
+        self.assertEqual(self.staged(), staged)
+        with mock.patch.object(asks.time, "time", return_value=started + asks.STAGED_RETENTION_SECONDS - 5):
+            asks.sweep_staged(self.adapter)
+        self.assertEqual(self.staged(), staged)
+        with mock.patch.object(asks.time, "time", return_value=started + asks.STAGED_RETENTION_SECONDS + 5):
+            asks.sweep_staged(self.adapter)
+        self.assertEqual(self.staged(), [])
+        self.assertNotIn("\nstaged:" + sub, json.loads(record.read_text()))
+
+    async def test_failed_deletion_after_the_legacy_fallback_stays_tracked(self):
+        self.adapter._held.files_supported = self.adapter._asks.episodes = False
+        sub = self.call(self.paths[:2])["submission_id"]
+        staged = self.staged()
+        started = time.time()
+        with self.unlink_denied():
+            await asks.apply_kept(self.adapter)
+        self.assertEqual(self.status(sub)["status"], "applied")
+        self.assertEqual(self.current()["blocked"].splitlines()[0], asks.LEGACY_FILES_WARNING)
+        await self.assert_copies_tracked_until_the_sweep(sub, staged, started)
+
+    async def test_failed_deletion_that_cannot_be_recorded_keeps_the_queue_record(self):
+        self.adapter._held.files_supported = self.adapter._asks.episodes = False
+        sub = self.call(self.paths[:1])["submission_id"]
+        drop = Path(asks.drops.folder(self.socket, "asks")) / (sub + asks.drops.SUBMISSION_SUFFIX)
+        with self.unlink_denied(), mock.patch.object(asks.Asks, "retain_staged", side_effect=OSError("disk full")):
+            await asks.apply_kept(self.adapter)
+        self.assertEqual(self.status(sub)["status"], "applied")
+        # The queued record still names the copy, for the budget and the next pass.
+        self.assertTrue(drop.exists())
+        self.assertEqual(len(self.staged()), 1)
+        await asks.apply_kept(self.adapter)
+        self.assertFalse(drop.exists())
+        self.assertEqual(self.staged(), [])
+        self.assertIsNone(self.adapter._asks.staged(sub))
+        self.assertEqual(self.status(sub)["status"], "applied")
+
+    async def test_failed_deletion_after_a_refusal_before_publication_stays_tracked(self):
+        sub = self.call(self.paths[:2])["submission_id"]
+        staged = self.staged()
+
+        def replace():
+            self.entries["main"] = [entry(**{held_tasks.HOLD: 8})]
+
+        self.on_baseline = replace
+        started = time.time()
+        with self.unlink_denied():
+            await asks.apply_kept(self.adapter)
+        self.assertEqual(self.status(sub)["status"], "refused")
+        self.assertEqual([frame["type"] for frame in self.frames], ["held_tasks.snapshot"])
+        self.entries["main"] = [entry(**{held_tasks.HOLD: 7}, decision_owner="person", waits_on="person")]
+        await self.assert_copies_tracked_until_the_sweep(sub, staged, started)
+
+    async def test_failed_deletion_after_a_correlated_rejection_stays_tracked(self):
+        sub = self.call(self.paths[:2])["submission_id"]
+        staged = self.staged()
+        self.failure = "File 2: staged file was not found."
+        started = time.time()
+        with self.unlink_denied():
+            await asks.apply_kept(self.adapter)
+        self.assertEqual(self.status(sub)["status"], "refused")
+        self.assertEqual([frame["type"] for frame in self.frames],
+                         ["held_tasks.snapshot", "held_tasks.attachments"])
+        await self.assert_copies_tracked_until_the_sweep(sub, staged, started)
+
+    async def test_deferred_file_ask_does_not_block_unrelated_queued_asks(self):
+        self.entries["main"].append(entry("other/t_2", 101, **{held_tasks.HOLD: 9}))
+        files = self.call(self.paths[:1])["submission_id"]
+        later = json.loads(self.ctx.tools["enclos_ask_person"][0]({**GOOD, "decision": "After the files?"}))
+        unrelated = json.loads(self.ctx.tools["enclos_ask_person"][0](
+            {**GOOD, "task": "other/t_2", "decision": "Unrelated?"}))
+        # A partial board reading defers the file ask, which needs a complete one.
+        self.adapter._held.board.current = False
+        for _ in range(3):
+            await asks.apply_kept(self.adapter)
+        self.assertEqual(self.status(files)["status"], "deferred")
+        self.assertEqual(self.status(unrelated["submission_id"])["status"], "applied")
+        # The same task's later ask keeps its place behind the file ask.
+        self.assertEqual(self.status(later["submission_id"])["status"], "queued")
+        self.assertEqual(self.frames, [])
+        self.assertIsNone(self.current())
+        # Recovery: a complete reading publishes the files, then the later ask.
+        self.adapter._held.board.current = True
+        await asks.apply_kept(self.adapter)
+        self.assertEqual(self.status(files)["status"], "applied")
+        self.assertEqual(self.frames[-1]["type"], "held_tasks.attachments")
+        self.assertEqual(self.current()["decision"], GOOD["decision"])
+        await asks.apply_kept(self.adapter)
+        self.assertEqual(self.status(later["submission_id"])["status"], "applied")
+        self.assertEqual(self.current()["decision"], "After the files?")
+        self.assertEqual(self.staged(), [])
+
+    async def test_deferred_file_ask_does_not_starve_another_tasks_file_ask(self):
+        self.entries["main"].append(entry("other/t_2", 101, **{held_tasks.HOLD: 9},
+                                          decision_owner="person", waits_on="person"))
+        first = self.call(self.paths[:1])["submission_id"]
+        later = json.loads(self.ctx.tools["enclos_ask_person"][0]({**GOOD, "decision": "After the files?"}))
+        second = self.call(self.paths[1:2], task="other/t_2", decision="Other files?")["submission_id"]
+        # A complete reading shows the first task without a usable hold ID,
+        # so its file ask defers on every pass; the other task's hold is valid.
+        del self.entries["main"][0][held_tasks.HOLD]
+        for _ in range(3):
+            await asks.apply_kept(self.adapter)
+        self.assertEqual(self.status(first)["status"], "deferred")
+        self.assertEqual(self.status(later["submission_id"])["status"], "queued")
+        self.assertEqual(self.status(second)["status"], "applied")
+        published = [frame for frame in self.frames if frame["type"] == "held_tasks.attachments"]
+        self.assertEqual([frame["task"] for frame in published], ["other/t_2"])
+        self.assertEqual(len(self.staged()), 1)
+        # Recovery: the hold ID is readable again; the files publish, then the later ask.
+        self.entries["main"][0][held_tasks.HOLD] = 7
+        await asks.apply_kept(self.adapter)
+        self.assertEqual(self.status(first)["status"], "applied")
+        self.assertEqual(self.frames[-1]["type"], "held_tasks.attachments")
+        self.assertEqual(self.frames[-1]["task"], "t_1")
+        self.assertEqual(self.current()["decision"], GOOD["decision"])
+        await asks.apply_kept(self.adapter)
+        self.assertEqual(self.status(later["submission_id"])["status"], "applied")
+        self.assertEqual(self.current()["decision"], "After the files?")
+        self.assertEqual(self.staged(), [])
+
+    async def test_a_clock_set_back_never_expires_staged_copies_early(self):
+        sub = self.call(self.paths[:1])["submission_id"]
+        staged = self.staged()
+        self.failure = "disconnect"
+        await asks.apply_kept(self.adapter)
+        self.assertEqual(self.status(sub)["status"], "sending")
+        # Just staged, then the wall clock is set back by more than the retention.
+        back = time.time() - asks.STAGED_RETENTION_SECONDS - 5
+        with mock.patch.object(asks.time, "time", return_value=back):
+            await asks.apply_kept(self.adapter)
+            self.assertEqual(self.adapter._asks.expired_staged(back), [])
+        self.assertEqual(self.staged(), staged)
+        with mock.patch.object(asks.time, "time", return_value=back + asks.STAGED_RETENTION_SECONDS - 5):
+            await asks.apply_kept(self.adapter)
+        self.assertEqual(self.staged(), staged)
+        # Not kept until the clock catches up with the record: at most the
+        # retention from when the set-back clock was first seen.
+        with mock.patch.object(asks.time, "time", return_value=back + asks.STAGED_RETENTION_SECONDS + 5):
+            await asks.apply_kept(self.adapter)
+        self.assertEqual(self.staged(), [])
+
+    def drain(self, error=None, written=None):
+        """The bridge answers the file request before its write ends; the
+        write then drains past the reply wait, or ends `written`."""
+        sent = self.write
+
+        async def write(frame):
+            if frame["type"] != "held_tasks.attachments":
+                return await sent(frame)
+            self.frames.append(frame)
+            await self.reply(frame["id"], error)
+            if written is not None:
+                return written
+            await asyncio.sleep(10)
+            return True
+
+        self.adapter._held.write = write
+
+    async def test_a_correlated_ack_while_the_write_drains_is_honored(self):
+        for written in (None, False):      # the write times out, or ends unconfirmed
+            with self.subTest(written=written):
+                sub = self.call(self.paths[:2], decision=f"Drained {written}?")["submission_id"]
+                self.drain(written=written)
+                with mock.patch.object(asks, "_REPLY_SECONDS", 0.05):
+                    await asks.apply_kept(self.adapter)
+                self.assertEqual(self.status(sub)["status"], "applied")
+                self.assertEqual(self.current()["decision"], f"Drained {written}?")
+                self.assertEqual(self.staged(), [])
+                self.assertEqual(self.notices, [])
+                self.assertEqual(self.adapter._held._file_replies, {})
+
+    async def test_a_correlated_error_while_the_write_drains_is_honored(self):
+        self.adapter._asks.put("t_1", 100, {"decision": "Earlier?", "blocked": "Earlier", "choices": []}, hold=7)
+        prior = self.current()
+        for count, written in enumerate((None, False), 1):
+            with self.subTest(written=written):
+                sub = self.call(self.paths[:2], decision="Replace?")["submission_id"]
+                self.drain("File 2: staged file was not found.", written)
+                with mock.patch.object(asks, "_REPLY_SECONDS", 0.05):
+                    await asks.apply_kept(self.adapter)
+                self.assertEqual(self.status(sub)["status"], "refused")
+                self.assertIn("staged file was not found", self.status(sub)["message"])
+                self.assertEqual(len(self.notices), count)
+                self.assertEqual(self.current(), prior)
+                self.assertEqual(self.staged(), [])
+                self.assertEqual(self.adapter._held._file_replies, {})
+
+    async def uncertain_replacement(self):
+        """A question published with a file, then a replacement the bridge
+        has not answered when the wait ends: the published question, the
+        replacement's submission and its request. Reports wait for the result."""
+        first = self.call(self.paths[:1], decision="With a file?")["submission_id"]
+        await asks.apply_kept(self.adapter)
+        self.assertEqual(self.status(first)["status"], "applied")
+        published = self.frames[-1]["snapshot"]["tasks"][0]["ask"]
+        self.assertEqual(published, self.current())
+        sub = self.call(self.paths[1:2], decision="Replace?")["submission_id"]
+        self.failure = "silent"
+        with mock.patch.object(asks, "_REPLY_SECONDS", 0.05):
+            await asks.apply_kept(self.adapter)
+        self.assertEqual(self.status(sub)["status"], "sending")
+        request = self.frames[-1]
+        self.assertEqual(request["type"], "held_tasks.attachments")
+        before = len(self.frames)
+        await self.adapter._held.refresh(force=True)
+        self.assertEqual(self.frames[before:], [])
+        return published, sub, request
+
+    def published_files(self):
+        """The bridge took the first file request, and no other."""
+        first = next(frame for frame in self.frames if frame["type"] == "held_tasks.attachments")
+        return {first["id"]}, [file["file"] for file in first["files"]]
+
+    async def test_a_late_correlated_rejection_keeps_the_question_with_its_files(self):
+        published, sub, request = await self.uncertain_replacement()
+        taken, files = self.published_files()
+        # The bridge refuses the replacement, late but on the same connection.
+        await self.reply(request["id"], "File 1: staged file was not found.")
+        await asyncio.sleep(0)
+        self.assertEqual(self.staged(), [])
+        await asks.apply_kept(self.adapter)
+        self.assertEqual(self.status(sub)["status"], "refused")
+        self.assertIn("staged file was not found", self.status(sub)["message"])
+        self.assertEqual(len(self.notices), 1)
+        # Every report carries the question exactly as published, so the
+        # bridge reads it as the same question and keeps its file.
+        before = len(self.frames)
+        await self.adapter._held.refresh(force=True)
+        self.assertEqual(self.frames[before]["tasks"][0]["ask"], published)
+        self.assertEqual(bridge_cards(self.frames, taken)["t_1"], {**published, "attachments": files})
+        self.assertEqual(self.current(), published)
+        self.assertEqual([frame["type"] for frame in self.frames].count("held_tasks.attachments"), 2)
+
+    async def test_a_late_ack_publishes_the_replacement_once_and_keeps_it(self):
+        published, sub, request = await self.uncertain_replacement()
+        asked = request["snapshot"]["tasks"][0]["ask"]
+        taken, files = self.published_files()
+        taken.add(request["id"])
+        # The bridge took the replacement; its ack comes late, and no report
+        # went out meanwhile that could have replaced it there.
+        await self.reply(request["id"])
+        await asyncio.sleep(0)
+        self.assertEqual(self.current(), asked)
+        self.assertEqual(self.staged(), [])
+        self.failure = None
+        await asks.apply_kept(self.adapter)
+        self.assertEqual(self.status(sub)["status"], "applied")
+        self.assertEqual(self.notices, [])
+        # Reports go on, carrying the replacement byte for byte, so the
+        # bridge keeps it, with its file and any answer, as the same question.
+        for _ in range(2):
+            before = len(self.frames)
+            await self.adapter._held.refresh(force=True)
+            self.assertEqual(self.frames[before]["tasks"][0]["ask"], asked)
+        await asks.apply_kept(self.adapter)
+        self.assertEqual([frame["type"] for frame in self.frames].count("held_tasks.attachments"), 2)
+        self.assertEqual(bridge_cards(self.frames, taken)["t_1"],
+                         {**asked, "attachments": [file["file"] for file in request["files"]]})
+        # Each question published once: never reverted, never published again.
+        self.assertEqual(publications(self.frames, taken), [published, asked])
+
+    def queued_question(self, sub):
+        """The question fixed for `sub` when it was admitted, as it is queued."""
+        path = Path(asks.drops.folder(self.socket, "asks")) / (sub + asks.drops.SUBMISSION_SUFFIX)
+        record = json.loads(path.read_text())
+        return record["question"], record["legacy"]
+
+    async def test_the_question_is_fixed_when_asked_not_when_the_queue_drains(self):
+        asked_at = 1_800_000_000.25
+        # Asked in a board run while the bridge can show files; by the time
+        # the queue drains, it cannot.
+        self.assertTrue(asks.files_shown(self.socket))
+        with mock.patch.object(asks.time, "time", return_value=asked_at):
+            shown = self.call(self.paths[:1], decision="Shown with its file?")["submission_id"]
+        question, legacy = self.queued_question(shown)
+        self.assertEqual((question["asked"], legacy), (int(asked_at * 1000), False))
+        self.assertNotIn(asks.LEGACY_FILES_WARNING, question["blocked"])
+        self.adapter._held.files_supported = self.adapter._asks.episodes = False
+        self.assertFalse(asks.files_shown(self.socket))
+        await asks.apply_kept(self.adapter)
+        # Refused, not changed: the line cannot be added to the question fixed.
+        self.assertEqual(self.status(shown)["status"], "refused")
+        self.assertIn("cannot be changed", self.status(shown)["message"])
+        self.assertIn("cannot be changed", self.notices[-1].text)
+        self.assertEqual(self.frames, [])
+        self.assertIsNone(self.current())
+        self.assertEqual(self.staged(), [])
+        # Asked in the gateway while the bridge cannot show files; by the
+        # time the queue drains, it can.
+        with mock.patch.object(asks.time, "time", return_value=asked_at + 60):
+            warned = self.call(self.paths[1:2], ctx=self.gateway, decision="Without its file?")["submission_id"]
+        question, legacy = self.queued_question(warned)
+        self.assertEqual((question["asked"], legacy), (int((asked_at + 60) * 1000), True))
+        self.assertEqual(question["blocked"].splitlines()[0], asks.LEGACY_FILES_WARNING)
+        self.adapter._held.files_supported = self.adapter._asks.episodes = True
+        await asks.apply_kept(self.adapter)
+        self.assertEqual(self.status(warned)["status"], "applied")
+        # Kept as it was fixed, byte for byte, its file never sent.
+        self.assertEqual(self.current(), question)
+        self.assertEqual(self.frames, [])
+        self.assertEqual(self.staged(), [])
+        await self.adapter._held.refresh(force=True)
+        self.assertEqual(self.frames[-1]["tasks"][0]["ask"], question)
+
+    async def test_an_empty_file_list_can_handover_an_agent_owned_hold(self):
+        self.entries["main"] = [entry(**{held_tasks.HOLD: 7, held_tasks.WOKEN: True})]
+        sub = self.call([])["submission_id"]
+        await asks.apply_kept(self.adapter)
+        self.assertEqual(self.status(sub)["status"], "applied")
+        self.assertEqual(self.frames, [])
+        await self.adapter._held.refresh(force=True)
+        self.assertEqual(self.frames[-1]["tasks"][0]["decision_owner"], "person")
+        self.assertEqual(self.frames[-1]["tasks"][0]["ask"], self.current())
+
+    async def test_a_refusal_leaves_the_hold_as_the_bridge_was_last_sent_it(self):
+        for name, held in (("left with the agent", {held_tasks.WOKEN: True}),
+                           ("the team's", {"decision_owner": "team", "waits_on": "team"})):
+            with self.subTest(name):
+                self.entries["main"] = [entry(**{held_tasks.HOLD: 7, **held})]
+                await self.adapter._held.refresh(force=True)
+                normal = self.frames[-1]["tasks"]
+                # A staged copy gone: refused before anything is sent.
+                sub = self.call(self.paths[:1], decision="Gone?")["submission_id"]
+                for path in self.staged():
+                    path.unlink()
+                before = len(self.frames)
+                await asks.apply_kept(self.adapter)
+                self.assertEqual(self.status(sub)["status"], "refused")
+                self.assertIn("staged copy is unavailable", self.status(sub)["message"])
+                self.assertEqual(self.frames[before:], [])
+                sub = self.call(self.paths[:1], decision="Refused?")["submission_id"]
+                await asks.apply_kept(self.adapter)
+                self.assertEqual(self.status(sub)["status"], "refused")
+                self.assertEqual(self.frames[before:], [])
+                reason = "waiting on the agent" if held.get(held_tasks.WOKEN) else "no person-owned card"
+                self.assertIn(reason, self.notices[-1].text)
+                await self.adapter._held.refresh(force=True)
+                self.assertEqual(self.frames[-1]["tasks"], normal)
+                self.assertEqual(self.entries["main"][0], entry(**{held_tasks.HOLD: 7, **held}))
+                self.assertIsNone(self.current())
+                self.assertEqual(self.staged(), [])
+
+    def put_failing(self, decision):
+        """Keeping a question of `decision` here fails while patched."""
+        original = asks.Asks.put
+
+        def put(store, task, since, ask, *args, **kwargs):
+            if ask.get("decision") == decision:
+                raise OSError("disk full")
+            return original(store, task, since, ask, *args, **kwargs)
+
+        return mock.patch.object(asks.Asks, "put", put)
+
+    async def test_an_acknowledged_question_that_cannot_be_kept_is_recovered(self):
+        for restart in (False, True):
+            with self.subTest(restart=restart):
+                decision = f"Kept later {restart}?"
+                sub = self.call(self.paths[:1], decision=decision)["submission_id"]
+                with self.put_failing(decision):
+                    await asks.apply_kept(self.adapter)
+                    request = self.frames[-1]
+                    self.assertEqual(request["type"], "held_tasks.attachments")
+                    asked = request["snapshot"]["tasks"][0]["ask"]
+                    # Taken by the bridge: its copy stays until it is kept
+                    # here, and reports carry it meanwhile.
+                    self.assertEqual(self.status(sub)["status"], "sending")
+                    self.assertEqual(len(self.staged()), 1)
+                    self.assertNotEqual(self.current(), asked)
+                    before = len(self.frames)
+                    await self.adapter._held.refresh(force=True)
+                    self.assertEqual(self.frames[before]["tasks"][0]["ask"], asked)
+                if restart:
+                    # A new process knows the ack from the submission's status alone.
+                    self.adapter._asks = self.adapter._held.asks = asks.Asks(self.socket + ".held-asks.json")
+                    self.adapter._asks.episodes = True
+                    self.adapter._held._unkept.clear()
+                    self.adapter._held.restore_submissions(self.socket)
+                    before = len(self.frames)
+                    await self.adapter._held.refresh(force=True)
+                    self.assertEqual(self.frames[before]["tasks"][0]["ask"], asked)
+                await asks.apply_kept(self.adapter)
+                self.assertEqual(self.status(sub)["status"], "applied")
+                self.assertEqual(self.current(), asked)
+                self.assertEqual(self.staged(), [])
+                self.assertEqual(self.notices, [])
+                self.assertEqual([frame for frame in self.frames if frame["type"] == "held_tasks.attachments"
+                                  and frame["snapshot"]["tasks"][0]["ask"]["decision"] == decision], [request])
+
+    async def test_a_late_ack_whose_question_cannot_be_kept_is_recovered(self):
+        decision = "Late, kept later?"
+        sub = self.call(self.paths[:1], decision=decision)["submission_id"]
+        self.failure = "silent"
+        with mock.patch.object(asks, "_REPLY_SECONDS", 0.05):
+            await asks.apply_kept(self.adapter)
+        request = self.frames[-1]
+        asked = request["snapshot"]["tasks"][0]["ask"]
+        with self.put_failing(decision):
+            await self.reply(request["id"])
+            await asyncio.sleep(0)
+        self.assertEqual(len(self.staged()), 1)
+        self.assertIsNone(self.current())
+        before = len(self.frames)
+        await self.adapter._held.refresh(force=True)
+        self.assertEqual(self.frames[before]["tasks"][0]["ask"], asked)
+        self.failure = None
+        await asks.apply_kept(self.adapter)
+        self.assertEqual(self.status(sub)["status"], "applied")
+        self.assertEqual(self.current(), asked)
+        self.assertEqual(self.staged(), [])
+        self.assertEqual(self.notices, [])
+        self.assertEqual([frame["type"] for frame in self.frames].count("held_tasks.attachments"), 1)
+
+    async def test_the_same_words_asked_twice_in_one_millisecond_are_two_questions(self):
+        now = 1_800_000_000.0
+        for supported in (False, True):
+            with self.subTest(files_shown=supported), mock.patch.object(asks.time, "time", return_value=now):
+                self.adapter._held.files_supported = self.adapter._asks.episodes = supported
+                questions = []
+                # One drained before the next is asked, then two queued together.
+                for together in (False, True):
+                    subs = [self.call(self.paths[:1], decision="Same words?")["submission_id"]
+                            for _ in range(1 + together)]
+                    for sub in subs:
+                        await asks.apply_kept(self.adapter)
+                        self.assertEqual(self.status(sub)["status"], "applied")
+                        questions.append(self.current())
+                stamps = [question["asked"] for question in questions]
+                self.assertEqual(stamps, list(range(stamps[0], stamps[0] + 3)))
+                self.assertEqual(len({json.dumps({**question, "asked": 0}, sort_keys=True)
+                                      for question in questions}), 1)
+        # A question kept straight away while one of the same words waits in
+        # the queue, asked in the same millisecond: another question.
+        with mock.patch.object(asks.time, "time", return_value=now + 60):
+            queued = self.call(self.paths[:1], decision="Queued words?")["submission_id"]
+            result = json.loads(self.gateway.tools["enclos_ask_person"][0]({**GOOD, "decision": "Queued words?"}))
+        self.assertEqual(result["status"], "asked")
+        question, _ = self.queued_question(queued)
+        kept = self.current()
+        self.assertEqual({**kept, "asked": 0}, {**question, "asked": 0})
+        self.assertNotEqual(kept["asked"], question["asked"])
+        await asks.apply_kept(self.adapter)
+        self.assertEqual(self.status(queued)["status"], "applied")
+        # A question kept straight away, the same words twice in one millisecond.
+        with mock.patch.object(asks.time, "time", return_value=now):
+            stamps = []
+            for _ in range(2):
+                self.adapter._asks.put("t_1", 100, {"decision": "Same?", "blocked": "Same", "choices": []}, hold=7)
+                stamps.append(self.current()["asked"])
+        self.assertEqual(len(set(stamps)), 2)
+
+    async def test_staged_copies_have_an_aggregate_budget(self):
+        # The test files hold 9 or 10 bytes each.
+        with mock.patch.object(asks, "MAX_STAGED_BYTES", 25):
+            first = self.call(self.paths[:2])["submission_id"]
+            self.assertEqual(self.status(first)["status"], "queued")
+            refused = self.call(self.paths[2:3])
+            self.assertIn("local limit", refused["error"])
+            self.assertIn("No new question was sent", refused["error"])
+            self.assertEqual(len(self.staged()), 2)
+            # Copies kept after an unknown outcome still count.
+            self.failure = "disconnect"
+            await asks.apply_kept(self.adapter)
+            self.assertEqual(self.status(first)["status"], "sending")
+            self.assertEqual(len(self.staged()), 2)
+            self.assertIn("local limit", self.call(self.paths[2:3])["error"])
+            self.assertEqual(len(self.staged()), 2)
+            # Released at the bound, they free the budget.
+            with mock.patch.object(asks.time, "time", return_value=time.time() + asks.STAGED_RETENTION_SECONDS + 5):
+                await asks.apply_kept(self.adapter)
+            self.assertEqual(self.staged(), [])
+            third = self.call(self.paths[2:3])["submission_id"]
+            self.assertEqual(self.status(third)["status"], "queued")
+        with mock.patch.object(asks, "MAX_STAGED_FILES", 2):
+            self.assertIn("local limit", self.call(self.paths[:2])["error"])
+            self.assertEqual(len(self.staged()), 1)
+            fourth = self.call(self.paths[:1])["submission_id"]
+            self.assertEqual(self.status(fourth)["status"], "queued")
+            self.assertEqual(len(self.staged()), 2)
+        self.assertEqual(asks.MAX_STAGED_BYTES, 4 * asks.MAX_ATTACHMENTS * asks.MAX_FILE_BYTES)
+        self.assertEqual(asks.MAX_STAGED_FILES, 16 * asks.MAX_ATTACHMENTS)
+
+    async def test_failed_cleanup_after_a_budget_refusal_stays_tracked_until_the_bound(self):
+        record = Path(self.socket + ".held-asks.json")
+        started = time.time()
+        # The test files hold 9 or 10 bytes each: two exceed the budget.
+        with mock.patch.object(asks, "MAX_STAGED_BYTES", 15), self.unlink_denied():
+            refused = self.call(self.paths[:2])
+        self.assertIn("local limit", refused["error"])
+        self.assertIn("No new question was sent", refused["error"])
+        staged = self.staged()
+        self.assertEqual(len(staged), 2)
+        # Counted by the budget, though no queued submission names them.
+        with mock.patch.object(asks, "MAX_STAGED_BYTES", 25):
+            self.assertIn("local limit", self.call(self.paths[2:3])["error"])
+        self.assertEqual(self.staged(), staged)
+        # Released by the expiry sweep alone, which runs with no bridge, at the bound.
+        with mock.patch.object(asks.time, "time", return_value=started + asks.STAGED_RETENTION_SECONDS - 5):
+            asks.sweep_staged(self.adapter)
+        self.assertEqual(self.staged(), staged)
+        with mock.patch.object(asks, "MAX_STAGED_BYTES", 25):
+            self.assertIn("local limit", self.call(self.paths[2:3])["error"])
+        with mock.patch.object(asks.time, "time", return_value=started + asks.STAGED_RETENTION_SECONDS + 5):
+            asks.sweep_staged(self.adapter)
+        self.assertEqual(self.staged(), [])
+        self.assertFalse([key for key in json.loads(record.read_text()) if key.startswith("\nstaged:")])
+        self.assertEqual(sorted(os.listdir(asks.drops.folder(self.socket, "asks"))), [])
+        with mock.patch.object(asks, "MAX_STAGED_BYTES", 25):
+            self.assertEqual(self.status(self.call(self.paths[2:3])["submission_id"])["status"], "queued")
+
+    async def test_failed_cleanup_that_cannot_be_tracked_after_a_refusal_is_said(self):
+        original_write = asks.drops.write
+
+        def write(path, record, **kwargs):
+            if str(path).endswith(".clock"):
+                return original_write(path, record, **kwargs)
+            raise OSError("disk full")
+
+        with (mock.patch.object(asks, "MAX_STAGED_BYTES", 15), self.unlink_denied(),
+              mock.patch.object(asks.drops, "write", side_effect=write),
+              self.assertLogs("enclos.asks", "WARNING") as logs):
+            refused = self.call(self.paths[:2])
+        self.assertIn("local limit", refused["error"])
+        self.assertIn("No new question was sent", refused["error"])
+        staged = self.staged()
+        self.assertEqual(len(staged), 2)
+        said = "\n".join(logs.output)
+        self.assertIn("could not be removed or recorded", said)
+        for path in staged:
+            self.assertIn(path.name, said)
 
 
 if __name__ == "__main__":

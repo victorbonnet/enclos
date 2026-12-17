@@ -144,6 +144,40 @@ impl Hub {
             .held_task(agent, submission.task.as_str())
             .map_err(|_| (ErrorCode::Internal, "Could not read the held task.".into()))?
             .ok_or((ErrorCode::Conflict, CHANGED.into()))?;
+        // A reconnect can repeat a submission whose commit outlived its ack.
+        // Compare the producer's identity before consulting this connection's
+        // baseline or opening any staged file.
+        if let Some(task) = submission
+            .snapshot
+            .tasks
+            .iter()
+            .find(|task| task.task == submission.task)
+            && let Some(episode) = task.episode()
+            && let Some(ask) = task.ask.clone().and_then(|ask| ask.normalized())
+            && ask.asked.is_some()
+        {
+            let stored = store
+                .held_report(agent, submission.task.as_str())
+                .map_err(|_| (ErrorCode::Internal, "Could not read the held task.".into()))?;
+            if stored.episode().is_some_and(|stored| {
+                stored.id == episode.id && stored.started_at == episode.started_at
+            }) && stored.ask.is_some_and(|stored| stored.same_question(&ask))
+            {
+                return Ok(());
+            }
+        }
+        if !self
+            .held_tasks
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned)
+            .observations
+            .get(agent)
+            .is_some_and(|prior| {
+                prior.revision == submission.base_revision && prior.current() && !prior.truncated
+            })
+        {
+            return Err((ErrorCode::Conflict, CHANGED.into()));
+        }
         let directory = held_attachments::directory(self);
         let copies = held_attachments::stage(
             store,

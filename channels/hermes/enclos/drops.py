@@ -103,10 +103,10 @@ def put(path: str, record: dict[str, Any], limit: int, *,
             raise
 
 
-def write(path: str, record: dict[str, Any], *, durable: bool = True) -> None:
+def write(path: str, record: dict[str, Any], *, durable: bool = True, max_bytes: int = MAX_BYTES) -> None:
     """Atomically replace a bounded record, syncing durable replacements."""
     data = json.dumps(record, ensure_ascii=False).encode("utf-8")
-    if len(data) > MAX_BYTES:
+    if len(data) > max_bytes:
         raise ValueError("too long to keep")
     parent = os.path.dirname(path)
     fd, temp = tempfile.mkstemp(dir=parent, prefix=".drop-")
@@ -128,11 +128,11 @@ class Deferred(Exception):
     """Keep this record for another pass and continue with independent records."""
 
 
-def read(path: str) -> dict[str, Any]:
+def read(path: str, *, max_bytes: int = MAX_BYTES) -> dict[str, Any]:
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as f:
-        raw = f.read(MAX_BYTES + 1)
-    if len(raw) > MAX_BYTES:
+        raw = f.read(max_bytes + 1)
+    if len(raw) > max_bytes:
         raise ValueError("too long")
     record = json.loads(raw)
     if not isinstance(record, dict):
