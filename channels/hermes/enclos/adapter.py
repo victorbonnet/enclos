@@ -176,6 +176,8 @@ class EnclosAdapter(BasePlatformAdapter):
         self._held = asks.AttachmentManager(self._agent, self._write)
         # What the agent writes for the person on those tasks (ADR 0073),
         # kept beside its socket so a restart keeps it.
+        self._held.files_marker = f"{self._path}.held-files"
+        self._held.files_supported = False
         self._asks = asks.Asks(f"{self._path}.held-asks.json")
         self._held.asks = self._asks
         # What the agent is doing, and its tasks on Hermes's board (ADR 0068).
@@ -580,6 +582,9 @@ class EnclosAdapter(BasePlatformAdapter):
             report.add_done_callback(self._routine_tasks.discard)
             # The agent's held tasks, the whole list now when the bridge takes
             # them, then on changes.
+            if isinstance(self._held, asks.AttachmentManager):
+                async with self._held.submission_lock:
+                    await asyncio.to_thread(self._held.restore_submissions, self._path)
             self._held.start()
             # What the agent's turns kept where this connection is not (a
             # task's worker process): policy requests and asks on held tasks,
