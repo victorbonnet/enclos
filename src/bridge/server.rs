@@ -8444,8 +8444,11 @@ printf '%s\n' '{"sandbox":"lab","runtime":"hermes","installed":true,"login":"enc
         let quiet: Vec<_> = (0..MAX_WAITING)
             .map(|_| TcpStream::connect(("127.0.0.1", bridge.port)).unwrap())
             .collect();
-        std::thread::sleep(Duration::from_millis(200));
-        // One more is closed at once
+        assert!(eventually(
+            || bridge.hub.waiting.load(Ordering::Relaxed) == MAX_WAITING
+        ));
+        // One more is closed at once (intentional limit handling: the accept
+        // loop drops excess streams past MAX_WAITING)
         let stream = TcpStream::connect(("127.0.0.1", bridge.port)).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
@@ -8453,10 +8456,33 @@ printf '%s\n' '{"sandbox":"lab","runtime":"hermes","installed":true,"login":"enc
         let request = format!("ws://127.0.0.1:{}/", bridge.port)
             .into_client_request()
             .unwrap();
-        assert!(tungstenite::client(request, stream).is_err());
+        match tungstenite::client(request, stream) {
+            Err(tungstenite::HandshakeError::Failure(tungstenite::Error::Io(ref io))) => {
+                assert!(
+                    !matches!(
+                        io.kind(),
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                    ),
+                    "expected overflow connection to be closed by MAX_WAITING limit, not timed out: {io:?}"
+                );
+            }
+            Err(tungstenite::HandshakeError::Failure(
+                tungstenite::Error::ConnectionClosed
+                | tungstenite::Error::AlreadyClosed
+                | tungstenite::Error::Protocol(_),
+            )) => {}
+            other => {
+                panic!(
+                    "expected overflow connection to be closed by MAX_WAITING limit, got {other:?}"
+                )
+            }
+        }
+        assert_eq!(bridge.hub.waiting.load(Ordering::Relaxed), MAX_WAITING);
         // Once they leave, the device gets in
         drop(quiet);
-        std::thread::sleep(Duration::from_millis(500));
+        assert!(eventually(
+            || bridge.hub.waiting.load(Ordering::Relaxed) == 0
+        ));
         assert!(matches!(
             connect(&bridge, &phone).1,
             Some(ToDevice::Authenticated { .. })
