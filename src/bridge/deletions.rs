@@ -283,19 +283,36 @@ impl Hub {
         // Stop group scheduling before contacting its members. Native deletion interrupts
         // running work itself; no member may start another group turn during this operation.
         self.group_stop(store, id);
+        // Whether any target has been sent its `Delete` yet: once one has, a
+        // later failure keeps the reservation for retry, because that runtime
+        // may have started deleting; a failure before any send releases a
+        // fresh reservation, as the plugin-error path above does.
+        let mut sent_any = false;
         for (agent, out, generation) in ready {
-            let request = MessageId::new(new_id().map_err(|_| {
-                failure(
-                    ErrorCode::Internal,
-                    "Could not create the deletion request.",
-                )
-            })?)
-            .map_err(|_| {
-                failure(
-                    ErrorCode::Internal,
-                    "Could not create the deletion request.",
-                )
-            })?;
+            let request = new_id()
+                .map_err(|_| {
+                    failure(
+                        ErrorCode::Internal,
+                        "Could not create the deletion request.",
+                    )
+                })
+                .and_then(|made| {
+                    MessageId::new(made).map_err(|_| {
+                        failure(
+                            ErrorCode::Internal,
+                            "Could not create the deletion request.",
+                        )
+                    })
+                });
+            let request = match request {
+                Ok(request) => request,
+                Err(error) => {
+                    if fresh && !sent_any {
+                        store.cancel_deletion(id, person).map_err(storage)?;
+                    }
+                    return Err(error);
+                }
+            };
             let (answer, receiver) = channel();
             {
                 let mut pending = self
@@ -303,6 +320,9 @@ impl Hub {
                     .lock()
                     .unwrap_or_else(crate::bridge::poisoned);
                 if pending.len() >= MAX_PENDING {
+                    if fresh && !sent_any {
+                        store.cancel_deletion(id, person).map_err(storage)?;
+                    }
                     return Err(failure(
                         ErrorCode::AgentUnavailable,
                         "Too many deletions pending. Retry shortly.",
@@ -327,6 +347,9 @@ impl Hub {
                         conversation: conversation.clone(),
                     },
                 );
+            // From here on a runtime may have started deleting: failures keep
+            // the reservation for retry, they do not release it.
+            sent_any = true;
             let result = if sent.is_ok() {
                 receiver.recv_timeout(WAIT).ok()
             } else {

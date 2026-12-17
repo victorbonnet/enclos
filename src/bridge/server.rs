@@ -4220,12 +4220,31 @@ pub(super) fn kept_token(
 }
 
 /// Whether `device` is still paired with the key it connected with: false
-/// once it was unpaired, or paired again with another key.
+/// once it was unpaired, or paired again with another key. A device whose
+/// `device_key` or person changed is still paired in this sense: its
+/// read-only requests reach their handler, which refuses them with
+/// `NotAllowed`; only the mutating ones are stopped earlier, by
+/// `still_authorized`.
 fn still_paired(store: &Store, device: &Device) -> Result<bool, String> {
     Ok(store
         .device(&device.id)
         .map_err(|e| e.to_string())?
         .is_some_and(|d| d.noise_key == device.noise_key))
+}
+
+/// Whether `device` is still paired as `person` with both the keys it
+/// connected with — the same three the host's own authority check reads
+/// (`host_authority`). Guarding the mutating handlers with it closes the
+/// window where `receive` blocked while the device was unpaired or its
+/// authority changed: such a request gets no answer and no mutation, not
+/// even the refusal a handler would give.
+fn still_authorized(store: &Store, device: &Device, person: &str) -> Result<bool, String> {
+    Ok(store
+        .device(&device.id)
+        .map_err(|e| e.to_string())?
+        .is_some_and(|d| {
+            d.person == person && d.noise_key == device.noise_key && d.device_key == device.device_key
+        }))
 }
 
 /// Closes the connection of a device unpaired while it was connected, and
@@ -4306,6 +4325,26 @@ fn run_session_for_route(
             .as_ref()
         {
             hook(&message.body);
+        }
+        // A mutating request that arrived while the device was unpaired or
+        // its authority changed — the check at the top of the loop ran
+        // before `receive`, which may have blocked — gets no answer and no
+        // mutation. Read-only requests still reach their handler, which
+        // refuses a stale authority with `NotAllowed`.
+        if matches!(
+            message.body,
+            FromDevice::ConversationNew { .. }
+                | FromDevice::ConversationRename { .. }
+                | FromDevice::ConversationRead { .. }
+                | FromDevice::ConversationDelete { .. }
+                | FromDevice::ConversationArchive { .. }
+                | FromDevice::GroupNew { .. }
+                | FromDevice::GroupStop { .. }
+                | FromDevice::MessageSend { .. }
+                | FromDevice::PushTokenUpdate(_)
+        ) && !still_authorized(store, device, person)?
+        {
+            return Err(cut_off(link));
         }
         match message.body {
             FromDevice::UsageGet {
@@ -9476,6 +9515,47 @@ printf '%s\n' '{"sandbox":"lab","runtime":"hermes","installed":true,"login":"enc
         // And it cannot come back
         let (_, first) = connect(&bridge, &phone);
         assert_eq!(first, None);
+    }
+
+    #[test]
+    fn an_unpaired_device_blocked_in_receive_cannot_mutate_state() {
+        let folder = tempfile::tempdir().unwrap();
+        let bridge = bridge(folder.path());
+        let got = plugin(&bridge.socket);
+        let phone = paired(&bridge, "n-pixel");
+        let (mut device, _) = connect(&bridge, &phone);
+        start_conversation(&mut device);
+        // The conversation exists once the sync sent after it is answered.
+        synced(&mut device, 0);
+        // Unpair the device while its session is blocked in `receive`: the
+        // hook runs after the message arrived and before it is dispatched,
+        // so the pairing check between them sees the unpairing.
+        let hook_store = Store::open(&bridge.store).unwrap();
+        let id = phone.id.clone();
+        *bridge.hub.received.lock().unwrap() = Some(Box::new(move |body| {
+            if matches!(body, FromDevice::MessageSend { .. }) {
+                hook_store.remove_device(&id).unwrap();
+            }
+        }));
+        say(&mut device, "m-1", "while unpaired");
+        // Cut off before the message is dispatched: it gets no answer, and
+        // the message is neither stored nor sent to the agent.
+        assert_eq!(device.receive(), None);
+        assert!(
+            got.lock().unwrap().is_empty(),
+            "an unpaired device's message reached the agent"
+        );
+        let store = Store::open(&bridge.store).unwrap();
+        assert!(
+            store.since(PERSON, 0).unwrap().is_empty(),
+            "an unpaired device's message was stored"
+        );
+        let log = store.log_lines(10).unwrap();
+        assert!(
+            log.iter()
+                .any(|l| l.event == "disconnected" && l.reason.as_deref() == Some(UNPAIRED)),
+            "{log:?}"
+        );
     }
 
     /// Where the bridge in `folder` writes its audit log, made ready.
