@@ -4876,7 +4876,9 @@ fn portable_export_materializes_file_credentials_while_stopped_and_cleans_them_o
         .unwrap();
     let python = lab.home.join(".hermes/hermes-agent/.hermes/bin/python");
     std::fs::create_dir_all(python.parent().unwrap()).unwrap();
-    let wrapper = r#"python3 - "$6" <<'PY'
+    let wrapper = r#"# Run as: python -I -c <script> <operation> <name> <path> <context>,
+# so the context JSON is $7.
+python3 - "$7" <<'PY'
 import json, os, pathlib, sys
 home = pathlib.Path(os.environ['HOME'])
 source = home.parent / 'secrets/source.env'

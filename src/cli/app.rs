@@ -22,6 +22,7 @@ use enclos::engine::{Engine, printable_line};
 use enclos::error::{Error, Result, exit};
 use enclos::ids::{new_id, random_bytes};
 use enclos::model::audit::Actor;
+use enclos::model::plan::{Confirm, Plan};
 use enclos_protocol::device::ConversationMessage;
 use enclos_protocol::pairing::PairLink;
 use enclos_protocol::plugin::{FromBridge, FromPlugin, OutKind};
@@ -119,25 +120,69 @@ enum PushVerb {
     Off,
 }
 
-pub fn run(engine: &Engine, by: &Actor, args: AppArgs) -> Result<u8> {
+pub fn run(engine: &Engine, by: &Actor, confirm: Confirm, args: AppArgs) -> Result<u8> {
     match args.verb {
         AppVerb::Chat {
             target,
             conversation,
         } => chat(engine, by, target, conversation),
         AppVerb::Serve { port, transport } => serve(engine, port, transport),
-        AppVerb::Pair { url, transport } => pair(engine, by, url, transport),
+        AppVerb::Pair { url, transport } => confirmed(
+            confirm,
+            "pairing a device with the bridge",
+            || pair(engine, by, url, transport),
+        ),
         AppVerb::Devices => devices(engine, false),
         AppVerb::Status => devices(engine, true),
-        AppVerb::Unpair { device } => unpair(engine, by, &device),
-        AppVerb::Host { person } => host(engine, by, person),
+        AppVerb::Unpair { device } => confirmed(
+            confirm,
+            &format!("unpairing device {device}, which can then no longer connect"),
+            || unpair(engine, by, &device),
+        ),
+        // With no person, `app host` only shows the current one: a read.
+        AppVerb::Host { person: None } => host(engine, by, None),
+        AppVerb::Host {
+            person: Some(person),
+        } => confirmed(
+            confirm,
+            &format!("making {} the host's person", shown(&person)),
+            || host(engine, by, Some(person)),
+        ),
         AppVerb::Log { lines } => log(engine, lines),
         AppVerb::Push {
             verb: PushVerb::Key { file },
-        } => push_key(engine, by, &file),
+        } => confirmed(
+            confirm,
+            &format!("replacing the bridge's push key with {}", file.display()),
+            || push_key(engine, by, &file),
+        ),
         AppVerb::Push {
             verb: PushVerb::Off,
-        } => push_off(engine, by),
+        } => confirmed(
+            confirm,
+            "removing the bridge's push key, so it sends no push from now on",
+            || push_off(engine, by),
+        ),
+    }
+}
+
+/// A mutating `app` verb under the global confirmation flags, as the other
+/// commands hold their changes (design §10): `--dry-run` shows what would
+/// change and changes nothing; a plain run refuses, naming the change,
+/// until `--yes` makes it — enclos never prompts.
+fn confirmed(confirm: Confirm, what: &str, change: impl FnOnce() -> Result<u8>) -> Result<u8> {
+    match confirm {
+        Confirm::Yes => change(),
+        Confirm::Ask => Err(Error::NeedsConfirmation {
+            what: what.to_owned(),
+        }),
+        Confirm::DryRun => {
+            output::show_plan(&Plan {
+                changes: vec![what.to_owned()],
+                ..Plan::default()
+            });
+            Ok(exit::OK)
+        }
     }
 }
 
@@ -1250,5 +1295,36 @@ mod tests {
         assert!(!shown.chars().any(char::is_control), "{shown}");
         assert!(shown.contains("phone\\u{1b}[2J"), "{shown}");
         assert!(shown.contains("confirmed as x\\n1970-01-01"), "{shown}");
+    }
+
+    /// A mutating verb under the global confirmation flags, as the other
+    /// commands hold their changes: `--yes` makes it, a plain run refuses
+    /// naming the change and changes nothing, and `--dry-run` shows the plan
+    /// and changes nothing.
+    #[test]
+    fn a_mutating_verb_honors_the_confirmation_flags() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let ran = AtomicBool::new(false);
+        let change = || {
+            ran.store(true, Ordering::SeqCst);
+            Ok(exit::OK)
+        };
+        assert_eq!(
+            confirmed(Confirm::Yes, "changing something", change).unwrap(),
+            exit::OK
+        );
+        assert!(ran.load(Ordering::SeqCst), "--yes made no change");
+        ran.store(false, Ordering::SeqCst);
+        let refused = confirmed(Confirm::Ask, "changing something", change).unwrap_err();
+        match &refused {
+            Error::NeedsConfirmation { what } => assert_eq!(what, "changing something"),
+            other => panic!("not a refusal to confirm: {other:?}"),
+        }
+        assert!(!ran.load(Ordering::SeqCst), "a plain run made the change");
+        assert_eq!(
+            confirmed(Confirm::DryRun, "changing something", change).unwrap(),
+            exit::OK
+        );
+        assert!(!ran.load(Ordering::SeqCst), "--dry-run made the change");
     }
 }

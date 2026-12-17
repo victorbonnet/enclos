@@ -27,6 +27,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::Duration;
 
+use zeroize::Zeroizing;
+
 use super::tool::{run, run_for, scrub, stderr};
 use super::{SecretError, SecretStore};
 use crate::model::secret::{SecretRef, SecretValue, StoreName};
@@ -239,11 +241,12 @@ impl SecretStore for Keychain {
             untouched: true,
             ..e
         };
-        let line = self.store_line(secret, value.expose()).map_err(untouched)?;
+        // Hex of the value, kept zeroized: it is the value, readable.
+        let line = Zeroizing::new(self.store_line(secret, value.expose()).map_err(untouched)?);
         self.require_keychain(secret).map_err(untouched)?;
         // What `security -i` prints may repeat its input, the value with
         // it: only its words are kept, never a run of the value's hex.
-        let shown = hex(value.expose().as_bytes());
+        let shown = Zeroizing::new(hex(value.expose().as_bytes()));
         let out = run(Command::new(SECURITY).arg("-i"), Some(line.as_bytes()))
             .map_err(|e| self.fail("store", secret, scrub(&e, &shown)))?;
         let why = scrub(&stderr(&out.stderr, out.status), &shown);
@@ -282,11 +285,17 @@ impl SecretStore for Keychain {
         if !out.status.success() {
             return Err(self.fail("read", secret, stderr(&out.stderr, out.status)));
         }
-        let text = String::from_utf8_lossy(&out.stdout);
-        let bytes = unhex(text.trim_end_matches('\n'))
-            .ok_or_else(|| self.fail("read", secret, "its value was not stored by enclos"))?;
-        let text = String::from_utf8(bytes)
-            .map_err(|_| self.fail("read", secret, "its value is not text"))?;
+        // The value comes back as hex; both it and its decoding are kept
+        // zeroized, and the text moves into `SecretValue`, which zeroizes
+        // itself on drop.
+        let text = Zeroizing::new(String::from_utf8_lossy(&out.stdout).into_owned());
+        let bytes = Zeroizing::new(
+            unhex(text.trim_end_matches('\n'))
+                .ok_or_else(|| self.fail("read", secret, "its value was not stored by enclos"))?,
+        );
+        let text = std::str::from_utf8(&bytes)
+            .map_err(|_| self.fail("read", secret, "its value is not text"))?
+            .to_owned();
         SecretValue::new(text)
             .map(Some)
             .map_err(|e| self.fail("read", secret, e))

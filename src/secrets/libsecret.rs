@@ -21,6 +21,8 @@
 use std::process::{Command, Output};
 use std::time::Duration;
 
+use zeroize::Zeroizing;
+
 use super::tool::{run, run_for, stderr};
 use super::{Prober, SecretError, SecretStore};
 use crate::model::secret::{SecretRef, SecretValue, StoreName};
@@ -250,8 +252,13 @@ impl SecretStore for Libsecret {
                 )),
             };
         }
-        let text = String::from_utf8(out.stdout)
-            .map_err(|_| self.fail("read", secret, "its value is not text"))?;
+        // The value comes back as it went; its bytes are kept zeroized,
+        // and the text moves into `SecretValue`, which zeroizes itself on
+        // drop. The UTF-8 check borrows, so a failure holds no copy of it.
+        let bytes = Zeroizing::new(out.stdout);
+        let text = std::str::from_utf8(&bytes)
+            .map_err(|_| self.fail("read", secret, "its value is not text"))?
+            .to_owned();
         SecretValue::new(text)
             .map(Some)
             .map_err(|e| self.fail("read", secret, e))
