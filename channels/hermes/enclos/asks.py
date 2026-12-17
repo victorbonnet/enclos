@@ -1627,12 +1627,36 @@ _HOST_CREATED = "The target task was created from the host."
 _DIRECTOR_ROUTE = "The responsible agent can create a separate question and ask on it in that agent's own connected conversation."
 _CREATOR_ROUTE = "If an agent created the target task, have that agent ask on the original card while it is held."
 _WORKER_ROUTE = "If you are a worker, hand the complete question to the responsible agent without creating a blocked card."
+# Refusals the caller can act on, each with the one action that gets the
+# question to the person. Who may ask does not change: only the task's creator
+# can ask on its original card, and only while it is held.
+_NOT_HELD = "The task is not held now."
+_NOT_HELD_ACTION = ("If the person still has to decide, call kanban_block on the task with kind=\"needs_input\", "
+                    "then call enclos_ask_person on that hold.")
+_SEPARATE_QUESTION_ACTION = "If the person still has to decide, create a separate blocked question task and ask on it."
+# The action names `needs_input`: Hermes's `kanban_block` refuses a goal-mode
+# task any kind but `needs_input` or `dependency`, and a `dependency` block with
+# an open parent moves the task to todo, where it is still not held.
+# Hermes's `block_task` blocks only a task in one of these statuses. Any other
+# task not held (todo, scheduled, review, done, archived, or triage not from
+# the loop breaker) cannot be blocked, so the question goes on a separate task.
+_BLOCKABLE = frozenset({"ready", "running"})
+_LOOP_HELD = "Hermes's loop breaker moved the task to triage after this call read the board."
+_LOOP_HELD_ACTION = "Call enclos_ask_person again: the next read includes that hold."
+_NOT_CREATOR = "The calling agent did not create the target task."
+_NOT_CREATOR_ACTION = ("Hand the complete question to the agent that created the task, without creating a "
+                       "blocked card: only that agent can ask on it.")
+_NOT_CONNECTED = "This agent is not connected to the enclos app."
+_NOT_CONNECTED_ACTION = ("Hand the complete question to the responsible agent, which can create a separate "
+                         "question and ask on it in its own connected conversation.")
+_BOARD_ID_ACTION = "Pass the task as board/id, using default/id for the default board."
 
 
 class _HoldRefusal(ValueError):
-    def __init__(self, reason: str, *, host_created: bool = False):
+    def __init__(self, reason: str, *, host_created: bool = False, action: Optional[str] = None):
         super().__init__(reason)
         self.host_created = host_created
+        self.action = action
 
 
 def _missing_hold(board: held_tasks.Board, profile: str, ref: str) -> _HoldRefusal:
@@ -1657,15 +1681,21 @@ def _missing_hold(board: held_tasks.Board, profile: str, ref: str) -> _HoldRefus
             if creator != profile:
                 # The refusal does not inspect or report another creator's hold.
                 if creator:
-                    return _HoldRefusal("The calling agent did not create the target task.")
+                    return _HoldRefusal(_NOT_CREATOR, action=_NOT_CREATOR_ACTION)
                 return _HoldRefusal(_UNVERIFIED)
             status = task.status
+            statuses = getattr(board.kb, "VALID_STATUSES", ())
             if status == "triage":
                 _, bound = held_tasks._events(conn, task_id, held_tasks._TRIAGE_BOUNDS)
                 if bound is not None and bound[0] != held_tasks._LOOP:
-                    return _HoldRefusal("The task is not held now.")
-            elif status != "blocked" and status in getattr(board.kb, "VALID_STATUSES", ()):
-                return _HoldRefusal("The task is not held now.")
+                    return _HoldRefusal(_NOT_HELD, action=_SEPARATE_QUESTION_ACTION)
+                # A loop hold the reading lacked. Only where the board lists
+                # triage and the id is one it reports does a new read take it.
+                if bound is not None and "triage" in statuses and held_tasks.unusable(ref) is None:
+                    return _HoldRefusal(_LOOP_HELD, action=_LOOP_HELD_ACTION)
+            elif status != "blocked" and status in statuses:
+                action = _NOT_HELD_ACTION if status in _BLOCKABLE else _SEPARATE_QUESTION_ACTION
+                return _HoldRefusal(_NOT_HELD, action=action)
     except Exception:
         logger.debug("Could not diagnose the missing held task", exc_info=True)
     return _HoldRefusal(_UNVERIFIED)
@@ -1689,7 +1719,7 @@ def register(ctx, adapters: list, current_agent: Callable[[], Optional[str]],
                 return agent, adapter
         socket = socket_path()
         if not agent or not socket or not os.path.exists(drops.agent_socket(socket, agent)):
-            raise ValueError("This agent is not connected to the enclos app.")
+            raise _HoldRefusal(_NOT_CONNECTED, action=_NOT_CONNECTED_ACTION)
         return agent, None
 
     def _validate_entry(entry: dict[str, Any]) -> dict[str, Any]:
@@ -1727,7 +1757,7 @@ def register(ctx, adapters: list, current_agent: Callable[[], Optional[str]],
         default_board = getattr(getattr(found, "kb", None), "DEFAULT_BOARD", "default")
         if "/" not in task:
             if not current or cached:
-                raise _HoldRefusal(f"{_UNVERIFIED} Pass the task as board/id.")
+                raise _HoldRefusal(_UNVERIFIED, action=_BOARD_ID_ACTION)
             matches = [
                 entry for entry in fresh
                 if entry["task"] == task
@@ -1740,7 +1770,7 @@ def register(ctx, adapters: list, current_agent: Callable[[], Optional[str]],
                 )
             if len(matches) == 1:
                 return _validate_entry(matches[0])
-            raise _HoldRefusal(f"{_UNVERIFIED} Pass the task as board/id.")
+            raise _HoldRefusal(_UNVERIFIED, action=_BOARD_ID_ACTION)
         slug, task_id = task.split("/", 1)
         if slug == default_board:
             if not task_id or "/" in task_id:
@@ -1779,6 +1809,7 @@ def register(ctx, adapters: list, current_agent: Callable[[], Optional[str]],
         queued = {}
         staged = []
         socket = None
+        worker = False
         try:
             task, wanted = validate(args)
             files = args.get("files", [])
@@ -1788,6 +1819,7 @@ def register(ctx, adapters: list, current_agent: Callable[[], Optional[str]],
                 if not isinstance(item, str) or not item.strip():
                     raise ValueError(f"File {index + 1} needs a path.")
             agent, adapter = channel()
+            worker = adapter is None
             entry = held_now(agent, adapter, task)
             task = entry["task"]
             worker_socket = drops.agent_socket(socket_path(), agent) if adapter is None else None
@@ -1825,7 +1857,14 @@ def register(ctx, adapters: list, current_agent: Callable[[], Optional[str]],
             logger.info("A held-task question was refused: %s", error)
             if isinstance(error, _HoldRefusal):
                 route = [_DIRECTOR_ROUTE, _WORKER_ROUTE]
-                if not error.host_created:
+                if worker and str(error) == _NOT_HELD:
+                    # A board run's worker can block only its own card, so
+                    # neither block-and-ask nor a separate blocked task is
+                    # open to it: the responsible agent asks instead.
+                    route = [_WORKER_ROUTE]
+                elif error.action:
+                    route = [error.action]
+                elif not error.host_created:
                     route.insert(0, _CREATOR_ROUTE)
                 detail = " ".join([str(error), "No new question was sent.", *route])
             else:
@@ -1905,7 +1944,11 @@ def register(ctx, adapters: list, current_agent: Callable[[], Optional[str]],
                 "The answer is saved for this hold in the local asks file; delivery is not confirmed."
             )})
         except Exception as error:
-            return json.dumps({"error": str(error) or type(error).__name__})
+            detail = str(error) or type(error).__name__
+            if isinstance(error, _HoldRefusal) and error.action == _BOARD_ID_ACTION:
+                # The other actions are for asking; this one fixes the argument both tools take.
+                detail = f"{detail} {_BOARD_ID_ACTION}"
+            return json.dumps({"error": detail})
 
     ctx.register_tool(
         name="enclos_ask_person", toolset="enclos", handler=ask,
