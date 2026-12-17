@@ -168,10 +168,15 @@ impl Engine {
     ///   sandbox can read the path, nor the cause of any failed read. A path a
     ///   denial covers gets no such answer: the person still sees what the
     ///   agent asked for, and only the host can lift a denial.
+    /// - A public network scope whose host and port match the proxy's
+    ///   active policy, with no pending transaction or file edit.
     pub fn already_allowed(&self, name: &SandboxName, access: &Access) -> Result<Option<String>> {
         use crate::policy::paths::{FsPaths, Kept, PathContext, is_within, real_path};
+        if access.kind == AccessKind::Network {
+            return self.network_already_allowed(name, access);
+        }
         let path = std::path::Path::new(&access.target);
-        if !matches!(access.kind, AccessKind::Write | AccessKind::Read) || !path.is_absolute() {
+        if !path.is_absolute() {
             return Ok(None);
         }
         let policy = self.policy(name)?.snapshot.policy;
@@ -210,6 +215,65 @@ impl Engine {
             "{} is inside {outer}, which {name}'s policy already lets the sandbox write, so there is nothing for the person to approve and no request was sent. If a write or a command there was refused, the refusal did not come from missing access in the enclos policy: look at the runtime's own command approval, the file's permissions, or whether the path exists.",
             real.display()
         )))
+    }
+
+    fn network_already_allowed(
+        &self,
+        name: &SandboxName,
+        access: &Access,
+    ) -> Result<Option<String>> {
+        use crate::model::net::Reason;
+        use crate::net::{addr::AddrClass, local::classify_on_host};
+        use crate::proxy::decide::{Destination, allowed};
+
+        let Some(dest) = Destination::parse_target(&access.target) else {
+            return Ok(None);
+        };
+        if access.private
+            || dest
+                .ip
+                .is_some_and(|ip| classify_on_host(ip) != AddrClass::Global)
+            || LOCAL_NAME_SUFFIXES
+                .iter()
+                .any(|suffix| dest.host.ends_with(suffix))
+        {
+            return Ok(None);
+        }
+        // Read the proxy log before taking the policy lock: an agent can
+        // request an already-allowed destination repeatedly, and the log
+        // query must not hold up policy writers.
+        let denied = self.net_denied(name)?;
+        // A writer may have changed the file without publishing its snapshot
+        // yet. If it holds the lock, leave the request visible.
+        let Some(_lock) = self.state.try_lock()? else {
+            return Ok(None);
+        };
+        let view = self.policy(name)?;
+        if view.pending.is_some()
+            || !allowed(&view.snapshot.policy, &dest)
+            || view
+                .snapshot
+                .layer_without_its_runtime(self.record(name)?.runtime)
+                .is_some()
+            || self.layout.read_policy(name.as_str())? != view.snapshot.overrides_text()
+        {
+            return Ok(None);
+        }
+        // The proxy resolves names when it connects. Keep a request visible
+        // when its log gives evidence of an address refusal for that scope.
+        if dest.ip.is_none()
+            && denied.iter().any(|d| {
+                matches!(d.reason, Reason::PrivateAddress | Reason::BlockedAddress)
+                    && Destination::parse(&d.host, d.port)
+                        .is_ok_and(|logged| logged.host == dest.host)
+            })
+        {
+            return Ok(None);
+        }
+        Ok(Some(
+            "The active sandbox policy already lets the sandbox connect to the requested host and port on public addresses, so there is nothing for the person to approve and no approval request was sent. If the connection was refused, something other than a missing host or port grant caused the refusal. Check the proxy log for address refusals, name resolution, or connection errors."
+                .into(),
+        ))
     }
 
     pub fn access_plan(&self, name: &SandboxName, access: &Access) -> Result<AccessPlan> {

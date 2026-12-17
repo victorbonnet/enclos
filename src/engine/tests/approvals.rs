@@ -481,7 +481,8 @@ fn a_write_request_inside_what_the_sandbox_writes_has_nothing_to_approve() {
     assert!(told.contains("project"), "{told}");
 
     assert_eq!(
-        e.already_allowed(&name, &network("example.com")).unwrap(),
+        e.already_allowed(&name, &network("example.com:8443"))
+            .unwrap(),
         None
     );
     assert_eq!(

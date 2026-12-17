@@ -91,7 +91,7 @@ impl NormalizedAccess {
         }
         // Blocked-IP requests kept arbitrary raw spellings, including expanded
         // IPv6. Their original ids still apply outside the inbox history window.
-        if let Some(destination) = request_destination(&self.0.target)
+        if let Some(destination) = Destination::parse_target(&self.0.target)
             && let Some(ip) = destination.ip
             && matches!(
                 crate::net::addr::classify(ip),
@@ -123,11 +123,6 @@ impl NormalizedAccess {
     pub(super) fn into_access(self) -> Access {
         self.0
     }
-}
-
-fn request_destination(target: &str) -> Option<Destination> {
-    let (host, port) = crate::net::host::split_port(target.trim()).ok()?;
-    Destination::parse(host, port).ok()
 }
 
 /// Why request `a` cannot be closed yet, if it cannot: a failed application
@@ -166,7 +161,7 @@ fn scope_key(engine: &Engine, sandbox: &str, access: &Access) -> Result<String, 
 
 fn diagnostic_access(access: &Access) -> bool {
     access.kind == AccessKind::Network
-        && request_destination(&access.target)
+        && Destination::parse_target(&access.target)
             .is_some_and(|destination| destination.host == crate::probes::POLICY_PROBE_HOST)
 }
 
@@ -233,7 +228,7 @@ pub(super) fn only_probe_events(a: &Approval, (all, ordinary): &Refusals) -> boo
     if !from_the_proxy(a) {
         return false;
     }
-    let Some(target) = request_destination(&a.access.target) else {
+    let Some(target) = Destination::parse_target(&a.access.target) else {
         return false;
     };
     let matches = |d: &DeniedDestination| {
@@ -310,15 +305,13 @@ impl Hub {
     ) -> Result<(), String> {
         let sandbox = agent.split('/').next().unwrap_or(agent);
         let access = normalized.as_access();
-        // An agent asking to write or read where its sandbox already may is
-        // told so at once: the person could not approve it, and would only
-        // see a request to close (#456).
+        // Answer explicit requests that active policy already covers before
+        // storing or notifying. Proxy refusals follow their own collection rules.
         if agent.contains('/')
-            && matches!(access.kind, AccessKind::Write | AccessKind::Read)
             && let Ok(name) = sandbox.parse::<SandboxName>()
-            && let Ok(Some(told)) =
-                Engine::open(self.layout.clone(), crate::state::Wait::Background)
-                    .already_allowed(&name, access)
+            && let Ok(Some(told)) = self
+                .engine(crate::state::Wait::Background)
+                .already_allowed(&name, access)
         {
             return Err(told);
         }

@@ -911,7 +911,7 @@ fn approval_closed_after_a_policy_change_stays_closed_under_that_policy() {
     let owner = "owner@example.com";
     let agent = format!("{name}/main");
     let ask =
-        |who: &str| hub.request_access(&store, who, None, network("api.example.com"), "Fetch");
+        |who: &str| hub.request_access(&store, who, None, network("api.example.com:8443"), "Fetch");
     ask(&agent).unwrap();
     let request = store.approvals().unwrap().remove(0).request;
     // Asked under one policy, closed under the next, as when another
@@ -3344,6 +3344,252 @@ mod refusal_collection {
             .find(|a| a.approval.request == request)
             .unwrap()
             .through_ms
+    }
+
+    #[test]
+    fn explicit_network_already_allowed_skips_storage_and_notification() {
+        let (_dir, engine, name, hub, store, device) = fixture();
+        allow(&engine, &name, "*.example.com:8443");
+        let (tx, rx) = channel();
+        hub.devices
+            .lock()
+            .unwrap()
+            .insert(device.id, (device.person, tx, 0));
+        let agent = format!("{name}/main");
+        let told = hub
+            .request_access(
+                &store,
+                &agent,
+                None,
+                network("API.Example.com.:8443"),
+                "Fetch",
+            )
+            .unwrap_err();
+        assert!(told.contains("already lets the sandbox connect"), "{told}");
+        assert!(told.contains("no approval request was sent"), "{told}");
+        assert!(
+            told.contains("something other than a missing host or port grant"),
+            "{told}"
+        );
+        assert!(told.chars().count() <= 512);
+        assert!(store.approvals().unwrap().is_empty());
+        assert!(
+            store
+                .approval_history_since(name.as_str(), i64::MIN)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            rx.try_recv().unwrap_err(),
+            std::sync::mpsc::TryRecvError::Empty
+        );
+
+        // The same wildcard covers the name but only on the port granted.
+        hub.request_access(
+            &store,
+            &agent,
+            None,
+            network("api.example.com:8444"),
+            "Fetch",
+        )
+        .unwrap();
+        assert_eq!(store.approvals().unwrap().len(), 1);
+        assert!(matches!(rx.try_recv().unwrap(), ToDevice::Approval(a) if a.state == "pending"));
+    }
+
+    #[test]
+    fn explicit_network_address_refusals_keep_allowed_requests_visible() {
+        for reason in [Reason::PrivateAddress, Reason::BlockedAddress] {
+            let (_dir, engine, name, hub, store, device) = fixture();
+            allow(&engine, &name, "*.example.com:8443");
+            let (tx, rx) = channel();
+            hub.devices
+                .lock()
+                .unwrap()
+                .insert(device.id, (device.person, tx, 0));
+            let agent = format!("{name}/main");
+            let access = network("api.example.com:8443");
+
+            let told = hub
+                .request_access(&store, &agent, None, access.clone(), "Fetch")
+                .unwrap_err();
+            assert!(told.contains("already lets the sandbox connect"), "{told}");
+            assert!(store.approvals().unwrap().is_empty());
+            assert_eq!(
+                rx.try_recv().unwrap_err(),
+                std::sync::mpsc::TryRecvError::Empty
+            );
+
+            refusal(&hub, &name, "other.example.com", 8443, reason, 99);
+            let told = hub
+                .request_access(&store, &agent, None, access.clone(), "Fetch")
+                .expect_err("a refusal for another host should leave the shortcut available");
+            assert!(told.contains("already lets the sandbox connect"), "{told}");
+            assert!(store.approvals().unwrap().is_empty());
+            assert_eq!(
+                rx.try_recv().unwrap_err(),
+                std::sync::mpsc::TryRecvError::Empty
+            );
+
+            refusal(&hub, &name, "API.Example.com.", 8443, reason, 100);
+            hub.request_access(&store, &agent, None, access.clone(), "Fetch")
+                .unwrap();
+            let requests = store.approvals().unwrap();
+            assert_eq!(requests.len(), 1);
+            let stored = &requests[0];
+            assert_eq!(stored.access, access);
+            assert_eq!(stored.agent, agent);
+            assert_eq!(stored.state, "pending");
+            assert!(matches!(
+                rx.try_recv().unwrap(),
+                ToDevice::Approval(a) if a.request == stored.request
+                    && a.access == access && a.state == "pending"
+            ));
+        }
+    }
+
+    #[test]
+    fn explicit_network_address_refusals_keep_other_ports_on_the_same_host_visible() {
+        let (_dir, engine, name, hub, store, device) = fixture();
+        allow(&engine, &name, "*.example.com:443");
+        allow(&engine, &name, "*.example.com:8443");
+        let (tx, rx) = channel();
+        hub.devices
+            .lock()
+            .unwrap()
+            .insert(device.id, (device.person, tx, 0));
+        let agent = format!("{name}/main");
+        refusal(
+            &hub,
+            &name,
+            "api.example.com",
+            443,
+            Reason::PrivateAddress,
+            100,
+        );
+
+        let ungranted = network("api.example.com:8444");
+        hub.request_access(&store, &agent, None, ungranted.clone(), "Fetch")
+            .unwrap();
+        let requests = store.approvals().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].access, ungranted);
+        assert_eq!(requests[0].state, "pending");
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ToDevice::Approval(a) if a.request == requests[0].request
+                && a.access == ungranted && a.state == "pending"
+        ));
+
+        let granted = network("api.example.com:8443");
+        hub.request_access(&store, &agent, None, granted.clone(), "Fetch")
+            .expect("the same-host refusal on port 443 should keep port 8443 approval-visible");
+        let after = store.approvals().unwrap();
+        assert_eq!(after.len(), 2);
+        let stored = after
+            .iter()
+            .find(|approval| approval.access == granted)
+            .unwrap();
+        assert_eq!(stored.state, "pending");
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ToDevice::Approval(a) if a.request == stored.request
+                && a.access == granted && a.state == "pending"
+        ));
+    }
+
+    #[test]
+    fn explicit_network_already_allowed_keeps_private_requests_visible() {
+        let (_dir, engine, name, hub, store, _device) = fixture();
+        allow(&engine, &name, "printer.lan:8443");
+        let literal = network("192.168.1.20:8443");
+        let mut opt_in = literal.clone();
+        opt_in.private = true;
+        let plan = engine.access_plan(&name, &opt_in).unwrap();
+        engine
+            .approve_access(
+                &crate::model::audit::Actor {
+                    user: "alice".into(),
+                    host: "mac".into(),
+                },
+                &name,
+                &opt_in,
+                &plan.revision,
+            )
+            .unwrap();
+        let mut private = network("printer.lan:8443");
+        private.private = true;
+        let agent = format!("{name}/main");
+        hub.request_access(&store, &agent, None, private, "Print")
+            .unwrap();
+        // A local-name suffix stays visible even when the agent omitted the
+        // private flag and the active policy includes the name.
+        hub.request_access(&store, &agent, None, network("printer.lan:8443"), "Print")
+            .unwrap();
+        // Even if the agent omits the private flag, keep the request when the
+        // literal is private or the proxy logged a private-address refusal.
+        refusal(
+            &hub,
+            &name,
+            "printer.lan",
+            8443,
+            Reason::PrivateAddress,
+            100,
+        );
+        for request in [network("printer.lan:8443"), literal] {
+            hub.request_access(&store, &agent, None, request, "Print")
+                .unwrap();
+        }
+        assert_eq!(store.approvals().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn explicit_network_already_allowed_keeps_unsettled_policy_requests_visible() {
+        use crate::state::{StateStore, Wait, sqlite::SqliteStateStore};
+        for pending in [false, true] {
+            let (_dir, engine, name, hub, store, _device) = fixture();
+            allow(&engine, &name, "api.example.com:8443");
+            let view = engine.policy(&name).unwrap();
+            let edited = view
+                .snapshot
+                .overrides_text()
+                .replace("api.example.com:8443", "other.example.com:8443");
+            assert_ne!(edited, view.snapshot.overrides_text());
+            if pending {
+                let state = SqliteStateStore::new(
+                    hub.layout.state_db(),
+                    hub.layout.state_lock(),
+                    Wait::Command,
+                );
+                let snapshot = crate::policy::resolve(&edited, None).unwrap();
+                state
+                    .save_pending(
+                        &state.lock().unwrap(),
+                        &name,
+                        &snapshot,
+                        None,
+                        &crate::model::audit::Actor {
+                            user: "alice".into(),
+                            host: "mac".into(),
+                        },
+                        None,
+                    )
+                    .unwrap();
+                // The file still matches active policy, so only the pending
+                // record can prevent the immediate answer.
+            } else {
+                std::fs::write(view.file, edited).unwrap();
+            }
+            hub.request_access(
+                &store,
+                &format!("{name}/main"),
+                None,
+                network("api.example.com:8443"),
+                "Fetch",
+            )
+            .unwrap();
+            assert_eq!(store.approvals().unwrap().len(), 1, "pending: {pending}");
+        }
     }
 
     #[test]
