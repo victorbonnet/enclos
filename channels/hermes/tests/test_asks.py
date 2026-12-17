@@ -731,6 +731,17 @@ class CreatorAuthorization(unittest.TestCase):
         self.assertFalse(self.queue.exists())
         self.assertEqual(self.kb.opened, [])
 
+    def test_refusal_for_a_todo_task_says_to_create_a_separate_question(self):
+        self.kb.create("unstarted", status="todo")
+        self.assertEqual(self.ask("default/unstarted")["error"], (
+            "The task is not held now. No new question was sent. If the person still has to decide, "
+            "create a separate blocked question task and ask on it."))
+        self.assertFalse(self.queue.exists())
+        # Hermes cannot block this todo task; creating a separate held question
+        # is accepted by the same tool and leaves the original task unchanged.
+        self.kb.create_blocked("question")
+        self.assertEqual(self.ask("default/question")["status"], "asked")
+
     def test_refusal_for_a_task_not_held_says_to_block_it_again(self):
         self.kb.create_blocked("released")
         self.kb.move("released", "ready", "unblocked")

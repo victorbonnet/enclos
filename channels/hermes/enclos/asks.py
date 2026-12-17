@@ -1632,6 +1632,7 @@ _WORKER_ROUTE = "If you are a worker, hand the complete question to the responsi
 # can ask on its original card, and only while it is held.
 _NOT_HELD = "The task is not held now."
 _NOT_HELD_ACTION = "If the person still has to decide, block the task, then call enclos_ask_person on that hold."
+_NOT_READY_ACTION = "If the person still has to decide, create a separate blocked question task and ask on it."
 _LOOP_HELD = "Hermes's loop breaker moved the task to triage after this call read the board."
 _LOOP_HELD_ACTION = "Call enclos_ask_person again: the next read includes that hold."
 _NOT_CREATOR = "The calling agent did not create the target task."
@@ -1685,7 +1686,8 @@ def _missing_hold(board: held_tasks.Board, profile: str, ref: str) -> _HoldRefus
                 if bound is not None and "triage" in statuses and held_tasks.unusable(ref) is None:
                     return _HoldRefusal(_LOOP_HELD, action=_LOOP_HELD_ACTION)
             elif status != "blocked" and status in statuses:
-                return _HoldRefusal(_NOT_HELD, action=_NOT_HELD_ACTION)
+                action = _NOT_READY_ACTION if status in {"todo", "scheduled"} else _NOT_HELD_ACTION
+                return _HoldRefusal(_NOT_HELD, action=action)
     except Exception:
         logger.debug("Could not diagnose the missing held task", exc_info=True)
     return _HoldRefusal(_UNVERIFIED)
