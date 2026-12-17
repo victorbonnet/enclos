@@ -4642,6 +4642,81 @@ fn scripted_plugin(
     (script, from_bridge)
 }
 
+#[test]
+fn approval_request_results_correlate_and_leave_access_pending() {
+    use enclos_protocol::plugin::ApprovalOutcome;
+
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path(), &["main"]);
+    let store = hub.store().unwrap();
+    hub.ensure_homes(&store);
+    let (plugin, from_bridge) = scripted_plugin(&dir.path().join("main.sock"), vec![]);
+    hub.plugin("lab/main").unwrap();
+    let send = |conversation: &str, target, reply| {
+        plugin
+            .send(Some(FromPlugin::ApprovalRequest {
+                conversation: ConversationId::new(conversation).unwrap(),
+                access: network(target),
+                action: "Fetch data".into(),
+                reply,
+            }))
+            .unwrap();
+    };
+    let next = || from_bridge.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    send("home.lab.main", "accepted.example.com", true);
+    let FromBridge::ApprovalResult {
+        of,
+        outcome: ApprovalOutcome::Pending,
+    } = next()
+    else {
+        panic!("expected a pending result");
+    };
+    assert_eq!(next(), FromBridge::Ack { of: of.clone() });
+
+    send("foreign", "foreign.example.com", true);
+    let FromBridge::ApprovalResult {
+        of: refused,
+        outcome: ApprovalOutcome::Rejected { reason },
+    } = next()
+    else {
+        panic!("expected a rejected result");
+    };
+    assert_ne!(of, refused);
+    assert!(reason.contains("conversation of this agent"));
+    assert_eq!(next(), FromBridge::Ack { of: refused });
+
+    send("home.lab.main", "", true);
+    let FromBridge::ApprovalResult {
+        of,
+        outcome: ApprovalOutcome::Rejected { reason },
+    } = next()
+    else {
+        panic!("expected intake to reject the invalid target");
+    };
+    assert_eq!(reason, "invalid access target");
+    assert_eq!(next(), FromBridge::Ack { of });
+
+    send("foreign", "foreign.example.com", false);
+    let FromBridge::Error(ErrorBody {
+        of: Some(legacy),
+        code: ErrorCode::NotAllowed,
+        ..
+    }) = next()
+    else {
+        panic!("expected the legacy error");
+    };
+    assert_eq!(next(), FromBridge::Ack { of: legacy });
+
+    send("home.lab.main", "accepted.example.com", false);
+    assert!(matches!(next(), FromBridge::Ack { .. }));
+
+    let approvals = store.approvals().unwrap();
+    assert_eq!(approvals.len(), 1);
+    assert_eq!(approvals[0].access.target, "accepted.example.com");
+    assert_eq!(approvals[0].state, "pending");
+}
+
 fn reported(
     id: &str,
     assignee: &str,

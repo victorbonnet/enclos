@@ -77,10 +77,14 @@ export function registerFeatures(api, { findTurn, assertTurn, running }) {
               !params.action.trim() || Buffer.byteLength(params.action) > 200 || /[\x00-\x1f\x7f-\x9f]/u.test(params.action) ||
               (params.private != null && typeof params.private !== 'boolean')) throw new Error('request one valid destination or path');
           const request = message('approval.request', { conversation: turn.conversation,
-            access: { kind: params.kind, target: params.target, private: params.private === true }, action: params.action });
-          turn.active.transport.enqueue(request);
-          return { content: [{ type: 'text', text: 'The sandbox access request was sent. It grants no access until the host\'s person approves it. Wait for updated policy context before trying again.' }],
-            details: { request: request.id, status: 'requested' } };
+            access: { kind: params.kind, target: params.target, private: params.private === true }, action: params.action, reply: true });
+          const { status, reason } = await turn.active.transport.requestApproval(request);
+          const text = {
+            pending: "The bridge accepted the sandbox access request for consideration. It grants no access. Wait for the person's decision and updated policy context before trying again.",
+            rejected: `The bridge rejected the sandbox access request. ${line(reason ?? '', 512)}`.trimEnd(),
+            unconfirmed: 'The sandbox access request is unconfirmed. It may still be processed. No access was granted by this request.',
+          }[status];
+          return { content: [{ type: 'text', text }], details: { request: request.id, status } };
         },
       };
     } }, { name: 'enclos_request_access', workspaceAccess: false });

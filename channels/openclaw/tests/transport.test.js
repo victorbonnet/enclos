@@ -8,6 +8,96 @@ import { ChannelTransport } from '../transport.js';
 import { message } from '../protocol.js';
 import { accountFixture, bridge, waitFor } from './helpers.js';
 
+test('approval receipt alone leaves the result unconfirmed and late results are ignored', async t => {
+  const account = accountFixture(t);
+  const channel = new ChannelTransport(account, {});
+  await channel.start(); t.after(() => channel.close());
+  const owner = await bridge(account.socket); t.after(() => owner.close()); await owner.hello();
+  const request = message('approval.request', { conversation: account.home, reply: true });
+  const silent = message('approval.request', { conversation: account.home, reply: true });
+  const result = channel.requestApproval(request, 250);
+  const silentResult = channel.requestApproval(silent, 250);
+  assert.equal((await owner.next('approval.request')).id, request.id);
+  assert.equal((await owner.next('approval.request')).id, silent.id);
+  owner.send(message('ack', { of: request.id }));
+  assert.deepEqual(await result, { status: 'unconfirmed' });
+  assert.deepEqual(await silentResult, { status: 'unconfirmed' });
+  assert.equal(channel.approvalWaiters.size, 0);
+  assert.deepEqual(channel.state.outbox, [silent]);
+  owner.send(message('approval.result', { of: request.id, status: 'pending' }));
+  owner.send(message('ack', { of: silent.id }));
+  await waitFor(() => channel.state.outbox.length === 0);
+  assert.equal(channel.approvalWaiters.size, 0);
+});
+
+test('disconnect settles all approval waiters without dropping durable requests', async t => {
+  const account = accountFixture(t);
+  const channel = new ChannelTransport(account, {});
+  await channel.start(); t.after(() => channel.close());
+  const owner = await bridge(account.socket); await owner.hello();
+  const requests = Array.from({ length: 2 }, () => message('approval.request', { conversation: account.home, reply: true }));
+  const results = requests.map(request => channel.requestApproval(request));
+  for (const request of requests) assert.equal((await owner.next('approval.request')).id, request.id);
+  await owner.close();
+  await waitFor(() => channel.approvalWaiters.size === 0);
+  for (const result of results) assert.deepEqual(await result, { status: 'unconfirmed' });
+  assert.deepEqual(channel.state.outbox, requests);
+  const offline = message('approval.request', { conversation: account.home, reply: true });
+  assert.deepEqual(await channel.requestApproval(offline), { status: 'unconfirmed' });
+  assert.deepEqual(channel.state.outbox, [...requests, offline]);
+});
+
+test('a legacy bridge can explicitly refuse an approval request', async t => {
+  const account = accountFixture(t);
+  const channel = new ChannelTransport(account, {});
+  await channel.start(); t.after(() => channel.close());
+  const owner = await bridge(account.socket); t.after(() => owner.close()); await owner.hello();
+  const request = message('approval.request', { conversation: account.home, reply: true });
+  const result = channel.requestApproval(request);
+  assert.equal((await owner.next('approval.request')).id, request.id);
+  owner.send(message('error', { of: request.id, code: 'not_allowed', message: 'Invalid access target' }));
+  owner.send(message('ack', { of: request.id }));
+  assert.deepEqual(await result, { status: 'rejected', reason: 'Invalid access target' });
+});
+
+test('approval results and errors ignore unknown ids and settle only a matched waiter', async t => {
+  const account = accountFixture(t);
+  const channel = new ChannelTransport(account, {});
+  await channel.start(); t.after(() => channel.close());
+  const owner = await bridge(account.socket); t.after(() => owner.close()); await owner.hello();
+  const request = message('approval.request', { conversation: account.home, reply: true });
+  const result = channel.requestApproval(request);
+  assert.equal((await owner.next('approval.request')).id, request.id);
+  owner.send(message('approval.result', { of: 'unknown-id', status: 'pending' }));
+  owner.send(message('approval.result', { of: '__proto__', status: 'pending' }));
+  owner.send(message('error', { of: 'unknown-id', code: 'not_allowed', message: 'Ignored' }));
+  owner.send(message('error', { code: 'not_allowed', message: 'Missing id' }));
+  const matched = message('approval.result', { of: request.id, status: 'pending' });
+  owner.send(matched);
+  assert.deepEqual(await result, matched);
+  assert.equal(channel.approvalWaiters.size, 0);
+});
+
+for (const [name, reply, outcome] of [
+  ['an approval result', message('approval.result', { of: 'request-id', status: 'pending' }), reply => reply],
+  ['a not_allowed error', message('error', { of: 'request-id', code: 'not_allowed', message: 'Refused' }), () => ({ status: 'rejected', reason: 'Refused' })],
+]) {
+  test(`${name} ignores a matching waiter that is not callable and settles a callable one`, t => {
+    const account = accountFixture(t);
+    const channel = new ChannelTransport(account, {});
+    // No bridge is connected, so the current peer is null and receive(…, null) comes from it.
+    for (const entry of [{}, 'finish', 1, true]) {
+      channel.approvalWaiters.set('request-id', entry);
+      assert.doesNotThrow(() => channel.receive(reply, null));
+      assert.equal(channel.approvalWaiters.get('request-id'), entry);
+    }
+    const settled = [];
+    channel.approvalWaiters.set('request-id', value => settled.push(value));
+    channel.receive(reply, null);
+    assert.deepEqual(settled, [outcome(reply)]);
+  });
+}
+
 test('only one authenticated bridge connects and failed authentication is silent', async t => {
   const account = accountFixture(t);
   const channel = new ChannelTransport(account, { onMessage: async () => {} });
