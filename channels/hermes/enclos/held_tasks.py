@@ -720,8 +720,9 @@ class Manager:
         # with the hold's entry; True once the runtime accepted the wake. None
         # wakes no one. See `_wake_answered`.
         self.answered: Optional[Callable[[dict[str, Any]], Awaitable[bool]]] = None
-        # The answers woken by this process, each by `_answer`.
-        self._answers_woken: set[tuple[Any, ...]] = set()
+        # Admissions outlive a bridge connection. A bridge reconnect must join
+        # the same admission rather than enqueueing its answer again.
+        self._answer_admissions: dict[tuple[Any, ...], asyncio.Task[bool]] = {}
 
     @property
     def native(self) -> bool:
@@ -995,33 +996,65 @@ class Manager:
         Hermes wakes it for, and that it never handed over, wakes no one. A
         wake the runtime did not take is tried again at the next reading, and
         the answers after it wait behind it."""
-        if self.answered is None:
+        answered = self.answered
+        if answered is None:
             return
         answers = [entry for entry in held if isinstance(entry.get("ask"), dict)
-                   and entry["ask"].get("settled") is True and not entry.get(ANSWER_WOKEN)
+                   and entry["ask"].get("settled") is True and type(entry.get(ANSWERED)) is int
+                   and not entry.get(ANSWER_WOKEN)
                    and (not entry.get(WOKEN) or "asked" in entry["ask"])]
-        answers.sort(key=lambda entry: entry.get(ANSWERED, 0))
+        answers.sort(key=lambda entry: entry[ANSWERED])
         for entry in answers:
             ask = entry["ask"]
             answer = _answer(entry)
-            if answer not in self._answers_woken:
-                try:
-                    taken = await self.answered(entry)
-                except Exception:
-                    logger.warning("Held task %s: the agent could not be woken for the person's answer; tried "
-                                   "again at the next reading", entry["task"], exc_info=True)
+            # A preceding answer may have ended this hold or replaced its ask.
+            # Re-read before each admission; an incomplete read is not authority.
+            try:
+                live = await asyncio.to_thread(_fresh, self.board.read, self.agent)
+                if getattr(live, "current", getattr(self.board, "current", None)) is False:
                     return
-                if not taken:
-                    return
-                self._answers_woken.add(answer)
-            # Recorded so a restart does not wake it again; tried again at the
-            # next reading when it cannot be, and not woken again meanwhile.
+                live_entry = next((item for item in live if item.get("task") == entry["task"]), None)
+                if live_entry is None:
+                    continue
+                [live_entry] = await asyncio.to_thread(self.asks.attach, [live_entry])
+            except Exception:
+                logger.warning("Held task %s: could not recheck its hold before waking it", entry["task"],
+                               exc_info=True)
+                return
+            if (_identity(live_entry) != _identity(entry) or not isinstance(live_entry.get("ask"), dict)
+                    or live_entry["ask"].get("asked") != ask.get("asked")
+                    or live_entry["ask"].get("settled") is not True
+                    or live_entry.get(ANSWERED) != entry[ANSWERED]
+                    or live_entry.get(ANSWER_WOKEN)):
+                continue
+            task = self._answer_admissions.get(answer)
+            if task is None:
+                task = asyncio.create_task(self._admit_answer(entry, answered))
+                self._answer_admissions[answer] = task
+            try:
+                taken = await asyncio.shield(task)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                self._answer_admissions.pop(answer, None)
+                logger.warning("Held task %s: the agent could not be woken for the person's answer; tried "
+                               "again at the next reading", entry["task"], exc_info=True)
+                return
+            if not taken:
+                self._answer_admissions.pop(answer, None)
+                return
+            # Retry a failed marker write without re-admitting the accepted wake.
             try:
                 await asyncio.to_thread(self.asks.answer_woken, entry["task"], entry["since"], entry.get(HOLD),
                                         ask.get("asked"))
             except OSError as error:
                 logger.warning("Held task %s: the agent was woken for the person's answer, but that cannot be "
                                "recorded for a restart (%s)", entry["task"], error)
+
+    async def _admit_answer(self, entry: dict[str, Any],
+                            answered: Callable[[dict[str, Any]], Awaitable[bool]]) -> bool:
+        """Keep the wake admission alive across bridge cancellation."""
+        return await answered(entry)
 
     def _judge(self, held: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """`held`, each hold left with the agent (`WOKEN`) or not, as far as

@@ -1,31 +1,33 @@
-"""Answers to held tasks, woken through Hermes's own busy-session admission (run by
-`test_held_tasks.NativeHermesAnswerWakes`, with a real Hermes checkout).
+"""Answers to held tasks, woken through Hermes's own in-process busy-session lane and run after
+the turn in progress (run by `test_held_tasks.NativeHermesAnswerWakes`, with a real Hermes checkout).
 
-Real: the enclos adapter over Hermes's `BasePlatformAdapter` (`handle_message`,
-`_handle_message_while_active`, its pending slot), Hermes's kanban board in a temporary home,
-and the busy-session handler of Hermes's `GatewayRunner` (`GatewayBusySessionMixin`: its
-internal-event admission, `_queue_or_replace_pending_event`, `_enqueue_fifo`,
-`_promote_queued_event`) over its own `SessionState`. Stand-ins: the runner's configuration
-checks before a busy input is queued (authorization, bot and mute gates, the busy mode), and its
-session map. No gateway is bootstrapped and no model runs; the turn in progress is the base
-adapter's guard of a running session. The session authority's durable FIFO (a gateway with a
-`state.db`) is not set up here, so this shows the in-process lane only.
+Real: the enclos adapter over Hermes's `BasePlatformAdapter` (`handle_message`, the session
+guard and background task it starts for the person's message, `_handle_message_while_active`, its
+pending slot, and its drain once the handler returns), Hermes's kanban board in a temporary home,
+the busy-session handler of Hermes's `GatewayRunner` (`GatewayBusySessionMixin`: its
+internal-event admission, `_queue_or_replace_pending_event`, `_enqueue_fifo`) over its own
+`SessionState`, and what Hermes runs after a turn ends: `GatewayTurnMixin._run_agent_drain_pending`
+(the slot dequeued, the FIFO's next event promoted into it).
 
-Prints one JSON object: the session keys, the FIFO after each step, and the turns drained."""
+Stand-ins: the agent's turn (it records the event it was given; the person's turn waits until the
+fixture ends it) and the step that runs the follow-up `_run_agent_drain_pending` hands back
+(`_run_agent_queued_followup`, which prepares and runs a model turn); the runner's configuration
+checks before a busy input is queued (authorization, bot and mute gates, the busy mode) and its
+session map. No gateway is bootstrapped, no model runs, and no session authority is set up: this
+shows the in-process lane only, not a gateway whose profile has a session authority.
+
+Prints one JSON object: the session keys, the FIFO after each step, the turns the stand-in ran, and
+what was left queued once the session's task ended."""
 import asyncio
 import json
 import os
 import sys
 import tempfile
-import types
 from pathlib import Path
 
 SOURCE = Path(os.environ["ENCLOS_HERMES_SOURCE"]).resolve()
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(SOURCE), str(ROOT), str(Path(__file__).resolve().parent)]
-# Never bootstrap a gateway: the busy handler reads only this sentinel from it.
-run = sys.modules["gateway.run"] = types.ModuleType("gateway.run")
-run._AGENT_PENDING_SENTINEL = object()
 
 
 async def main(folder: Path) -> dict:
@@ -34,16 +36,25 @@ async def main(folder: Path) -> dict:
     from gateway.config import Platform, PlatformConfig
     from gateway.platforms.event import MessageEvent, MessageType
     from gateway.run_busy import GatewayBusySessionMixin
+    from gateway.run_inbound_transcription import GatewayInboundTranscriptionMixin
+    from gateway.run_turn import GatewayTurnMixin
+    from gateway.run_turn_prepare import GatewayTurnPrepareMixin
     from gateway.session_state import SessionState
     from hermes_cli.kanban_db_connect import connect
     from native_source_fixture import verify
 
     class Runner(GatewayBusySessionMixin):
-        """Hermes's busy-session handler, as `GatewayRunner` has it."""
+        """Hermes's busy-session handler and post-turn drain, as `GatewayRunner` has them."""
         _BUSY_QUEUE_MAX_PENDING = 32           # GatewayRunner's
+        _run_agent_drain_pending = GatewayTurnMixin._run_agent_drain_pending
+        _run_still_current_fn = GatewayTurnPrepareMixin._run_still_current_fn
+        _pending_event_audio_paths = GatewayInboundTranscriptionMixin._pending_event_audio_paths
 
         def __init__(self, adapter):
             self.adapter, self._sessions, self._draining = adapter, {}, False
+            # Each turn the stand-in agent ran, in order.
+            self.turns: list[dict] = []
+            self.person_turn_runs, self.end_person_turn = asyncio.Event(), asyncio.Event()
 
         # GatewayRunner's session map (gateway/run.py).
         def _session_state(self, key):
@@ -72,7 +83,22 @@ async def main(folder: Path) -> dict:
             return "interrupt"                 # Hermes's default `display.busy_input_mode`
 
         async def handle(self, event):
-            raise AssertionError("no turn starts while one runs")
+            """The adapter's message handler: a turn, then each follow-up Hermes's post-turn drain
+            hands back, as `GatewayTurnMixin._run_agent` runs them (its recursion stood in for)."""
+            source, key = event.source, self.adapter._event_session_key(event)
+            while event is not None:
+                result = await self.turn(event)
+                event, _ = await self._run_agent_drain_pending(result, self.adapter, source, key)
+            return None
+
+        async def turn(self, event):
+            """The agent's turn, stood in for: it records the event it was given."""
+            self.turns.append({"text": event.text, "internal": bool(event.internal),
+                               "key": self.adapter._event_session_key(event)})
+            if not event.internal:
+                self.person_turn_runs.set()
+                await self.end_person_turn.wait()
+            return {"final_response": "", "messages": []}
 
     # As Hermes names a registered plugin platform (`Platform._missing_`); the plugin's
     # `register` is not run here.
@@ -105,11 +131,13 @@ async def main(folder: Path) -> dict:
     adapter._held.write = write
     adapter._held.bridge_supports = True
 
-    # A turn of the agent's Home conversation runs: the person's message started it.
+    # A turn of the agent's Home conversation runs: the person's message started it, through
+    # Hermes's own dispatch.
     person = MessageEvent(text="Plan my week", message_type=MessageType.TEXT, source=adapter.build_source(
         chat_id="home", chat_name="home", chat_type="dm", user_id="person", user_name="person"))
     key = adapter._event_session_key(person)
-    adapter._active_sessions[key] = asyncio.Event()
+    await adapter.handle_message(person)
+    await asyncio.wait_for(runner.person_turn_runs.wait(), 10)
 
     def fifo():
         slot = adapter._pending_messages.get(key)
@@ -140,16 +168,21 @@ async def main(folder: Path) -> dict:
     adapter._held = restarted
     await restarted.refresh(force=True)
     steps["restarted"] = fifo()
+    turns_before_end = len(runner.turns)
 
-    # The turn ends: Hermes takes what is pending, one turn each, as its turn runner does
-    # (gateway/run.py `_dequeue_pending_event`, then run_turn.py `_promote_queued_event`).
-    turns = []
-    pending = runner._promote_queued_event(key, adapter, adapter.get_pending_message(key))
-    while pending is not None:
-        turns.append(pending.text)
-        pending = runner._promote_queued_event(key, adapter, adapter.get_pending_message(key))
+    # The person's turn ends: Hermes's post-turn drain decides what runs next, and the session's
+    # task ends once nothing is left.
+    runner.end_person_turn.set()
+    for _ in range(1000):
+        owner = adapter._session_tasks.get(key)
+        if key not in adapter._active_sessions and (owner is None or owner.done()):
+            break
+        await asyncio.sleep(0.01)
+    left = {"slot": key in adapter._pending_messages, "overflow": len(runner._overflow_queue(key) or []),
+            "active": key in adapter._active_sessions}
     verify()
-    return {"tasks": tasks, "key": key, "steps": steps, "turns": turns}
+    return {"tasks": tasks, "key": key, "steps": steps, "turns_before_end": turns_before_end,
+            "turns": runner.turns, "left": left}
 
 
 with tempfile.TemporaryDirectory() as temporary:

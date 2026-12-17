@@ -2415,13 +2415,101 @@ class AnswerWakes(FakeBoardCase, unittest.IsolatedAsyncioTestCase):
         await self.manager.refresh(force=True)
         self.assertEqual([task for task, *_ in self.woken], ["t_1"])
 
+    async def test_a_wake_hermes_took_as_the_connection_ended_is_not_woken_again_after_a_reconnect(self):
+        self.ask("t_1")
+        self.answer("t_1")
+        taken, go_on = asyncio.Event(), asyncio.Event()
+        woken = []
+
+        async def wake(entry):
+            # Hermes queued the wake; the adapter has not returned yet when the connection ends.
+            woken.append(entry["task"])
+            taken.set()
+            await go_on.wait()
+            return True
+        self.manager.answered = wake
+        self.manager.start()
+        await asyncio.wait_for(taken.wait(), 5)
+        # The bridge's connection ends: the reading in progress is cancelled with it.
+        self.manager.stop()
+        await asyncio.sleep(0)
+        # The shielded admission finishes and records its receipt independently of that runner.
+        go_on.set()
+        for _ in range(500):
+            attached = {entry["task"]: entry for entry in self.manager.asks.attach(self.board.read("main"))}
+            if attached["t_1"].get(held_tasks.ANSWER_WOKEN):
+                break
+            await asyncio.sleep(0.01)
+        # A new connection reads after the first admission and must not queue it again.
+        self.manager.bridge_supports = True
+        await self.manager.refresh(force=True)
+        self.assertEqual(woken, ["t_1"])
+        self.assertEqual([t["task"] for t in self.sent[-1]["tasks"]], ["t_2", "t_1"])
+        self.manager.stop()
+        self.manager = self.new_manager()
+        await self.manager.refresh(force=True)
+        self.assertEqual(woken, ["t_1"])
+
+    async def test_an_answer_whose_hold_ended_before_its_wake_is_not_woken(self):
+        self.ask("t_1", "Which client?")
+        self.ask("t_2", "Which month?")
+        self.answer("t_1")
+        self.answer("t_2")
+        woken = []
+
+        async def wake(entry):
+            woken.append(entry["task"])
+            if entry["task"] == "t_1":
+                # The agent's turn for the first answer unblocks the second task.
+                self.kb.move("t_2", "ready", "unblocked")
+            return True
+        self.manager.answered = wake
+        await self.manager.refresh(force=True)
+        await self.manager.refresh(force=True)
+        self.assertEqual(woken, ["t_1"])
+
+    async def test_an_answer_asked_anew_before_its_wake_is_not_woken_for_the_old_question(self):
+        self.ask("t_1", "Which client?")
+        self.ask("t_2", "Which month?")
+        self.answer("t_1")
+        self.answer("t_2")
+        woken = []
+
+        async def wake(entry):
+            woken.append((entry["task"], entry["ask"]["decision"]))
+            if entry["task"] == "t_1":
+                # The agent's turn for the first answer asks the second task's question anew.
+                self.ask("t_2", "Which month, then?")
+            return True
+        self.manager.answered = wake
+        await self.manager.refresh(force=True)
+        await self.manager.refresh(force=True)
+        self.assertEqual(woken, [("t_1", "Which client?")])
+
+    async def test_a_settled_ask_kept_before_answers_were_stamped_stays_listed_and_wakes_no_one(self):
+        self.ask("t_1")
+        # As a plugin before this change settled it: no `answered` stamp.
+        kept = json.loads(self.asks_path.read_text())
+        kept["t_1"]["ask"]["settled"] = True
+        self.asks_path.write_text(json.dumps(kept))
+        await self.manager.refresh(force=True)
+        await self.manager.refresh(force=True)
+        self.assertEqual(self.woken, [])
+        [card] = [t for t in self.sent[-1]["tasks"] if t["task"] == "t_1"]
+        self.assertIs(card["ask"]["settled"], True)
+        # The person answers again: that answer is recorded with its stamp, and wakes the agent.
+        self.answer("t_1")
+        await self.manager.refresh(force=True)
+        self.assertEqual([task for task, *_ in self.woken], ["t_1"])
+
 
 @unittest.skipUnless(os.environ.get("ENCLOS_HERMES_SOURCE"), "optional real Hermes checkout")
 class NativeHermesAnswerWakes(unittest.TestCase):
-    """Two answers while the agent's turn runs, through Hermes's own busy-session admission
-    (`native_answer_wake_fixture.py` says what is real there and what is not)."""
+    """Two answers while the agent's turn runs, through Hermes's own in-process busy-session lane
+    and its post-turn drain, the agent's turn stood in for (`native_answer_wake_fixture.py` says
+    what is real there and what is not)."""
 
-    def test_two_answers_in_one_turn_each_take_a_turn_of_their_own_once(self):
+    def test_two_answers_in_one_turn_each_run_as_a_turn_of_their_own_after_it(self):
         fixture = Path(__file__).with_name("native_answer_wake_fixture.py")
         result = subprocess.run([sys.executable, "-I", str(fixture)], capture_output=True, text=True,
                                 timeout=120)
@@ -2439,11 +2527,18 @@ class NativeHermesAnswerWakes(unittest.TestCase):
         # Read again, reconnected, restarted: neither is queued twice.
         for step in ("read_again", "reconnected", "restarted"):
             self.assertEqual(steps[step], steps["answered"], step)
-        # The turn ends: each answer runs as a turn of its own, naming its task alone.
-        self.assertEqual(len(found["turns"]), 2)
-        for text, task, other in zip(found["turns"], (first, second), (second, first)):
-            self.assertIn(task, text)
-            self.assertNotIn(other, text)
+        # While the person's turn runs, it is the only turn.
+        self.assertEqual(found["turns_before_end"], 1)
+        person, *wakes = found["turns"]
+        self.assertEqual((person["text"], person["internal"]), ("Plan my week", False))
+        # It ends: Hermes's post-turn drain hands the stand-in turn each answer once, in order, in
+        # the same session, each a turn of its own naming its task alone; nothing is left queued.
+        self.assertEqual(len(wakes), 2)
+        for turn, task, other in zip(wakes, (first, second), (second, first)):
+            self.assertEqual((turn["internal"], turn["key"]), (True, found["key"]))
+            self.assertIn(task, turn["text"])
+            self.assertNotIn(other, turn["text"])
+        self.assertEqual(found["left"], {"slot": False, "overflow": 0, "active": False})
 
 
 @unittest.skipUnless(os.environ.get("ENCLOS_HERMES_SOURCE"), "optional real Hermes checkout")
