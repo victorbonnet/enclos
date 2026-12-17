@@ -2,11 +2,13 @@
 //! the URL it prints, and the proxied runtime's `X-Forwarded-Prefix`. Each
 //! HTTP connection checks its URL capability, loopback `Host`, and loopback
 //! `Origin`, rewrites its first request, and asks the runtime to close. Only
-//! a confirmed WebSocket 101 response turns the connection into a byte relay.
-//! Interim `1xx` responses are forwarded and the final response still gets
-//! `Referrer-Policy: no-referrer`. The request body is uploaded while the
-//! runtime's responses are read, so a runtime may answer before, during or
-//! without reading the body.
+//! a confirmed WebSocket 101 response turns the connection into a byte relay;
+//! a plain exchange is closed after its final response, so no later request
+//! reaches the runtime without its own capability, `Host` and `Origin`
+//! check. Interim `1xx` responses are forwarded and the final response still
+//! gets `Referrer-Policy: no-referrer`. The request body is uploaded while
+//! the runtime's responses are read, so a runtime may answer before, during
+//! or without reading the body.
 
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
@@ -376,9 +378,14 @@ fn respond(client: &mut TcpStream, status: &str) {
         "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     );
-    // Closing with unread request bytes resets TCP on macOS and can erase
-    // the response before the browser sees it. Send FIN, then drain briefly
-    // within a fixed byte budget; an error response never becomes a relay.
+    fin_and_drain(client);
+}
+
+/// Sends FIN, then drains briefly within a fixed byte budget. Closing with
+/// unread request bytes resets TCP on macOS and can erase a response already
+/// written before the browser sees it; the drained bytes are discarded,
+/// never relayed.
+fn fin_and_drain(client: &mut TcpStream) {
     let _ = client.shutdown(std::net::Shutdown::Write);
     let _ = client.set_read_timeout(Some(Duration::from_millis(200)));
     let mut remaining = MAX_HEADERS;
@@ -929,16 +936,40 @@ fn exchange(client: &TcpStream, upstream: &UnixStream, request: &Request) -> io:
     }
 }
 
+/// What `begin` made of the connection.
+pub(super) enum Begin {
+    /// A confirmed WebSocket 101 response: the connection is a byte relay,
+    /// for `carry` to take over.
+    Upgrade,
+    /// A plain HTTP exchange, complete up to its final response: to be
+    /// closed with `close_exchange`, never relayed, so a runtime that keeps
+    /// the connection alive cannot receive a later request without its own
+    /// capability, `Host` and `Origin` check.
+    Exchange,
+}
+
+/// Closes a plain HTTP connection whose exchange `begin` completed: the
+/// runtime connection is shut down and the client gets FIN after its final
+/// response, then a brief bounded drain. No byte is relayed either way.
+pub(super) fn close_exchange(client: &mut TcpStream, upstream: &mut UnixStream) {
+    let _ = upstream.shutdown(Shutdown::Both);
+    fin_and_drain(client);
+}
+
 /// Do not tunnel an Upgrade attempt until the runtime actually switches.
 /// A rejected handshake gets a complete error response and closes, even if
 /// the runtime tries to keep that connection alive. Ordinary HTTP responses
 /// always receive `Referrer-Policy: no-referrer` so the URL capability stays
 /// out of outgoing navigation headers on both Linux and macOS.
+///
+/// `Ok(Begin::Upgrade)` is returned only after a confirmed 101, when the
+/// caller may relay bytes. A plain exchange returns `Ok(Begin::Exchange)`:
+/// the caller must close the connection rather than relay it.
 pub(super) fn begin(
     client: &mut TcpStream,
     upstream: &mut UnixStream,
     request: Request,
-) -> io::Result<()> {
+) -> io::Result<Begin> {
     // Both runtime limits are set before the runtime has the request, so no
     // `upstream` option change whose error `begin` returns follows its
     // delivery. Once the runtime has the request it may answer and close at
@@ -971,6 +1002,7 @@ pub(super) fn begin(
         // needs.
         let _ = upstream.set_read_timeout(None);
         let _ = client.set_write_timeout(None);
+        Ok(Begin::Upgrade)
     } else {
         client.set_write_timeout(Some(HEADER_WAIT))?;
         if !exchange(client, upstream, &request)? {
@@ -983,8 +1015,8 @@ pub(super) fn begin(
         // refused timeout reset.
         let _ = upstream.set_read_timeout(None);
         let _ = client.set_write_timeout(None);
+        Ok(Begin::Exchange)
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1103,6 +1135,52 @@ mod tests {
         let mut answer = String::new();
         let _ = browser.read_to_string(&mut answer);
         assert!(answer.starts_with("HTTP/1.1 502 Bad Gateway\r\n"));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_plain_exchange_cannot_relay_a_later_request() {
+        let listener = crate::test_ports::tcp_listener(std::net::Ipv4Addr::LOCALHOST);
+        let mut browser = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        browser.set_read_timeout(Some(HEADER_WAIT)).unwrap();
+        let (mut client, _) = listener.accept().unwrap();
+        let (mut upstream, mut runtime) = UnixStream::pair().unwrap();
+        let server = std::thread::spawn(move || {
+            runtime.set_read_timeout(Some(HEADER_WAIT)).unwrap();
+            let _request = read_headers(&mut runtime).unwrap();
+            // A keep-alive runtime: it answers and holds the connection open.
+            runtime
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nContent-Length: 2\r\n\r\nok",
+                )
+                .unwrap();
+            let mut later = Vec::new();
+            runtime.read_to_end(&mut later).unwrap();
+            assert!(
+                later.is_empty(),
+                "relayed a request after a plain exchange: {later:?}"
+            );
+        });
+        let bytes = b"GET /capability/ HTTP/1.1\r\nHost: 127.0.0.1:41003\r\n\r\n";
+        let request = rewrite(bytes, bytes.len(), "/capability/").unwrap();
+        assert!(!request.upgrade);
+        // Relays the connection as the dashboard listener does.
+        let proxy = std::thread::spawn(move || {
+            match begin(&mut client, &mut upstream, request).unwrap() {
+                Begin::Upgrade => crate::relay::carry(&client, &upstream, HEADER_WAIT),
+                Begin::Exchange => close_exchange(&mut client, &mut upstream),
+            }
+        });
+        // A second request on the same connection, sent while the first
+        // exchange runs: it must never reach the runtime.
+        browser
+            .write_all(b"GET /capability/later HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .unwrap();
+        let mut answer = String::new();
+        browser.read_to_string(&mut answer).unwrap();
+        assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"), "{answer:?}");
+        assert!(answer.ends_with("\r\n\r\nok"), "{answer:?}");
+        proxy.join().unwrap();
         server.join().unwrap();
     }
 
@@ -1523,12 +1601,12 @@ mod tests {
             .unwrap();
         runtime.shutdown(std::net::Shutdown::Write).unwrap();
         // The upload may stop at the 413 before it reads the short body;
-        // `carry` then relays it, as the dashboard listener does.
+        // the exchange is then closed, as the dashboard listener does.
         let proxy = std::thread::spawn(move || {
             let request = authorize(&mut client, "/capability/").unwrap();
             let result = begin(&mut client, &mut upstream, request);
-            if result.is_ok() {
-                crate::relay::carry(&client, &upstream, HEADER_WAIT);
+            if let Ok(Begin::Exchange) = &result {
+                close_exchange(&mut client, &mut upstream);
             }
             drop(upstream);
             let _ = client.shutdown(std::net::Shutdown::Both);
@@ -1563,11 +1641,14 @@ mod tests {
         );
         assert!(final_response.ends_with("\r\n\r\nno"));
         proxy.join().unwrap().unwrap();
-        // The runtime saw the request headers and only the short body.
+        // The runtime saw the request headers. The short body reaches it
+        // only when the upload relayed it before the early final response
+        // stopped the upload; nothing beyond the declared body is ever
+        // relayed now that the exchange is closed rather than carried.
         let mut seen = Vec::new();
         runtime.read_to_end(&mut seen).unwrap();
         let end = header_end(&seen).unwrap();
-        assert_eq!(&seen[end..], b"ab");
+        assert!(seen[end..].len() <= 2, "{seen:?}");
     }
 
     const CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
@@ -1606,8 +1687,10 @@ mod tests {
     ) -> thread::JoinHandle<io::Result<()>> {
         thread::spawn(move || {
             let request = authorize(&mut client, "/capability/")?;
-            begin(&mut client, &mut upstream, request)?;
-            crate::relay::carry(&client, &upstream, HEADER_WAIT);
+            match begin(&mut client, &mut upstream, request)? {
+                Begin::Upgrade => crate::relay::carry(&client, &upstream, HEADER_WAIT),
+                Begin::Exchange => close_exchange(&mut client, &mut upstream),
+            }
             Ok(())
         })
     }
@@ -1724,16 +1807,20 @@ mod tests {
                 .strip_prefix(CONTINUE)
                 .unwrap_or_else(|| panic!("{framing}: {answer:?}"));
             assert_final(response, "HTTP/1.1 413 Content Too Large\r\n", "no");
-            // The rest of the body follows through `carry`, in order and once.
-            browser.write_all(rest).unwrap();
-            browser.shutdown(std::net::Shutdown::Write).unwrap();
-            runtime.shutdown(std::net::Shutdown::Write).unwrap();
-            let mut body = request[end..].to_vec();
-            runtime.read_to_end(&mut body).unwrap();
-            assert_eq!(body, [first, rest].concat(), "{framing}");
+            // The exchange is complete and closed once the browser has its
+            // final response: the rest of the body is never relayed, and no
+            // later byte reaches the runtime.
             let mut tail = Vec::new();
             browser.read_to_end(&mut tail).unwrap();
             assert!(tail.is_empty(), "{framing}: {tail:?}");
+            let _ = browser.write_all(rest);
+            let _ = browser.shutdown(std::net::Shutdown::Write);
+            runtime.shutdown(std::net::Shutdown::Write).unwrap();
+            let mut body = request[end..].to_vec();
+            runtime.read_to_end(&mut body).unwrap();
+            // At most the first slice arrived, relayed by the upload before
+            // the final response stopped it; the rest was drained, not relayed.
+            assert!(body.len() <= request.len() - end + first.len(), "{framing}: {body:?}");
             proxy.join().unwrap().unwrap();
         }
     }

@@ -195,10 +195,19 @@ impl Door {
             }
         };
         if let Ok(mut upstream) = self.upstream.connect() {
-            if super::http::begin(&mut client, &mut upstream, first).is_err() {
-                return;
+            match super::http::begin(&mut client, &mut upstream, first) {
+                // Only a confirmed WebSocket 101 becomes a byte relay.
+                Ok(super::http::Begin::Upgrade) => {
+                    carry(&client, &upstream, crate::proxy::IDLE_TIMEOUT);
+                }
+                // A plain exchange is complete: close it, so a runtime that
+                // keeps the connection alive never receives a later request
+                // without its own capability, `Host` and `Origin` check.
+                Ok(super::http::Begin::Exchange) => {
+                    super::http::close_exchange(&mut client, &mut upstream);
+                }
+                Err(_) => {}
             }
-            carry(&client, &upstream, crate::proxy::IDLE_TIMEOUT);
         }
     }
 }
