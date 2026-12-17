@@ -65,6 +65,7 @@ and raises.
 
 import asyncio
 import contextlib
+import fcntl
 import json
 import logging
 import mimetypes
@@ -768,22 +769,49 @@ def files_shown(socket: str) -> bool:
     return os.path.isfile(socket + ".held-files")
 
 
-def set_worker_ready(socket: str, ready: bool) -> None:
-    """Publish whether the current bridge connection can apply worker drops."""
-    marker = socket + ".held-ready"
+def open_worker_readiness(socket: str) -> Optional[int]:
+    """Hold an exclusive lock while the bridge can apply worker drops."""
     try:
-        if ready:
-            with open(marker, "a"):
-                pass
-        else:
-            drops._remove(marker)
+        fd = os.open(socket + ".held-ready", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError("Expected a regular readiness file")
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(fd)
+            raise
     except OSError:
         logger.warning("Could not record held-task availability for board workers", exc_info=True)
+        return None
+    return fd
+
+
+def clear_worker_readiness(socket: Optional[str], fd: Optional[int] = None) -> None:
+    # Release readiness before filesystem cleanup. A leftover file is harmless,
+    # including after a gateway exit that never runs this cleanup.
+    if fd is not None:
+        os.close(fd)
+    if socket:
+        try:
+            drops._remove(socket + ".held-ready")
+        except OSError:
+            logger.warning("Could not remove held-task readiness file", exc_info=True)
 
 
 def _require_worker_ready(socket: str) -> None:
-    if not os.path.isfile(socket + ".held-ready"):
-        raise OSError(_STATUS_UNAVAILABLE)
+    try:
+        fd = os.open(socket + ".held-ready", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            if stat.S_ISREG(os.fstat(fd).st_mode):
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return  # The gateway still holds the exclusive lock.
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+    raise OSError(_STATUS_UNAVAILABLE)
 
 
 def _queued_question(record: dict[str, Any]) -> dict[str, Any]:

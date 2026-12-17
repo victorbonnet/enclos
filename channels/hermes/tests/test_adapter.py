@@ -1613,6 +1613,50 @@ class HeldTasksOverTheSocket(unittest.IsolatedAsyncioTestCase):
         asks.register(ctx, [], lambda: "main", lambda: self.path, lambda: self.board)
         return {call.kwargs["name"]: call.kwargs["handler"] for call in ctx.register_tool.call_args_list}
 
+    async def test_failed_readiness_unlink_refuses_workers_until_healthy_reconnect(self):
+        self.board.current = True
+        self.board.tasks[0][held_tasks.HOLD] = 2
+        worker = self.worker_tools()
+        answer = {"task": "t_1"}
+        question = {**answer, "decision": "Proceed?", "blocked": "Waiting for a decision."}
+        marker = self.path + ".held-ready"
+        remove = drops._remove
+
+        def fail_marker_unlink(path):
+            if path == marker:
+                raise PermissionError("could not unlink readiness file")
+            return remove(path)
+
+        reader, writer = await self.connect(["held_tasks"])
+        self.addAsyncCleanup(writer.wait_closed)
+        self.addCleanup(writer.close)
+        self.assertEqual((await self.next(reader))["type"], "held_tasks")
+        await self.acknowledged_in_order(reader, writer)
+        asks._require_worker_ready(self.path)
+        with patch.object(drops, "_remove", side_effect=fail_marker_unlink):
+            with self.assertLogs("enclos.asks", "WARNING") as logged:
+                writer.write_eof()
+                self.assertEqual(await asyncio.wait_for(reader.read(), 5), b"")
+            self.assertIn("Could not remove held-task readiness file", logged.output[0])
+            self.assertTrue(Path(marker).is_file())
+            self.assertTrue(Path(self.path).is_socket())
+            for name, args in (("enclos_ask_person", question), ("enclos_person_answered", answer)):
+                self.assertIn(asks._STATUS_UNAVAILABLE, json.loads(worker[name](args))["error"])
+            folder = Path(drops.folder(self.path, "asks"))
+            self.assertEqual(list(folder.glob("*.json")), [])
+
+            # The next healthy hello can reuse the file even while unlink fails.
+            reader, writer = await self.connect(["held_tasks"])
+            self.addAsyncCleanup(writer.wait_closed)
+            self.addCleanup(writer.close)
+            self.assertEqual((await self.next(reader))["type"], "held_tasks")
+            await self.acknowledged_in_order(reader, writer)
+            self.assertEqual(json.loads(worker["enclos_ask_person"](question))["submission_status"], "queued")
+            self.assertEqual(json.loads(worker["enclos_person_answered"](answer))["status"], "answered")
+        writer.write_eof()
+        self.assertEqual(await asyncio.wait_for(reader.read(), 5), b"")
+        self.assertFalse(Path(marker).exists())
+
     async def test_corrupt_submission_status_disables_held_tasks_across_hellos(self):
         folder = drops.folder(self.path, "asks")
         damaged = "a" * 32

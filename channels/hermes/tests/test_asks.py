@@ -4,6 +4,7 @@ checks, the asks kept per hold, the two tools, and the list that carries them.""
 import asyncio
 import json
 import os
+import socket
 import stat
 import sys
 import tempfile
@@ -25,6 +26,14 @@ def entry(task="t_1", since=100, **more):
 GOOD = {"task": "t_1", "decision": "Allow one more hour to fix backups?",
         "blocked": "Both reviews found chat text can stop a backup. The two coding runs are used up.",
         "choices": ["Allow one 60-min fix", "Keep paused"], "recommended": 0}
+
+
+def worker_readiness(test, path):
+    fd = asks.open_worker_readiness(path)
+    test.assertIsNotNone(fd)
+    marker = os.fdopen(fd, "rb")
+    test.addCleanup(marker.close)
+    return marker
 
 
 def bridge_cards(frames, taken):
@@ -493,7 +502,7 @@ class CreatorAuthorization(unittest.TestCase):
         self.channel._held.board = held_tasks.Board(self.kb, self.kb.connect)
         target = Path(folder.name, "main.sock")
         target.touch()
-        asks.set_worker_ready(str(target), True)
+        worker_readiness(self, str(target))
         self.channel._path = str(target)
         self.ctx = Context()
         asks.register(self.ctx, [], lambda: "main", lambda: str(target), lambda: self.channel._held.board)
@@ -1104,7 +1113,7 @@ class BoardRun(unittest.TestCase):
         self.main._held.poke = lambda: setattr(self, "pokes", self.pokes + 1)
         # The agent's socket, which its connection listens on.
         Path(self.main._path).touch()
-        asks.set_worker_ready(self.main._path, True)
+        self.readiness = worker_readiness(self, self.main._path)
 
     def call(self, tool, args):
         return json.loads(self.ctx.tools[tool][0](args))
@@ -1127,6 +1136,24 @@ class BoardRun(unittest.TestCase):
 
     def restart(self):
         self.main._asks = asks.Asks(self.main._asks.path)
+
+    def test_worker_refuses_ask_and_answer_after_listener_loss(self):
+        path = self.main._path
+        os.unlink(path)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            listener.bind(path)
+            listener.listen()
+            self.submit()
+            self.assertEqual(self.call("enclos_person_answered", {"task": "t_1"})["status"], "answered")
+            before = self.kept()
+
+        # Model gateway exit: its descriptors close without removing either path.
+        self.readiness.close()
+        self.assertTrue(Path(path).is_socket())
+        self.assertTrue(Path(path + ".held-ready").is_file())
+        for tool, args in (("enclos_ask_person", GOOD), ("enclos_person_answered", {"task": "t_1"})):
+            self.assertIn(asks._STATUS_UNAVAILABLE, self.call(tool, args)["error"])
+        self.assertEqual(self.kept(), before)
 
     def test_queued_ask_and_answer_cannot_apply_to_a_display_only_hold(self):
         submission = self.submit()
@@ -1509,7 +1536,7 @@ class Attachments(unittest.IsolatedAsyncioTestCase):
         self.root = Path(folder.name)
         self.socket = str(self.root / "main.sock")
         Path(self.socket).touch()
-        asks.set_worker_ready(self.socket, True)
+        worker_readiness(self, self.socket)
         self.media = self.root / "media"
         self.entries = {"main": [entry(**{held_tasks.HOLD: 7}, decision_owner="person", waits_on="person")]}
         self.frames = []
