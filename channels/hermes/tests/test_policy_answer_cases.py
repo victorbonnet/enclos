@@ -12,7 +12,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from enclos import approvals, protocol
+from enclos import approvals, outbox, protocol
 
 CASES = Path(__file__).parents[2] / "policy-answer-cases.json"
 EXPECTED_IDS = {
@@ -100,6 +100,15 @@ class PolicyAnswerCases(unittest.TestCase):
         self.addCleanup(self._stop_loop)
 
     def _stop_loop(self):
+        async def cancel_pending():
+            current = asyncio.current_task()
+            pending = [task for task in asyncio.all_tasks() if task is not current and not task.done()]
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+
+        asyncio.run_coroutine_threadsafe(cancel_pending(), self._loop).result(timeout=2)
         self._loop.call_soon_threadsafe(self._loop.stop)
         self._thread.join(timeout=2)
         self._loop.close()
@@ -126,6 +135,76 @@ class PolicyAnswerCases(unittest.TestCase):
     @staticmethod
     def _hermes_queued_message(shared_guidance: str) -> str:
         return "The request is saved, but " + shared_guidance[0].lower() + shared_guidance[1:]
+
+    def _run_on_loop(self, coro):
+        return asyncio.run_coroutine_threadsafe(coro, self._loop).result(timeout=5)
+
+    def _exercise_offline_outbox_replay(self, args: dict):
+        tests_dir = os.path.dirname(__file__)
+        if tests_dir not in sys.path:
+            sys.path.insert(0, tests_dir)
+        import test_adapter
+
+        socket_path = str(Path(self._temp.name) / "offline" / "main.sock")
+        outbox_dir = f"{socket_path}.outbox"
+
+        async def reconnect_and_replay(expected_id: str) -> dict:
+            async def receive_kind(reader: asyncio.StreamReader, kind: str) -> dict:
+                while True:
+                    raw = await asyncio.wait_for(reader.readline(), 5)
+                    self.assertTrue(raw, f"bridge closed before receiving {kind}")
+                    frame = json.loads(raw)
+                    if frame["type"] == kind:
+                        return frame
+
+            reader, writer = await asyncio.open_unix_connection(socket_path, limit=protocol.MAX_MESSAGE_BYTES + 1)
+            try:
+                writer.write(test_adapter.line("hello", token=test_adapter.TOKEN))
+                await writer.drain()
+                hello = await receive_kind(reader, "hello")
+                self.assertEqual(hello["type"], "hello")
+                replayed = await receive_kind(reader, "approval.request")
+                writer.write(protocol.encode_line(protocol.ack(expected_id)))
+                # Send a follow-up frame whose ack proves the adapter processed the preceding ack.
+                barrier = protocol.encode_line(protocol._message("policy.context", text="Active policy."))
+                writer.write(barrier)
+                await writer.drain()
+                await receive_kind(reader, "ack")
+                return replayed
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        with patch.dict(sys.modules, test_adapter._hermes_stand_ins()):
+            sys.modules.pop("enclos.adapter", None)
+            try:
+                from enclos.adapter import EnclosAdapter
+                from gateway.config import PlatformConfig
+
+                adapter = EnclosAdapter(PlatformConfig({"socket": socket_path, "token": test_adapter.TOKEN}))
+                self.assertTrue(self._run_on_loop(adapter.connect()))
+                try:
+                    adapter._last_in["chat-1"] = ("msg-1", 1.0)
+                    ctx = Mock()
+                    approvals.register(ctx, [adapter], lambda: socket_path, "enclos", lambda: "main")
+                    tool = next(
+                        call.kwargs["handler"]
+                        for call in ctx.register_tool.call_args_list
+                        if call.kwargs["name"] == "enclos_request_access"
+                    )
+                    with patch.object(approvals, "ANSWER_SECONDS", 0.02):
+                        result = self._call_tool(tool, args)
+
+                    kept_before_reconnect = outbox.Outbox(outbox_dir).pending()
+                    self.assertEqual(len(kept_before_reconnect), 1)
+                    saved = kept_before_reconnect[0]
+                    replayed = self._run_on_loop(reconnect_and_replay(saved["id"]))
+                    kept_after_ack = outbox.Outbox(outbox_dir).pending()
+                    return result, saved, replayed, kept_after_ack
+                finally:
+                    self._run_on_loop(adapter.disconnect())
+            finally:
+                sys.modules.pop("enclos.adapter", None)
 
     def test_every_shared_case_is_explicitly_handled(self):
         cases = json.loads(CASES.read_text(encoding="utf-8"))
@@ -201,15 +280,20 @@ class PolicyAnswerCases(unittest.TestCase):
                     self.assertIsInstance(case["agent_must_be_told"], str)
                     self.assertTrue(case["agent_must_be_told"].strip())
 
-                    async def offline_write(_adapter, _msg):
-                        return False
-
-                    _, tool = self._register(offline_write)
-                    with patch.object(approvals, "ANSWER_SECONDS", 0.02):
-                        result = self._call_tool(tool, {"kind": "write", "target": "/work/out.txt", "action": "Write report"})
+                    request_args = {"kind": "write", "target": "/work/out.txt", "action": "Write report"}
+                    result, saved, replayed, kept_after_ack = self._exercise_offline_outbox_replay(request_args)
                     self.assertEqual(result["status"], "queued")
                     self.assertEqual(result["message"], self._hermes_queued_message(case["agent_must_be_told"]))
                     self.assertIn(case["agent_must_be_told"].lower(), result["message"].lower())
+                    self.assertEqual(saved["type"], "approval.request")
+                    self.assertEqual(saved["conversation"], "chat-1")
+                    self.assertEqual(saved["access"], {"kind": "write", "target": "/work/out.txt", "private": False})
+                    self.assertEqual(saved["action"], "Write report")
+                    self.assertEqual(replayed["id"], saved["id"])
+                    self.assertEqual(replayed["conversation"], "chat-1")
+                    self.assertEqual(replayed["access"], saved["access"])
+                    self.assertEqual(replayed["action"], saved["action"])
+                    self.assertEqual(kept_after_ack, [])
 
                 elif case_id == "unknown-answer":
                     self.assertTrue(case["plugin_outcome"])
