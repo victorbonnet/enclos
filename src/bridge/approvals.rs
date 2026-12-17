@@ -305,13 +305,21 @@ impl Hub {
     ) -> Result<(), String> {
         let sandbox = agent.split('/').next().unwrap_or(agent);
         let access = normalized.as_access();
+        let engine = self.engine(crate::state::Wait::Background);
+        let explicit = agent.contains('/');
+        let permanent = sandbox
+            .parse::<SandboxName>()
+            .ok()
+            .and_then(|name| engine.permanent_access_refusal(&name, access));
+        if explicit && let Some(reason) = permanent {
+            return Err(reason);
+        }
+        let reject = |reason| if explicit { Err(reason) } else { Ok(()) };
         // Answer explicit requests that active policy already covers before
         // storing or notifying. Proxy refusals follow their own collection rules.
-        if agent.contains('/')
+        if explicit
             && let Ok(name) = sandbox.parse::<SandboxName>()
-            && let Ok(Some(told)) = self
-                .engine(crate::state::Wait::Background)
-                .already_allowed(&name, access)
+            && let Ok(Some(told)) = engine.already_allowed(&name, access)
         {
             return Err(told);
         }
@@ -327,6 +335,9 @@ impl Hub {
             })
             .cloned()
         {
+            if let Some(reason) = permanent {
+                return reject(reason);
+            }
             // An authenticated agent's explicit request must not be mistaken for a probe.
             if existing.state == "pending" && existing.agent.is_empty() && agent.contains('/') {
                 existing.agent = agent.into();
@@ -351,11 +362,12 @@ impl Hub {
             }
             return Ok(());
         }
-        if open
-            .iter()
-            .filter(|a| a.sandbox == sandbox && a.state == "pending")
-            .count()
-            >= MAX_PENDING
+        if permanent.is_none()
+            && open
+                .iter()
+                .filter(|a| a.sandbox == sandbox && a.state == "pending")
+                .count()
+                >= MAX_PENDING
         {
             // A proxy refusal waits for the next collection; an agent is told.
             return if agent.contains('/') {
@@ -366,7 +378,6 @@ impl Hub {
                 Ok(())
             };
         }
-        let engine = self.engine(crate::state::Wait::Background);
         let mut key = scope_key(&engine, sandbox, access)?;
         // Decided or closed under this policy: not asked again until it
         // changes. An agent is told so, not left waiting for a request
@@ -417,6 +428,9 @@ impl Hub {
         let reopen = reopened_access.is_some();
         if let Some(old) = old.filter(|_| !reopen) {
             return known(&old.state);
+        }
+        if let Some(reason) = permanent {
+            return reject(reason);
         }
         let mut a = Approval {
             request: key,
