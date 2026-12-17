@@ -233,9 +233,16 @@ impl Engine {
             || dest
                 .ip
                 .is_some_and(|ip| classify_on_host(ip) != AddrClass::Global)
+            || LOCAL_NAME_SUFFIXES
+                .iter()
+                .any(|suffix| dest.host.ends_with(suffix))
         {
             return Ok(None);
         }
+        // Read the proxy log before taking the policy lock: an agent can
+        // request an already-allowed destination repeatedly, and the log
+        // query must not hold up policy writers.
+        let denied = self.net_denied(name)?;
         // A writer may have changed the file without publishing its snapshot
         // yet. If it holds the lock, leave the request visible.
         let Some(_lock) = self.state.try_lock()? else {
@@ -255,9 +262,10 @@ impl Engine {
         // The proxy resolves names when it connects. Keep a request visible
         // when its log gives evidence of an address refusal for that scope.
         if dest.ip.is_none()
-            && self.net_denied(name)?.iter().any(|d| {
+            && denied.iter().any(|d| {
                 matches!(d.reason, Reason::PrivateAddress | Reason::BlockedAddress)
-                    && Destination::parse(&d.host, d.port).is_ok_and(|logged| logged == dest)
+                    && Destination::parse(&d.host, d.port)
+                        .is_ok_and(|logged| logged.host == dest.host)
             })
         {
             return Ok(None);

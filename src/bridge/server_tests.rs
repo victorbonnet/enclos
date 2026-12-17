@@ -3421,6 +3421,10 @@ mod refusal_collection {
         let agent = format!("{name}/main");
         hub.request_access(&store, &agent, None, private, "Print")
             .unwrap();
+        // A local-name suffix stays visible even when the agent omitted the
+        // private flag and the active policy includes the name.
+        hub.request_access(&store, &agent, None, network("printer.lan:8443"), "Print")
+            .unwrap();
         // Even if the agent omits the private flag, keep the request when the
         // literal is private or the proxy logged a private-address refusal.
         refusal(
