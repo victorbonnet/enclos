@@ -35,11 +35,14 @@ Hermes will wake the agent for (`WOKEN`: a subscription in its board's
 `_wakers`), and the list sent leaves such a hold out until the agent hands
 it to the person (`asks.py`). Once Hermes claims the event, the cursor no
 longer proves routing. The board cannot distinguish that claim from a
-completed wake or a new subscription. Any other hold is reported at once
-(ADR 0080: unknown ownership stays visible), among them a task the agent
-created for itself already blocked: that block's `actor` says who created
-the hold, not who must decide it, and a subscription made with the task
-starts after it. Once the bridge acknowledged storing a list carrying a
+completed wake or a new subscription. Any other hold is reported at once,
+among them a task the agent created for itself already blocked: that
+block's `actor` says who created the hold, not who must decide it, and a
+subscription made with the task starts after it. Until the agent asks, a
+reported hold is the team's (ADR 0095): Hermes's `needs_input` is also an
+agent waiting on another agent, so it does not name the person. Only the
+person's own CLI hold, and a blocked status no hold event began, are of
+unknown ownership (ADR 0080: those stay visible). Once the bridge acknowledged storing a list carrying a
 hold (its `ack`), `Manager` keeps it listed, with the ask it carried, while
 it is the same hold (`_identity`), and records so with the asks (`SHOWN`).
 
@@ -524,8 +527,12 @@ class Board:
             "waits_on": _waits_on(kind, payload),
             HOLD: hold,
         }
-        # A block kind alone does not identify a person as the recipient.
-        if entry["waits_on"] == "team" or kind == "gave_up":
+        # A block kind alone does not identify a person as the recipient
+        # (Hermes's `needs_input` is also an agent waiting on another agent):
+        # a hold of a task an agent created is the team's until that agent
+        # asks the person (`for_the_person`, ADR 0095). Unknown stays for the
+        # CLI hold the person made, and for a blocked status no hold event began.
+        if kind in (*_HOLDS, _LOOP) and not cli_hold:
             entry["decision_owner"] = "team"
         else:
             entry["decision_owner"] = "unknown"
