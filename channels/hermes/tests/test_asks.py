@@ -731,24 +731,50 @@ class CreatorAuthorization(unittest.TestCase):
         self.assertFalse(self.queue.exists())
         self.assertEqual(self.kb.opened, [])
 
-    def test_refusal_for_a_todo_task_says_to_create_a_separate_question(self):
+    def test_refusal_for_a_task_hermes_cannot_block_says_to_create_a_separate_question(self):
+        # Hermes's block_task blocks only a ready or running task. The task's
+        # creator gets the action that works for every other status.
         self.kb.create("unstarted", status="todo")
-        self.assertEqual(self.ask("default/unstarted")["error"], (
-            "The task is not held now. No new question was sent. If the person still has to decide, "
-            "create a separate blocked question task and ask on it."))
-        self.assertFalse(self.queue.exists())
-        # Hermes cannot block this todo task; creating a separate held question
-        # is accepted by the same tool and leaves the original task unchanged.
+        self.kb.create("finished", status="done")
+        self.kb.create("proposal", status="triage")  # Ordinary triage, not the loop breaker's.
+        self.kb.create("checked", status="review")
+        for task in ("unstarted", "finished", "proposal", "checked"):
+            with self.subTest(task=task):
+                self.assertEqual(self.ask(f"default/{task}")["error"], (
+                    "The task is not held now. No new question was sent. If the person still has to decide, "
+                    "create a separate blocked question task and ask on it."))
+                self.assertFalse(self.queue.exists())
+        # The action works: a separate question created blocked takes the ask,
+        # and the original tasks are unchanged.
         self.kb.create_blocked("question")
         self.assertEqual(self.ask("default/question")["status"], "asked")
+        with self.kb.db() as conn:
+            self.assertEqual(dict(conn.execute(
+                "SELECT id, status FROM tasks WHERE id IN ('unstarted', 'finished', 'proposal', 'checked')")),
+                {"unstarted": "todo", "finished": "done", "proposal": "triage", "checked": "review"})
+
+    def test_refusal_for_another_agent_s_unblockable_task_still_goes_to_the_creator(self):
+        # Who may ask does not change: the separate question is the creator's to make.
+        self.kb.create("theirs_done", status="done", created_by="other", assignee="main")
+        self.kb.create("theirs_triage", status="triage", created_by="other", assignee="main")
+        for task in ("theirs_done", "theirs_triage"):
+            with self.subTest(task=task):
+                said = self.ask(f"default/{task}")["error"]
+                self.assertIn("did not create the target task", said)
+                self.assertNotIn("separate", said)
+                self.assertNotIn("not held", said)
+        self.assertFalse(self.queue.exists())
 
     def test_refusal_for_a_task_not_held_says_to_block_it_again(self):
         self.kb.create_blocked("released")
         self.kb.move("released", "ready", "unblocked")
-        self.assertEqual(self.ask("default/released")["error"], (
-            "The task is not held now. No new question was sent. If the person still has to decide, "
-            "block the task, then call enclos_ask_person on that hold."))
-        self.assertFalse(self.queue.exists())
+        self.kb.create("working", status="running")
+        for task in ("released", "working"):
+            with self.subTest(task=task):
+                self.assertEqual(self.ask(f"default/{task}")["error"], (
+                    "The task is not held now. No new question was sent. If the person still has to decide, "
+                    "block the task, then call enclos_ask_person on that hold."))
+                self.assertFalse(self.queue.exists())
         # The action works: blocked again, the task takes the ask.
         self.kb.block("released", at=3_000)
         self.assertEqual(self.ask("default/released")["status"], "asked")

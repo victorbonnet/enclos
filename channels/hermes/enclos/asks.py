@@ -1632,7 +1632,11 @@ _WORKER_ROUTE = "If you are a worker, hand the complete question to the responsi
 # can ask on its original card, and only while it is held.
 _NOT_HELD = "The task is not held now."
 _NOT_HELD_ACTION = "If the person still has to decide, block the task, then call enclos_ask_person on that hold."
-_NOT_READY_ACTION = "If the person still has to decide, create a separate blocked question task and ask on it."
+_SEPARATE_QUESTION_ACTION = "If the person still has to decide, create a separate blocked question task and ask on it."
+# Hermes's `block_task` blocks only a task in one of these statuses. Any other
+# task not held (todo, scheduled, review, done, archived, or triage not from
+# the loop breaker) cannot be blocked, so the question goes on a separate task.
+_BLOCKABLE = frozenset({"ready", "running"})
 _LOOP_HELD = "Hermes's loop breaker moved the task to triage after this call read the board."
 _LOOP_HELD_ACTION = "Call enclos_ask_person again: the next read includes that hold."
 _NOT_CREATOR = "The calling agent did not create the target task."
@@ -1680,13 +1684,13 @@ def _missing_hold(board: held_tasks.Board, profile: str, ref: str) -> _HoldRefus
             if status == "triage":
                 _, bound = held_tasks._events(conn, task_id, held_tasks._TRIAGE_BOUNDS)
                 if bound is not None and bound[0] != held_tasks._LOOP:
-                    return _HoldRefusal(_NOT_HELD, action=_NOT_HELD_ACTION)
+                    return _HoldRefusal(_NOT_HELD, action=_SEPARATE_QUESTION_ACTION)
                 # A loop hold the reading lacked. Only where the board lists
                 # triage and the id is one it reports does a new read take it.
                 if bound is not None and "triage" in statuses and held_tasks.unusable(ref) is None:
                     return _HoldRefusal(_LOOP_HELD, action=_LOOP_HELD_ACTION)
             elif status != "blocked" and status in statuses:
-                action = _NOT_READY_ACTION if status in {"todo", "scheduled"} else _NOT_HELD_ACTION
+                action = _NOT_HELD_ACTION if status in _BLOCKABLE else _SEPARATE_QUESTION_ACTION
                 return _HoldRefusal(_NOT_HELD, action=action)
     except Exception:
         logger.debug("Could not diagnose the missing held task", exc_info=True)
