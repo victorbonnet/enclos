@@ -3398,6 +3398,107 @@ mod refusal_collection {
     }
 
     #[test]
+    fn explicit_network_address_refusals_keep_allowed_requests_visible() {
+        for reason in [Reason::PrivateAddress, Reason::BlockedAddress] {
+            let (_dir, engine, name, hub, store, device) = fixture();
+            allow(&engine, &name, "*.example.com:8443");
+            let (tx, rx) = channel();
+            hub.devices
+                .lock()
+                .unwrap()
+                .insert(device.id, (device.person, tx, 0));
+            let agent = format!("{name}/main");
+            let access = network("api.example.com:8443");
+
+            let told = hub
+                .request_access(&store, &agent, None, access.clone(), "Fetch")
+                .unwrap_err();
+            assert!(told.contains("already lets the sandbox connect"), "{told}");
+            assert!(store.approvals().unwrap().is_empty());
+            assert_eq!(
+                rx.try_recv().unwrap_err(),
+                std::sync::mpsc::TryRecvError::Empty
+            );
+
+            refusal(&hub, &name, "other.example.com", 8443, reason, 99);
+            let told = hub
+                .request_access(&store, &agent, None, access.clone(), "Fetch")
+                .expect_err("a refusal for another host should leave the shortcut available");
+            assert!(told.contains("already lets the sandbox connect"), "{told}");
+            assert!(store.approvals().unwrap().is_empty());
+            assert_eq!(
+                rx.try_recv().unwrap_err(),
+                std::sync::mpsc::TryRecvError::Empty
+            );
+
+            refusal(&hub, &name, "API.Example.com.", 8443, reason, 100);
+            hub.request_access(&store, &agent, None, access.clone(), "Fetch")
+                .unwrap();
+            let requests = store.approvals().unwrap();
+            assert_eq!(requests.len(), 1);
+            let stored = &requests[0];
+            assert_eq!(stored.access, access);
+            assert_eq!(stored.agent, agent);
+            assert_eq!(stored.state, "pending");
+            assert!(matches!(
+                rx.try_recv().unwrap(),
+                ToDevice::Approval(a) if a.request == stored.request
+                    && a.access == access && a.state == "pending"
+            ));
+        }
+    }
+
+    #[test]
+    fn explicit_network_address_refusals_keep_other_ports_on_the_same_host_visible() {
+        let (_dir, engine, name, hub, store, device) = fixture();
+        allow(&engine, &name, "*.example.com:443");
+        allow(&engine, &name, "*.example.com:8443");
+        let (tx, rx) = channel();
+        hub.devices
+            .lock()
+            .unwrap()
+            .insert(device.id, (device.person, tx, 0));
+        let agent = format!("{name}/main");
+        refusal(
+            &hub,
+            &name,
+            "api.example.com",
+            443,
+            Reason::PrivateAddress,
+            100,
+        );
+
+        let ungranted = network("api.example.com:8444");
+        hub.request_access(&store, &agent, None, ungranted.clone(), "Fetch")
+            .unwrap();
+        let requests = store.approvals().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].access, ungranted);
+        assert_eq!(requests[0].state, "pending");
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ToDevice::Approval(a) if a.request == requests[0].request
+                && a.access == ungranted && a.state == "pending"
+        ));
+
+        let granted = network("api.example.com:8443");
+        hub.request_access(&store, &agent, None, granted.clone(), "Fetch")
+            .expect("the same-host refusal on port 443 should keep port 8443 approval-visible");
+        let after = store.approvals().unwrap();
+        assert_eq!(after.len(), 2);
+        let stored = after
+            .iter()
+            .find(|approval| approval.access == granted)
+            .unwrap();
+        assert_eq!(stored.state, "pending");
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ToDevice::Approval(a) if a.request == stored.request
+                && a.access == granted && a.state == "pending"
+        ));
+    }
+
+    #[test]
     fn explicit_network_already_allowed_keeps_private_requests_visible() {
         let (_dir, engine, name, hub, store, _device) = fixture();
         allow(&engine, &name, "printer.lan:8443");
