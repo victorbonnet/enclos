@@ -236,6 +236,7 @@ class EnclosAdapter(BasePlatformAdapter):
             os.makedirs(os.path.dirname(self._path), mode=0o700, exist_ok=True)
             if os.path.exists(self._path):
                 os.unlink(self._path)
+            asks.set_worker_ready(self._path, False)
             # Bound and made the user's alone before it listens, so no
             # connection gets in under the mode the process's umask gives
             listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -401,6 +402,7 @@ class EnclosAdapter(BasePlatformAdapter):
         await self._held.close()
         self._mark_disconnected()
         if self._bridge:
+            asks.set_worker_ready(self._path, False)
             self._bridge.close()
             self._bridge = None
             self._bridge_usage = False
@@ -579,7 +581,7 @@ class EnclosAdapter(BasePlatformAdapter):
                 capabilities.append("incoming_files")
                 if await asyncio.to_thread(self._images_available):
                     capabilities.append("incoming_images")
-            await self._write(protocol.hello("hermes", self._agent, tuple(capabilities)))
+            hello_sent = await self._write(protocol.hello("hermes", self._agent, tuple(capabilities)))
             if listed:
                 await self._write(protocol.commands(listed))
             for message in self._questions.prepare_replay():
@@ -613,6 +615,8 @@ class EnclosAdapter(BasePlatformAdapter):
             kept = asyncio.create_task(drops.watch(self, writer, (approvals.send_kept, asks.apply_kept)))
             self._routine_tasks.add(kept)
             kept.add_done_callback(self._routine_tasks.discard)
+            if hello_sent and self._bridge is writer and self._held.bridge_supports and "held_tasks" in capabilities:
+                asks.set_worker_ready(self._path, True)
             while True:
                 try:
                     line = await lines.read_line(reader)
@@ -636,6 +640,7 @@ class EnclosAdapter(BasePlatformAdapter):
         finally:
             # Only the connection that holds the slot gives it back
             if self._bridge is writer:
+                asks.set_worker_ready(self._path, False)
                 # A message whose bytes did not all come: the bridge sends it again
                 self._incoming.drop()
                 self._held.stop()

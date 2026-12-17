@@ -1608,6 +1608,11 @@ class HeldTasksOverTheSocket(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.adapter._outbox.pending(), [])
         writer.close()
 
+    def worker_tools(self):
+        ctx = Mock()
+        asks.register(ctx, [], lambda: "main", lambda: self.path, lambda: self.board)
+        return {call.kwargs["name"]: call.kwargs["handler"] for call in ctx.register_tool.call_args_list}
+
     async def test_corrupt_submission_status_disables_held_tasks_across_hellos(self):
         folder = drops.folder(self.path, "asks")
         damaged = "a" * 32
@@ -1624,6 +1629,7 @@ class HeldTasksOverTheSocket(unittest.IsolatedAsyncioTestCase):
         ctx = Mock()
         asks.register(ctx, [self.adapter], lambda: "main")
         handlers = {call.kwargs["name"]: call.kwargs["handler"] for call in ctx.register_tool.call_args_list}
+        worker = self.worker_tools()
 
         for _ in range(2):
             reader, writer = await asyncio.open_unix_connection(self.path)
@@ -1647,9 +1653,10 @@ class HeldTasksOverTheSocket(unittest.IsolatedAsyncioTestCase):
 
             result = json.loads(handlers["enclos_ask_status"]({"submission_id": damaged}))
             self.assertEqual(result, {"error": "The local submission status store is unavailable."})
-            refused = json.loads(handlers["enclos_ask_person"](
-                {"task": "t_1", "decision": "Continue?", "blocked": "Waiting for a decision."}))
-            self.assertIn("status store is unavailable", refused["error"])
+            for tools in (handlers, worker):
+                refused = json.loads(tools["enclos_ask_person"](
+                    {"task": "t_1", "decision": "Continue?", "blocked": "Waiting for a decision."}))
+                self.assertIn("status store is unavailable", refused["error"])
             self.assertEqual(self.board.resumed, [])
             self.assertEqual(status.read_bytes(), b"not JSON")
             self.assertEqual(queued.read_bytes(), before)
@@ -1673,6 +1680,8 @@ class HeldTasksOverTheSocket(unittest.IsolatedAsyncioTestCase):
         drops.write(str(status), {**identity, "status": "deferred"})
         pending_before, status_before = pending.read_bytes(), status.read_bytes()
         capabilities = sorted(asks.ATTACHMENT_CAPABILITIES | {"hold_snapshot_limits"})
+        worker = self.worker_tools()
+        question = {"task": "t_1", "decision": "Proceed?", "blocked": "Waiting for a decision."}
 
         reader, writer = await asyncio.open_unix_connection(self.path)
         self.addAsyncCleanup(writer.wait_closed)
@@ -1686,6 +1695,11 @@ class HeldTasksOverTheSocket(unittest.IsolatedAsyncioTestCase):
 
         # Releasing the lock does not enable held tasks on this connection.
         await self.acknowledged_in_order(reader, writer)
+        refused = json.loads(await asyncio.to_thread(worker["enclos_ask_person"], question))
+        self.assertIn("status store is unavailable", refused["error"])
+        refused = json.loads(await asyncio.to_thread(worker["enclos_person_answered"], {"task": "t_1"}))
+        self.assertIn("status store is unavailable", refused["error"])
+        self.assertEqual(list(Path(folder).glob("*.ask.json")), [pending])
         await asks.apply_kept(self.adapter)
         self.assertEqual(pending.read_bytes(), pending_before)
         self.assertEqual(status.read_bytes(), status_before)
@@ -1693,13 +1707,25 @@ class HeldTasksOverTheSocket(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await asyncio.wait_for(reader.read(), 5), b"")
         writer.close()
 
-        reader, writer = await self.connect(capabilities)
-        self.addAsyncCleanup(writer.wait_closed)
-        self.addCleanup(writer.close)
-        self.assertEqual((await self.next(reader))["type"], "held_tasks.snapshot")
-        await asks.apply_kept(self.adapter)
-        self.assertEqual(json.loads(status.read_bytes())["status"], "applied")
-        self.assertFalse(pending.exists())
+        # A healthy hello reopens admission and the live watcher drains both
+        # the preserved record and the worker's new submission.
+        with patch.object(drops, "SECONDS", 0.01):
+            reader, writer = await self.connect(capabilities)
+            self.addAsyncCleanup(writer.wait_closed)
+            self.addCleanup(writer.close)
+            self.assertEqual((await self.next(reader))["type"], "held_tasks.snapshot")
+            queued = json.loads(await asyncio.to_thread(worker["enclos_ask_person"], question))
+            self.assertEqual((queued["status"], queued["submission_status"]), ("asked", "queued"))
+            async with asyncio.timeout(5):
+                while True:
+                    result = json.loads(await asyncio.to_thread(
+                        worker["enclos_ask_status"], {"submission_id": queued["submission_id"]}))
+                    if result["status"] != "queued":
+                        break
+                    await asyncio.sleep(0.01)
+            self.assertEqual(result["status"], "applied")
+            self.assertEqual(json.loads(status.read_bytes())["status"], "applied")
+            self.assertFalse(pending.exists())
 
     async def acknowledged_in_order(self, reader, writer):
         """A message the adapter acknowledges, read back: every line the bridge

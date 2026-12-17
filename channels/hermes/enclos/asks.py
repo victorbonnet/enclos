@@ -768,6 +768,24 @@ def files_shown(socket: str) -> bool:
     return os.path.isfile(socket + ".held-files")
 
 
+def set_worker_ready(socket: str, ready: bool) -> None:
+    """Publish whether the current bridge connection can apply worker drops."""
+    marker = socket + ".held-ready"
+    try:
+        if ready:
+            with open(marker, "a"):
+                pass
+        else:
+            drops._remove(marker)
+    except OSError:
+        logger.warning("Could not record held-task availability for board workers", exc_info=True)
+
+
+def _require_worker_ready(socket: str) -> None:
+    if not os.path.isfile(socket + ".held-ready"):
+        raise OSError(_STATUS_UNAVAILABLE)
+
+
 def _queued_question(record: dict[str, Any]) -> dict[str, Any]:
     question = record.get("question")
     if question is None:  # Older queued record.
@@ -1702,17 +1720,21 @@ def register(ctx, adapters: list, current_agent: Callable[[], Optional[str]],
             raise _HoldRefusal(_UNVERIFIED)
         raise held_tasks._fresh(_missing_hold, found, agent, target)
 
-    def keep(agent: str, record: dict[str, Any], submission: Optional[str] = None,
-             socket: Optional[str] = None) -> None:
-        """Keeps `record` for the agent's connection, in another process."""
-        folder = drops.folder(socket or drops.agent_socket(socket_path(), agent), "asks")
+    def keep(socket: str, record: dict[str, Any], *, worker: bool,
+             submission: Optional[str] = None, staged: bool = False) -> None:
+        """Keeps `record` for the agent's connection to apply."""
+        folder = drops.folder(socket, "asks")
 
         def reserve() -> None:
-            _reserve_status(folder)
-            if socket is not None:
-                _reserve_staging(folder, socket, record.get("files", []))
+            if worker:
+                # Check again under the queue lock after any file staging or
+                # wait for another admission.
+                _require_worker_ready(socket)
+            if submission is not None:
+                _reserve_status(folder)
+                if staged:
+                    _reserve_staging(folder, socket, record.get("files", []))
 
-        reserve = None if submission is None else reserve
         try:
             drops.put(folder, record, MAX_KEPT, submission=submission, reserve=reserve)
         except drops.Full:
@@ -1734,6 +1756,8 @@ def register(ctx, adapters: list, current_agent: Callable[[], Optional[str]],
             entry = held_now(agent, adapter, task)
             task = entry["task"]
             worker_socket = drops.agent_socket(socket_path(), agent) if adapter is None else None
+            if worker_socket is not None:
+                _require_worker_ready(worker_socket)
             supported = (adapter._held.files_supported if adapter is not None
                          else files_shown(worker_socket)) if files else False
             if "files" in args:
@@ -1753,7 +1777,8 @@ def register(ctx, adapters: list, current_agent: Callable[[], Optional[str]],
                 else:
                     record["ask"] = question
                 _identity(record)
-                keep(agent, record, submission, socket)
+                keep(socket or worker_socket, record, worker=adapter is None,
+                     submission=submission, staged=socket is not None)
                 queued = {"submission_id": submission, "submission_status": "queued"}
             else:
                 _put_ask(adapter._asks, entry, question)
@@ -1832,8 +1857,10 @@ def register(ctx, adapters: list, current_agent: Callable[[], Optional[str]],
             entry = held_now(agent, adapter, task)
             task = entry["task"]
             if adapter is None:
-                keep(agent, {"op": "answered", "task": task, "since": entry["since"],
-                             "hold": entry.get(held_tasks.HOLD)})
+                worker_socket = drops.agent_socket(socket_path(), agent)
+                _require_worker_ready(worker_socket)
+                keep(worker_socket, {"op": "answered", "task": task, "since": entry["since"],
+                                     "hold": entry.get(held_tasks.HOLD)}, worker=True)
                 return json.dumps({"status": "answered", "message": (
                     "Answer queued for the app; delivery is not confirmed."
                 )})

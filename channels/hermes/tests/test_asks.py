@@ -493,6 +493,7 @@ class CreatorAuthorization(unittest.TestCase):
         self.channel._held.board = held_tasks.Board(self.kb, self.kb.connect)
         target = Path(folder.name, "main.sock")
         target.touch()
+        asks.set_worker_ready(str(target), True)
         self.channel._path = str(target)
         self.ctx = Context()
         asks.register(self.ctx, [], lambda: "main", lambda: str(target), lambda: self.channel._held.board)
@@ -1103,6 +1104,7 @@ class BoardRun(unittest.TestCase):
         self.main._held.poke = lambda: setattr(self, "pokes", self.pokes + 1)
         # The agent's socket, which its connection listens on.
         Path(self.main._path).touch()
+        asks.set_worker_ready(self.main._path, True)
 
     def call(self, tool, args):
         return json.loads(self.ctx.tools[tool][0](args))
@@ -1507,6 +1509,7 @@ class Attachments(unittest.IsolatedAsyncioTestCase):
         self.root = Path(folder.name)
         self.socket = str(self.root / "main.sock")
         Path(self.socket).touch()
+        asks.set_worker_ready(self.socket, True)
         self.media = self.root / "media"
         self.entries = {"main": [entry(**{held_tasks.HOLD: 7}, decision_owner="person", waits_on="person")]}
         self.frames = []
