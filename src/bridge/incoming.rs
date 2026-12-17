@@ -5,6 +5,7 @@
 //! outlives the device's connection but a stored message: a message whose
 //! bytes did not all come is dropped, and the device sends it again.
 
+use enclos_protocol::voice::VoiceConversation;
 use std::io::{Read, Write};
 
 use enclos_protocol::incoming::{Begin, IncomingFile, MAX_PART_BYTES, Part, PartData};
@@ -25,6 +26,10 @@ pub(super) struct Upload {
     to: (String, String),
     text: String,
     files: Vec<IncomingFile>,
+    /// A spoken turn, whose one file is a voice clip (ADR 0085, proposed).
+    spoken: bool,
+    /// The voice conversation it is a turn of.
+    voice: Option<VoiceConversation>,
     /// The bridge's id of each file, and its copy in `.incoming`.
     copies: Vec<(String, PathBuf)>,
     /// The file being written, and how many of its bytes came.
@@ -65,6 +70,8 @@ pub(super) fn begin(
         conversation,
         text,
         files,
+        spoken,
+        voice,
     }: Begin,
 ) -> Result<Option<ToDevice>, String> {
     use ErrorCode::*;
@@ -99,7 +106,12 @@ pub(super) fn begin(
     }
     let group = group_of(store, conversation.as_str()).map_err(|e| e.to_string())?;
     if group.is_some() {
-        return refuse(&id, NotAllowed, "Files go to one agent, not to a group.");
+        let why = if spoken {
+            "A spoken turn goes to one agent, not to a group."
+        } else {
+            "Files go to one agent, not to a group."
+        };
+        return refuse(&id, NotAllowed, why);
     }
     let name = format!("{sandbox}/{agent}");
     // What the agent's runtime reads as a command is its adapter's to say.
@@ -114,7 +126,16 @@ pub(super) fn begin(
         return refuse(&id, NotAllowed, why);
     }
     // Its echo, its files' ids as long as the bridge's, fits one message
-    let echo = echo(&conversation, &name, person, &text, &files, "f".repeat(36));
+    let echo = echo(
+        &conversation,
+        &name,
+        person,
+        &text,
+        &files,
+        "f".repeat(36),
+        spoken,
+        voice.clone(),
+    );
     if split_text(&echo).len() > 1 {
         return refuse(
             &id,
@@ -143,7 +164,11 @@ pub(super) fn begin(
             }
         }
     }
-    if !takes_files(
+    if spoken {
+        if !takes_voice(hub, &name) {
+            return refuse(&id, Unsupported, NO_VOICE);
+        }
+    } else if !takes_files(
         hub,
         &name,
         files.iter().any(|f| f.mime.starts_with("image/")),
@@ -171,6 +196,8 @@ pub(super) fn begin(
         to: (sandbox, agent),
         text,
         files,
+        spoken,
+        voice,
         copies: Vec::new(),
         at: 0,
         offset: 0,
@@ -259,7 +286,11 @@ fn finish(
 ) -> Result<Option<ToDevice>, String> {
     let person = device.person.as_str();
     // Its plugin may have connected again since, as one that takes no files
-    if !takes_files(
+    if u.spoken {
+        if !takes_voice(hub, &u.agent) {
+            return refuse(&u.id, ErrorCode::Unsupported, NO_VOICE);
+        }
+    } else if !takes_files(
         hub,
         &u.agent,
         u.files.iter().any(|f| f.mime.starts_with("image/")),
@@ -289,7 +320,16 @@ fn finish(
     // Still the person's, to the same agent alone: else its copies go with `u`
     let to = (u.conversation.as_str(), u.to.0.as_str(), u.to.1.as_str());
     let added = match store
-        .add_from_device_with_files(&origin, &stored_as, to, person, &u.text, &stored)
+        .add_from_device_with_files_as(
+            &origin,
+            &stored_as,
+            to,
+            person,
+            &u.text,
+            &stored,
+            u.spoken,
+            u.voice.as_ref(),
+        )
         .map_err(|e| e.to_string())?
     {
         Ok(added) => added,
@@ -301,6 +341,9 @@ fn finish(
             return refuse(&u.id, ErrorCode::Conflict, why);
         }
     };
+    if u.spoken {
+        hub.tell_stored(store, &origin)?;
+    }
     if let Added::New(seq) = added {
         // Recorded: one not moved now is moved when the bridge starts again
         u.kept = true;
@@ -321,6 +364,8 @@ fn finish(
             &u.text,
             &[],
             String::new(),
+            u.spoken,
+            u.voice.clone(),
         );
         message.seq = seq;
         message.attachments = stored.into_iter().map(attachment_info).collect();
@@ -342,6 +387,19 @@ pub(super) fn dropped(upload: &mut Option<Upload>) -> Option<ToDevice> {
     refuse(&u.id, ErrorCode::BadMessage, why).ok().flatten()
 }
 
+/// What a device is told when the agent's plugin takes no spoken turn.
+pub(super) const NO_VOICE: &str =
+    "This agent's app channel does not take spoken turns: nothing was sent.";
+
+/// Whether `agent`'s plugin, connected now, names `voice` (ADR 0085,
+/// proposed).
+pub(super) fn takes_voice(hub: &Hub, agent: &str) -> bool {
+    let plugins = hub.plugins.lock().expect("not poisoned");
+    plugins
+        .get(agent)
+        .is_some_and(|p| p.capabilities.contains(&Capability::Voice))
+}
+
 /// Whether `agent`'s plugin, connected now, names `incoming_files`.
 fn takes_files(hub: &Hub, agent: &str, images: bool) -> bool {
     let plugins = hub.plugins.lock().unwrap_or_else(crate::bridge::poisoned);
@@ -353,6 +411,7 @@ fn takes_files(hub: &Hub, agent: &str, images: bool) -> bool {
 
 /// The echo of a person's message with `files`, each named `id` until it is
 /// stored.
+#[allow(clippy::too_many_arguments)]
 fn echo(
     conversation: &ConversationId,
     agent: &str,
@@ -360,8 +419,13 @@ fn echo(
     text: &str,
     files: &[IncomingFile],
     id: String,
+    spoken: bool,
+    voice: Option<VoiceConversation>,
 ) -> ConversationMessage {
     ConversationMessage {
+        heard: None,
+        voice,
+        spoken,
         suggested_replies: Vec::new(),
         question: None,
         held_task: None,

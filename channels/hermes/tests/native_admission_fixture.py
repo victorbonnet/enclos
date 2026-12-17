@@ -33,9 +33,9 @@ async def main(scenario):
     @asynccontextmanager
     async def turn(key):
         yield
-    async def prepared(*a):
+    async def prepared(*a, **k):
         return {'native_text_v1': {}}, 'fixture'
-    async def no_release(*a):
+    async def no_release(*a, **k):
         pass
     async def after_write(*a, **kw):
         native_write_started.set(True)

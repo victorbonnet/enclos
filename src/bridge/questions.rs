@@ -399,6 +399,9 @@ impl Hub {
         // Refuse before persistence if a future fallback renderer exceeds the device frame.
         let introduction = || {
             ToDevice::Message(ConversationMessage {
+                heard: None,
+                voice: None,
+                spoken: false,
                 suggested_replies: Vec::new(),
                 conversation: conversation.clone(),
                 agent: origin.agent.into(),
@@ -959,6 +962,9 @@ impl Hub {
         }
         let message = change.message.map(|message| {
             ToDevice::Message(ConversationMessage {
+                heard: None,
+                voice: None,
+                spoken: false,
                 suggested_replies: Vec::new(),
                 question: message.question,
                 held_task: None,

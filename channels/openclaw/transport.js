@@ -4,6 +4,7 @@ import * as fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { checkedId, decode, encode, message, MAX_MESSAGE_BYTES, ProtocolError, tokenMatches } from './protocol.js';
+import { isVoiceClip } from './voice.js';
 
 const MAX_STATE_BYTES = 16 * 1024 * 1024;
 const MAX_OUTBOX = 1000;
@@ -48,7 +49,7 @@ export function readToken(file) {
 function digest(value) { return createHash('sha256').update(JSON.stringify(value)).digest('hex'); }
 
 export class ChannelTransport {
-  constructor(account, { onMessage, onControl, onHello, onStop = () => {}, capabilities = [], canDeliver = () => true, admit = () => {} }) {
+  constructor(account, { onMessage, onControl, onHello, onStop = () => {}, capabilities = [], canDeliver = () => true, admit = () => {}, voice }) {
     this.account = account;
     this.onMessage = onMessage;
     // Refuses a message (by throwing) before it binds a route or leaves a receipt.
@@ -60,6 +61,10 @@ export class ChannelTransport {
     this.bridgeCapabilities = new Set();
     this.bridgeHello = undefined;
     this.canDeliver = canDeliver;
+    // Spoken turns: { takes(hello), clips } when the runtime can hear and
+    // speak. The voice clip of one is the only file this channel receives.
+    this.voice = voice;
+    this.passedParts = undefined;
     this.inflight = new Map();
     this.approvalWaiters = new Map();
     this.peer = null;
@@ -193,13 +198,13 @@ export class ChannelTransport {
     return this.saveRoute(conversation, { kind: 'home', person: null, peer: this.homePeer(conversation) });
   }
 
-  send(conversation, text, { replyTo, kind, attachments } = {}) {
+  send(conversation, text, { replyTo, kind, attachments, spoken } = {}) {
     if (this.closed) throw new Error('channel account is stopped');
     checkedId(conversation, 'conversation');
     if (typeof text !== 'string') throw new Error('outbound text must be text');
     if (replyTo != null) checkedId(replyTo, 'reply_to');
     const outgoing = message('message.out', { conversation, text,
-      kind: kind ?? (replyTo ? 'reply' : 'notify'), ...(replyTo ? { reply_to: replyTo } : {}), ...(attachments?.length ? { attachments } : {}) });
+      kind: kind ?? (replyTo ? 'reply' : 'notify'), ...(replyTo ? { reply_to: replyTo } : {}), ...(attachments?.length ? { attachments } : {}), ...(spoken ? { spoken: true } : {}) });
     return this.enqueue(outgoing);
   }
 
@@ -277,6 +282,9 @@ export class ChannelTransport {
       clearTimeout(timer);
       if (this.peer !== peer) return;
       this.peer = null;
+      // A clip whose bytes had not all come is dropped: the bridge sends the
+      // whole message again.
+      this.voice?.clips.drop();
       for (const finish of this.approvalWaiters.values()) finish();
     });
     peer.on('data', bytes => {
@@ -347,6 +355,8 @@ export class ChannelTransport {
       }
       return;
     }
+    if (incoming.type === 'message.part') return this.receivePart(incoming, peer);
+    if (incoming.type === 'message.in' && (incoming.files != null || incoming.spoken === true)) return this.receiveSpoken(incoming, peer);
     if (incoming.type !== 'message.in') {
       if (this.onControl) {
         Promise.resolve().then(() => this.onControl(incoming, this, peer)).then(() => this.write(message('ack', { of: incoming.id }), peer)).catch(error => {
@@ -357,17 +367,66 @@ export class ChannelTransport {
       this.write(message('error', { of: incoming.id, code: 'unsupported', message: 'this OpenClaw channel does not implement this control' }), peer);
       return;
     }
-    this.accept(incoming).then(() => this.write(message('ack', { of: incoming.id }), peer)).catch(error => {
+    this.settle(incoming, peer);
+  }
+
+  settle(incoming, peer) {
+    return this.accept(incoming).then(() => this.write(message('ack', { of: incoming.id }), peer)).catch(error => {
       this.write(message('error', { of: incoming.id, code: error instanceof ProtocolError ? error.code : 'agent_unavailable',
         message: error instanceof ProtocolError ? error.message : 'native delivery could not be confirmed; refresh before intentionally sending again' }), peer);
     });
   }
 
+  // A `message.in` with `files` or `spoken`. This channel takes no file a
+  // person sends but the one voice clip of a spoken turn, and that only once
+  // it named `voice` to a bridge that did.
+  receiveSpoken(incoming, peer) {
+    const refuse = (code, text) => { this.write(message('error', { of: incoming.id, code, message: text }), peer); };
+    this.passedParts = incoming.files != null ? incoming.id : this.passedParts;
+    if (incoming.spoken !== true) return refuse('unsupported', 'this channel does not take files');
+    if (!this.voice?.takes(this.bridgeHello)) return refuse('unsupported', 'this channel does not take spoken turns');
+    if (incoming.attachments?.length) return refuse('bad_message', 'a spoken turn carries no other file');
+    if (incoming.files == null) {
+      if (!incoming.text.trim()) return refuse('bad_message', 'a spoken turn needs a voice clip or words');
+      return this.settle(incoming, peer);
+    }
+    if (incoming.text !== '' || !isVoiceClip(incoming.files)) return refuse('bad_message', 'a spoken turn carries one voice clip and no text');
+    const { clips } = this.voice;
+    // One the runtime already has is answered from its receipt; its bytes,
+    // sent again, are passed over.
+    if (this.state.receipts[incoming.id]) { clips.drop(); return this.settle(incoming, peer); }
+    try { clips.begin(incoming); this.passedParts = undefined; }
+    catch (error) { refuse(error instanceof ProtocolError ? error.code : 'internal', 'the voice clip cannot be written'); }
+  }
+
+  receivePart(part, peer) {
+    const clips = this.voice?.clips;
+    let received = false;
+    try { received = clips ? clips.part(part) : false; }
+    catch (error) {
+      this.passedParts = part.message;
+      this.write(message('error', { of: error.of ?? part.message, code: error instanceof ProtocolError ? error.code : 'internal', message: error.message }), peer);
+      return;
+    }
+    if (received === true) return;
+    if (received) {
+      this.passedParts = part.message;
+      this.settle(received.incoming, peer).finally(() => clips.release(received.incoming));
+      return;
+    }
+    // The rest of a message already refused or already with the runtime.
+    if (part.message === this.passedParts) return;
+    this.write(message('error', { of: part.id, code: this.voice?.takes(this.bridgeHello) ? 'bad_message' : 'unsupported',
+      message: 'this part belongs to no message being received' }), peer);
+  }
+
   async accept(incoming) {
     // The bridge sends a person's files (`files`, then `message.part`) only to a plugin that names
-    // `incoming_files`, which this one does not. `attachments` is an agent's field, never a person's.
-    if (incoming.files?.length || incoming.attachments?.length) throw new ProtocolError('unsupported', 'this channel does not take files yet');
-    const hash = digest([incoming.conversation, incoming.person, incoming.text]);
+    // `incoming_files`, which this one does not: the one file it takes is the voice clip of a spoken
+    // turn (ADR 0085, proposed). `attachments` is an agent's field, never a person's.
+    if ((incoming.files?.length && incoming.spoken !== true) || incoming.attachments?.length) throw new ProtocolError('unsupported', 'this channel does not take files yet');
+    const hash = digest([incoming.conversation, incoming.person, incoming.text,
+      ...(incoming.spoken === true ? [{ spoken: true, files: incoming.files ?? [] }] : [])]);
     const old = this.state.receipts[incoming.id];
     if (old) {
       if (old.hash !== hash) throw new ProtocolError('conflict', 'message id was reused for different input');
@@ -404,6 +463,7 @@ export class ChannelTransport {
   async close() {
     this.closed = true;
     this.peer?.destroy();
+    this.voice?.clips.drop();
     this.onStop();
     if (this.server) await new Promise(resolve => this.server.close(resolve));
     try {
