@@ -76,10 +76,19 @@ impl Updating {
     }
 
     fn ask_status(&mut self, id: &str, operation: &str) -> RuntimeUpdateState {
+        self.ask_status_in(id, operation, "lab")
+    }
+
+    fn ask_status_in(
+        &mut self,
+        id: &str,
+        operation: &str,
+        sandbox: &str,
+    ) -> RuntimeUpdateState {
         self.device.send(
             id,
             FromDevice::RuntimeUpdateStatus {
-                sandbox: "lab".into(),
+                sandbox: sandbox.into(),
                 operation: MessageId::new(operation).unwrap(),
             },
         );
@@ -335,6 +344,97 @@ fn an_end_is_not_told_to_a_device_that_may_no_longer_ask() {
     assert_eq!(control.state().progress.state, UpdateState::Running);
     control.release();
     assert_eq!(control.state().progress.state, UpdateState::Finished);
+}
+
+#[test]
+fn an_expired_update_is_still_reported_running_while_its_process_runs() {
+    let mut test = Updating::printing(UPDATED);
+    test.previewed("p-1", Duration::ZERO);
+    test.confirm("u-1", "p-1");
+    assert_eq!(test.state().progress.state, UpdateState::Running);
+
+    let store = Store::open(&test.bridge.store).unwrap();
+    let old = super::super::super::store::now() - 31 * 24 * 60 * 60;
+    store
+        .db
+        .execute(
+            "UPDATE runtime_updates SET at = ?1 WHERE person = ?2 AND device = ?3 AND operation = 'u-1'",
+            rusqlite::params![old, PERSON, test.phone.id],
+        )
+        .unwrap();
+    assert_eq!(
+        test.ask_status_in("wrong-sandbox", "u-1", "other")
+            .progress
+            .state,
+        UpdateState::Unknown
+    );
+    assert_eq!(
+        test.ask_status("still-running", "u-1").progress.state,
+        UpdateState::Running
+    );
+    test.release();
+    assert_eq!(test.state().progress.state, UpdateState::Finished);
+}
+
+#[test]
+fn an_expired_update_is_unknown_before_and_after_another_admission() {
+    let mut test = Updating::printing(UPDATED);
+    test.previewed("p-1", Duration::ZERO);
+    test.release();
+    test.confirm("u-1", "p-1");
+    assert_eq!(test.state().progress.state, UpdateState::Running);
+    let finished = test.state().progress;
+    assert_eq!(finished.state, UpdateState::Finished);
+    assert_eq!(test.ask_status("fresh", "u-1").progress, finished);
+
+    let store = Store::open(&test.bridge.store).unwrap();
+    let old = super::super::super::store::now() - 31 * 24 * 60 * 60;
+    store
+        .db
+        .execute(
+            "UPDATE runtime_updates SET at = ?1 WHERE person = ?2 AND device = ?3 AND operation = 'u-1'",
+            rusqlite::params![old, PERSON, test.phone.id],
+        )
+        .unwrap();
+    let unknown = RuntimeUpdateProgress::only(UpdateState::Unknown, None);
+    assert_eq!(test.ask_status("aged", "u-1").progress, unknown);
+    assert_eq!(test.ask_status("missing", "never").progress, unknown);
+
+    test.confirm("u-2", "no-preview");
+    assert_eq!(
+        test.state().progress.reason,
+        Some(UpdateReason::PreviewExpired)
+    );
+    assert_eq!(test.ask_status("after-insert", "u-1").progress, unknown);
+
+    test.previewed("p-1", Duration::ZERO);
+    test.confirm("u-1", "p-1");
+    assert_eq!(test.state().progress, unknown);
+    test.previewed("p-2", Duration::ZERO);
+    test.confirm("u-1", "p-2");
+    assert_eq!(test.error().code, ErrorCode::Conflict);
+}
+
+#[test]
+fn an_unreadable_update_result_is_unknown() {
+    let mut test = Updating::printing(UPDATED);
+    test.confirm("u-1", "no-preview");
+    assert_eq!(
+        test.state().progress.reason,
+        Some(UpdateReason::PreviewExpired)
+    );
+    let store = Store::open(&test.bridge.store).unwrap();
+    store
+        .db
+        .execute(
+            "UPDATE runtime_updates SET result = 'invalid' WHERE person = ?1 AND device = ?2 AND operation = 'u-1'",
+            rusqlite::params![PERSON, test.phone.id],
+        )
+        .unwrap();
+    assert_eq!(
+        test.ask_status("unreadable", "u-1").progress.state,
+        UpdateState::Unknown
+    );
 }
 
 /// A bridge that ended while an update ran left a receipt with no result:

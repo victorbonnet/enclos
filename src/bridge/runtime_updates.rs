@@ -14,9 +14,8 @@ use enclos_protocol::device::{
 const PREVIEW_KEPT: Duration = Duration::from_secs(10 * 60);
 /// How many previews the bridge holds, the oldest dropped for a new one.
 const PREVIEWS_KEPT: usize = 32;
-/// How long a receipt is kept, in seconds. One gone is answered `unknown`,
-/// as one never written is.
-const RECEIPTS_KEPT: i64 = 30 * 24 * 60 * 60;
+/// How long a receipt can report progress, in seconds since admission.
+const RECEIPT_VISIBILITY: i64 = 30 * 24 * 60 * 60;
 
 /// A preview a device was sent: the token names it, and only that device's
 /// confirmation, for that sandbox, uses it, once.
@@ -135,6 +134,13 @@ struct Receipt {
     sandbox: String,
     preview: String,
     result: Option<String>,
+    at: i64,
+}
+
+impl Receipt {
+    fn is_fresh(&self, now: i64) -> bool {
+        self.at > now - RECEIPT_VISIBILITY
+    }
 }
 
 impl Store {
@@ -147,13 +153,14 @@ impl Store {
         use rusqlite::OptionalExtension;
         self.db
             .query_row(
-                "SELECT sandbox, preview, result FROM runtime_updates WHERE person = ?1 AND device = ?2 AND operation = ?3",
+                "SELECT sandbox, preview, result, at FROM runtime_updates WHERE person = ?1 AND device = ?2 AND operation = ?3",
                 [person, device, operation.as_str()],
                 |row| {
                     Ok(Receipt {
                         sandbox: row.get(0)?,
                         preview: row.get(1)?,
                         result: row.get(2)?,
+                        at: row.get(3)?,
                     })
                 },
             )
@@ -169,10 +176,7 @@ impl Store {
         preview: &str,
     ) -> rusqlite::Result<()> {
         let at = super::super::store::now();
-        self.db.execute(
-            "DELETE FROM runtime_updates WHERE at < ?1",
-            [at - RECEIPTS_KEPT],
-        )?;
+        // Keep expired rows as admission records so their IDs cannot run again.
         self.db.execute(
             "INSERT INTO runtime_updates (person, device, operation, sandbox, preview, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             rusqlite::params![person, device, operation.as_str(), sandbox, preview, at],
@@ -523,9 +527,16 @@ fn stands(
     running: bool,
     receipt: Option<Receipt>,
 ) -> RuntimeUpdateState {
-    let progress = match receipt.map(|receipt| receipt.result) {
-        Some(Some(result)) => serde_json::from_str(&result).ok(),
-        Some(None) if running => Some(RuntimeUpdateProgress::only(UpdateState::Running, None)),
+    let now = super::super::store::now();
+    let progress = match receipt {
+        Some(receipt) if receipt.is_fresh(now) => match receipt.result {
+            Some(result) => serde_json::from_str(&result).ok(),
+            None if running => Some(RuntimeUpdateProgress::only(UpdateState::Running, None)),
+            _ => None,
+        },
+        Some(receipt) if running && !receipt.is_fresh(now) => {
+            Some(RuntimeUpdateProgress::only(UpdateState::Running, None))
+        }
         _ => None,
     };
     RuntimeUpdateState {
@@ -534,5 +545,24 @@ fn stands(
         sandbox: name.to_string(),
         progress: progress
             .unwrap_or_else(|| RuntimeUpdateProgress::only(UpdateState::Unknown, None)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn receipt_visibility_ends_at_thirty_days() {
+        let receipt = Receipt {
+            sandbox: "lab".into(),
+            preview: "p-1".into(),
+            result: None,
+            at: 100,
+        };
+        let cutoff = receipt.at + 30 * 24 * 60 * 60;
+        assert!(receipt.is_fresh(cutoff - 1));
+        assert!(!receipt.is_fresh(cutoff));
+        assert!(!receipt.is_fresh(cutoff + 1));
     }
 }
