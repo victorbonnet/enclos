@@ -116,6 +116,40 @@ test('only one authenticated bridge connects and failed authentication is silent
   await once(owner.peer, 'close');
 });
 
+test('an offline approval request survives a plugin transport restart until acknowledgement', async t => {
+  const account = accountFixture(t);
+  const first = new ChannelTransport(account, {});
+  await first.start(); t.after(() => first.close());
+  const firstOwner = await bridge(account.socket); t.after(() => firstOwner.close());
+  await firstOwner.hello();
+  await firstOwner.close();
+  await waitFor(() => first.peer === null);
+
+  const request = message('approval.request', { conversation: account.home, reply: true,
+    access: { kind: 'read', target: '/workspace/notes.txt', private: false }, action: 'read workspace notes' });
+  assert.deepEqual(await first.requestApproval(request), { status: 'unconfirmed' });
+  assert.equal(first.approvalWaiters.size, 0);
+  assert.deepEqual(first.state.outbox, [request], 'offline approval was queued in memory');
+  assert.deepEqual(JSON.parse(readFileSync(first.file, 'utf8')).outbox, [request], 'offline approval was durably queued');
+  await first.close();
+
+  const restarted = new ChannelTransport(account, {});
+  assert.deepEqual(restarted.state.outbox, [request], 'restarted transport loaded queued approval from disk');
+  await restarted.start(); t.after(() => restarted.close());
+  const owner = await bridge(account.socket); t.after(() => owner.close());
+  await owner.hello();
+  const replayed = await owner.next('approval.request');
+  assert.equal(replayed.id, request.id);
+  assert.deepEqual(replayed, request);
+  await new Promise(resolve => setTimeout(resolve, 25));
+  assert.equal(owner.pending.filter(frame => frame.type === 'approval.request').length, 0,
+    'the saved request is replayed exactly once');
+  owner.send(message('ack', { of: request.id }));
+  await waitFor(() => restarted.state.outbox.length === 0 && JSON.parse(readFileSync(restarted.file, 'utf8')).outbox.length === 0);
+  assert.deepEqual(restarted.state.outbox, []);
+  assert.deepEqual(JSON.parse(readFileSync(restarted.file, 'utf8')).outbox, []);
+});
+
 test('outbound ids and order survive disconnection and restart until acknowledgement', async t => {
   const account = accountFixture(t);
   let channel = new ChannelTransport(account, { onMessage: async () => {} });
