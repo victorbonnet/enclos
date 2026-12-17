@@ -655,7 +655,12 @@ class EnclosAdapter(BasePlatformAdapter):
             # What the agent's turns kept where this connection is not (a
             # task's worker process): policy requests and asks on held tasks,
             # at once and then every few seconds.
-            kept = asyncio.create_task(drops.watch(self, writer, (approvals.send_kept, asks.apply_kept)))
+            sent_requests: set[str] = set()
+
+            async def send_requests(adapter):
+                await approvals.send_kept(adapter, writer, sent_requests)
+
+            kept = asyncio.create_task(drops.watch(self, writer, (send_requests, asks.apply_kept)))
             self._routine_tasks.add(kept)
             kept.add_done_callback(self._routine_tasks.discard)
             if hello_sent and self._bridge is writer and self._held.bridge_supports and "held_tasks" in capabilities:
@@ -671,7 +676,7 @@ class EnclosAdapter(BasePlatformAdapter):
                     logger.warning("[%s] The bridge sent a line over 1 MiB; the connection was closed", self.name)
                     await self._write(protocol.error("bad_message", str(e), e.message_id))
                     break
-                if not line or not await self._on_line(line):
+                if not line or not await self._on_line(line, sent_requests):
                     break
         except ConnectionError:
             pass
@@ -761,7 +766,7 @@ class EnclosAdapter(BasePlatformAdapter):
                            self.name, message.get("type"), message.get("id"))
             return False
 
-    async def _on_line(self, line: bytes) -> bool:
+    async def _on_line(self, line: bytes, sent_requests: set[str] | None = None) -> bool:
         """Acts on one line; False when the connection is to end."""
         try:
             message = protocol.decode_from_bridge(line)
@@ -775,6 +780,9 @@ class EnclosAdapter(BasePlatformAdapter):
             # (docs/protocol.md, Errors); any other bad message does not
             return e.code != "version"
         kind = message["type"]
+        if kind in ("ack", "error") and sent_requests and message.get("of") in sent_requests:
+            await asyncio.to_thread(approvals.answer_kept, self._path, message)
+            sent_requests.discard(message["of"])
         if kind == "ack":
             if isinstance(self._held, asks.AttachmentManager):
                 self._held.file_reply(message["of"])
