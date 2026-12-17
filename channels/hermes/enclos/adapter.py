@@ -989,6 +989,10 @@ class EnclosAdapter(BasePlatformAdapter):
                                self.name, exc_info=True)
             await self._write(protocol.ack(message["id"]))
             return
+        if not media and held_tasks.is_answer(event.text) and self._queues_answer(event, conversation):
+            # A held task's answer never interrupts the turn in progress: Hermes's own /queue
+            # runs it as a turn of its own after that one, behind what is already queued.
+            event.text = f"/queue {event.text}"
         try:
             self._interrupts.admit(event)
         except protocol.DecodeError as e:
@@ -1138,6 +1142,20 @@ class EnclosAdapter(BasePlatformAdapter):
                                self.name, exc_info=True)
                     return True
         return False
+
+    def _queues_answer(self, event, conversation: str) -> bool:
+        """Whether a held task's answer goes to Hermes as its `/queue`: a turn runs in its
+        session (`_session_busy`) and this Hermes's `/queue` queues while one runs (its busy
+        handler). Otherwise it is an ordinary message, and starts a turn when none runs."""
+        try:
+            from hermes_cli.commands import resolve_command
+            queue = resolve_command("queue")
+        except Exception:
+            _warn_once("queue-command", "[%s] Hermes's /queue could not be read; a held task's answer "
+                       "is an ordinary message", self.name, exc_info=True)
+            return False
+        return (getattr(queue, "busy_handler", None) == "queue"
+                and self._session_busy(self._approval_session_keys(event, conversation)))
 
     def _approval_command_answer(self, event, conversation: str, command: str) -> str:
         """Why a typed approval command was not passed on: `/approve` or `/deny` sent

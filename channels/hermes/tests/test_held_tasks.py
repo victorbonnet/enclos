@@ -2274,6 +2274,52 @@ class ManagerAcrossEventLoops(FakeBoardCase):
                          {"t_1": True, "t_2": True, "t_3": True})
 
 
+class AnswerWording(unittest.TestCase):
+    def test_an_answer_is_the_bridges_wording_alone(self):
+        self.assertTrue(held_tasks.is_answer('About held task t_1 "Fix backups"\nMy answer: Go'))
+        for text in ("about held task t_1", " About held task t_1", "Plan my week", None):
+            self.assertFalse(held_tasks.is_answer(text), text)
+
+
+@unittest.skipUnless(os.environ.get("ENCLOS_HERMES_SOURCE"), "optional real Hermes checkout")
+class NativeHermesQueuedAnswers(unittest.TestCase):
+    """Answers while a turn runs, through Hermes's own in-process busy-session lane, `/queue` and
+    post-turn drain, the agent's turn stood in for (`native_answer_wake_fixture.py` says what is
+    real there and what is not)."""
+
+    def test_answers_never_interrupt_and_each_runs_as_its_own_turn(self):
+        import subprocess
+        fixture = Path(__file__).with_name("native_answer_wake_fixture.py")
+        result = subprocess.run([sys.executable, "-I", str(fixture)], capture_output=True, text=True,
+                                timeout=120)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        found = json.loads(result.stdout.strip().splitlines()[-1])
+        plan, first, second, ordinary, third, fourth = (turn["text"] for turn in found["turns"])
+        self.assertEqual((plan, ordinary), ("Plan my week", "Actually, plan only Monday"))
+        self.assertEqual((first, second, third, fourth), (
+            'About held task t_1 "Write the weekly report": Which client is it for?\nMy answer: Acme',
+            'About held task t_2 "Book the venue": Which venue?\nMy answer: The library',
+            'About held task t_3 "Pay the invoice"\nMy answer: Yes',
+            'About held task t_4 "Call the plumber": look into it and tell me what you need from me.',
+        ))  # exact text and order, not merely each task's prefix
+        steps = found["steps"]
+        # Two answers while the person's turn runs: queued in Hermes's FIFO, in order, nothing
+        # interrupted. An ordinary message still interrupts that turn, and queues behind them.
+        self.assertEqual(steps["answered"], {"queued": [first, second], "interrupts": []})
+        self.assertEqual(steps["redirected"], {"queued": [second, ordinary], "interrupts": [ordinary]})
+        # An answer with nothing running starts the turn; one that comes then waits for it.
+        self.assertEqual(steps["answer_runs"], {"queued": [fourth], "interrupts": [ordinary]})
+        # Each ran once, a turn of its own, in the conversation's one session; nothing is left.
+        self.assertEqual({turn["key"] for turn in found["turns"]}, {found["key"]})
+        self.assertEqual(found["interrupts"], [ordinary])
+        self.assertEqual(len(found["replies"]), 3)
+        self.assertEqual(found["acked"], [f"m-{n}" for n in range(1, 7)])
+        self.assertEqual({k: v for k, v in found["left"].items() if k != "interrupt_records"},
+                         {"slot": False, "overflow": 0, "active": False})
+        # No answer's interruption record outlives it (the ordinary follow-up's is as before).
+        self.assertFalse({"m-2", "m-3", "m-5", "m-6"} & set(found["left"]["interrupt_records"]))
+
+
 @unittest.skipUnless(os.environ.get("ENCLOS_HERMES_SOURCE"), "optional real Hermes checkout")
 class NativeHermesHeldTasks(unittest.TestCase):
     """Against a real Hermes, on boards in a temporary home: no dispatcher or worker runs."""
