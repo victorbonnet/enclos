@@ -230,8 +230,13 @@ impl JsonlAuditLog {
         let Ok(meta) = std::fs::metadata(&self.path) else {
             return false;
         };
-        (meta.dev(), meta.ino(), meta.len(), meta.mtime(), meta.mtime_nsec())
-            == (tip.dev, tip.ino, tip.len, tip.mtime, tip.mtime_nsec)
+        (
+            meta.dev(),
+            meta.ino(),
+            meta.len(),
+            meta.mtime(),
+            meta.mtime_nsec(),
+        ) == (tip.dev, tip.ino, tip.len, tip.mtime, tip.mtime_nsec)
     }
 
     /// The tip to cache after a write: the record just written, with the
@@ -282,7 +287,8 @@ impl JsonlAuditLog {
             at: now(),
             body,
         };
-        let (mut line, hash) = encode(&record).map_err(|e| self.io_err(std::io::Error::other(e)))?;
+        let (mut line, hash) =
+            encode(&record).map_err(|e| self.io_err(std::io::Error::other(e)))?;
         line.push('\n');
         let mut file = OpenOptions::new()
             .append(true)

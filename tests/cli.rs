@@ -3833,7 +3833,8 @@ fn app_push_key_holds_to_the_confirmation_flags_after_its_validation() {
     let out = home.run(&["app", "push", "key", given.to_str().unwrap()]);
     assert_eq!(out.code(), 3, "{}", out.stderr());
     assert!(
-        out.stderr().contains("needs confirmation: run it again with --yes"),
+        out.stderr()
+            .contains("needs confirmation: run it again with --yes"),
         "{}",
         out.stderr()
     );
@@ -3843,7 +3844,8 @@ fn app_push_key_holds_to_the_confirmation_flags_after_its_validation() {
     let out = home.run(&["app", "push", "key", given.to_str().unwrap(), "--dry-run"]);
     assert_eq!(out.code(), 0, "{}", out.stderr());
     assert!(
-        out.stdout().contains("Would giving the bridge the push key"),
+        out.stdout()
+            .contains("Would giving the bridge the push key"),
         "{}",
         out.stdout()
     );

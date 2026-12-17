@@ -903,12 +903,19 @@ mod tests {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
         };
         for v in ["3.9", "3.12", "3.10"] {
-            fake(&home.join(format!(".hermes/tools/python-{v}/bin/python3")), v);
+            fake(
+                &home.join(format!(".hermes/tools/python-{v}/bin/python3")),
+                v,
+            );
         }
         let bin = dir.path().join("bin");
         fake(&bin.join("python3"), "fallback");
         let command = Hermes
-            .usage(&[RuntimeAgentName::new("main").unwrap()], 0, Path::new("report"))
+            .usage(
+                &[RuntimeAgentName::new("main").unwrap()],
+                0,
+                Path::new("report"),
+            )
             .unwrap();
         let script = command.words[2].to_string_lossy().into_owned();
         let run = |home: &Path| {

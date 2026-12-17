@@ -178,7 +178,10 @@ fn push_key(engine: &Engine, by: &Actor, file: &std::path::Path, confirm: Confir
     // not with a refusal to confirm.
     if !hold(
         confirm,
-        &format!("giving the bridge the push key in {}, for project {project}", file.display()),
+        &format!(
+            "giving the bridge the push key in {}, for project {project}",
+            file.display()
+        ),
     )? {
         return Ok(exit::OK);
     }

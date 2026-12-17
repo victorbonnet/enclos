@@ -752,9 +752,8 @@ impl RuntimeAgentName {
         let ok = chars
             .next()
             .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
-            && chars.all(|c| {
-                c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '-')
-            })
+            && chars
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '-'))
             && name.len() <= 64;
         ok.then(|| RuntimeAgentName(name.to_owned()))
     }
