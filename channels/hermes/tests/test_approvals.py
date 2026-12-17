@@ -26,8 +26,18 @@ class Approvals(unittest.TestCase):
             self.assertEqual(decoded["text"], "policy 2")
 
     def test_context_read_os_error_uses_safe_fallback_and_keeps_notice_processing(self):
-        with tempfile.TemporaryDirectory() as d:
+        module = types.ModuleType("gateway.session_context")
+        module.get_session_env = lambda name: None
+        with tempfile.TemporaryDirectory() as d, patch.dict(
+            sys.modules, {"gateway": types.ModuleType("gateway"), "gateway.session_context": module}
+        ):
             socket = str(Path(d) / "main.sock")
+            drops.put(
+                approvals.folder(socket),
+                {"notice": approvals.PENDING, "action": "Write /work/a"},
+                approvals.MAX_DROPS,
+                durable=True,
+            )
             adapter = Mock(_path=socket, _agent="designer", _last_in={})
             ctx = Mock()
             approvals.register(ctx, [adapter], lambda: socket, "enclos", lambda: "designer")
@@ -35,8 +45,27 @@ class Approvals(unittest.TestCase):
                            if call.args[0] == "pre_llm_call")
             with patch.object(approvals.Path, "read_text", side_effect=PermissionError("denied")):
                 value = context()["context"]
+                second = context()["context"]
             self.assertIn("policy context is not available", value)
             self.assertIn("never grants access", value)
+            self.assertIn("Sandbox access request (Write /work/a): " + approvals.PENDING, value)
+            self.assertNotIn("Write /work/a", second)
+
+    def test_notice_folder_os_error_propagates_from_pre_llm_call(self):
+        module = types.ModuleType("gateway.session_context")
+        module.get_session_env = lambda name: None
+        with tempfile.TemporaryDirectory() as d, patch.dict(
+            sys.modules, {"gateway": types.ModuleType("gateway"), "gateway.session_context": module}
+        ):
+            socket = str(Path(d) / "main.sock")
+            adapter = Mock(_path=socket, _agent="designer", _last_in={})
+            ctx = Mock()
+            approvals.register(ctx, [adapter], lambda: socket, "enclos", lambda: "designer")
+            context = next(call.args[1] for call in ctx.register_hook.call_args_list
+                           if call.args[0] == "pre_llm_call")
+            with patch.object(approvals.drops, "locked", side_effect=PermissionError("denied")):
+                with self.assertRaises(PermissionError):
+                    context()
 
     def test_save_context_os_error_preserves_old_context_and_propagates(self):
         with tempfile.TemporaryDirectory() as d:
