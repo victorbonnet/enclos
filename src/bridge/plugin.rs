@@ -276,11 +276,18 @@ fn connect_until(
 /// names ("a program that listens on the socket's path gets the token from
 /// the bridge"); what answers that case is the rule that no message from
 /// the bridge to the plugin carries authority the agent must not have.
+///
+/// A peer name that cannot be read is not a refusal: read on a socket this
+/// connect established, it means the connection was torn down — macOS
+/// answers `EINVAL` once the peer has closed, as `tolerate_closed_timeout`
+/// notes for timeouts — and a torn-down connection fails the hello write
+/// on its own, with the refusal a closed channel gives. No token reaches
+/// a peer this check could not name.
 fn connected_to(stream: &UnixStream, socket: &Path) -> Result<(), PluginError> {
-    let peer = stream.peer_addr().map_err(|source| PluginError::Linked {
-        path: socket.display().to_string(),
-        source,
-    })?;
+    let peer = match stream.peer_addr() {
+        Ok(peer) => peer,
+        Err(_) => return Ok(()),
+    };
     if peer.as_pathname() == Some(socket) {
         return Ok(());
     }
@@ -1035,6 +1042,26 @@ mod tests {
         connected_to(&stream, &real).unwrap();
         drop(stream);
         drop(plugin);
+    }
+
+    /// A channel that closes before the check reads the peer's name — the
+    /// accept-and-drop race, which on macOS makes the name unreadable
+    /// (`EINVAL`, as `tolerate_closed_timeout` notes) — is not refused as a
+    /// link: the hello write fails on its own, with the refusal a closed
+    /// channel gives.
+    #[test]
+    fn a_connect_whose_peer_went_away_before_the_check_is_left_to_the_hello() {
+        use std::io::Write;
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("channel.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let mut stream = UnixStream::connect(&path).unwrap();
+        let (peer, _) = listener.accept().unwrap();
+        // Unread by the peer, so its drop resets the connection rather than
+        // closing it cleanly.
+        stream.write_all(b"x").unwrap();
+        drop(peer);
+        connected_to(&stream, &path).unwrap();
     }
 
     #[test]
