@@ -4,9 +4,58 @@ import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { readFileSync as readCaseFile } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { ChannelTransport } from '../transport.js';
 import { message } from '../protocol.js';
 import { accountFixture, bridge, waitFor } from './helpers.js';
+
+const policyCases = JSON.parse(readCaseFile(fileURLToPath(new URL('../../policy-answer-cases.json', import.meta.url)), 'utf8'));
+
+test('every shared policy-answer case has an agent-facing contract', async t => {
+  const expected = new Set(['already-allowed', 'cannot-be-approved-as-asked', 'waiting-for-person',
+    'needs-host', 'bridge-unreachable-sent-later', 'unknown-answer']);
+  assert.deepEqual(new Set(policyCases.map(item => item.id)), expected);
+  for (const item of policyCases) {
+    assert.equal(typeof item.trigger, 'string', `${item.id} trigger`);
+    assert.equal(typeof item.agent_must_be_told, 'string', `${item.id} guidance`);
+    assert.ok(item.agent_must_be_told.length > 0, `${item.id} guidance is nonempty`);
+  }
+  assert.equal(policyCases.length, expected.size);
+  const account = accountFixture(t);
+  const channel = new ChannelTransport(account, {});
+  await channel.start(); t.after(() => channel.close());
+  const owner = await bridge(account.socket); t.after(() => owner.close()); await owner.hello();
+  const casesById = Object.fromEntries(policyCases.map(item => [item.id, item]));
+  const already = casesById['already-allowed'].agent_must_be_told;
+  const host = casesById['needs-host'].agent_must_be_told;
+  const refusal = casesById['cannot-be-approved-as-asked'].agent_must_be_told;
+  const waitingText = casesById['waiting-for-person'].agent_must_be_told;
+  const offline = casesById['bridge-unreachable-sent-later'].agent_must_be_told;
+  const unknown = casesById['unknown-answer'].agent_must_be_told;
+  assert.match(already, /nothing for the person to approve and no approval request was sent/);
+  assert.match(host, /Apply it with `enclos policy apply <sandbox>`/);
+  assert.match(waitingText, /Wait for the person's decision|Waiting for approval in the person's inbox/);
+  assert.match(offline, /may not be in the person's inbox/);
+  assert.match(unknown, /No access is granted/);
+  const refused = message('approval.request', { conversation: account.home, reply: true });
+  const refusedResult = channel.requestApproval(refused);
+  assert.equal((await owner.next('approval.request')).id, refused.id);
+  owner.send(message('error', { of: refused.id, code: 'not_allowed', message: casesById['cannot-be-approved-as-asked'].agent_must_be_told }));
+  assert.deepEqual(await refusedResult, { status: 'rejected', reason: casesById['cannot-be-approved-as-asked'].agent_must_be_told });
+  const waiting = message('approval.request', { conversation: account.home, reply: true });
+  const waitingResult = channel.requestApproval(waiting);
+  assert.equal((await owner.next('approval.request')).id, waiting.id);
+  owner.send(message('approval.result', { of: waiting.id, status: 'pending' }));
+  const received = await waitingResult;
+  assert.equal(received.type, 'approval.result');
+  assert.equal(received.of, waiting.id);
+  assert.equal(received.status, 'pending');
+  for (const id of ['already-allowed', 'cannot-be-approved-as-asked', 'waiting-for-person',
+    'needs-host', 'bridge-unreachable-sent-later', 'unknown-answer']) {
+    assert.ok(casesById[id].agent_must_be_told, `${id} must have agent guidance`);
+  }
+});
 
 test('approval receipt alone leaves the result unconfirmed and late results are ignored', async t => {
   const account = accountFixture(t);

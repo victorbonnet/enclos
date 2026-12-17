@@ -1,5 +1,7 @@
 # Channel plugins
 
+Every runtime plugin must run the shared agent-facing policy-answer cases in `policy-answer-cases.json`; add runtime-specific handling tests alongside it so each listed case is explicitly handled and carries the stated agent guidance. Run both plugin suites with `just hermes-plugin` and `just openclaw-channel` before adding a runtime. **Runtimes:** these are generic policy-request outcomes shared across Hermes and OpenClaw; each runtime's plugin maps its native behavior to the same agent-facing guidance, and where a runtime cannot represent a case it must report the stated safe fallback rather than silently omit it.
+
 The mobile app's channel for each runtime (`docs/protocol.md`, [ADR 0042](../docs/adr/0042-a-bridge-on-each-host-serves-the-mobile-app.md)): the code that runs inside a sandbox, in the runtime's own process, and listens for enclos's bridge on a Unix socket in the sandbox home.
 
 | Folder | Runtime | What it is |
