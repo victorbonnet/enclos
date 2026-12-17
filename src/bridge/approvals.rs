@@ -311,11 +311,13 @@ impl Hub {
             .parse::<SandboxName>()
             .ok()
             .and_then(|name| engine.permanent_access_refusal(&name, access));
+        if explicit && let Some(reason) = permanent {
+            return Err(reason);
+        }
         let reject = |reason| if explicit { Err(reason) } else { Ok(()) };
         // Answer explicit requests that active policy already covers before
         // storing or notifying. Proxy refusals follow their own collection rules.
         if explicit
-            && permanent.is_none()
             && let Ok(name) = sandbox.parse::<SandboxName>()
             && let Ok(Some(told)) = engine.already_allowed(&name, access)
         {

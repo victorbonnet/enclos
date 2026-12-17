@@ -341,11 +341,11 @@ impl Engine {
                 let other_sandbox =
                     real != sandboxes && is_within(&real, &sandboxes) && !is_within(&real, &own);
                 if other_sandbox
-                    || self
-                        .layout
-                        .hidden_files()
-                        .iter()
-                        .any(|p| real == real_path(p))
+                    || self.layout.hidden_files().iter().any(|p| {
+                        real.as_os_str()
+                            .as_encoded_bytes()
+                            .starts_with(real_path(p).as_os_str().as_encoded_bytes())
+                    })
                     || self
                         .layout
                         .hidden_dirs()

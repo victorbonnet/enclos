@@ -3380,6 +3380,15 @@ mod refusal_collection {
                 "files protected by enclos",
             ),
             (read(protected.to_str().unwrap()), "provide shareable files"),
+            (
+                read(
+                    protected
+                        .with_file_name("state.db-journal")
+                        .to_str()
+                        .unwrap(),
+                ),
+                "provide shareable files",
+            ),
         ] {
             let told = hub
                 .request_access(&store, &agent, None, access, "Request access")
@@ -3419,6 +3428,19 @@ mod refusal_collection {
         private.private = true;
         for (access, expected) in [
             (private, "policy editor"),
+            (
+                Access {
+                    kind: AccessKind::Read,
+                    target: hub
+                        .layout
+                        .state_db()
+                        .with_file_name("state-db-journal")
+                        .display()
+                        .to_string(),
+                    private: false,
+                },
+                "Read denials protect sensitive paths",
+            ),
             (
                 Access {
                     kind: AccessKind::Read,
@@ -3976,9 +3998,14 @@ mod refusal_collection {
     }
 
     #[test]
-    fn legacy_blocked_ipv6_decisions_outside_the_inbox_window_keep_their_scope_keys() {
+    fn permanent_access_refusal_precedes_legacy_ipv6_decisions_outside_the_inbox_window() {
         for state in ["denied", "closed"] {
             let (_dir, engine, name, hub, store, device) = fixture();
+            let (tx, rx) = channel();
+            hub.devices
+                .lock()
+                .unwrap()
+                .insert(device.id.clone(), (device.person.clone(), tx, 0));
             let raw = "[0:0:0:0:0:0:0:1]";
             let access = network(raw);
             let policy = engine.policy(&name).unwrap().snapshot.id;
@@ -4015,6 +4042,10 @@ mod refusal_collection {
                 store.create_approval(&later).unwrap();
             }
             assert!(store.approvals().unwrap().iter().all(|a| a.request != key));
+            let history_len = store
+                .approval_history_since(name.as_str(), i64::MIN)
+                .unwrap()
+                .len();
             let told = hub
                 .request_access(
                     &store,
@@ -4024,8 +4055,23 @@ mod refusal_collection {
                     "Retry the same legacy request",
                 )
                 .unwrap_err();
-            assert!(told.contains(&format!("already {state}")), "{told}");
+            assert!(told.contains("never reachable"), "{state}: {told}");
+            assert!(
+                told.contains("Request one reachable host name or IP address"),
+                "{state}: {told}"
+            );
             assert_eq!(store.approval(&key).unwrap().unwrap().state, state);
+            assert_eq!(
+                store
+                    .approval_history_since(name.as_str(), i64::MIN)
+                    .unwrap()
+                    .len(),
+                history_len
+            );
+            assert_eq!(
+                rx.try_recv().unwrap_err(),
+                std::sync::mpsc::TryRecvError::Empty
+            );
             assert!(
                 store
                     .approvals()
