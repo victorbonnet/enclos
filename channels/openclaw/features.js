@@ -82,7 +82,7 @@ export function registerFeatures(api, { findTurn, assertTurn, running }) {
           const text = {
             pending: "Waiting for approval in the person's inbox. Access has not been granted. Do not retry until the active policy context grants it.",
             rejected: `The bridge rejected the sandbox access request. ${line(reason ?? '', 512)}`.trimEnd(),
-            unconfirmed: 'The request is saved, but the bridge has not answered yet, so it may not be in the person\'s inbox. Access has not been granted. Do not retry until the active policy context grants it.',
+            unconfirmed: "The bridge has not answered yet, so it may not be in the person's inbox. Access has not been granted. Do not retry until the active policy context grants it.",
           }[status] ?? 'The bridge returned an unrecognized answer. No access is granted; do not retry until the active policy context grants it.';
           return { content: [{ type: 'text', text }], details: { request: request.id, status } };
         },

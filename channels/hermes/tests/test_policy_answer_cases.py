@@ -1,5 +1,6 @@
 """Both runtime plugins must cover the shared agent-facing policy cases."""
 import asyncio
+import importlib
 import json
 import os
 import sys
@@ -8,7 +9,7 @@ import threading
 import types
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from enclos import approvals, protocol
@@ -24,8 +25,35 @@ EXPECTED_IDS = {
 }
 
 
+def _load_adapter_module():
+    config = types.ModuleType("gateway.config")
+    config.Platform = config.PlatformConfig = Mock
+    shared = types.ModuleType("gateway.platforms._shared")
+    shared.get_scoped_secret = Mock(return_value="")
+    base = types.ModuleType("gateway.platforms.base")
+    base.BasePlatformAdapter = object
+    base.SendResult = Mock
+    event = types.ModuleType("gateway.platforms.event")
+    event.MessageEvent = event.MessageType = Mock
+    modules = {
+        "gateway": types.ModuleType("gateway"),
+        "gateway.config": config,
+        "gateway.platforms": types.ModuleType("gateway.platforms"),
+        "gateway.platforms._shared": shared,
+        "gateway.platforms.base": base,
+        "gateway.platforms.event": event,
+    }
+    with patch.dict(sys.modules, modules):
+        sys.modules.pop("enclos.adapter", None)
+        module = importlib.import_module("enclos.adapter")
+    sys.modules.pop("enclos.adapter", None)
+    return module
+
+
 class _Connection:
-    def __init__(self, loop: asyncio.AbstractEventLoop, socket_path: str, on_write):
+    def __init__(self, adapter_module, loop: asyncio.AbstractEventLoop, socket_path: str, on_write):
+        self._adapter_module = adapter_module
+        self.name = "enclos"
         self._agent = "main"
         self._path = socket_path
         self._loop = loop
@@ -34,12 +62,30 @@ class _Connection:
         self._routines = types.SimpleNamespace(home_channel="home.lab.main")
         self._outbox = Mock()
         self._outbox.put.return_value = True
+        self._outbox.acknowledge.return_value = False
+        self._outbox.set_aside.return_value = False
+        self._incoming = types.SimpleNamespace(drop=lambda: None)
+        self._questions = types.SimpleNamespace(
+            acknowledge=Mock(),
+            refused=AsyncMock(),
+            outbox_freed=AsyncMock(),
+        )
+        self._held = types.SimpleNamespace(acknowledged=Mock(), refused=Mock())
+        self._reporter = types.SimpleNamespace(acknowledged=Mock(), refused=Mock())
         self._on_write = on_write
         self.sent = []
+        self.receive_results = []
+
+    async def receive(self, frame: dict) -> bool:
+        keep_open = await self._adapter_module.EnclosAdapter._on_line(self, protocol.encode_line(frame))
+        self.receive_results.append(keep_open)
+        return keep_open
 
     async def _write(self, message: dict) -> bool:
         self.sent.append(message)
-        return self._on_write(self, message)
+        if message.get("type") == "approval.request":
+            return await self._on_write(self, message)
+        return True
 
 
 class PolicyAnswerCases(unittest.TestCase):
@@ -47,6 +93,7 @@ class PolicyAnswerCases(unittest.TestCase):
         self._temp = tempfile.TemporaryDirectory()
         self.addCleanup(self._temp.cleanup)
         self.socket_path = str(Path(self._temp.name) / "main.sock")
+        self._adapter_module = _load_adapter_module()
         self._loop = asyncio.new_event_loop()
         self._thread = threading.Thread(target=self._loop.run_forever, daemon=True)
         self._thread.start()
@@ -58,7 +105,7 @@ class PolicyAnswerCases(unittest.TestCase):
         self._loop.close()
 
     def _register(self, on_write):
-        adapter = _Connection(self._loop, self.socket_path, on_write)
+        adapter = _Connection(self._adapter_module, self._loop, self.socket_path, on_write)
         ctx = Mock()
         approvals.register(ctx, [adapter], lambda: self.socket_path, "enclos", lambda: "main")
         tool = next(
@@ -66,12 +113,7 @@ class PolicyAnswerCases(unittest.TestCase):
             for call in ctx.register_tool.call_args_list
             if call.kwargs["name"] == "enclos_request_access"
         )
-        context_hook = next(
-            call.args[1]
-            for call in ctx.register_hook.call_args_list
-            if call.args[0] == "pre_llm_call"
-        )
-        return adapter, tool, context_hook
+        return adapter, tool
 
     def _call_tool(self, tool, args):
         session_mod = types.ModuleType("gateway.session_context")
@@ -80,6 +122,10 @@ class PolicyAnswerCases(unittest.TestCase):
         )
         with patch.dict(sys.modules, {"gateway": types.ModuleType("gateway"), "gateway.session_context": session_mod}):
             return json.loads(tool(args))
+
+    @staticmethod
+    def _hermes_queued_message(shared_guidance: str) -> str:
+        return "The request is saved, but " + shared_guidance[0].lower() + shared_guidance[1:]
 
     def test_every_shared_case_is_explicitly_handled(self):
         cases = json.loads(CASES.read_text(encoding="utf-8"))
@@ -92,21 +138,20 @@ class PolicyAnswerCases(unittest.TestCase):
             with self.subTest(case=case_id):
                 self.assertIsInstance(case["trigger"], str)
                 self.assertTrue(case["trigger"].strip())
-                self.assertIsInstance(case["agent_must_be_told"], str)
-                self.assertTrue(case["agent_must_be_told"].strip())
                 self.assertIsInstance(case["plugin_outcome"], bool)
                 handled.add(case_id)
 
                 if case_id == "waiting-for-person":
                     self.assertTrue(case["plugin_outcome"])
                     self.assertEqual(case["boundary"], "bridge-intake")
+                    self.assertIsInstance(case["agent_must_be_told"], str)
+                    self.assertTrue(case["agent_must_be_told"].strip())
 
-                    def send_ack(adapter, msg):
-                        frame = protocol.decode_from_bridge(protocol.encode_line(protocol.ack(msg["id"])))
-                        approvals.answered(adapter._answers, frame)
+                    async def send_ack(adapter, msg):
+                        await adapter.receive(protocol.ack(msg["id"]))
                         return True
 
-                    adapter, tool, _ = self._register(send_ack)
+                    adapter, tool = self._register(send_ack)
                     result = self._call_tool(tool, {"kind": "network", "target": "example.com:443", "action": "Fetch docs"})
                     self.assertEqual(len(adapter.sent), 1)
                     self.assertEqual(result["status"], "requested")
@@ -115,102 +160,101 @@ class PolicyAnswerCases(unittest.TestCase):
                 elif case_id == "cannot-be-approved-as-asked":
                     self.assertTrue(case["plugin_outcome"])
                     self.assertEqual(case["boundary"], "bridge-intake")
+                    self.assertIsInstance(case["agent_must_be_told"], str)
+                    self.assertTrue(case["agent_must_be_told"].strip())
 
-                    def send_refusal_then_ack(adapter, msg):
-                        err = protocol.decode_from_bridge(protocol.encode_line(
-                            protocol.error("not_allowed", "Name one destination, without a wildcard.", msg["id"])
-                        ))
-                        ack = protocol.decode_from_bridge(protocol.encode_line(protocol.ack(msg["id"])))
-                        approvals.answered(adapter._answers, err)
-                        approvals.answered(adapter._answers, ack)
+                    async def send_refusal_then_ack(adapter, msg):
+                        await adapter.receive(protocol.error("not_allowed", case["agent_must_be_told"], msg["id"]))
+                        await adapter.receive(protocol.ack(msg["id"]))
                         return True
 
-                    _, tool, _ = self._register(send_refusal_then_ack)
+                    _, tool = self._register(send_refusal_then_ack)
                     result = self._call_tool(tool, {"kind": "network", "target": "*.example.com:443", "action": "Fetch wildcard"})
                     self.assertNotIn("status", result)
-                    self.assertEqual(result["error"], "The request was not filed: Name one destination, without a wildcard.")
+                    self.assertEqual(result["error"], f"The request was not filed: {case['agent_must_be_told']}")
+                    self.assertIn(case["agent_must_be_told"], result["error"])
+
+                elif case_id == "already-allowed":
+                    self.assertTrue(case["plugin_outcome"])
+                    self.assertEqual(case["boundary"], "bridge-intake")
+                    self.assertIsInstance(case["agent_must_be_told"], str)
+                    self.assertTrue(case["agent_must_be_told"].strip())
+
+                    async def send_already_allowed_then_ack(adapter, msg):
+                        await adapter.receive(protocol.error("not_allowed", case["agent_must_be_told"], msg["id"]))
+                        await adapter.receive(protocol.ack(msg["id"]))
+                        return True
+
+                    _, tool = self._register(send_already_allowed_then_ack)
+                    result = self._call_tool(tool, {"kind": "network", "target": "api.example.com:443", "action": "Fetch docs"})
+                    self.assertNotIn("status", result)
+                    self.assertEqual(result["error"], f"The request was not filed: {case['agent_must_be_told']}")
                     self.assertIn(case["agent_must_be_told"], result["error"])
 
                 elif case_id == "bridge-unreachable-sent-later":
                     self.assertTrue(case["plugin_outcome"])
                     self.assertEqual(case["boundary"], "plugin-transport")
+                    self.assertIsInstance(case["agent_must_be_told"], str)
+                    self.assertTrue(case["agent_must_be_told"].strip())
 
-                    _, tool, _ = self._register(lambda _adapter, _msg: False)
+                    async def offline_write(_adapter, _msg):
+                        return False
+
+                    _, tool = self._register(offline_write)
                     with patch.object(approvals, "ANSWER_SECONDS", 0.02):
                         result = self._call_tool(tool, {"kind": "write", "target": "/work/out.txt", "action": "Write report"})
                     self.assertEqual(result["status"], "queued")
-                    self.assertEqual(result["message"], case["agent_must_be_told"])
+                    self.assertEqual(result["message"], self._hermes_queued_message(case["agent_must_be_told"]))
+                    self.assertIn(case["agent_must_be_told"].lower(), result["message"].lower())
 
                 elif case_id == "unknown-answer":
                     self.assertTrue(case["plugin_outcome"])
                     self.assertEqual(case["boundary"], "plugin-protocol")
+                    self.assertNotIn("agent_must_be_told", case)
+                    self.assertIsInstance(case["agent_fallback"], str)
+                    self.assertTrue(case["agent_fallback"].strip())
 
-                    # On the wire, an unknown bridge reply type is rejected by the protocol decoder.
-                    unknown_frame = {"v": 1, "id": "u-1", "type": "approval.result", "of": "req-1", "status": "deferred"}
-                    with self.assertRaises(protocol.DecodeError) as err:
-                        protocol.decode_from_bridge(protocol.encode_line(unknown_frame))
-                    self.assertEqual(err.exception.code, "unknown_type")
-
-                    # Even if an unknown message type reached answered(), it must not settle as ack (None).
-                    def send_unknown_type(adapter, msg):
-                        approvals.answered(adapter._answers, {
-                            "v": 1, "id": "u-2", "type": "approval.result", "of": msg["id"], "status": "deferred",
-                        })
+                    async def send_unknown_frame(adapter, msg):
+                        unknown_frame = {
+                            "v": 1,
+                            "id": "u-1",
+                            "type": "approval.result",
+                            "of": msg["id"],
+                            "status": "deferred",
+                        }
+                        await adapter.receive(unknown_frame)
                         return True
 
-                    _, tool, _ = self._register(send_unknown_type)
+                    adapter, tool = self._register(send_unknown_frame)
                     with patch.object(approvals, "ANSWER_SECONDS", 0.02):
                         wire_result = self._call_tool(tool, {"kind": "network", "target": "example.com:443", "action": "Fetch docs"})
+                    self.assertEqual(adapter.receive_results, [True])
+                    error_replies = [m for m in adapter.sent if m.get("type") == "error"]
+                    self.assertEqual(len(error_replies), 1)
+                    self.assertEqual(error_replies[0]["code"], "unknown_type")
+                    self.assertEqual(error_replies[0]["of"], "u-1")
                     self.assertEqual(wire_result["status"], "queued")
-                    self.assertIn("Access has not been granted.", wire_result["message"])
-                    self.assertIn("Do not retry", wire_result["message"])
-
-                    # Direct outcome() fallback for any unrecognized answer value reports unconfirmed guidance.
-                    direct = approvals.outcome([{"status": "deferred"}])
-                    self.assertEqual(direct["status"], "unconfirmed")
-                    self.assertEqual(direct["message"], case["agent_must_be_told"])
-
-                elif case_id == "already-allowed":
-                    # Host/engine short-circuit before plugin delivery; not a plugin-originated reply frame.
-                    self.assertFalse(case["plugin_outcome"])
-                    self.assertEqual(case["boundary"], "host-engine")
-                    with self.assertRaises(protocol.DecodeError) as err:
-                        protocol.decode_from_bridge(protocol.encode_line({
-                            "v": 1, "id": "a-1", "type": "already_allowed", "of": "req-1",
-                        }))
-                    self.assertEqual(err.exception.code, "unknown_type")
-
-                    # Plugin delivers the host's authoritative policy.context without inventing local grants.
-                    approvals.save_context(self.socket_path, "Active policy allows api.example.com:443.")
-                    _, _, context_hook = self._register(lambda _adapter, _msg: True)
-                    session_mod = types.ModuleType("gateway.session_context")
-                    session_mod.get_session_env = lambda _name: None
-                    with patch.dict(sys.modules, {"gateway": types.ModuleType("gateway"), "gateway.session_context": session_mod}):
-                        ctx_text = context_hook()["context"]
-                    self.assertIn("Active policy allows api.example.com:443.", ctx_text)
-                    self.assertIn("The policy, not this description, enforces access.", ctx_text)
+                    self.assertEqual(wire_result["message"], self._hermes_queued_message(case["agent_fallback"]))
+                    self.assertIn(case["agent_fallback"].lower(), wire_result["message"].lower())
 
                 elif case_id == "needs-host":
-                    # Phone/host-side outcome when a pending policy change waits on the host; not a plugin reply.
                     self.assertFalse(case["plugin_outcome"])
                     self.assertEqual(case["boundary"], "phone-host")
-                    with self.assertRaises(protocol.DecodeError) as err:
-                        protocol.decode_from_bridge(protocol.encode_line({
-                            "v": 1, "id": "h-1", "type": "needs_host", "of": "req-1",
-                        }))
-                    self.assertEqual(err.exception.code, "unknown_type")
+                    self.assertNotIn("agent_must_be_told", case)
+                    self.assertIsInstance(case["phone_must_be_told"], str)
+                    self.assertTrue(case["phone_must_be_told"].strip())
+                    self.assertIsInstance(case["agent_fallback"], str)
+                    self.assertTrue(case["agent_fallback"].strip())
 
-                    # On the plugin side, an accepted request still tells the agent truthfully to wait for policy context.
-                    def send_ack(adapter, msg):
-                        frame = protocol.decode_from_bridge(protocol.encode_line(protocol.ack(msg["id"])))
-                        approvals.answered(adapter._answers, frame)
+                    async def send_ack(adapter, msg):
+                        await adapter.receive(protocol.ack(msg["id"]))
                         return True
 
-                    _, tool, _ = self._register(send_ack)
+                    _, tool = self._register(send_ack)
                     result = self._call_tool(tool, {"kind": "write", "target": "/work/host-change.txt", "action": "Write file"})
                     self.assertEqual(result["status"], "requested")
-                    self.assertIn("Access has not been granted.", result["message"])
-                    self.assertIn("Do not retry until the active policy context grants it.", result["message"])
+                    self.assertEqual(result["message"], case["agent_fallback"])
+                    self.assertNotIn(case["phone_must_be_told"], result["message"])
 
                 else:
                     self.fail(f"Unhandled shared policy-answer case: {case_id}")
