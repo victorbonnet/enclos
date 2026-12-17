@@ -770,7 +770,12 @@ def files_shown(socket: str) -> bool:
 
 
 def open_worker_readiness(socket: str) -> Optional[int]:
-    """Hold an exclusive lock while the bridge can apply worker drops."""
+    """Hold an exclusive lock while the bridge can apply worker drops.
+
+    Raises BlockingIOError while another descriptor holds a lock on the file,
+    such as a worker's momentary shared check (`_require_worker_ready`): the
+    caller tries again later. Any other failure is logged and returns None,
+    and workers stay refused."""
     try:
         fd = os.open(socket + ".held-ready", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
         try:
@@ -780,6 +785,8 @@ def open_worker_readiness(socket: str) -> Optional[int]:
         except OSError:
             os.close(fd)
             raise
+    except BlockingIOError:
+        raise
     except OSError:
         logger.warning("Could not record held-task availability for board workers", exc_info=True)
         return None

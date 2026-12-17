@@ -2,6 +2,7 @@
 checks, the asks kept per hold, the two tools, and the list that carries them."""
 
 import asyncio
+import fcntl
 import json
 import os
 import socket
@@ -1084,6 +1085,40 @@ class Hint(unittest.TestCase):
         self.assertIn("initial_status blocked", asks.HINT)
         self.assertIn("hands the complete question to the responsible agent", asks.HINT)
         self.assertIn("delivery unconfirmed", asks.HINT)
+
+
+class WorkerReadiness(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.socket = os.path.join(folder.name, "main.sock")
+        self.marker = self.socket + ".held-ready"
+
+    def test_a_worker_check_in_progress_is_reported_as_busy_not_as_failure(self):
+        fd = os.open(self.marker, os.O_CREAT | os.O_RDONLY, 0o600)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        with self.assertNoLogs("enclos.asks", "WARNING"):
+            with self.assertRaises(BlockingIOError):
+                asks.open_worker_readiness(self.socket)
+        # Workers stay refused while the gateway has not taken the lock.
+        with self.assertRaisesRegex(OSError, asks._STATUS_UNAVAILABLE):
+            asks._require_worker_ready(self.socket)
+
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        held = worker_readiness(self, self.socket)
+        asks._require_worker_ready(self.socket)
+        held.close()
+        with self.assertRaisesRegex(OSError, asks._STATUS_UNAVAILABLE):
+            asks._require_worker_ready(self.socket)
+
+    def test_an_unusable_readiness_file_is_a_logged_failure(self):
+        os.mkdir(self.marker)
+        with self.assertLogs("enclos.asks", "WARNING") as logged:
+            self.assertIsNone(asks.open_worker_readiness(self.socket))
+        self.assertIn("Could not record held-task availability", logged.output[0])
+        with self.assertRaisesRegex(OSError, asks._STATUS_UNAVAILABLE):
+            asks._require_worker_ready(self.socket)
 
 
 class BoardRun(unittest.TestCase):
