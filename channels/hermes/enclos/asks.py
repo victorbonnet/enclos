@@ -58,7 +58,9 @@ delivery, viewing, or the cause of the original incident. OpenClaw held-task
 support is unavailable.
 
 The same file keeps, for the same hold, what `held_tasks.Manager` must still
-know after a restart: that a list the bridge acknowledged carried it (`shown`).
+know after a restart: that a list the bridge acknowledged carried it (`shown`),
+and that the agent was woken for the answer to its ask (`answer_woken`, the ask's
+`asked`), with when that answer was recorded (`answered`, from the asks' clock).
 A file that cannot be read is never written over: every call reads it first
 and raises.
 """
@@ -342,7 +344,9 @@ class Asks:
         """The person answered `task`'s hold in the conversation: its ask is
         `settled`. When the agent never asked, the task's own title and
         reason stand for it, as the card already shows them. `alone` is the
-        hold's `held_tasks.ALONE` (`_same_hold`)."""
+        hold's `held_tasks.ALONE` (`_same_hold`). Stamped `answered` from the
+        asks' clock, which orders the agent's wakes (`held_tasks.ANSWERED`)."""
+        answered = self.next_asked()
         with self._lock:
             data = self._read()
             kept = data.get(task)
@@ -351,10 +355,27 @@ class Asks:
                 kept = {"since": since, **_hold(hold), "at": time.time(),
                         "ask": {"decision": title or task, "blocked": reason[:MAX_BLOCKED_CHARS], "choices": []}}
             kept = {**kept, **_hold(hold)}
+            if kept["ask"].get("settled") is not True or "answered" not in kept:
+                kept["answered"] = answered
             kept["ask"]["settled"] = True
             data[task] = kept
             self._write(data)
             self._wrote(task)
+
+    def answer_woken(self, task: str, since: int, hold: Optional[int], asked: Optional[int]) -> None:
+        """Records that the agent was woken for the answer to `task`'s ask
+        asked at `asked` (None: one the agent never asked), for its hold since
+        `since` whose event is `hold`: `attach` then reads it
+        `held_tasks.ANSWER_WOKEN`, in this process or after a restart, while
+        that ask stands. Nothing is recorded for another hold or ask."""
+        with self._lock:
+            data = self._read()
+            kept = data.get(task)
+            if (not isinstance(kept, dict) or not isinstance(kept.get("ask"), dict)
+                    or not _same_hold(kept, since, hold) or kept["ask"].get("asked") != asked):
+                return
+            data[task] = {**kept, "answer_woken": 0 if asked is None else asked}
+            self._write(data)
 
     def attach(self, held: list[dict[str, Any]], read_at: float = 0.0, prune: bool = True,
                mark: Optional[int] = None) -> list[dict[str, Any]]:
@@ -437,6 +458,10 @@ class Asks:
                 extra["ask"] = value["ask"]
             if value.get("shown") is True:
                 extra[held_tasks.SHOWN] = True
+            if isinstance(value.get("ask"), dict) and value.get("answer_woken") == value["ask"].get("asked", 0):
+                extra[held_tasks.ANSWER_WOKEN] = True
+            if "answered" in value:
+                extra[held_tasks.ANSWERED] = value["answered"]
             return {**entry, **extra}
 
         return [annotated(entry) for entry in held]
@@ -485,6 +510,8 @@ def _valid_record(value: Any) -> bool:
         and (hold is None or type(hold) is int and hold >= 0)
         and type(at) in (int, float) and float("-inf") < at < float("inf")
         and ("shown" not in value or type(value["shown"]) is bool)
+        and ("answer_woken" not in value or type(value["answer_woken"]) is int and value["answer_woken"] >= 0)
+        and ("answered" not in value or type(value["answered"]) is int and value["answered"] >= 0)
         and ("ask" not in value or _valid_stored_ask(value["ask"]))
     )
 

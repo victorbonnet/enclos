@@ -188,6 +188,8 @@ class EnclosAdapter(BasePlatformAdapter):
         self._held.files_supported = False
         self._asks = asks.Asks(f"{self._path}.held-asks.json")
         self._held.asks = self._asks
+        # Each answer to one of those questions wakes the agent with its own event.
+        self._held.answered = self._held_answer_wake
         # What the agent is doing, and its tasks on Hermes's board (ADR 0068).
         self._reporter = tasks.Reporter(self._agent, self._write,
                                         tasks.hermes_board(self._conversation_home, PLATFORM))
@@ -1290,6 +1292,31 @@ class EnclosAdapter(BasePlatformAdapter):
         await self.handle_message(event)
         if getattr(event, "_gateway_accepted", True) is False:
             raise OSError("Hermes did not accept the held-question result")
+
+    async def _held_answer_wake(self, entry: dict[str, Any]) -> bool:
+        """Wakes this profile in its Home for the person's answer to a held
+        task's question (`held_tasks.Manager._wake_answered`): an internal
+        event of its own, which Hermes queues behind a running turn, each in
+        its own turn, as it queues a plugin's message, never taken into that
+        turn as the person's text is (its redirect). True once Hermes took it."""
+        home = self._routines.home_channel
+        if not home:
+            logger.warning("[%s] Held task %s: the agent's Home is unknown; it is not woken for the answer",
+                           self.name, entry["task"])
+            return False
+        task, ask = entry["task"], entry["ask"]
+        # Stable for this answer: Hermes reads it as the wake's producer identity.
+        identity = f"held-answer:{task}:{entry.get(held_tasks.HOLD)}:{ask.get('asked', 0)}"
+        source = self.build_source(chat_id=home, chat_name=home, chat_type="dm",
+                                   user_id="enclos", user_name="Enclos", message_id=identity)
+        event = MessageEvent(
+            text=(f"Held task {task}: the person answered its question ({ask['decision']}). "
+                  f"Act on their answer for task {task}."),
+            message_type=MessageType.TEXT, source=source, message_id=identity, timestamp=datetime.now(tz=UTC))
+        event.internal = True
+        event.allow_gateway_control = False
+        await self.handle_message(event)
+        return getattr(event, "_gateway_accepted", True) is not False
 
     async def _send_files(self, chat_id: str, paths: list[tuple[str, Optional[str]]], text: str,
                           reply_to: Optional[str], routine: Optional[dict[str, Any]] = None) -> SendResult:

@@ -148,7 +148,13 @@ ALONE = "alone"
 SHOWN = "shown"
 # - DISPLAY_ONLY: the CLI hold is visible without granting the agent ask authority.
 DISPLAY_ONLY = "display_only"
-_PRIVATE = (WOKEN, HOLD, WAKERS, ALONE, SHOWN, DISPLAY_ONLY)
+# - ANSWER_WOKEN: True when the agent was woken for the answer to the hold's
+#   ask (`Manager._wake_answered`), recorded with the asks.
+ANSWER_WOKEN = "answer_woken"
+# - ANSWERED: when the person's answer to the hold's ask was recorded, a stamp
+#   of the asks' clock (`asks.Asks.settle`): the order the agent is woken in.
+ANSWERED = "answered"
+_PRIVATE = (WOKEN, HOLD, WAKERS, ALONE, SHOWN, DISPLAY_ONLY, ANSWER_WOKEN, ANSWERED)
 
 
 class Unavailable(Exception):
@@ -363,6 +369,12 @@ def _identity(entry: dict[str, Any]) -> tuple[Any, Any]:
     """What tells one hold of a task from another: its `since`, and the id of
     its event (`HOLD`) where the board has one."""
     return entry.get("since"), entry.get(HOLD)
+
+
+def _answer(entry: dict[str, Any]) -> tuple[Any, ...]:
+    """What tells one answer from another: its task, its hold (`_identity`) and
+    when its question was asked (none for one the agent never asked)."""
+    return (entry["task"], *_identity(entry), entry["ask"].get("asked"))
 
 
 class Reading(list):
@@ -704,6 +716,12 @@ class Manager:
         # What the agent wrote for the person on its held tasks (`asks.Asks`,
         # ADR 0073), attached to each list; None sends none.
         self.asks: Any = None
+        # Wakes the agent for a hold whose ask the person answered (`settled`),
+        # with the hold's entry; True once the runtime accepted the wake. None
+        # wakes no one. See `_wake_answered`.
+        self.answered: Optional[Callable[[dict[str, Any]], Awaitable[bool]]] = None
+        # The answers woken by this process, each by `_answer`.
+        self._answers_woken: set[tuple[Any, ...]] = set()
 
     @property
     def native(self) -> bool:
@@ -893,7 +911,9 @@ class Manager:
         if connection != self._connection:
             return
         identities = {entry["task"]: _identity(entry) for entry in held}
-        held = for_the_person(self._judge(held))
+        judged = self._judge(held)
+        await self._wake_answered(judged)
+        held = for_the_person(judged)
         if self.decision_snapshots and len(held) > MAX_TASKS and not self.snapshot_limits:
             return
         if self.decision_snapshots:
@@ -966,6 +986,42 @@ class Manager:
             return
         self._recorded = wanted
         self._unrecorded = None
+
+    async def _wake_answered(self, held: list[dict[str, Any]]) -> None:
+        """Wakes the agent (`answered`) once for each hold of `held` whose ask
+        the person answered (`settled`) while that same hold stands, in the
+        order the answers came (`ANSWERED`). Only a hold the person has, as
+        `for_the_person` reads it: an answer the agent made up for a hold
+        Hermes wakes it for, and that it never handed over, wakes no one. A
+        wake the runtime did not take is tried again at the next reading, and
+        the answers after it wait behind it."""
+        if self.answered is None:
+            return
+        answers = [entry for entry in held if isinstance(entry.get("ask"), dict)
+                   and entry["ask"].get("settled") is True and not entry.get(ANSWER_WOKEN)
+                   and (not entry.get(WOKEN) or "asked" in entry["ask"])]
+        answers.sort(key=lambda entry: entry.get(ANSWERED, 0))
+        for entry in answers:
+            ask = entry["ask"]
+            answer = _answer(entry)
+            if answer not in self._answers_woken:
+                try:
+                    taken = await self.answered(entry)
+                except Exception:
+                    logger.warning("Held task %s: the agent could not be woken for the person's answer; tried "
+                                   "again at the next reading", entry["task"], exc_info=True)
+                    return
+                if not taken:
+                    return
+                self._answers_woken.add(answer)
+            # Recorded so a restart does not wake it again; tried again at the
+            # next reading when it cannot be, and not woken again meanwhile.
+            try:
+                await asyncio.to_thread(self.asks.answer_woken, entry["task"], entry["since"], entry.get(HOLD),
+                                        ask.get("asked"))
+            except OSError as error:
+                logger.warning("Held task %s: the agent was woken for the person's answer, but that cannot be "
+                               "recorded for a restart (%s)", entry["task"], error)
 
     def _judge(self, held: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """`held`, each hold left with the agent (`WOKEN`) or not, as far as

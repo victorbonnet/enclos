@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
@@ -24,7 +25,7 @@ import unittest
 from types import SimpleNamespace
 from pathlib import Path
 from typing import Optional
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from enclos import asks, held_tasks, protocol  # noqa: E402
@@ -2272,6 +2273,177 @@ class ManagerAcrossEventLoops(FakeBoardCase):
         recorded = json.loads(path.read_text())
         self.assertEqual({task: entry.get("shown") for task, entry in recorded.items()},
                          {"t_1": True, "t_2": True, "t_3": True})
+
+
+class AnswerWakes(FakeBoardCase, unittest.IsolatedAsyncioTestCase):
+    """An answer to a held task's question (its ask `settled`) wakes the agent
+    once, with its own event, while the same hold stands: a person's message
+    the agent's running turn took in (Hermes's redirect) is not kept for a turn
+    of its own, so the channel hands each answer to the agent itself."""
+
+    def setUp(self):
+        super().setUp()
+        self.sent: list[dict] = []
+        self.woken: list[tuple] = []
+        # Whether Hermes accepts each wake.
+        self.accept = True
+        self.asks_path = Path(self.temporary.name) / "main.sock.held-asks.json"
+        for task, at in (("t_1", 2_000), ("t_2", 3_000)):
+            self.kb.create(task)
+            self.kb.hold(task, payload={"reason": "Which client?", "kind": "needs_input"}, at=at)
+        self.manager = self.new_manager()
+
+    def new_manager(self):
+        manager = held_tasks.Manager("main", self.write, board=self.board, refresh_seconds=3600)
+        manager.bridge_supports = True
+        manager.asks = asks.Asks(str(self.asks_path))
+        manager.answered = self.wake
+        return manager
+
+    async def write(self, message):
+        self.sent.append(message)
+        if message["type"] in ("held_tasks", "held_tasks.snapshot"):
+            self.manager.acknowledged(message["id"])
+        return True
+
+    async def wake(self, entry):
+        self.woken.append((entry["task"], entry[held_tasks.HOLD], entry["ask"]["decision"]))
+        return self.accept
+
+    def entry(self, task):
+        return next(entry for entry in self.board.read("main") if entry["task"] == task)
+
+    def ask(self, task, decision="Which client is the report for?"):
+        held = self.entry(task)
+        self.manager.asks.put(task, held["since"], {**asks.validate({**ASK, "task": task, "decision": decision})[1]},
+                              hold=held[held_tasks.HOLD])
+
+    def answer(self, task):
+        held = self.entry(task)
+        self.manager.asks.settle(task, held["since"], held["title"], hold=held[held_tasks.HOLD])
+
+    async def test_an_answer_wakes_the_agent_once_however_often_the_board_is_read(self):
+        self.ask("t_1")
+        await self.manager.refresh(force=True)
+        self.assertEqual(self.woken, [])
+        self.answer("t_1")
+        await self.manager.refresh(force=True)
+        await self.manager.refresh(force=True)
+        self.assertEqual(self.woken, [("t_1", self.entry("t_1")[held_tasks.HOLD], ASK["decision"])])
+
+    async def test_neither_a_reconnect_nor_a_restart_wakes_an_answer_again(self):
+        self.ask("t_1")
+        self.answer("t_1")
+        await self.manager.refresh(force=True)
+        self.manager.stop()
+        await self.manager.refresh(force=True)
+        self.manager = self.new_manager()
+        await self.manager.refresh(force=True)
+        self.assertEqual([task for task, *_ in self.woken], ["t_1"])
+
+    async def test_two_answers_wake_the_agent_separately_in_the_order_they_came(self):
+        # The board lists t_2 (the newer hold) first; t_1 was answered first.
+        self.ask("t_1", "Which client?")
+        self.ask("t_2", "Which month?")
+        self.answer("t_1")
+        self.answer("t_2")
+        await self.manager.refresh(force=True)
+        self.assertEqual([(task, decision) for task, _, decision in self.woken],
+                         [("t_1", "Which client?"), ("t_2", "Which month?")])
+
+    async def test_an_answered_card_stays_listed_until_its_hold_ends_and_a_new_question_wakes_anew(self):
+        self.ask("t_1", "Which client?")
+        self.answer("t_1")
+        await self.manager.refresh(force=True)
+        await self.manager.refresh(force=True)
+        [card] = [t for t in self.sent[-1]["tasks"] if t["task"] == "t_1"]
+        self.assertEqual((card["ask"]["decision"], card["ask"]["settled"]), ("Which client?", True))
+        # Asked again on the same hold, and answered: a new answer, its own wake.
+        self.ask("t_1", "Which client, then?")
+        self.answer("t_1")
+        await self.manager.refresh(force=True)
+        self.assertEqual([decision for *_, decision in self.woken], ["Which client?", "Which client, then?"])
+        # The hold ends: the card goes, and nothing more is woken.
+        self.kb.move("t_1", "ready", "unblocked")
+        await self.manager.refresh(force=True)
+        self.assertEqual([t["task"] for t in self.sent[-1]["tasks"]], ["t_2"])
+        self.assertEqual(len(self.woken), 2)
+
+    async def test_a_wake_hermes_did_not_accept_is_tried_again_and_later_answers_wait_behind_it(self):
+        self.ask("t_1", "Which client?")
+        self.ask("t_2", "Which month?")
+        self.answer("t_1")
+        self.answer("t_2")
+        self.accept = False
+        await self.manager.refresh(force=True)
+        self.assertEqual([task for task, *_ in self.woken], ["t_1"])
+        self.assertEqual([t["task"] for t in self.sent[-1]["tasks"]], ["t_2", "t_1"])
+        self.accept = True
+        await self.manager.refresh(force=True)
+        await self.manager.refresh(force=True)
+        self.assertEqual([task for task, *_ in self.woken], ["t_1", "t_1", "t_2"])
+
+    async def test_a_wake_that_raises_still_lists_the_tasks_and_is_tried_again(self):
+        self.ask("t_1")
+        self.answer("t_1")
+        self.manager.answered = AsyncMock(side_effect=RuntimeError("the gateway is stopping"))
+        with self.assertLogs("enclos.held_tasks", logging.WARNING):
+            await self.manager.refresh(force=True)
+        self.assertEqual([t["task"] for t in self.sent[-1]["tasks"]], ["t_2", "t_1"])
+        self.manager.answered = self.wake
+        await self.manager.refresh(force=True)
+        self.assertEqual([task for task, *_ in self.woken], ["t_1"])
+
+    async def test_an_answer_the_agent_made_up_for_a_hold_it_never_handed_over_wakes_no_one(self):
+        self.kb.subscribe("t_1")
+        self.answer("t_1")
+        await self.manager.refresh(force=True)
+        self.assertEqual(self.woken, [])
+
+    async def test_an_answer_whose_wake_cannot_be_recorded_still_lists_the_tasks_and_is_not_woken_again(self):
+        self.ask("t_1")
+        self.answer("t_1")
+        with patch.object(asks.Asks, "answer_woken", side_effect=OSError("disk full")):
+            with self.assertLogs("enclos.held_tasks", logging.WARNING):
+                await self.manager.refresh(force=True)
+            self.assertEqual([t["task"] for t in self.sent[-1]["tasks"]], ["t_2", "t_1"])
+            await self.manager.refresh(force=True)
+        self.assertEqual([task for task, *_ in self.woken], ["t_1"])
+        # Recorded at a later reading: a restart then wakes it no more.
+        await self.manager.refresh(force=True)
+        self.manager = self.new_manager()
+        await self.manager.refresh(force=True)
+        self.assertEqual([task for task, *_ in self.woken], ["t_1"])
+
+
+@unittest.skipUnless(os.environ.get("ENCLOS_HERMES_SOURCE"), "optional real Hermes checkout")
+class NativeHermesAnswerWakes(unittest.TestCase):
+    """Two answers while the agent's turn runs, through Hermes's own busy-session admission
+    (`native_answer_wake_fixture.py` says what is real there and what is not)."""
+
+    def test_two_answers_in_one_turn_each_take_a_turn_of_their_own_once(self):
+        fixture = Path(__file__).with_name("native_answer_wake_fixture.py")
+        result = subprocess.run([sys.executable, "-I", str(fixture)], capture_output=True, text=True,
+                                timeout=120)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        found = json.loads(result.stdout.strip().splitlines()[-1])
+        first, second = found["tasks"]
+        steps = found["steps"]
+        self.assertEqual(steps["asked"], [])
+        # Each answer is its own internal event in Hermes's FIFO, in the turn's own session, in
+        # the order the person answered: never the person's text, never a gateway command.
+        self.assertEqual(len(steps["answered"]), 2)
+        for event, task in zip(steps["answered"], (first, second)):
+            self.assertEqual((event["internal"], event["control"], event["key"]), (True, False, found["key"]))
+            self.assertIn(task, event["text"])
+        # Read again, reconnected, restarted: neither is queued twice.
+        for step in ("read_again", "reconnected", "restarted"):
+            self.assertEqual(steps[step], steps["answered"], step)
+        # The turn ends: each answer runs as a turn of its own, naming its task alone.
+        self.assertEqual(len(found["turns"]), 2)
+        for text, task, other in zip(found["turns"], (first, second), (second, first)):
+            self.assertIn(task, text)
+            self.assertNotIn(other, text)
 
 
 @unittest.skipUnless(os.environ.get("ENCLOS_HERMES_SOURCE"), "optional real Hermes checkout")
