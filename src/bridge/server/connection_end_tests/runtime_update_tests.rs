@@ -79,12 +79,7 @@ impl Updating {
         self.ask_status_in(id, operation, "lab")
     }
 
-    fn ask_status_in(
-        &mut self,
-        id: &str,
-        operation: &str,
-        sandbox: &str,
-    ) -> RuntimeUpdateState {
+    fn ask_status_in(&mut self, id: &str, operation: &str, sandbox: &str) -> RuntimeUpdateState {
         self.device.send(
             id,
             FromDevice::RuntimeUpdateStatus {
@@ -351,7 +346,8 @@ fn an_expired_update_is_still_reported_running_while_its_process_runs() {
     let mut test = Updating::printing(UPDATED);
     test.previewed("p-1", Duration::ZERO);
     test.confirm("u-1", "p-1");
-    assert_eq!(test.state().progress.state, UpdateState::Running);
+    let running = test.state();
+    assert_eq!(running.progress.state, UpdateState::Running);
 
     let store = Store::open(&test.bridge.store).unwrap();
     let old = super::super::super::store::now() - 31 * 24 * 60 * 60;
@@ -372,6 +368,8 @@ fn an_expired_update_is_still_reported_running_while_its_process_runs() {
         test.ask_status("still-running", "u-1").progress.state,
         UpdateState::Running
     );
+    test.confirm("u-1", "p-1");
+    assert_eq!(test.state(), running);
     test.release();
     assert_eq!(test.state().progress.state, UpdateState::Finished);
 }
