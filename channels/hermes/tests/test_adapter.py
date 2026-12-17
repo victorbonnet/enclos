@@ -112,7 +112,7 @@ def setUpModule():
     from gateway.config import PlatformConfig
 
 
-from enclos import held_tasks, protocol, questions, runtime_approvals, task_events  # noqa: E402
+from enclos import asks, drops, held_tasks, protocol, questions, runtime_approvals, task_events  # noqa: E402
 from test_protocol import hermes_like_silence  # noqa: E402
 
 TOKEN = "t" * 64
@@ -1607,6 +1607,56 @@ class HeldTasksOverTheSocket(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.next(reader))["type"], "ack")
         self.assertEqual(self.adapter._outbox.pending(), [])
         writer.close()
+
+    async def test_corrupt_submission_status_disables_held_tasks_across_hellos(self):
+        folder = drops.folder(self.path, "asks")
+        damaged = "a" * 32
+        pending = "b" * 32
+        self.board.tasks[0][held_tasks.HOLD] = 2
+        drops.put(folder, {"op": "ask", "task": "t_1", "since": 1, "hold": 2,
+                           "ask": {"decision": "Continue?", "blocked": "Waiting for a decision."},
+                           "submission_id": pending, "status": "queued"}, asks.MAX_KEPT,
+                  submission=pending)
+        queued = Path(folder, pending + drops.SUBMISSION_SUFFIX)
+        before = queued.read_bytes()
+        status = Path(folder, damaged + ".status")
+        status.write_bytes(b"not JSON")
+        ctx = Mock()
+        asks.register(ctx, [self.adapter], lambda: "main")
+        handlers = {call.kwargs["name"]: call.kwargs["handler"] for call in ctx.register_tool.call_args_list}
+
+        for _ in range(2):
+            reader, writer = await asyncio.open_unix_connection(self.path)
+            self.addAsyncCleanup(writer.wait_closed)
+            self.addCleanup(writer.close)
+            with self.assertLogs("enclos.adapter", "WARNING") as logged:
+                writer.write(line("hello", token=TOKEN, capabilities=sorted(asks.ATTACHMENT_CAPABILITIES)))
+                await writer.drain()
+                hello = await self.next(reader)
+            self.assertEqual(hello["type"], "hello")
+            self.assertTrue(asks.ATTACHMENT_CAPABILITIES.isdisjoint(hello["capabilities"]))
+            self.assertIn("submission status could not be restored", logged.output[0])
+
+            resume = line("held_task.resume", task="t_1", revision="e:2", person="alice@example.com", device="d-1")
+            writer.write(resume)
+            await writer.drain()
+            answer = await self.next(reader)
+            self.assertEqual((answer["type"], answer["code"], answer["of"]),
+                             ("error", "unsupported", json.loads(resume)["id"]))
+            await self.acknowledged_in_order(reader, writer)
+
+            result = json.loads(handlers["enclos_ask_status"]({"submission_id": damaged}))
+            self.assertEqual(result, {"error": "The local submission status store is unavailable."})
+            refused = json.loads(handlers["enclos_ask_person"](
+                {"task": "t_1", "decision": "Continue?", "blocked": "Waiting for a decision."}))
+            self.assertIn("status store is unavailable", refused["error"])
+            self.assertEqual(self.board.resumed, [])
+            self.assertEqual(status.read_bytes(), b"not JSON")
+            self.assertEqual(queued.read_bytes(), before)
+            self.assertFalse(Path(folder, pending + ".status").exists())
+            writer.write_eof()
+            self.assertEqual(await asyncio.wait_for(reader.read(), 5), b"")
+            writer.close()
 
     async def acknowledged_in_order(self, reader, writer):
         """A message the adapter acknowledges, read back: every line the bridge

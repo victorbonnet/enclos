@@ -512,7 +512,6 @@ class EnclosAdapter(BasePlatformAdapter):
         self._adopt_home(hello.get("home"))
         self._questions.bridge_supports = "questions" in hello.get("capabilities", [])
         self._questions.bridge_runtime_supports = "runtime_approvals" in hello.get("capabilities", [])
-        self._held.bridge_supports = "held_tasks" in hello.get("capabilities", [])
         self._held.decision_snapshots = "held_task_decisions" in hello.get("capabilities", [])
         self._held.snapshot_limits = "hold_snapshot_limits" in hello.get("capabilities", [])
         self._reporter.bridge = frozenset(hello.get("capabilities", []))
@@ -521,6 +520,20 @@ class EnclosAdapter(BasePlatformAdapter):
         self._bridge_agent_usage = "agent_usage" in hello.get("capabilities", [])
         self._bridge_task_events = "task_events" in hello.get("capabilities", [])
         try:
+            # Recover uncertain submissions before advertising or reporting
+            # held tasks. A failed restore disables that feature for this
+            # connection while the rest of the bridge can serve.
+            status_available = True
+            if isinstance(self._held, asks.AttachmentManager):
+                async with self._held.submission_lock:
+                    try:
+                        await asyncio.to_thread(self._held.restore_submissions, self._path)
+                    except OSError:
+                        status_available = False
+                        logger.warning("[%s] Held tasks are unavailable: submission status could not be restored",
+                                       self.name, exc_info=True)
+                    self._held.status_available = status_available
+            self._held.bridge_supports = status_available and "held_tasks" in bridge_capabilities
             listed = _hermes_commands()
             capabilities = ["commands"] if listed else []
             if _USAGE_HOOKS:
@@ -539,7 +552,7 @@ class EnclosAdapter(BasePlatformAdapter):
                 capabilities.append("runtime_approvals")
             if self._interrupts.available:
                 capabilities.append("abort")
-            if self._held.native:
+            if status_available and self._held.native:
                 capabilities.append("held_tasks")
                 if self._held.decision_snapshots:
                     capabilities.append("held_task_decisions")
@@ -582,9 +595,6 @@ class EnclosAdapter(BasePlatformAdapter):
             report.add_done_callback(self._routine_tasks.discard)
             # The agent's held tasks, the whole list now when the bridge takes
             # them, then on changes.
-            if isinstance(self._held, asks.AttachmentManager):
-                async with self._held.submission_lock:
-                    await asyncio.to_thread(self._held.restore_submissions, self._path)
             self._held.start()
             # What the agent's turns kept where this connection is not (a
             # task's worker process): policy requests and asks on held tasks,

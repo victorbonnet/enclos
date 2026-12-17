@@ -1711,6 +1711,28 @@ class Attachments(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(request["type"], "held_tasks.attachments")
         self.assertTrue(self.entries["main"][0][held_tasks.WOKEN])
 
+    async def test_failed_terminal_notice_does_not_starve_another_tasks_file_ask(self):
+        self.entries["main"].append(entry("other/t_2", 101, **{held_tasks.HOLD: 9},
+                                          decision_owner="person", waits_on="person"))
+        first = self.call(self.paths[:1])["submission_id"]
+        second = self.call(self.paths[1:2], task="other/t_2")["submission_id"]
+        self.failure = "File 1: staged file was not found."
+        self.adapter.handle_message.side_effect = RuntimeError("Hermes is unavailable")
+
+        with self.assertLogs("enclos.asks", "WARNING") as logged:
+            await asks.apply_kept(self.adapter)
+        self.assertIn(first, logged.output[0])
+        self.assertEqual(self.status(first)["status"], "refused")
+        self.assertIn(self.failure, self.status(first)["message"])
+        self.assertEqual(self.status(second)["status"], "queued")
+
+        self.failure = None
+        await asks.apply_kept(self.adapter)
+        self.assertEqual(self.status(second)["status"], "applied")
+        self.assertEqual(self.status(first)["status"], "refused")
+        self.adapter.handle_message.assert_awaited_once()
+        self.assertEqual(self.staged(), [])
+
     async def test_reconnect_after_commit_replays_before_reporting(self):
         await self.check_reconnect(committed=True)
 

@@ -48,6 +48,11 @@ stands. One file submission is published per pass; while
 it waits (a partial board reading or an unusable hold ID defers it) later
 submissions of its task wait behind it and those of other tasks, file
 submissions included, go on.
+A terminal failure remains available through pull status even if its Home
+notice cannot be delivered. A failed notice is logged and the queue advances.
+If status cannot be restored at hello, held-task operations stay unavailable
+until a successful restore on a later connection. The bridge can still carry
+ordinary traffic, and the damaged status is preserved.
 This is pull-only and does not establish timely wake, app receipt, phone
 delivery, viewing, or the cause of the original incident. OpenClaw held-task
 support is unavailable.
@@ -92,6 +97,8 @@ _STAGED = "\nstaged:"
 LEGACY_FILES_WARNING = "Files cannot be shown with this question."
 
 logger = logging.getLogger(__name__)
+
+_STATUS_UNAVAILABLE = "The local submission status store is unavailable."
 
 _PULL_ONLY = (
     "Hermes only. Status is pull-only and reports submission processing. It does not confirm a timely wake, "
@@ -897,6 +904,7 @@ class AttachmentManager(held_tasks.Manager):
         self.files_marker: Optional[str] = None
         self._file_replies: dict[str, asyncio.Future] = {}
         self.submission_lock = asyncio.Lock()
+        self.status_available = True
         self._unkept: dict[str, tuple[dict[str, Any], dict[str, Any], Optional[int]]] = {}
         self._inflight: Optional[str] = None
         self._file_result: Optional[tuple[str, Optional[str]]] = None
@@ -908,6 +916,8 @@ class AttachmentManager(held_tasks.Manager):
             names = os.listdir(folder)
         except FileNotFoundError:
             return
+        unkept = {}
+        inflight = None
         for name in names:
             submission = name.removesuffix(".status")
             if name == submission or not drops.SUBMISSION_ID.fullmatch(submission):
@@ -915,12 +925,17 @@ class AttachmentManager(held_tasks.Manager):
             status = _status(os.path.join(folder, name))
             if (status is not None and status["status"] == "sending" and status.get("accepted") is True
                     and _valid_stored_ask(status.get("sent")) and "asked" in status["sent"]):
-                self._unkept.setdefault(submission, (_identity(status), status["sent"], None))
+                unkept[submission] = (_identity(status), status["sent"], None)
             elif status is not None and status["status"] == "sending" and "frame" in status and "late" not in status:
-                self._inflight = submission
+                inflight = submission
+        # Apply the recovered state only after the entire scan has succeeded.
+        for submission, accepted in unkept.items():
+            self._unkept.setdefault(submission, accepted)
+        if inflight is not None:
+            self._inflight = inflight
 
     async def _refresh(self, force: bool) -> None:
-        if self._inflight is None:
+        if self.status_available and self._inflight is None:
             await super()._refresh(force)
 
     def _judge(self, held: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1155,6 +1170,8 @@ async def _apply_files(adapter, folder: str, name: str, record: dict[str, Any],
     files = record["files"]
     manager = adapter._held
     async with manager.submission_lock:
+        if not manager.status_available:
+            return False
         if not os.path.exists(os.path.join(folder, name)):
             return True
         previous = _status(status_path)
@@ -1316,7 +1333,11 @@ async def _apply_files(adapter, folder: str, name: str, record: dict[str, Any],
             manager._unkept.pop(submission, None)
             detail = previous.get("detail", "")
         if detail:
-            await adapter._held_file_failure(identity["task"], submission, detail)
+            try:
+                await adapter._held_file_failure(identity["task"], submission, detail)
+            except Exception:
+                logger.warning("Could not deliver the held-question failure notice for %s", submission,
+                               exc_info=True)
         drops._remove(os.path.join(folder, name))
     return True
 
@@ -1372,6 +1393,8 @@ async def apply_kept(adapter) -> None:
     board runs kept against a reading taken after listing the batch. A failed
     or partial listing defers tracked submissions that have no apply receipt.
     A terminal status is committed before the drop can be removed."""
+    if isinstance(adapter._held, AttachmentManager) and not adapter._held.status_available:
+        return
     folder = drops.folder(adapter._path, "asks")
     if not os.path.isdir(folder):
         return
@@ -1629,6 +1652,8 @@ def register(ctx, adapters: list, current_agent: Callable[[], Optional[str]],
 
     def held_now(agent: str, adapter, task: str) -> dict[str, Any]:
         if adapter is not None:
+            if isinstance(adapter._held, AttachmentManager) and not adapter._held.status_available:
+                raise OSError(_STATUS_UNAVAILABLE)
             found = adapter._held.board
         else:
             if not boards:
@@ -1797,7 +1822,7 @@ def register(ctx, adapters: list, current_agent: Callable[[], Optional[str]],
         except FileNotFoundError:
             pass
         except (OSError, ValueError):
-            return json.dumps({"error": "The local submission status store is unavailable."})
+            return json.dumps({"error": _STATUS_UNAVAILABLE})
         return json.dumps({"error": "Unknown submission ID."})
 
     def answered(args, **_):
