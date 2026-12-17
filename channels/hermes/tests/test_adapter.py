@@ -113,7 +113,7 @@ def setUpModule():
     from gateway.config import PlatformConfig
 
 
-from enclos import asks, drops, held_tasks, protocol, questions, runtime_approvals, task_events  # noqa: E402
+from enclos import approvals, asks, drops, held_tasks, protocol, questions, runtime_approvals, task_events  # noqa: E402
 from test_protocol import hermes_like_silence  # noqa: E402
 
 TOKEN = "t" * 64
@@ -145,6 +145,77 @@ class AdapterTest(unittest.IsolatedAsyncioTestCase):
         await writer.drain()
         answer = json.loads(await asyncio.wait_for(reader.readline(), 5))
         self.assertEqual(answer["type"], "hello")
+
+    async def test_saved_policy_refusals_reach_only_the_originating_agents_next_turn(self):
+        other_path = os.path.join(self.dir, "app", "designer.sock")
+        other = EnclosAdapter(PlatformConfig({"socket": other_path, "token": TOKEN}))
+        self.addAsyncCleanup(other.disconnect)
+        self.assertTrue(await other.connect())
+
+        def hooks(agent, adapters):
+            ctx = Mock()
+            approvals.register(ctx, adapters, lambda: self.path, current_agent=lambda: agent)
+            return dict(call.args for call in ctx.register_hook.call_args_list), ctx.register_tool.call_args.kwargs["handler"]
+
+        async def handshake(path, home):
+            reader, writer = await asyncio.open_unix_connection(path)
+            self.addAsyncCleanup(writer.wait_closed)
+            self.addAsyncCleanup(writer.close)
+            writer.write(line("hello", token=TOKEN, home=home))
+            await writer.drain()
+            await receive(reader, "hello")
+            return reader, writer
+
+        async def receive(reader, kind):
+            async with asyncio.timeout(2):
+                while True:
+                    data = await reader.readline()
+                    self.assertTrue(data)
+                    message = json.loads(data)
+                    if message["type"] == kind:
+                        return message
+
+        _, ask = hooks("main", [])
+        reasons = {"/w/a": "Too many pending policy requests.",
+                   "/w/b": "The active policy already allows writing this path."}
+        with patch.object(approvals, "session", return_value=None), patch.object(drops, "SECONDS", 0.02):
+            for target in reasons:
+                self.assertEqual(json.loads(ask({"kind": "write", "target": target}))["status"], "queued")
+            await handshake(other_path, "other-home")
+            reader, _ = await handshake(self.path, "main-home")
+            sent = {m["access"]["target"]: m for m in
+                    [await receive(reader, "approval.request") for _ in reasons]}
+
+            await self.adapter.disconnect()
+            self.adapter = EnclosAdapter(PlatformConfig({"socket": self.path, "token": TOKEN}))
+            self.assertTrue(await self.adapter.connect())
+            reader, writer = await handshake(self.path, "main-home")
+            replayed = {m["access"]["target"]: m for m in
+                        [await receive(reader, "approval.request") for _ in reasons]}
+            self.assertEqual(replayed, sent)
+            for target, reason in reasons.items():
+                request_id = sent[target]["id"]
+                writer.write(line("error", of=request_id, code="not_allowed", message=reason))
+                writer.write(line("ack", of=request_id))
+            writer.write(line("policy.context", text="Current policy"))
+            await writer.drain()
+            await receive(reader, "ack")
+            await self.adapter.disconnect()
+            self.adapter = EnclosAdapter(PlatformConfig({"socket": self.path, "token": TOKEN}))
+            self.assertTrue(await self.adapter.connect())
+            reader, _ = await handshake(self.path, "main-home")
+            with self.assertRaises(TimeoutError):
+                await asyncio.wait_for(receive(reader, "approval.request"), 0.10)
+
+            adapters = [other, self.adapter]
+            wrong, _ = hooks("designer", adapters)
+            origin, _ = hooks("main", adapters)
+            self.assertNotIn("rejected", wrong["pre_llm_call"]()["context"])
+            notice = origin["pre_llm_call"]()["context"]
+            for reason in reasons.values():
+                self.assertEqual(notice.count("The bridge rejected the sandbox access request. " + reason), 1)
+            self.assertNotIn("accepted", notice)
+            self.assertNotIn("rejected", origin["pre_llm_call"]()["context"])
 
     async def test_a_connect_while_a_stop_closes_the_server_waits_for_that_stop(self):
         # Private review 2150, finding 2: `connect` bound the new listener while the old

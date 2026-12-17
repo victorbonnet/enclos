@@ -75,7 +75,8 @@ def sync_folder(path: str) -> None:
 
 
 def put(path: str, record: dict[str, Any], limit: int, *,
-        submission: str | None = None, reserve: Callable[[], None] | None = None) -> None:
+        submission: str | None = None, reserve: Callable[[], None] | None = None,
+        durable: bool = False) -> None:
     """Keeps `record` in the folder `path`: written whole under a temporary
     name, then renamed. Raises `Full` when the folder holds `limit` files,
     ValueError when the record is larger than `MAX_BYTES`."""
@@ -92,13 +93,14 @@ def put(path: str, record: dict[str, Any], limit: int, *,
         if any(os.path.lexists(os.path.join(path, name + suffix))
                for suffix in (".json", SUBMISSION_SUFFIX, ".status")):
             raise OSError("the local queue ID is already in use")
-        if submission is not None:
+        durable = durable or submission is not None
+        if durable:
             # The folder may have been created by this admission.
             sync_folder(os.path.dirname(path) or ".")
         try:
-            write(target, record, durable=submission is not None)
+            write(target, record, durable=durable)
         except OSError:
-            if submission is not None:
+            if durable:
                 _remove(target)
             raise
 
