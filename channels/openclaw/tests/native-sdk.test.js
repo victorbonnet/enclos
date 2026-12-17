@@ -1,7 +1,9 @@
 import { bridgeApprovalFixtureKey } from './helpers.js';
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
+import { once } from 'node:events';
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:net';
 import { pathToFileURL } from 'node:url';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
@@ -10,7 +12,7 @@ import { commandCatalog } from '../features.js';
 import { stageMedia } from '../media.js';
 import { createNativeTitles } from '../native-titles.js';
 import { createNativeApprovals } from '../native-approvals.js';
-import { message } from '../protocol.js';
+import { encode, message } from '../protocol.js';
 import { accountFixture, bridge, waitFor } from './helpers.js';
 import { openClawTestPackage } from './openclaw-version.js';
 
@@ -240,6 +242,50 @@ test('installed native inbound dispatch retains each exact upstream run abort si
   assert.deepEqual(failures, []);
 });
 
+async function waitForReply(owner, inputId, timeoutMs = 15_000) {
+  let onData, timer;
+  try {
+    return await new Promise((resolve, reject) => {
+      onData = () => {
+        const index = owner.pending.findIndex(event => event.type === 'message.out' && event.reply_to === inputId);
+        if (index !== -1) resolve(owner.pending.splice(index, 1)[0]);
+      };
+      timer = setTimeout(() => reject(new Error(`Timed out after ${timeoutMs} ms waiting for message.out replying to ${inputId}`)), timeoutMs);
+      // The bridge's data listener fills pending before this listener runs.
+      owner.peer.on('data', onData);
+      onData();
+    });
+  } finally {
+    clearTimeout(timer);
+    owner.peer.off('data', onData);
+  }
+}
+
+test('waiting for an absent correlated reply times out and releases the timer and socket', async t => {
+  const { socket } = accountFixture(t);
+  const unrelated = message('message.out', { reply_to: 'unrelated' });
+  const server = createServer(peer => peer.write(encode(unrelated)));
+  server.listen(socket);
+  await once(server, 'listening');
+  t.after(() => server[Symbol.asyncDispose]());
+  const owner = await bridge(socket);
+  try {
+    await waitFor(() => owner.pending.some(event => event.id === unrelated.id));
+    const listeners = owner.peer.listenerCount('data');
+    const startTimer = t.mock.method(globalThis, 'setTimeout');
+    const cancelTimer = t.mock.method(globalThis, 'clearTimeout');
+    const reply = waitForReply(owner, 'missing', 20);
+    const timer = startTimer.mock.calls[0].result;
+    await assert.rejects(reply, { message: 'Timed out after 20 ms waiting for message.out replying to missing' });
+    assert.ok(cancelTimer.mock.calls.some(call => call.arguments[0] === timer));
+    assert.equal(owner.peer.listenerCount('data'), listeners);
+    assert.deepEqual(owner.pending, [unrelated]);
+  } finally {
+    await owner.close();
+  }
+  assert.equal(owner.peer.closed, true);
+});
+
 test('an installed native resolver failure reaches the app and settles answering', { skip: !installed }, async t => {
   const load = name => import(pathToFileURL(path.join(installed, `dist/plugin-sdk/${name}.js`)));
   const [sdk, routing] = await Promise.all(['channel-inbound', 'routing'].map(load));
@@ -268,7 +314,7 @@ test('an installed native resolver failure reaches the app and settles answering
   const input = message('message.in', { conversation: 'native-failure', person: 'alice', text: 'test-owned failing resolver fixture' });
   owner.send(input);
   assert.equal((await owner.next('agent.activity')).doing.length, 1);
-  const reply = await owner.next('message.out');
+  const reply = await waitForReply(owner, input.id);
   assert.equal(resolverCalls, 1); assert.equal(reply.reply_to, input.id);
   assert.match(reply.text, /could not respond/); assert.equal(reply.text.includes('PRIVATE_DIAGNOSTIC'), false);
   assert.deepEqual((await owner.next('agent.activity')).doing, []);
