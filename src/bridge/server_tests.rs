@@ -959,7 +959,7 @@ fn a_write_request_inside_the_sandbox_home_is_answered_to_the_agent_not_sent() {
 }
 
 #[test]
-fn a_read_request_for_a_readable_path_is_answered_to_the_agent_not_sent() {
+fn a_read_request_for_a_path_no_read_denial_covers_is_answered_to_the_agent_not_sent() {
     use enclos_protocol::approval::{Access, AccessKind};
     let (_dir, engine, name, hub, store, _device) = sandbox_approval_hub();
     let agent = format!("{name}/main");
@@ -974,7 +974,12 @@ fn a_read_request_for_a_readable_path_is_answered_to_the_agent_not_sent() {
     let told = hub
         .request_access(&store, &agent, None, read(report), "Read the assessment")
         .unwrap_err();
-    assert!(told.contains("can already read it"), "{told}");
+    assert!(
+        told.ends_with(&format!(
+            " is not covered by any read denial in {name}'s policy, so there is nothing for the person to approve and no request was sent. This is all the policy check shows: it does not tell whether the sandbox can read the path, nor the cause of any failed read."
+        )),
+        "{told}"
+    );
     assert!(store.approvals().unwrap().is_empty());
 }
 

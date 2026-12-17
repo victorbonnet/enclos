@@ -490,6 +490,15 @@ fn a_write_request_inside_what_the_sandbox_writes_has_nothing_to_approve() {
     );
 }
 
+/// What an agent is told when no read denial covers the path it asks to
+/// read: what the policy check shows, in the same words for every path.
+fn read_advice(path: &std::path::Path, name: &SandboxName) -> String {
+    format!(
+        "{} is not covered by any read denial in {name}'s policy, so there is nothing for the person to approve and no request was sent. This is all the policy check shows: it does not tell whether the sandbox can read the path, nor the cause of any failed read.",
+        crate::policy::paths::real_path(path).display()
+    )
+}
+
 #[test]
 fn a_read_request_for_a_path_no_denial_covers_has_nothing_to_approve() {
     let (dir, e, name) = with_sandbox();
@@ -500,8 +509,7 @@ fn a_read_request_for_a_path_no_denial_covers_has_nothing_to_approve() {
         dir.path().join("notes.txt"),
     ] {
         let told = e.already_allowed(&name, &read(&path)).unwrap().unwrap();
-        assert!(told.contains("can already read it"), "{told}");
-        assert!(told.contains("check that the path exists"), "{told}");
+        assert_eq!(told, read_advice(&path, &name));
         // The plan refuses every read request, which is why it could never
         // be approved.
         assert!(e.access_plan(&name, &read(&path)).is_err());
@@ -526,4 +534,63 @@ fn a_read_request_for_a_path_no_denial_covers_has_nothing_to_approve() {
         e.already_allowed(&name, &read("relative/path")).unwrap(),
         None
     );
+}
+
+#[test]
+fn read_advice_is_consistent_across_paths_without_a_read_denial() {
+    let (dir, e, name) = with_sandbox();
+    // A workspace the policy grants, and a folder like it the policy does
+    // not name. Fixtures only: no session runs, so nothing here shows what
+    // a sandbox could read.
+    let granted = dir.path().join("granted");
+    std::fs::create_dir(&granted).unwrap();
+    let plan = e.access_plan(&name, &write(&granted)).unwrap();
+    e.approve_access(&alice(), &name, &write(&granted), &plan.revision)
+        .unwrap();
+    let unnamed = dir.path().join("unnamed");
+    std::fs::create_dir(&unnamed).unwrap();
+    let paths = [
+        // Inside the sandbox home, which enclos's own folders hold.
+        e.sandbox_home(&name).join("ordinary/notes.txt"),
+        granted.join("notes.txt"),
+        unnamed.join("notes.txt"),
+        // One that is not there: the advice is the same.
+        dir.path().join("missing/notes.txt"),
+    ];
+    std::fs::write(granted.join("notes.txt"), "x").unwrap();
+    std::fs::write(unnamed.join("notes.txt"), "x").unwrap();
+    let before = e.policy(&name).unwrap();
+    for path in &paths {
+        let told = e.already_allowed(&name, &read(path)).unwrap().unwrap();
+        assert_eq!(told, read_advice(path, &name));
+        // The plan refuses every read request, which is why it could never
+        // be approved.
+        let refused = e
+            .access_plan(&name, &read(path))
+            .err()
+            .expect("a read request is never planned")
+            .to_string();
+        assert!(
+            refused.contains("Read denials protect sensitive paths"),
+            "{refused}"
+        );
+    }
+    // Answering changed no policy and left nothing pending.
+    let after = e.policy(&name).unwrap();
+    assert_eq!(after.snapshot.id, before.snapshot.id);
+    assert!(after.pending.is_none());
+
+    // A write keeps its own answers: the sandbox home and the granted
+    // workspace are written already, the unnamed folder is a request.
+    let told = e
+        .already_allowed(&name, &write(&paths[0]))
+        .unwrap()
+        .unwrap();
+    assert!(told.contains("the sandbox home"), "{told}");
+    let told = e
+        .already_allowed(&name, &write(&paths[1]))
+        .unwrap()
+        .unwrap();
+    assert!(told.contains("already lets the sandbox write"), "{told}");
+    assert_eq!(e.already_allowed(&name, &write(&paths[2])).unwrap(), None);
 }
