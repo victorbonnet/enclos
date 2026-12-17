@@ -82,6 +82,8 @@ pub use runtime::{
 pub use sandbox::{SandboxSpec, SandboxView, SessionView, StopReport};
 pub use secrets::{Grant, SecretLeft, SecretSet, SecretView};
 pub use service::{PROXY_WAIT, SandboxStarted, Unit};
+#[cfg(test)]
+pub(crate) use session::KeepWaiting;
 pub use session::{Left, SessionEnd};
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) use staging::home_files_script;

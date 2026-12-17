@@ -227,6 +227,10 @@ fn open_store(engine: &Engine) -> Result<Store> {
 }
 
 fn serve(engine: &Engine, port: u16, transport: Transport) -> Result<u8> {
+    // The bridge runs sessions (a model saved, a check), each of which
+    // catches signals for good: without this, it would end only by KILL.
+    enclos::signals::end_when_free()
+        .map_err(|e| failed(format!("the bridge cannot be told to stop: {e}")))?;
     let key = bridge_keypair(&engine.app_key_path())
         .map_err(|e| failed(format!("cannot read or make the bridge's key: {e}")))?;
     let approvals = approval_key(&engine.app_approval_key_path()).map_err(|e| {
