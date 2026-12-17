@@ -80,10 +80,10 @@ export function registerFeatures(api, { findTurn, assertTurn, running }) {
             access: { kind: params.kind, target: params.target, private: params.private === true }, action: params.action, reply: true });
           const { status, reason } = await turn.active.transport.requestApproval(request);
           const text = {
-            pending: "The bridge accepted the sandbox access request for consideration. It grants no access. Wait for the person's decision and updated policy context before trying again.",
+            pending: "Waiting for approval in the person's inbox. Access has not been granted. Do not retry until the active policy context grants it.",
             rejected: `The bridge rejected the sandbox access request. ${line(reason ?? '', 512)}`.trimEnd(),
-            unconfirmed: 'The sandbox access request is unconfirmed. It may still be processed. No access was granted by this request.',
-          }[status];
+            unconfirmed: 'The request is saved, but the bridge has not answered yet, so it may not be in the person\'s inbox. Access has not been granted. Do not retry until the active policy context grants it.',
+          }[status] ?? 'The bridge returned an unrecognized answer. No access is granted; do not retry until the active policy context grants it.';
           return { content: [{ type: 'text', text }], details: { request: request.id, status } };
         },
       };
