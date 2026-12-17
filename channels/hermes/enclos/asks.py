@@ -28,23 +28,27 @@ means the ask was saved for its original hold, and refused means it could
 not be applied. File submissions can also report an unconfirmed bridge outcome. Terminal records are kept for seven days
 and pending records keep their slots until processed.
 
-A file submission whose bridge outcome is unknown (a timeout or disconnect
-before the correlated `ack` or `error`) is never sent again and never
-replaces the question kept here. It does not stop the held-task snapshots:
-its task is reported with the kept question, which reconciles the bridge with
-this source, and later questions on it publish as usual. When that question
-was published with files, the bridge may have dropped them with the
-replacement, and nothing it sends tells which: the question is then reported
-saying its files cannot be shown (`Asks.stage`) until a question replaces it
-or the bridge refuses that same submission, in time or late on the same
-connection. A bridge that never took the replacement keeps the files with the
-question through that line (`HeldTaskAsk::same_question_apart_from_files_warning`),
-so the question restored after the refusal shows them again. Its staged copies stay until
-a late correlated result on the same connection, or for at most
-`STAGED_RETENTION_SECONDS` as the wall clock moves forward, released by the
-channel's periodic expiry whether or not a bridge is connected; together with
-the queued ones, and those a refused submission could not remove, they hold
-at most `MAX_STAGED_BYTES` in `MAX_STAGED_FILES`
+A file submission's question is fixed once, when it is first sent: its
+words, its `asked`, and the line `LEGACY_FILES_WARNING` only when the bridge
+cannot show files then (ADR 0094). It is kept with the submission's status,
+and every later sending of it, and the question kept here once the bridge
+takes it, carry those same bytes: no outcome, and no later change of what
+the bridge supports, alters a question already sent. A file submission
+whose bridge outcome is unknown (a timeout or disconnect before the
+correlated `ack` or `error`) is sent again as it was once no correlated
+result can come on the connection it went out on, and replaces the question
+kept here only when the bridge takes it. It does not stop the held-task
+snapshots: its task is reported with the kept question. A late correlated
+`error` refuses it; a late `ack` counts as taken only while no snapshot went
+out after the request, which would have replaced it at the bridge, and
+otherwise it is sent again. A bridge that can no longer show files refuses
+it instead: the line cannot be added to a question already sent. Its staged
+copies stay until a correlated result, or for at most
+`STAGED_RETENTION_SECONDS` after it was first sent as the wall clock moves
+forward, released by the channel's periodic expiry whether or not a bridge
+is connected; a submission still unknown then ends unconfirmed. Together
+with the queued ones, and those a refused submission could not remove, they
+hold at most `MAX_STAGED_BYTES` in `MAX_STAGED_FILES`
 files. A correlated result that comes while the request's write still drains
 stands. One file submission is published per pass; while
 it waits (a partial board reading or an unusable hold ID defers it) later
@@ -189,7 +193,7 @@ class Asks:
             raise
 
     def put(self, task: str, since: int, ask: dict[str, Any], hold: Optional[int] = None, *,
-            submission: Optional[str] = None, expected_mark: Optional[int] = None, had_files: bool = False) -> None:
+            submission: Optional[str] = None, expected_mark: Optional[int] = None) -> None:
         """Keeps `ask` for `task`'s hold since `since`, whose event is `hold`
         (`held_tasks.HOLD`, None when the board has none), replacing any
         earlier one, stamped `asked` so the same words asked again read as a
@@ -204,8 +208,7 @@ class Asks:
             marks = ({"shown": True}
                      if before is not None and _same_hold(before, since, hold)
                      and before.get("shown") is True else {})
-            data[task] = {"since": since, **_hold(hold), "at": now, "ask": {"asked": int(now * 1000), **ask},
-                          **marks, **({"had_files": True} if had_files else {})}
+            data[task] = {"since": since, **_hold(hold), "at": now, "ask": {"asked": int(now * 1000), **ask}, **marks}
             if submission is not None:
                 # The receipt is saved atomically with the ask and survives
                 # pruning, settling, or replacement of the task's question.
@@ -214,30 +217,16 @@ class Asks:
             self._wrote(task)
 
     def stage(self, submission: str, identity: dict[str, Any], files: list[str]) -> None:
-        """Records in one write, before a file submission is sent, the
-        staged copies it names (kept until its correlated result, or for at
-        most `STAGED_RETENTION_SECONDS`, `expired_staged`), and, when the
-        question kept for its hold was published with files, that the bridge
-        may no longer show them (`files_uncertain`, naming this submission):
-        a replacement the bridge takes drops them, and nothing tells this
-        source whether it took one whose outcome is unknown. `attach` then
-        reports that question with `LEGACY_FILES_WARNING`, until a question
-        replaces it (`put`) or the bridge refuses, with a correlated result,
-        in time or late, the submission named (`files_kept`). A later submission leaves the
-        name as it is: its refusal says nothing of the earlier one."""
+        """Records, before a file submission is sent, the staged copies it
+        names: kept until its correlated result, or for at most
+        `STAGED_RETENTION_SECONDS` after it was first sent (`expired_staged`),
+        which sending it again does not extend."""
         with self._lock:
             data = self._read()
-            changed = False
-            if files:
-                data[_STAGED + submission] = {**identity, "at": time.time(), "files": files}
-                changed = True
-            kept = data.get(identity["task"])
-            if (isinstance(kept, dict) and kept.get("had_files") is True and "files_uncertain" not in kept
-                    and _same_hold(kept, identity["since"], identity["hold"])):
-                data[identity["task"]] = {**kept, "files_uncertain": submission}
-                changed = True
-            if changed:
-                self._write(data)
+            before = data.get(_STAGED + submission)
+            at = before.get("at") if isinstance(before, dict) else None
+            data[_STAGED + submission] = {**identity, "at": time.time() if at is None else at, "files": files}
+            self._write(data)
 
     def retain_staged(self, submission: str, identity: dict[str, Any], files: list[str],
                       at: Optional[float] = None) -> None:
@@ -250,19 +239,6 @@ class Asks:
             data = self._read()
             data[_STAGED + submission] = {**identity, "at": time.time() if at is None else at, "files": files}
             self._write(data)
-
-    def files_kept(self, submission: str, identity: dict[str, Any]) -> None:
-        """The bridge refused `submission`, with a correlated result: when
-        it is the one `stage` marked the question kept for the hold for, that
-        question still has its files there. Any other submission's refusal
-        leaves the mark."""
-        with self._lock:
-            data = self._read()
-            kept = data.get(identity["task"])
-            if (isinstance(kept, dict) and kept.get("files_uncertain") == submission
-                    and _same_hold(kept, identity["since"], identity["hold"])):
-                data[identity["task"]] = {key: value for key, value in kept.items() if key != "files_uncertain"}
-                self._write(data)
 
     def staged_files(self) -> list[str]:
         """Every staged copy a record still keeps (`stage`)."""
@@ -423,11 +399,8 @@ class Asks:
                 return entry
             extra: dict[str, Any] = {}
             if isinstance(value.get("ask"), dict):
-                ask = value["ask"]
-                # A question published with files: a bridge without them, or
-                # one that may have dropped them (`stage`), says they are missing.
-                extra["ask"] = (_legacy_ask(ask) if value.get("had_files")
-                                and (not self.episodes or value.get("files_uncertain")) else ask)
+                # As kept: a question is never changed once sent.
+                extra["ask"] = value["ask"]
             if value.get("shown") is True:
                 extra[held_tasks.SHOWN] = True
             return {**entry, **extra}
@@ -744,14 +717,10 @@ def _adopt_leftovers(adapter) -> None:
 
 
 def _legacy_ask(ask: dict[str, Any]) -> dict[str, Any]:
-    """`ask` with `LEGACY_FILES_WARNING` first, as the bridge reads a warned
-    question (`blocked_with_warning`, crates/enclos-protocol/src/held_task.rs):
-    a copy of the line already in `blocked` is taken out first, so the text
-    is not cut short for a second one, and warning it again changes nothing."""
+    """`ask` with `LEGACY_FILES_WARNING` first, for a bridge that cannot show
+    its files when it is first sent (ADR 0094): room is kept for the line."""
     room = MAX_BLOCKED_CHARS - len(LEGACY_FILES_WARNING) - 1
-    rest = "\n".join(line for line in ask["blocked"].split("\n") if line.strip() != LEGACY_FILES_WARNING)
-    kept = rest.strip()[:room].rstrip()
-    return {**ask, "blocked": LEGACY_FILES_WARNING + ("\n" + kept if kept else "")}
+    return {**ask, "blocked": LEGACY_FILES_WARNING + "\n" + ask["blocked"][:room]}
 
 
 def _stage_strict(socket: str, path: str) -> dict[str, Any]:
@@ -930,11 +899,21 @@ class AttachmentManager(held_tasks.Manager):
 
     async def publish_files(self, identity: dict[str, Any], wanted: dict[str, Any], files: list,
                             submission: Optional[str] = None,
-                            release: Optional[Callable[[], None]] = None) -> None:
-        """Publishes `wanted` with `files` for the hold `identity`. With
-        `submission` and `release`, the staged copies are recorded (`Asks.stage`)
-        before the request is sent and released at its correlated result,
-        however late on this connection; an unknown outcome keeps them."""
+                            release: Optional[Callable[[], None]] = None,
+                            fix: Optional[Callable[[dict[str, Any], str], None]] = None,
+                            settled: Optional[Callable[[Optional[str]], None]] = None) -> None:
+        """Publishes `wanted` with `files` for the hold `identity`. A
+        `wanted` that carries `asked` was fixed when first sent and goes
+        again byte for byte; otherwise it is stamped `asked` here. Either
+        way, `fix` keeps it, with the request's id, before the request is
+        sent. With `submission` and `release`, the staged copies are recorded
+        (`Asks.stage`) before the request is sent and released at its
+        correlated result; an unknown outcome keeps them. A correlated result
+        that comes after the wait, on this connection, goes to `settled`:
+        the error of a refusal, or None for an `ack` while no snapshot went
+        out after the request (the question is then kept here). An `ack`
+        after one tells nothing: that snapshot carried the question kept
+        here and may have replaced it at the bridge, so it is sent again."""
         task, since, hold = identity["task"], identity["since"], identity["hold"]
         async with self._loop_lock():
             connection = self._connection
@@ -974,56 +953,52 @@ class AttachmentManager(held_tasks.Manager):
                        and _same_hold(identity, item["since"], item.get(held_tasks.HOLD))
                        and item["revision"] == target["revision"] for item in reading):
                 raise ValueError("the task's hold changed. No new question was sent.")
-            before = (target.get("ask") or {}).get("asked", 0)
-            stamp = int(time.time() * 1000)
-            ask = {**wanted, "asked": stamp + (stamp == before)}
+            if "asked" in wanted:
+                ask = wanted
+            else:
+                before = (target.get("ask") or {}).get("asked", 0)
+                stamp = int(time.time() * 1000)
+                ask = {**wanted, "asked": stamp + (stamp == before)}
             next_tasks = [{**item, "ask": ask} if item is target else item for item in tasks]
             self._snapshot_revision += 1
+            revision = self._snapshot_revision
             message = protocol.message(
                 "held_tasks.attachments", base_revision=base["revision"], task=task, files=files,
-                snapshot={"revision": self._snapshot_revision,
-                          "observed_at": int(time.time()), "tasks": next_tasks})
+                snapshot={"revision": revision, "observed_at": int(time.time()), "tasks": next_tasks})
             tracked = submission is not None and release is not None and bool(files)
 
-            def refused() -> None:
-                # The bridge refused it, with a correlated result: the
-                # question kept for the hold still has its files there.
-                try:
-                    self.asks.files_kept(submission, identity)
-                except OSError:
-                    # Kept marked: the question then says its files are missing.
-                    logger.warning("Could not clear a held question's file warning", exc_info=True)
-
             def late(error: Optional[str]) -> None:
-                # A correlated result after the wait ended, on this connection:
-                # it settles the copies and the warning as one in time would,
-                # even after snapshots carried the question with the warning:
-                # the bridge kept its files through that line alone.
-                # Anything else (no result, a closed connection) keeps both.
+                # A correlated result after the wait ended, on this connection.
+                taken = error is None and connection == self._connection and self._snapshot_revision == revision
+                if error is None and not taken:
+                    return        # The copies stay, for sending it again.
                 if tracked:
                     release()
-                if error is not None:
-                    refused()
-                    self.poke()
+                if taken:
+                    try:
+                        self.asks.put(task, since, ask, hold, expected_mark=mark)
+                    except OSError:
+                        logger.warning("Could not keep a held question the bridge took", exc_info=True)
+                if settled is not None:
+                    settled(error)
+                self.poke()
 
-            if submission is not None:
-                try:
-                    await asyncio.to_thread(self.asks.stage, submission, identity,
-                                            [file["file"] for file in files] if tracked else [])
-                except OSError:
-                    raise drops.Deferred from None
+            try:
+                if fix is not None:
+                    await asyncio.to_thread(fix, ask, message["id"])
+                if tracked:
+                    await asyncio.to_thread(self.asks.stage, submission, identity, [file["file"] for file in files])
+            except OSError:
+                raise drops.Deferred from None
             try:
                 await self._exchange(message, late if submission is not None else None)
             except ValueError:
                 if tracked:
                     release()
-                if submission is not None:
-                    await asyncio.to_thread(refused)
                 raise
             if tracked:
                 release()
-            await asyncio.to_thread(self.asks.put, task, since, ask, hold,
-                                    expected_mark=mark, had_files=bool(files))
+            await asyncio.to_thread(self.asks.put, task, since, ask, hold, expected_mark=mark)
             self.poke()
 
 
@@ -1054,45 +1029,105 @@ async def _apply_files(adapter, folder: str, name: str, record: dict[str, Any],
         if previous is not None and _identity(previous) != identity:
             raise OSError("the local status does not match the queued ask")
         if previous is None or previous["status"] not in _TERMINAL:
+            # The question as it was fixed when first sent (`fix`), which
+            # every later sending repeats byte for byte.
+            sent = previous.get("sent") if previous is not None else None
+            sent = sent if _valid_stored_ask(sent) else None
+            # When it was first sent: what bounds sending it again.
+            first = previous.get("at") if sent is not None else None
+            if sent is not None and type(first) not in (int, float):
+                first = 0
+            attempt: dict[str, Any] = {}
+
+            def fix(ask: dict[str, Any], request: Optional[str] = None, **more: Any) -> None:
+                status = {**identity, "status": "sending", "sent": ask, "at": time.time() if first is None else first,
+                          **({} if request is None else {"request": request}), **more}
+                drops.write(status_path, status)
+                attempt.clear()
+                attempt.update(status)
+
+            def settled(error: Optional[str]) -> None:
+                # A correlated result after the wait, kept for the next pass,
+                # unless the submission ended or was sent again since.
+                try:
+                    if attempt and _status(status_path) == attempt:
+                        drops.write(status_path, {**attempt, "late": error or ""})
+                except OSError:
+                    logger.warning("Could not keep a held question's late bridge result", exc_info=True)
+
             state, detail = "applied", ""
             try:
-                if previous is not None and previous["status"] == "sending":
-                    raise ConnectionError("the prior submission was interrupted")
                 if record.get("submission_id") != submission or record.get("op") != "ask":
                     raise ValueError("invalid queued ask")
                 _validate_staged(files)
-                if (partial or (entry is not None and not entry.get(held_tasks.DISPLAY_ONLY)
-                                and not _valid_hold_id(entry.get(held_tasks.HOLD)))
-                        or (entry is None and not await asyncio.to_thread(
-                            held_tasks._fresh, _hold_ended, board, identity["task"]))):
-                    raise drops.Deferred
-                if (entry is None or entry.get(held_tasks.DISPLAY_ONLY)
-                        or not _same_hold(identity, entry["since"], entry.get(held_tasks.HOLD))):
-                    raise ValueError("the task's hold changed. No new question was sent.")
-                if not manager.available:
-                    raise drops.Deferred
-                _, wanted = validate({**record["ask"], "task": identity["task"]})
-                drops.write(status_path, {**identity, "status": "sending"})
-                if manager.files_supported:
-                    await manager.publish_files(identity, wanted, files, submission,
-                                                lambda: _release_staged(adapter, submission))
+                if previous is not None and previous["status"] == "sending" and sent is None:
+                    # An earlier plugin's sending, interrupted: what it sent is not known.
+                    raise ConnectionError("the prior submission was interrupted")
+                if sent is not None and "late" in previous:
+                    if previous["late"]:
+                        raise ValueError(previous["late"])
+                    # Taken, and kept here when its `ack` came (`publish_files`).
+                elif sent is not None and not previous.get("legacy") and (
+                        (files and adapter._asks.staged(submission) is None)
+                        or time.time() - first >= STAGED_RETENTION_SECONDS):
+                    # Past the bound of its first sending: its copies are
+                    # released, and it can no longer be sent as it was.
+                    state, detail = "unconfirmed", (
+                        "The bridge outcome is unknown, and the question can no longer be sent again as it was. "
+                        "Delivery is not confirmed.")
+                elif sent is not None and previous.get("request") in manager._file_replies:
+                    raise drops.Deferred    # Its correlated result may still come.
                 else:
-                    # An older bridge never sees our descriptors. Check the
-                    # staged copies still exist before substituting the warning.
-                    for file in files:
-                        staged = os.path.join(os.path.dirname(adapter._path), "media", file["file"])
-                        if not os.path.isfile(staged) or os.path.getsize(staged) != file["size"]:
-                            raise ValueError(f'File {file["name"]!r}: staged copy unavailable')
-                    _put_ask(adapter._asks, entry, _legacy_ask(wanted) if files else wanted)
-                    manager.poke()
+                    if (partial or (entry is not None and not entry.get(held_tasks.DISPLAY_ONLY)
+                                    and not _valid_hold_id(entry.get(held_tasks.HOLD)))
+                            or (entry is None and not await asyncio.to_thread(
+                                held_tasks._fresh, _hold_ended, board, identity["task"]))):
+                        raise drops.Deferred
+                    if (entry is None or entry.get(held_tasks.DISPLAY_ONLY)
+                            or not _same_hold(identity, entry["since"], entry.get(held_tasks.HOLD))):
+                        raise ValueError("the task's hold changed. No new question was sent.")
+                    if not manager.available:
+                        raise drops.Deferred
+                    if sent is not None and previous.get("legacy"):
+                        _put_ask(adapter._asks, entry, sent)
+                        manager.poke()
+                    elif sent is not None and not manager.files_supported:
+                        raise ValueError(
+                            "The bridge can no longer show files with questions, and the question already sent "
+                            "with them cannot be changed to say so. Its earlier sending has an unknown outcome. "
+                            "It was not sent again")
+                    elif manager.files_supported:
+                        wanted = sent if sent is not None else validate({**record["ask"], "task": identity["task"]})[1]
+                        await manager.publish_files(identity, wanted, files, submission,
+                                                    lambda: _release_staged(adapter, submission), fix, settled)
+                    else:
+                        # An older bridge never sees our descriptors. Check the
+                        # staged copies still exist before fixing the warning
+                        # into the question, for good.
+                        for file in files:
+                            staged = os.path.join(os.path.dirname(adapter._path), "media", file["file"])
+                            if not os.path.isfile(staged) or os.path.getsize(staged) != file["size"]:
+                                raise ValueError(f'File {file["name"]!r}: staged copy unavailable')
+                        _, wanted = validate({**record["ask"], "task": identity["task"]})
+                        ask = {**(_legacy_ask(wanted) if files else wanted), "asked": int(time.time() * 1000)}
+                        fix(ask, legacy=True)
+                        _put_ask(adapter._asks, entry, ask)
+                        manager.poke()
             except drops.Deferred:
-                drops.write(status_path, {**identity, "status": "deferred"})
+                if sent is None and not attempt:
+                    drops.write(status_path, {**identity, "status": "deferred"})
                 return False
             except ValueError as error:
                 state, detail = "refused", f"Failed to publish the question. {error}"
             except (TimeoutError, ConnectionError, OSError):
+                if attempt or sent is not None:
+                    return False      # Fixed, and sent or about to be: sent again by a later pass.
                 state, detail = "unconfirmed", "The bridge outcome is unknown. Delivery is not confirmed."
             drops.write(status_path, {**identity, "status": state, "detail": detail, "finished": int(time.time())})
+            if sent is not None:
+                # Ended after an unknown outcome: never sent again, and no
+                # correlated result is awaited.
+                _release_staged(adapter, submission)
         # Copies of a request that may still be taken in stay recorded until
         # its correlated result or the bound (`sweep_staged`). Others (the
         # legacy fallback, a refusal before publication) are removed here; one
