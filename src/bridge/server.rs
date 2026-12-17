@@ -2137,44 +2137,49 @@ impl Hub {
                             },
                         );
                     }
-                    // A tool the agent runs, for one of its own agent's
-                    // conversations: passed on live, not kept.
                     FromPlugin::ApprovalRequest {
                         conversation,
                         access,
                         action,
+                        reply,
                     } => {
                         // The endpoint, not the plugin's text, names its sandbox and agent.
                         let id = conversation.as_str();
-                        if approvals::speaks_in(&store, &agent, id) {
-                            // Refused or not, the plugin is answered, so its outbox
-                            // does not send the same request again forever, and its
-                            // tool tells the agent why.
-                            if let Err(e) =
-                                hub.request_access(&store, &agent, Some(id), access, &action)
-                            {
-                                eprintln!("enclos app: {agent}'s policy request: {e}");
-                                let _ = acks.send(FromBridge::Error(
-                                    enclos_protocol::plugin::ErrorBody {
-                                        of: Some(message.id.clone()),
-                                        code: enclos_protocol::plugin::ErrorCode::NotAllowed,
-                                        message: e,
-                                    },
-                                ));
-                            }
-                            let _ = acks.send(FromBridge::Ack { of: message.id });
+                        let result = if approvals::speaks_in(&store, &agent, id) {
+                            hub.request_access(&store, &agent, Some(id), access, &action)
+                                .inspect_err(|e| {
+                                    eprintln!("enclos app: {agent}'s policy request: {e}")
+                                })
                         } else {
+                            Err("A policy request must name a conversation of this agent.".into())
+                        };
+                        if reply {
+                            use enclos_protocol::plugin::ApprovalOutcome;
+                            let outcome = match result {
+                                Ok(()) => ApprovalOutcome::Pending,
+                                Err(reason) => ApprovalOutcome::Rejected {
+                                    reason: enclos_protocol::visible::stripped(&reason, false)
+                                        .chars()
+                                        .take(512)
+                                        .collect(),
+                                },
+                            };
+                            let _ = acks.send(FromBridge::ApprovalResult {
+                                of: message.id.clone(),
+                                outcome,
+                            });
+                        } else if let Err(reason) = result {
                             let _ =
                                 acks.send(FromBridge::Error(enclos_protocol::plugin::ErrorBody {
                                     of: Some(message.id.clone()),
                                     code: enclos_protocol::plugin::ErrorCode::NotAllowed,
-                                    message:
-                                        "A policy request must name a conversation of this agent."
-                                            .into(),
+                                    message: reason,
                                 }));
-                            let _ = acks.send(FromBridge::Ack { of: message.id });
                         }
+                        // The receipt retires the durable outbox entry independently of intake.
+                        let _ = acks.send(FromBridge::Ack { of: message.id });
                     }
+                    // A tool the agent runs, for one of its own conversations.
                     FromPlugin::Tool(step) => {
                         if let Some((owner, step)) = tool_step(&store, &agent, step) {
                             hub.deliver(&owner, ToDevice::Tool(step));

@@ -4,7 +4,7 @@ import { randomUUID, timingSafeEqual } from 'node:crypto';
 export const VERSION = 1;
 export const MAX_MESSAGE_BYTES = 1024 * 1024;
 const utf8 = new TextDecoder('utf-8', { fatal: true });
-const known = new Set(['hello', 'message.in', 'ack', 'error', 'policy.context',
+const known = new Set(['hello', 'message.in', 'ack', 'error', 'policy.context', 'approval.result',
   'conversation.rename', 'conversation.delete', 'held_task.resume', 'task.get', 'turn.abort', 'routine.request', 'model.request', 'question.answer', 'question.sync']);
 
 export class ProtocolError extends Error {
@@ -47,6 +47,10 @@ export function decode(line) {
       checkedId(value.task, 'task');
     } else if (value.type === 'turn.abort') {
       checkedId(value.conversation, 'conversation'); checkedId(value.of, 'of');
+    } else if (value.type === 'approval.result') {
+      checkedId(value.of, 'of');
+      if (value.status !== 'pending' &&
+          (value.status !== 'rejected' || typeof value.reason !== 'string')) throw new Error('invalid approval result');
     } else if (value.type === 'ack') checkedId(value.of, 'of');
     else if (value.type === 'conversation.rename') {
       checkedId(value.conversation, 'conversation');
