@@ -25,6 +25,28 @@ class Approvals(unittest.TestCase):
             decoded = protocol.decode_from_bridge(protocol.encode_line({"v": 1, "id": "m", "type": "policy.context", "text": "policy 2"}))
             self.assertEqual(decoded["text"], "policy 2")
 
+    def test_context_read_os_error_uses_safe_fallback_and_keeps_notice_processing(self):
+        with tempfile.TemporaryDirectory() as d:
+            socket = str(Path(d) / "main.sock")
+            adapter = Mock(_path=socket, _agent="designer", _last_in={})
+            ctx = Mock()
+            approvals.register(ctx, [adapter], lambda: socket, "enclos", lambda: "designer")
+            context = next(call.args[1] for call in ctx.register_hook.call_args_list
+                           if call.args[0] == "pre_llm_call")
+            with patch.object(approvals.Path, "read_text", side_effect=PermissionError("denied")):
+                value = context()["context"]
+            self.assertIn("policy context is not available", value)
+            self.assertIn("never grants access", value)
+
+    def test_save_context_os_error_preserves_old_context_and_propagates(self):
+        with tempfile.TemporaryDirectory() as d:
+            socket = str(Path(d) / "main.sock")
+            approvals.save_context(socket, "previous policy")
+            with patch.object(approvals.os, "replace", side_effect=PermissionError("denied")):
+                with self.assertRaises(PermissionError):
+                    approvals.save_context(socket, "new policy")
+            self.assertEqual(Path(socket + ".policy-context").read_text(), "previous policy")
+
     def test_handler_uses_hermes_dictionary_call_contract(self):
         ctx = Mock()
         approvals.register(ctx, set(), lambda: "/absent/main.sock")
