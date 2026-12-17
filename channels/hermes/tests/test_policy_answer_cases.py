@@ -160,11 +160,13 @@ class PolicyAnswerCases(unittest.TestCase):
                 elif case_id == "cannot-be-approved-as-asked":
                     self.assertTrue(case["plugin_outcome"])
                     self.assertEqual(case["boundary"], "bridge-intake")
+                    self.assertIsInstance(case["bridge_reason"], str)
+                    self.assertTrue(case["bridge_reason"].strip())
                     self.assertIsInstance(case["agent_must_be_told"], str)
                     self.assertTrue(case["agent_must_be_told"].strip())
 
                     async def send_refusal_then_ack(adapter, msg):
-                        await adapter.receive(protocol.error("not_allowed", case["agent_must_be_told"], msg["id"]))
+                        await adapter.receive(protocol.error("not_allowed", case["bridge_reason"], msg["id"]))
                         await adapter.receive(protocol.ack(msg["id"]))
                         return True
 
@@ -177,11 +179,13 @@ class PolicyAnswerCases(unittest.TestCase):
                 elif case_id == "already-allowed":
                     self.assertTrue(case["plugin_outcome"])
                     self.assertEqual(case["boundary"], "bridge-intake")
+                    self.assertIsInstance(case["bridge_reason"], str)
+                    self.assertTrue(case["bridge_reason"].strip())
                     self.assertIsInstance(case["agent_must_be_told"], str)
                     self.assertTrue(case["agent_must_be_told"].strip())
 
                     async def send_already_allowed_then_ack(adapter, msg):
-                        await adapter.receive(protocol.error("not_allowed", case["agent_must_be_told"], msg["id"]))
+                        await adapter.receive(protocol.error("not_allowed", case["bridge_reason"], msg["id"]))
                         await adapter.receive(protocol.ack(msg["id"]))
                         return True
 

@@ -749,13 +749,15 @@ test('enclos_request_access covers every shared policy-answer case with truthful
     } else if (policyCase.id === 'cannot-be-approved-as-asked') {
       assert.equal(policyCase.plugin_outcome, true);
       assert.equal(policyCase.boundary, 'bridge-intake');
+      assert.equal(typeof policyCase.bridge_reason, 'string');
+      assert.ok(policyCase.bridge_reason.trim().length > 0);
       assert.equal(typeof policyCase.agent_must_be_told, 'string');
       assert.ok(policyCase.agent_must_be_told.trim().length > 0);
 
       // Modern approval.result(rejected) frame
       const modernCall = tool.execute('call-refused-modern', { kind: 'network', target: '*.example.com:443', action: 'Fetch wildcard' });
       const modernReq = await owner.next('approval.request');
-      owner.send(message('approval.result', { of: modernReq.id, status: 'rejected', reason: policyCase.agent_must_be_told }));
+      owner.send(message('approval.result', { of: modernReq.id, status: 'rejected', reason: policyCase.bridge_reason }));
       owner.send(message('ack', { of: modernReq.id }));
       const modernResult = await modernCall;
       assert.deepEqual(modernResult.details, { request: modernReq.id, status: 'rejected' });
@@ -765,7 +767,7 @@ test('enclos_request_access covers every shared policy-answer case with truthful
       // Legacy error(not_allowed) frame
       const legacyCall = tool.execute('call-refused-legacy', { kind: 'network', target: '*.example.com:443', action: 'Fetch wildcard' });
       const legacyReq = await owner.next('approval.request');
-      owner.send(message('error', { of: legacyReq.id, code: 'not_allowed', message: policyCase.agent_must_be_told }));
+      owner.send(message('error', { of: legacyReq.id, code: 'not_allowed', message: policyCase.bridge_reason }));
       owner.send(message('ack', { of: legacyReq.id }));
       const legacyResult = await legacyCall;
       assert.deepEqual(legacyResult.details, { request: legacyReq.id, status: 'rejected' });
@@ -774,13 +776,15 @@ test('enclos_request_access covers every shared policy-answer case with truthful
     } else if (policyCase.id === 'already-allowed') {
       assert.equal(policyCase.plugin_outcome, true);
       assert.equal(policyCase.boundary, 'bridge-intake');
+      assert.equal(typeof policyCase.bridge_reason, 'string');
+      assert.ok(policyCase.bridge_reason.trim().length > 0);
       assert.equal(typeof policyCase.agent_must_be_told, 'string');
       assert.ok(policyCase.agent_must_be_told.trim().length > 0);
 
       // Modern approval.result(rejected) frame from bridge intake
       const modernCall = tool.execute('call-allowed-modern', { kind: 'network', target: 'api.example.com:443', action: 'Fetch docs' });
       const modernReq = await owner.next('approval.request');
-      owner.send(message('approval.result', { of: modernReq.id, status: 'rejected', reason: policyCase.agent_must_be_told }));
+      owner.send(message('approval.result', { of: modernReq.id, status: 'rejected', reason: policyCase.bridge_reason }));
       owner.send(message('ack', { of: modernReq.id }));
       const modernResult = await modernCall;
       assert.deepEqual(modernResult.details, { request: modernReq.id, status: 'rejected' });
@@ -790,7 +794,7 @@ test('enclos_request_access covers every shared policy-answer case with truthful
       // Legacy error(not_allowed) frame from bridge intake
       const legacyCall = tool.execute('call-allowed-legacy', { kind: 'network', target: 'api.example.com:443', action: 'Fetch docs' });
       const legacyReq = await owner.next('approval.request');
-      owner.send(message('error', { of: legacyReq.id, code: 'not_allowed', message: policyCase.agent_must_be_told }));
+      owner.send(message('error', { of: legacyReq.id, code: 'not_allowed', message: policyCase.bridge_reason }));
       owner.send(message('ack', { of: legacyReq.id }));
       const legacyResult = await legacyCall;
       assert.deepEqual(legacyResult.details, { request: legacyReq.id, status: 'rejected' });

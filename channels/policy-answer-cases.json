@@ -4,6 +4,7 @@
     "boundary": "bridge-intake",
     "plugin_outcome": true,
     "trigger": "The request is already covered by active policy; bridge intake refuses it and sends the engine's explanation back to the plugin.",
+    "bridge_reason": "The active sandbox policy already lets the sandbox connect to the requested host and port on public addresses, so there is nothing for the person to approve and no approval request was sent. If the connection was refused, something other than a missing host or port grant caused the refusal. Check the proxy log for address refusals, name resolution, or connection errors.",
     "agent_must_be_told": "The active sandbox policy already lets the sandbox connect to the requested host and port on public addresses, so there is nothing for the person to approve and no approval request was sent. If the connection was refused, something other than a missing host or port grant caused the refusal. Check the proxy log for address refusals, name resolution, or connection errors."
   },
   {
@@ -11,6 +12,7 @@
     "boundary": "bridge-intake",
     "plugin_outcome": true,
     "trigger": "The requested scope cannot be granted as submitted.",
+    "bridge_reason": "Name one destination, without a wildcard.",
     "agent_must_be_told": "Name one destination, without a wildcard."
   },
   {
