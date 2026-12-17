@@ -53,6 +53,8 @@ logger = logging.getLogger(__name__)
 
 PLATFORM = "enclos"
 HELLO_TIMEOUT_SECONDS = 10
+# Leave room to send the reply before the bridge's 10-second hello deadline.
+SUBMISSION_LOCK_TIMEOUT_SECONDS = 1.0
 _APPROVAL_SEND = contextvars.ContextVar("enclos_runtime_approval_send", default=False)
 # The bridge sends a message again, with its id, until it has the ack: the
 # ids of the last ones the runtime had, to drop one that comes again
@@ -521,18 +523,27 @@ class EnclosAdapter(BasePlatformAdapter):
         self._bridge_task_events = "task_events" in hello.get("capabilities", [])
         try:
             # Recover uncertain submissions before advertising or reporting
-            # held tasks. A failed restore disables that feature for this
+            # held tasks. A busy lock or failed restore disables that feature for this
             # connection while the rest of the bridge can serve.
             status_available = True
             if isinstance(self._held, asks.AttachmentManager):
-                async with self._held.submission_lock:
+                try:
+                    async with asyncio.timeout(SUBMISSION_LOCK_TIMEOUT_SECONDS):
+                        await self._held.submission_lock.acquire()
+                except TimeoutError:
+                    status_available = False
+                    logger.warning("[%s] Held tasks are unavailable: timed out waiting for the submission lock",
+                                   self.name)
+                else:
                     try:
                         await asyncio.to_thread(self._held.restore_submissions, self._path)
                     except OSError:
                         status_available = False
                         logger.warning("[%s] Held tasks are unavailable: submission status could not be restored",
                                        self.name, exc_info=True)
-                    self._held.status_available = status_available
+                    finally:
+                        self._held.submission_lock.release()
+                self._held.status_available = status_available
             self._held.bridge_supports = status_available and "held_tasks" in bridge_capabilities
             listed = _hermes_commands()
             capabilities = ["commands"] if listed else []

@@ -1658,6 +1658,49 @@ class HeldTasksOverTheSocket(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await asyncio.wait_for(reader.read(), 5), b"")
             writer.close()
 
+    async def test_hello_with_a_busy_submission_lock_disables_held_tasks_until_reconnect(self):
+        manager = self.adapter._held
+        folder = drops.folder(self.path, "asks")
+        submission = "a" * 32
+        identity = {"task": "t_1", "since": 1, "hold": 2, "submission_id": submission}
+        self.board.current = True
+        self.board.tasks[0][held_tasks.HOLD] = 2
+        drops.put(folder, {**identity, "op": "ask", "status": "queued",
+                           "ask": {"decision": "Continue?", "blocked": "Waiting for a decision."}},
+                  asks.MAX_KEPT, submission=submission)
+        pending = Path(folder, submission + drops.SUBMISSION_SUFFIX)
+        status = Path(folder, submission + ".status")
+        drops.write(str(status), {**identity, "status": "deferred"})
+        pending_before, status_before = pending.read_bytes(), status.read_bytes()
+        capabilities = sorted(asks.ATTACHMENT_CAPABILITIES | {"hold_snapshot_limits"})
+
+        reader, writer = await asyncio.open_unix_connection(self.path)
+        self.addAsyncCleanup(writer.wait_closed)
+        self.addCleanup(writer.close)
+        async with manager.submission_lock:
+            writer.write(line("hello", token=TOKEN, capabilities=capabilities))
+            await writer.drain()
+            hello = json.loads(await asyncio.wait_for(reader.readline(), 3))
+            self.assertEqual(hello["type"], "hello")
+            self.assertTrue(set(capabilities).isdisjoint(hello["capabilities"]))
+
+        # Releasing the lock does not enable held tasks on this connection.
+        await self.acknowledged_in_order(reader, writer)
+        await asks.apply_kept(self.adapter)
+        self.assertEqual(pending.read_bytes(), pending_before)
+        self.assertEqual(status.read_bytes(), status_before)
+        writer.write_eof()
+        self.assertEqual(await asyncio.wait_for(reader.read(), 5), b"")
+        writer.close()
+
+        reader, writer = await self.connect(capabilities)
+        self.addAsyncCleanup(writer.wait_closed)
+        self.addCleanup(writer.close)
+        self.assertEqual((await self.next(reader))["type"], "held_tasks.snapshot")
+        await asks.apply_kept(self.adapter)
+        self.assertEqual(json.loads(status.read_bytes())["status"], "applied")
+        self.assertFalse(pending.exists())
+
     async def acknowledged_in_order(self, reader, writer):
         """A message the adapter acknowledges, read back: every line the bridge
         sent before it was handled."""
