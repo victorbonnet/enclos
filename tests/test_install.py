@@ -461,7 +461,7 @@ class InstallerTests(unittest.TestCase):
         self.assert_failed(
             result,
             "Could not complete the check for leftover artifacts from a previous or interrupted install: "
-            f"{prefix}/bin cannot be listed. Nothing was installed.\n",
+            f"{prefix}/bin cannot be listed or searched. Nothing was installed.\n",
         )
         self.assertIn(
             "Leave all Enclos files and running processes untouched and open an issue for help:\n"

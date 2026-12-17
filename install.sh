@@ -229,7 +229,7 @@ main() {
     2) fail "Leftover artifacts from a previous or interrupted install were found in $prefix/bin.
 Leave all Enclos files and running processes untouched and open an issue for help:
   $repository/issues/new" ;;
-    *) fail "Could not complete the check for leftover artifacts from a previous or interrupted install: $prefix/bin cannot be listed. Nothing was installed.
+    *) fail "Could not complete the check for leftover artifacts from a previous or interrupted install: $prefix/bin cannot be listed or searched. Nothing was installed.
 Leave all Enclos files and running processes untouched and open an issue for help:
   $repository/issues/new" ;;
   esac
