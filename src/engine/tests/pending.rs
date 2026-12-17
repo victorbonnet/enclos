@@ -1,13 +1,16 @@
 //! The pending policy (design §7): a change to the rules a running session
 //! keeps from its start waits until a restart applies it.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use super::policy::with_sandbox;
-use super::sandbox::{Sleeping, put, session_of, while_waiting};
+use super::sandbox::{Sleeping, put, session_of};
 use super::*;
+use crate::audit::AuditTicket;
 use crate::engine::{ChangeOutcome, PendingEnd};
 use crate::lifecycle::marker::spawn_unmarked;
+use crate::model::audit::{AuditEntry, AuditFilter, Intent, VerifyReport};
 use crate::model::policy::{NetMode, PendingPolicy};
 use crate::model::sandbox::{SandboxName, SandboxState};
 use crate::model::session::{SessionId, SessionKind, SessionRecord};
@@ -716,36 +719,119 @@ fn apply_while_only_services_run_asks_nothing() {
     assert!(writes(&engine, &name, &work));
 }
 
-/// A session started while `policy apply` waits for the lock, after it
-/// looked for sessions to stop, runs under the policy in force: the change
-/// waits, and the error says so.
-#[test]
-fn a_session_started_during_the_restart_keeps_the_change_pending() {
+/// The audit log, except that it records `late`'s session row as
+/// `policy apply` opens its entry: under the lock that command's last look
+/// for sessions runs under, after the initial stop scan and before that
+/// final guard.
+struct StartsWhenApplyLocks {
+    inner: JsonlAuditLog,
+    state: Box<dyn crate::state::StateStore>,
+    late: Rc<RefCell<Option<SessionRecord>>>,
+}
+
+impl AuditLog for StartsWhenApplyLocks {
+    fn begin<'l>(
+        &self,
+        lock: &'l StateLock,
+        intent: Intent,
+    ) -> crate::audit::Result<AuditTicket<'l>> {
+        if intent.command == "policy apply"
+            && let Some(late) = self.late.borrow_mut().take()
+        {
+            self.state.put_session(lock, &late).unwrap();
+        }
+        self.inner.begin(lock, intent)
+    }
+
+    fn finish(&self, ticket: AuditTicket<'_>, outcome: Outcome) -> crate::audit::Result<()> {
+        self.inner.finish(ticket, outcome)
+    }
+
+    fn finish_entry(
+        &self,
+        lock: &StateLock,
+        entry: u64,
+        outcome: Outcome,
+    ) -> crate::audit::Result<()> {
+        self.inner.finish_entry(lock, entry, outcome)
+    }
+
+    fn entries(&self, filter: &AuditFilter) -> crate::audit::Result<Vec<AuditEntry>> {
+        self.inner.entries(filter)
+    }
+
+    fn verify(&self) -> crate::audit::Result<VerifyReport> {
+        self.inner.verify()
+    }
+
+    fn check(&self) -> crate::audit::Result<()> {
+        self.inner.check()
+    }
+}
+
+/// A stopped sandbox `home` with a pending change that lets it write
+/// `work`, and a session of it not recorded yet, under the policy in force.
+fn stopped_with_pending() -> (
+    TempDir,
+    Engine,
+    SandboxName,
+    String,
+    Sleeping,
+    SessionRecord,
+) {
     let (dir, engine, name) = with_sandbox();
     let (running, _id) = running(&engine, &name);
-    let (_work, before, after) = grant_work(&dir, &engine);
+    let (work, before, after) = grant_work(&dir, &engine);
     make_pending(&engine, &name, &before, &after);
     drop(running);
     done(engine.stop_sandbox(&alice(), &name, Confirm::Yes).unwrap());
     let sleeping = Sleeping::new();
     let mut late = session_of(&engine, &name, sleeping.process());
     late.compiled = Some("/compiled/at-launch.sb".into());
-    let err = while_waiting(
-        &engine,
-        || engine.policy_apply(&alice(), &name, Confirm::Yes),
-        |other, lock| {
-            other.state.put_session(lock, &late).unwrap();
-        },
-    )
-    .unwrap_err();
+    (dir, engine, name, work, sleeping, late)
+}
+
+/// A session started while `policy apply` waits for the lock, after it
+/// looked for sessions to stop, runs under the policy in force: the change
+/// waits, and the error says so.
+#[test]
+fn a_session_started_during_the_restart_keeps_the_change_pending() {
+    let (_dir, mut engine, name, _work, _sleeping, late) = stopped_with_pending();
+    let late = Rc::new(RefCell::new(Some(late)));
+    engine.audit = Box::new(StartsWhenApplyLocks {
+        inner: JsonlAuditLog::new(engine.layout.audit_log()),
+        state: engine.state.waiting(crate::state::Wait::Command),
+        late: Rc::clone(&late),
+    });
+    let earlier = commands(&engine).len();
+    let err = engine
+        .policy_apply(&alice(), &name, Confirm::Yes)
+        .unwrap_err();
+    assert!(late.borrow().is_none(), "the session never started");
     assert!(
         err.to_string()
             .contains("started while it was being restarted"),
         "{err}"
     );
+    // Nothing was stopped: the session started after the restart looked.
+    assert_eq!(commands(&engine)[earlier..], ["policy apply"]);
     let view = engine.policy(&name).unwrap();
     assert!(view.pending.is_some());
     assert_eq!(view.version.version, 1);
+}
+
+/// The same session, started before `policy apply` looks for sessions to
+/// stop, is stopped with the sandbox, and the change applies.
+#[test]
+fn a_session_started_before_the_restart_is_stopped_and_the_change_applies() {
+    let (_dir, engine, name, work, _sleeping, late) = stopped_with_pending();
+    let id = put(&engine, &late);
+    let restarted = done(engine.policy_apply(&alice(), &name, Confirm::Yes).unwrap());
+    assert_eq!(restarted.stopped.as_ref().unwrap().stopped, [id]);
+    assert_eq!(restarted.version.version, 2);
+    let view = engine.policy(&name).unwrap();
+    assert!(view.pending.is_none());
+    assert!(writes(&engine, &name, &work));
 }
 
 /// A sandbox `home` whose services a fake service manager installed.
