@@ -124,6 +124,10 @@ pub(crate) fn write_risk(
     None
 }
 
+/// Keep the policy result and its qualification within the reply limit,
+/// regardless of the requested path's length.
+const READ_ADVICE: &str = "The sandbox policy has no read denial covering the requested path, so no approval request was sent. The policy check does not tell whether the sandbox can read the path or why a read failed.";
+
 /// The host's `PATH`, each folder as a real path.
 fn host_path() -> Vec<std::path::PathBuf> {
     std::env::var_os("PATH")
@@ -158,9 +162,12 @@ impl Engine {
     ///   such answer: the sandbox cannot write it, and the request is
     ///   planned, and refused, as before.
     /// - A read of a path no read denial and no enclos folder covers: the
-    ///   sandbox reads everything else. A path a denial covers gets no such
-    ///   answer: the person still sees what the agent asked for, and only
-    ///   the host can lift a denial.
+    ///   plan refuses every read request, and an approval could only ever
+    ///   lift a denial, of which this path has none. The answer says only
+    ///   that, the same for every such path: it does not say whether the
+    ///   sandbox can read the path, nor the cause of any failed read. A path a
+    ///   denial covers gets no such answer: the person still sees what the
+    ///   agent asked for, and only the host can lift a denial.
     pub fn already_allowed(&self, name: &SandboxName, access: &Access) -> Result<Option<String>> {
         use crate::policy::paths::{FsPaths, Kept, PathContext, is_within, real_path};
         let path = std::path::Path::new(&access.target);
@@ -187,10 +194,7 @@ impl Engine {
             return Ok(None);
         }
         if access.kind == AccessKind::Read {
-            return Ok(Some(format!(
-                "{} is not covered by any read denial in {name}'s policy, so the sandbox can already read it: there is nothing for the person to approve and no request was sent. If reading it failed, the failure did not come from the enclos policy: check that the path exists (a typo, or a file saved somewhere else), the file's permissions, or the runtime's own tool rules.",
-                real.display()
-            )));
+            return Ok(Some(READ_ADVICE.into()));
         }
         if held(&paths.read_only) || held(&paths.program) || held(&paths.links) {
             return Ok(None);
