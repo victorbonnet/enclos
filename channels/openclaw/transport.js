@@ -322,9 +322,15 @@ export class ChannelTransport {
     }
   }
 
+  settleApprovalWaiter(id, outcome) {
+    if (typeof id !== 'string' || !this.approvalWaiters.has(id)) return;
+    const finish = this.approvalWaiters.get(id);
+    if (typeof finish === 'function') finish(outcome);
+  }
+
   receive(incoming, peer) {
     if (incoming.type === 'approval.result') {
-      if (peer === this.peer) this.approvalWaiters.get(incoming.of)?.(incoming);
+      if (peer === this.peer) this.settleApprovalWaiter(incoming.of, incoming);
       return;
     }
     if (incoming.type === 'ack') {
@@ -337,7 +343,7 @@ export class ChannelTransport {
     }
     if (incoming.type === 'error') {
       if (peer === this.peer && incoming.code === 'not_allowed') {
-        this.approvalWaiters.get(incoming.of)?.({ status: 'rejected', reason: incoming.message });
+        this.settleApprovalWaiter(incoming.of, { status: 'rejected', reason: incoming.message });
       }
       return;
     }

@@ -60,6 +60,24 @@ test('a legacy bridge can explicitly refuse an approval request', async t => {
   assert.deepEqual(await result, { status: 'rejected', reason: 'Invalid access target' });
 });
 
+test('approval results and errors ignore unknown ids and settle only a matched waiter', async t => {
+  const account = accountFixture(t);
+  const channel = new ChannelTransport(account, {});
+  await channel.start(); t.after(() => channel.close());
+  const owner = await bridge(account.socket); t.after(() => owner.close()); await owner.hello();
+  const request = message('approval.request', { conversation: account.home, reply: true });
+  const result = channel.requestApproval(request);
+  assert.equal((await owner.next('approval.request')).id, request.id);
+  owner.send(message('approval.result', { of: 'unknown-id', status: 'pending' }));
+  owner.send(message('approval.result', { of: '__proto__', status: 'pending' }));
+  owner.send(message('error', { of: 'unknown-id', code: 'not_allowed', message: 'Ignored' }));
+  owner.send(message('error', { code: 'not_allowed', message: 'Missing id' }));
+  const matched = message('approval.result', { of: request.id, status: 'pending' });
+  owner.send(matched);
+  assert.deepEqual(await result, matched);
+  assert.equal(channel.approvalWaiters.size, 0);
+});
+
 test('only one authenticated bridge connects and failed authentication is silent', async t => {
   const account = accountFixture(t);
   const channel = new ChannelTransport(account, { onMessage: async () => {} });
