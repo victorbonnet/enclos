@@ -180,8 +180,9 @@ class InstallerTests(unittest.TestCase):
         binary.chmod(0o755)
         return binary
 
-    def run_installer(self, *args, settings=None, layout_env=None, archive=None, checksum=None, path_first=(), script=None):
-        """Runs the installer as a file, or piped when `script` gives its text.
+    def run_installer(self, *args, settings=None, layout_env=None, archive=None, checksum=None, path_first=(), script=None, runner=()):
+        """Runs the installer as a file, or piped when `script` gives its text,
+        behind the `runner` command prefix if one is given.
 
         The checksum names the archive of the host `settings` describe."""
         archive = archive or self.release_archive
@@ -205,7 +206,7 @@ class InstallerTests(unittest.TestCase):
         mac_root = self.home / ".enclos"
         had_mac_root = mac_root.exists()
         result = subprocess.run(
-            [*command, *map(str, args)],
+            [*runner, *command, *map(str, args)],
             cwd=self.root,
             env=env,
             input=script,
@@ -414,6 +415,68 @@ class InstallerTests(unittest.TestCase):
                 self.assertEqual(self.commands(), [])
                 self.assertEqual(sorted(p.name for p in marker.parent.iterdir()), [marker.name])
                 self.assertEqual(marker.readlink(), Path("missing target"))
+
+    def unprivileged_runner(self):
+        """A command prefix that runs a process as a user whom folder modes
+        bind: none when this test already runs as one, setpriv to another
+        user under root. Call it once the test's files exist."""
+        if os.geteuid() != 0:
+            return []
+        setpriv = shutil.which("setpriv")
+        if setpriv is None:
+            self.skipTest("running as root without setpriv to become an unprivileged user")
+        nobody = 65534
+        for path in [self.root, *self.root.rglob("*")]:
+            os.chown(path, nobody, nobody, follow_symlinks=False)
+        return [setpriv, f"--reuid={nobody}", f"--regid={nobody}", "--clear-groups", "--"]
+
+    def test_a_bin_folder_it_cannot_list_is_refused_without_changes(self):
+        # The folder can be written and searched but not listed, so matching
+        # the staging folder's name finds nothing even though one is there.
+        prefix = self.root / "unlistable prefix"
+        binary = self.seed_existing_binary(prefix)
+        bin_dir = binary.parent
+        marker = bin_dir / ".enclos-install.Abc123"
+        marker.symlink_to("missing target")
+        runner = self.unprivileged_runner()
+        bin_dir.chmod(0o300)
+        self.addCleanup(bin_dir.chmod, 0o755)
+
+        def as_installer_user(script):
+            return subprocess.run(
+                [*runner, "/bin/sh", "-c", script, "sh", str(bin_dir), marker.name],
+                capture_output=True,
+                timeout=15,
+                check=False,
+            ).returncode
+
+        # Skip unless the installer's user is really kept from listing the
+        # folder while it can still write into it, as the installer would.
+        if as_installer_user('ls -A -- "$1"') == 0 or as_installer_user(
+            'test -w "$1" && test -x "$1" && test -L "$1/$2"'
+        ) != 0:
+            self.skipTest("cannot run the installer as a user the folder's mode keeps from listing it")
+
+        result = self.run_installer("--prefix", prefix, runner=runner)
+        self.assert_failed(
+            result,
+            "Could not complete the check for leftover artifacts from a previous or interrupted install: "
+            f"{prefix}/bin cannot be listed. Nothing was installed.\n",
+        )
+        self.assertIn(
+            "Leave all Enclos files and running processes untouched and open an issue for help:\n"
+            f"  {ISSUES_NEW}\n",
+            result.stderr,
+        )
+        self.assertNotIn("were found", result.stderr)
+        self.assertEqual(result.stdout, "")
+        # Refused before the host is identified or anything is fetched.
+        self.assertEqual(self.commands(), [])
+        self.assertEqual(bin_dir.stat().st_mode & 0o7777, 0o300)
+        bin_dir.chmod(0o755)
+        self.assertEqual(sorted(p.name for p in bin_dir.iterdir()), sorted(["enclos", marker.name]))
+        self.assertEqual(binary.read_bytes(), b"existing installation\n")
+        self.assertEqual(marker.readlink(), Path("missing target"))
 
     def test_no_release_yet_is_said_and_nothing_is_downloaded(self):
         for url in (RELEASES, RELEASES + "/"):

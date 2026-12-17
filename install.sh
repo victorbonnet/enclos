@@ -104,8 +104,14 @@ latest_tag() {
 # or GLOBIGNORE in its environment would otherwise skip a staging folder
 # (noglob) or abort when there is none (failglob). Matching reads the folder,
 # so it also finds a symbolic link whose target is gone.
+#
+# Returns 0 when the folder holds none, 2 when it holds one, and 3 when the
+# check cannot be completed: an existing folder this user cannot list and
+# search would match nothing, yet may hold a staging folder. Callers treat
+# any status but 0 as a refusal.
 interrupted_install() (
   local bin="$1/bin" path
+  if [ -d "$bin" ] && { [ ! -r "$bin" ] || [ ! -x "$bin" ]; }; then return 3; fi
   set +o noglob
   shopt -u failglob nocaseglob
   shopt -s nullglob
@@ -113,9 +119,9 @@ interrupted_install() (
   local -a paths=("$bin/enclos.previous" "$bin"/.enclos-install.??????)
 
   for path in "${paths[@]}"; do
-    if [ -e "$path" ] || [ -L "$path" ]; then return 0; fi
+    if [ -e "$path" ] || [ -L "$path" ]; then return 2; fi
   done
-  return 1
+  return 0
 )
 
 # Capture installation evidence before creating any files. See src/layout.rs
@@ -197,7 +203,7 @@ install_latest() {
 }
 
 main() {
-  local prefix="${HOME:?HOME must be set}/.local" system macos machine systemd="" found existing=0
+  local prefix="${HOME:?HOME must be set}/.local" system macos machine systemd="" found existing=0 leftovers
 
   while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -216,11 +222,17 @@ main() {
   esac
   [ -n "$prefix" ] || fail "Do not install into the filesystem root."
 
-  if interrupted_install "$prefix"; then
-    fail "Leftover artifacts from a previous or interrupted install were found in $prefix/bin.
+  leftovers=0
+  interrupted_install "$prefix" || leftovers=$?
+  case "$leftovers" in
+    0) ;;
+    2) fail "Leftover artifacts from a previous or interrupted install were found in $prefix/bin.
 Leave all Enclos files and running processes untouched and open an issue for help:
-  $repository/issues/new"
-  fi
+  $repository/issues/new" ;;
+    *) fail "Could not complete the check for leftover artifacts from a previous or interrupted install: $prefix/bin cannot be listed. Nothing was installed.
+Leave all Enclos files and running processes untouched and open an issue for help:
+  $repository/issues/new" ;;
+  esac
 
   system=$(uname -s)
   case "$system" in
