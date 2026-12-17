@@ -387,6 +387,34 @@ class InstallerTests(unittest.TestCase):
                                 self.assertFalse(marker.is_symlink())
                                 self.assertEqual(payload.read_bytes(), b"old executable\n")
 
+    def test_recovery_marker_check_ignores_inherited_shell_options(self):
+        # bash enables what SHELLOPTS and BASHOPTS name in its environment.
+        for options in ({"SHELLOPTS": "noglob"}, {"BASHOPTS": "failglob"}):
+            variable = next(iter(options))
+            with self.subTest(options=options, marker=False):
+                prefix = self.root / f"no marker {variable}"
+                self.log.unlink(missing_ok=True)
+                result = self.run_installer("--prefix", prefix, layout_env=options)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn(f"Installed enclos in {prefix}/bin.", result.stdout)
+                self.assertNotIn("Leftover artifacts", result.stderr)
+                self.assertEqual(self.installed_binary(prefix).read_bytes(), fake_enclos())
+                self.assertEqual(sorted(p.name for p in (prefix / "bin").iterdir()), ["enclos"])
+
+            with self.subTest(options=options, marker=True):
+                prefix = self.root / f"dangling marker {variable}"
+                marker = prefix / "bin" / ".enclos-install.Xyz789"
+                marker.parent.mkdir(parents=True)
+                marker.symlink_to("missing target")
+                self.log.unlink(missing_ok=True)
+                result = self.run_installer("--prefix", prefix, layout_env=options)
+                self.assert_failed(result, f"were found in {prefix}/bin.")
+                self.assertEqual(result.stdout, "")
+                # Refused before the host is identified or anything is fetched.
+                self.assertEqual(self.commands(), [])
+                self.assertEqual(sorted(p.name for p in marker.parent.iterdir()), [marker.name])
+                self.assertEqual(marker.readlink(), Path("missing target"))
+
     def test_no_release_yet_is_said_and_nothing_is_downloaded(self):
         for url in (RELEASES, RELEASES + "/"):
             with self.subTest(url=url):

@@ -99,16 +99,24 @@ latest_tag() {
 }
 
 # Detect leftover artifacts from a previous or interrupted installation in the
-# target bin directory before creating any files.
-interrupted_install() {
+# target bin directory before creating any files. It runs in a subshell so it
+# can set its own matching options: a shell started with SHELLOPTS, BASHOPTS
+# or GLOBIGNORE in its environment would otherwise skip a staging folder
+# (noglob) or abort when there is none (failglob). Matching reads the folder,
+# so it also finds a symbolic link whose target is gone.
+interrupted_install() (
   local bin="$1/bin" path
+  set +o noglob
+  shopt -u failglob nocaseglob
+  shopt -s nullglob
+  unset GLOBIGNORE
   local -a paths=("$bin/enclos.previous" "$bin"/.enclos-install.??????)
 
   for path in "${paths[@]}"; do
     if [ -e "$path" ] || [ -L "$path" ]; then return 0; fi
   done
   return 1
-}
+)
 
 # Capture installation evidence before creating any files. See src/layout.rs
 # for the state paths. Defaults also count when an earlier shell used them
