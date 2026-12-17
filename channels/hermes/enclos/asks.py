@@ -1805,6 +1805,7 @@ def register(ctx, adapters: list, current_agent: Callable[[], Optional[str]],
         queued = {}
         staged = []
         socket = None
+        worker = False
         try:
             task, wanted = validate(args)
             files = args.get("files", [])
@@ -1814,6 +1815,7 @@ def register(ctx, adapters: list, current_agent: Callable[[], Optional[str]],
                 if not isinstance(item, str) or not item.strip():
                     raise ValueError(f"File {index + 1} needs a path.")
             agent, adapter = channel()
+            worker = adapter is None
             entry = held_now(agent, adapter, task)
             task = entry["task"]
             worker_socket = drops.agent_socket(socket_path(), agent) if adapter is None else None
@@ -1851,7 +1853,12 @@ def register(ctx, adapters: list, current_agent: Callable[[], Optional[str]],
             logger.info("A held-task question was refused: %s", error)
             if isinstance(error, _HoldRefusal):
                 route = [_DIRECTOR_ROUTE, _WORKER_ROUTE]
-                if error.action:
+                if worker and str(error) == _NOT_HELD:
+                    # A board run's worker can block only its own card, so
+                    # neither block-and-ask nor a separate blocked task is
+                    # open to it: the responsible agent asks instead.
+                    route = [_WORKER_ROUTE]
+                elif error.action:
                     route = [error.action]
                 elif not error.host_created:
                     route.insert(0, _CREATOR_ROUTE)

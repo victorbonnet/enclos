@@ -520,10 +520,14 @@ class CreatorAuthorization(unittest.TestCase):
         self.channel._path = str(target)
         self.ctx = Context()
         asks.register(self.ctx, [], lambda: "main", lambda: str(target), lambda: self.channel._held.board)
+        # The same agent in its own connected conversation, in the gateway.
+        self.connected = Context()
+        asks.register(self.connected, [self.channel], lambda: "main", lambda: str(target))
         self.queue = target.with_suffix(".sock.asks")
 
-    def ask(self, task, **context):
-        return json.loads(self.ctx.tools["enclos_ask_person"][0]({**GOOD, "task": task}, **context))
+    def ask(self, task, connected=False, **context):
+        ctx = self.connected if connected else self.ctx
+        return json.loads(ctx.tools["enclos_ask_person"][0]({**GOOD, "task": task}, **context))
 
     def test_a_board_without_valid_statuses_refuses_only_a_confirmed_ended_hold(self):
         board = self.channel._held.board
@@ -733,21 +737,22 @@ class CreatorAuthorization(unittest.TestCase):
 
     def test_refusal_for_a_task_hermes_cannot_block_says_to_create_a_separate_question(self):
         # Hermes's block_task blocks only a ready or running task. The task's
-        # creator gets the action that works for every other status.
+        # creator, connected, gets the action that works for every other status.
         self.kb.create("unstarted", status="todo")
         self.kb.create("finished", status="done")
         self.kb.create("proposal", status="triage")  # Ordinary triage, not the loop breaker's.
         self.kb.create("checked", status="review")
         for task in ("unstarted", "finished", "proposal", "checked"):
             with self.subTest(task=task):
-                self.assertEqual(self.ask(f"default/{task}")["error"], (
+                self.assertEqual(self.ask(f"default/{task}", connected=True)["error"], (
                     "The task is not held now. No new question was sent. If the person still has to decide, "
                     "create a separate blocked question task and ask on it."))
-                self.assertFalse(self.queue.exists())
+                self.assertFalse(Path(self.channel._asks.path).exists())
+                self.assertEqual(self.channel._loop.called, [])
         # The action works: a separate question created blocked takes the ask,
         # and the original tasks are unchanged.
         self.kb.create_blocked("question")
-        self.assertEqual(self.ask("default/question")["status"], "asked")
+        self.assertEqual(self.ask("default/question", connected=True)["status"], "asked")
         with self.kb.db() as conn:
             self.assertEqual(dict(conn.execute(
                 "SELECT id, status FROM tasks WHERE id IN ('unstarted', 'finished', 'proposal', 'checked')")),
@@ -771,13 +776,14 @@ class CreatorAuthorization(unittest.TestCase):
         self.kb.create("working", status="running")
         for task in ("released", "working"):
             with self.subTest(task=task):
-                self.assertEqual(self.ask(f"default/{task}")["error"], (
+                self.assertEqual(self.ask(f"default/{task}", connected=True)["error"], (
                     "The task is not held now. No new question was sent. If the person still has to decide, "
                     "block the task, then call enclos_ask_person on that hold."))
-                self.assertFalse(self.queue.exists())
+                self.assertFalse(Path(self.channel._asks.path).exists())
+                self.assertEqual(self.channel._loop.called, [])
         # The action works: blocked again, the task takes the ask.
         self.kb.block("released", at=3_000)
-        self.assertEqual(self.ask("default/released")["status"], "asked")
+        self.assertEqual(self.ask("default/released", connected=True)["status"], "asked")
 
     def test_refusal_for_a_loop_hold_the_read_missed_says_to_call_again(self):
         self.kb.create("looped")
@@ -1578,6 +1584,43 @@ class BoardRun(unittest.TestCase):
         self.assertEqual(self.kept(), [])
         # The board is read once per process, not once per call.
         self.assertEqual(self.boards, 1)
+
+    def test_a_worker_asking_on_its_agent_s_task_not_held_is_routed_to_the_responsible_agent(self):
+        # Hermes's kanban_block in a board run takes only the worker's own
+        # card, so neither blocking this task nor a separate blocked question
+        # task is the worker's to do: the responsible agent asks.
+        kb = FakeKanban(Path(self.folder.name))
+        board = held_tasks.Board(kb, kb.connect)
+        kb.create_blocked("released")
+        kb.move("released", "ready", "unblocked")
+        kb.create("working", status="running")
+        kb.create("unstarted", status="todo")
+        kb.create("proposal", status="triage")
+        kb.create("theirs", status="ready", created_by="other")
+        kb.create("looped")
+        kb.loop("looped")
+        ctx = Context()
+        asks.register(ctx, [], lambda: "main", lambda: os.path.join(self.folder.name, "first.sock"), lambda: board)
+
+        def ask(task):
+            return json.loads(ctx.tools["enclos_ask_person"][0]({**GOOD, "task": f"default/{task}"}))["error"]
+
+        with kb.db() as conn:
+            before = list(conn.iterdump())
+        for task in ("released", "working", "unstarted", "proposal"):
+            with self.subTest(task=task):
+                self.assertEqual(ask(task), (
+                    "The task is not held now. No new question was sent. If you are a worker, hand the complete "
+                    "question to the responsible agent without creating a blocked card."))
+        # The other refusals keep their own actions in a worker.
+        self.assertIn("Hand the complete question to the agent that created the task", ask("theirs"))
+        with mock.patch.object(board, "read", return_value=held_tasks.Reading()):
+            self.assertIn("Call enclos_ask_person again", ask("looped"))
+        with kb.db() as conn:
+            self.assertEqual(list(conn.iterdump()), before)
+        self.assertEqual(kb.opened, [])
+        self.assertEqual(self.kept(), [])
+        self.assertFalse(Path(self.main._asks.path).exists())
 
     def test_without_a_board_an_agent_or_a_socket_nothing_is_kept(self):
         ctx = Context()
