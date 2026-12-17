@@ -19,6 +19,12 @@ pub struct Destination {
 }
 
 impl Destination {
+    /// A policy request names one host and port, with 443 implied.
+    pub(crate) fn parse_target(target: &str) -> Option<Destination> {
+        let (host, port) = crate::net::host::split_port(target.trim()).ok()?;
+        Self::parse(host, port).ok()
+    }
+
     pub fn parse(host: &str, port: u16) -> Result<Destination, Reason> {
         let bare = host.trim_start_matches('[').trim_end_matches(']');
         if let Ok(ip) = bare.parse::<IpAddr>() {

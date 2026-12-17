@@ -91,7 +91,7 @@ impl NormalizedAccess {
         }
         // Blocked-IP requests kept arbitrary raw spellings, including expanded
         // IPv6. Their original ids still apply outside the inbox history window.
-        if let Some(destination) = request_destination(&self.0.target)
+        if let Some(destination) = Destination::parse_target(&self.0.target)
             && let Some(ip) = destination.ip
             && matches!(
                 crate::net::addr::classify(ip),
@@ -123,11 +123,6 @@ impl NormalizedAccess {
     pub(super) fn into_access(self) -> Access {
         self.0
     }
-}
-
-fn request_destination(target: &str) -> Option<Destination> {
-    let (host, port) = crate::net::host::split_port(target.trim()).ok()?;
-    Destination::parse(host, port).ok()
 }
 
 /// Why request `a` cannot be closed yet, if it cannot: a failed application
@@ -166,7 +161,7 @@ fn scope_key(engine: &Engine, sandbox: &str, access: &Access) -> Result<String, 
 
 fn diagnostic_access(access: &Access) -> bool {
     access.kind == AccessKind::Network
-        && request_destination(&access.target)
+        && Destination::parse_target(&access.target)
             .is_some_and(|destination| destination.host == crate::probes::POLICY_PROBE_HOST)
 }
 
@@ -233,7 +228,7 @@ pub(super) fn only_probe_events(a: &Approval, (all, ordinary): &Refusals) -> boo
     if !from_the_proxy(a) {
         return false;
     }
-    let Some(target) = request_destination(&a.access.target) else {
+    let Some(target) = Destination::parse_target(&a.access.target) else {
         return false;
     };
     let matches = |d: &DeniedDestination| {
@@ -310,15 +305,21 @@ impl Hub {
     ) -> Result<(), String> {
         let sandbox = agent.split('/').next().unwrap_or(agent);
         let access = normalized.as_access();
-        // An agent asking to write or read where its sandbox already may is
-        // told so at once: the person could not approve it, and would only
-        // see a request to close (#456).
-        if agent.contains('/')
-            && matches!(access.kind, AccessKind::Write | AccessKind::Read)
+        let engine = self.engine(crate::state::Wait::Background);
+        let explicit = agent.contains('/');
+        let permanent = sandbox
+            .parse::<SandboxName>()
+            .ok()
+            .and_then(|name| engine.permanent_access_refusal(&name, access));
+        if explicit && let Some(reason) = permanent {
+            return Err(reason);
+        }
+        let reject = |reason| if explicit { Err(reason) } else { Ok(()) };
+        // Answer explicit requests that active policy already covers before
+        // storing or notifying. Proxy refusals follow their own collection rules.
+        if explicit
             && let Ok(name) = sandbox.parse::<SandboxName>()
-            && let Ok(Some(told)) =
-                Engine::open(self.layout.clone(), crate::state::Wait::Background)
-                    .already_allowed(&name, access)
+            && let Ok(Some(told)) = engine.already_allowed(&name, access)
         {
             return Err(told);
         }
@@ -334,6 +335,9 @@ impl Hub {
             })
             .cloned()
         {
+            if let Some(reason) = permanent {
+                return reject(reason);
+            }
             // An authenticated agent's explicit request must not be mistaken for a probe.
             if existing.state == "pending" && existing.agent.is_empty() && agent.contains('/') {
                 existing.agent = agent.into();
@@ -358,11 +362,12 @@ impl Hub {
             }
             return Ok(());
         }
-        if open
-            .iter()
-            .filter(|a| a.sandbox == sandbox && a.state == "pending")
-            .count()
-            >= MAX_PENDING
+        if permanent.is_none()
+            && open
+                .iter()
+                .filter(|a| a.sandbox == sandbox && a.state == "pending")
+                .count()
+                >= MAX_PENDING
         {
             // A proxy refusal waits for the next collection; an agent is told.
             return if agent.contains('/') {
@@ -373,7 +378,6 @@ impl Hub {
                 Ok(())
             };
         }
-        let engine = self.engine(crate::state::Wait::Background);
         let mut key = scope_key(&engine, sandbox, access)?;
         // Decided or closed under this policy: not asked again until it
         // changes. An agent is told so, not left waiting for a request
@@ -424,6 +428,9 @@ impl Hub {
         let reopen = reopened_access.is_some();
         if let Some(old) = old.filter(|_| !reopen) {
             return known(&old.state);
+        }
+        if let Some(reason) = permanent {
+            return reject(reason);
         }
         let mut a = Approval {
             request: key,

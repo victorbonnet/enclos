@@ -203,7 +203,7 @@ fn a_voice_clip_reaches_a_plugin_that_names_voice_and_its_words_and_reply_come_b
     assert_eq!(echo.attachments[0].mime, "audio/wav");
     // Trimmed, kept once: the second report is dropped
     assert_eq!(heard, (echo.seq, "What is the weather?".to_owned()));
-    assert!(reply.spoken && reply.text == "Sunny.");
+    assert!(reply.spoken && reply.text == "Sunny.", "{reply:?}");
     assert_eq!(reply.attachments.len(), 1);
     assert_eq!(reply.attachments[0].mime, "audio/mpeg");
     // The plugin got it marked spoken, with the clip's bytes, unsigned

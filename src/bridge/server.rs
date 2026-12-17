@@ -2216,44 +2216,49 @@ impl Hub {
                             },
                         );
                     }
-                    // A tool the agent runs, for one of its own agent's
-                    // conversations: passed on live, not kept.
                     FromPlugin::ApprovalRequest {
                         conversation,
                         access,
                         action,
+                        reply,
                     } => {
                         // The endpoint, not the plugin's text, names its sandbox and agent.
                         let id = conversation.as_str();
-                        if approvals::speaks_in(&store, &agent, id) {
-                            // Refused or not, the plugin is answered, so its outbox
-                            // does not send the same request again forever, and its
-                            // tool tells the agent why.
-                            if let Err(e) =
-                                hub.request_access(&store, &agent, Some(id), access, &action)
-                            {
-                                eprintln!("enclos app: {agent}'s policy request: {e}");
-                                let _ = acks.send(FromBridge::Error(
-                                    enclos_protocol::plugin::ErrorBody {
-                                        of: Some(message.id.clone()),
-                                        code: enclos_protocol::plugin::ErrorCode::NotAllowed,
-                                        message: e,
-                                    },
-                                ));
-                            }
-                            let _ = acks.send(FromBridge::Ack { of: message.id });
+                        let result = if approvals::speaks_in(&store, &agent, id) {
+                            hub.request_access(&store, &agent, Some(id), access, &action)
+                                .inspect_err(|e| {
+                                    eprintln!("enclos app: {agent}'s policy request: {e}")
+                                })
                         } else {
+                            Err("A policy request must name a conversation of this agent.".into())
+                        };
+                        if reply {
+                            use enclos_protocol::plugin::ApprovalOutcome;
+                            let outcome = match result {
+                                Ok(()) => ApprovalOutcome::Pending,
+                                Err(reason) => ApprovalOutcome::Rejected {
+                                    reason: enclos_protocol::visible::stripped(&reason, false)
+                                        .chars()
+                                        .take(512)
+                                        .collect(),
+                                },
+                            };
+                            let _ = acks.send(FromBridge::ApprovalResult {
+                                of: message.id.clone(),
+                                outcome,
+                            });
+                        } else if let Err(reason) = result {
                             let _ =
                                 acks.send(FromBridge::Error(enclos_protocol::plugin::ErrorBody {
                                     of: Some(message.id.clone()),
                                     code: enclos_protocol::plugin::ErrorCode::NotAllowed,
-                                    message:
-                                        "A policy request must name a conversation of this agent."
-                                            .into(),
+                                    message: reason,
                                 }));
-                            let _ = acks.send(FromBridge::Ack { of: message.id });
                         }
+                        // The receipt retires the durable outbox entry independently of intake.
+                        let _ = acks.send(FromBridge::Ack { of: message.id });
                     }
+                    // A tool the agent runs, for one of its own conversations.
                     FromPlugin::Tool(step) => {
                         if let Some((owner, step)) = tool_step(&store, &agent, step) {
                             hub.deliver(&owner, ToDevice::Tool(step));
@@ -12149,6 +12154,148 @@ printf '%s\n' '{"sandbox":"lab","runtime":"hermes","installed":true,"login":"enc
                 && error.code == ErrorCode::Conflict)
         );
         assert_eq!(current(), replacement_hold);
+    }
+
+    #[test]
+    fn held_attachment_replay_after_commit_preserves_the_answer() {
+        check_held_attachment_replay(true);
+    }
+
+    #[test]
+    fn held_attachment_replay_before_commit_refuses_and_preserves_the_prior_answer() {
+        check_held_attachment_replay(false);
+    }
+
+    fn check_held_attachment_replay(committed: bool) {
+        use enclos_protocol::held_task::{
+            DecisionOwner, HeldTaskAsk, HeldTaskAttachmentSnapshot, HeldTaskFile, HoldEpisode,
+            HoldSnapshot,
+        };
+
+        let folder = tempfile::tempdir().unwrap();
+        let home = folder.path().join(".enclos-app");
+        let inbox = home.join("media");
+        std::fs::create_dir_all(&inbox).unwrap();
+        std::fs::write(inbox.join("draft.txt"), "Draft").unwrap();
+        let bridge = bridge(&home);
+        let store = Store::open(&bridge.store).unwrap();
+        store.set_host(PERSON).unwrap();
+        let (connected, connection) = std::sync::mpsc::channel();
+        plugin_with_capabilities(
+            &bridge.socket,
+            vec![
+                Capability::HeldTasks,
+                Capability::HeldTaskDecisions,
+                Capability::HoldEpisodes,
+                Capability::HeldTaskAttachmentsV1,
+            ],
+            move |reader, writer| connected.send((reader, writer)).unwrap(),
+        );
+        let receive = || {
+            let (reader, writer) = connection.recv_timeout(Duration::from_secs(5)).unwrap();
+            reader
+                .get_ref()
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            (reader, writer)
+        };
+        bridge.hub.plugin("lab/main").unwrap();
+        let (mut reports, mut writer) = receive();
+        let mut task = held_task_fixture("t_replay", "Review draft");
+        task.decision_owner = Some(DecisionOwner::Person);
+        task.episode = Some(Ok(HoldEpisode {
+            id: task.revision.clone(),
+            started_at: now(),
+            reminder_eligible: false,
+        }));
+        task.ask = Some(HeldTaskAsk {
+            decision: "Keep the first draft?".into(),
+            blocked: String::new(),
+            choices: vec!["Keep".into(), "Revise".into()],
+            recommended: None,
+            settled: false,
+            asked: Some(1),
+            attachments: vec![],
+        });
+        let snapshot = |revision, tasks| HoldSnapshot {
+            revision,
+            observed_at: now(),
+            truncated: false,
+            tasks,
+        };
+        report_held_sync_tasks(
+            &mut writer,
+            "base",
+            FromPlugin::HeldTaskSnapshot(snapshot(1, vec![task.clone()])),
+        );
+        expect_held_sync_report_ack(&mut reports, "base");
+        let mut replacement = task.clone();
+        let ask = replacement.ask.as_mut().unwrap();
+        ask.asked = Some(2);
+        ask.decision = "Use the revised draft?".into();
+        let submission = HeldTaskAttachmentSnapshot {
+            base_revision: 1,
+            task: task.task.clone(),
+            files: vec![HeldTaskFile::Ready(OutAttachment {
+                file: "draft.txt".into(),
+                mime: "text/plain".into(),
+                name: "draft.txt".into(),
+                size: 5,
+            })],
+            snapshot: snapshot(2, vec![replacement]),
+        };
+        let report = |writer: &mut UnixStream| {
+            report_held_sync_tasks(
+                writer,
+                "same-request",
+                FromPlugin::HeldTaskAttachments(submission.clone()),
+            );
+        };
+        let current = || {
+            store
+                .held_task("lab/main", task.task.as_str())
+                .unwrap()
+                .unwrap()
+        };
+        if committed {
+            report(&mut writer);
+            expect_held_sync_report_ack(&mut reports, "same-request");
+        }
+        store
+            .answer_held_task(
+                "lab/main",
+                task.task.as_str(),
+                current().info.revision,
+                "Keep",
+            )
+            .unwrap()
+            .unwrap();
+        let before = current();
+        let stored = || store.held_report("lab/main", task.task.as_str()).unwrap();
+        let before_body = serde_json::to_value(stored()).unwrap();
+        assert_eq!(
+            stored().ask.unwrap().attachments.len(),
+            usize::from(committed)
+        );
+        writer.shutdown(std::net::Shutdown::Both).unwrap();
+        let (mut reports, mut writer) = receive();
+        // A replay must settle without copying, even if the staged source is gone.
+        std::fs::remove_file(inbox.join("draft.txt")).unwrap();
+        report(&mut writer);
+        if committed {
+            expect_held_sync_report_ack(&mut reports, "same-request");
+        } else {
+            let mut line = Vec::new();
+            reports.read_until(b'\n', &mut line).unwrap();
+            assert!(matches!(
+                decode_from_bridge(&line).unwrap().body,
+                FromBridge::Error(error)
+                    if error.of.as_ref().is_some_and(|id| id.as_str() == "same-request")
+                        && error.code == ErrorCode::Conflict
+            ));
+        }
+        assert_eq!(current(), before);
+        assert_eq!(serde_json::to_value(stored()).unwrap(), before_body);
     }
 
     #[test]

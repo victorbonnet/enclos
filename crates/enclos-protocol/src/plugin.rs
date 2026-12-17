@@ -108,6 +108,13 @@ pub enum FromBridge {
     /// Current active grants, refreshed at connect and after a policy decision.
     #[serde(rename = "policy.context")]
     PolicyContext { text: String },
+    /// The bridge's intake result, with no authority to grant access.
+    #[serde(rename = "approval.result")]
+    ApprovalResult {
+        of: MessageId,
+        #[serde(flatten)]
+        outcome: ApprovalOutcome,
+    },
     /// A person's message to the agent.
     #[serde(rename = "message.in")]
     MessageIn {
@@ -180,6 +187,7 @@ pub const FROM_BRIDGE_TYPES: &[&str] = &[
     "routine.request",
     "model.request",
     "policy.context",
+    "approval.result",
     "hello",
     "message.in",
     "message.part",
@@ -189,6 +197,16 @@ pub const FROM_BRIDGE_TYPES: &[&str] = &[
     "ack",
     "error",
 ];
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ApprovalOutcome {
+    Pending,
+    Rejected {
+        #[serde(deserialize_with = "line")]
+        reason: String,
+    },
+}
 
 /// What a plugin sends to the bridge.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -249,6 +267,8 @@ pub enum FromPlugin {
         conversation: ConversationId,
         access: crate::approval::Access,
         action: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        reply: bool,
     },
     /// What the agent says.
     #[serde(rename = "message.out")]

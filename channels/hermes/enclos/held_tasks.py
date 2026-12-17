@@ -78,6 +78,9 @@ RESUME = "Runs it again with a fresh retry budget."
 # resume, and this plugin answers one that reaches it `unsupported` without
 # opening Hermes's writer (`Board.resume`).
 NOT_RESUMABLE = "Decide on the agent's task board."
+# How the bridge words a person's answer to a held task, as their message
+# (docs/protocol.md, Held tasks, Answer).
+ANSWER_PREFIX = "About held task "
 # The bridge's own bounds (`HeldTask::normalized`), kept here too so a list
 # stays far below a message's 1 MiB whatever the board holds.
 MAX_TITLE_CHARS = 200
@@ -161,6 +164,11 @@ class HeldTaskError(Exception):
     def __init__(self, code: str, message: str):
         super().__init__(message)
         self.code = code
+
+
+def is_answer(text: Any) -> bool:
+    """Whether a person's message is worded as their answer to a held task (`ANSWER_PREFIX`)."""
+    return isinstance(text, str) and text.startswith(ANSWER_PREFIX)
 
 
 def _columns(schema: str, table: str) -> set[str]:

@@ -99,16 +99,30 @@ latest_tag() {
 }
 
 # Detect leftover artifacts from a previous or interrupted installation in the
-# target bin directory before creating any files.
-interrupted_install() {
+# target bin directory before creating any files. It runs in a subshell so it
+# can set its own matching options: a shell started with SHELLOPTS, BASHOPTS
+# or GLOBIGNORE in its environment would otherwise skip a staging folder
+# (noglob) or abort when there is none (failglob). Matching reads the folder,
+# so it also finds a symbolic link whose target is gone.
+#
+# Returns 0 when the folder holds none, 2 when it holds one, and 3 when the
+# check cannot be completed: an existing folder this user cannot list and
+# search would match nothing, yet may hold a staging folder. Callers treat
+# any status but 0 as a refusal.
+interrupted_install() (
   local bin="$1/bin" path
+  if [ -d "$bin" ] && { [ ! -r "$bin" ] || [ ! -x "$bin" ]; }; then return 3; fi
+  set +o noglob
+  shopt -u failglob nocaseglob
+  shopt -s nullglob
+  unset GLOBIGNORE
   local -a paths=("$bin/enclos.previous" "$bin"/.enclos-install.??????)
 
   for path in "${paths[@]}"; do
-    if [ -e "$path" ] || [ -L "$path" ]; then return 0; fi
+    if [ -e "$path" ] || [ -L "$path" ]; then return 2; fi
   done
-  return 1
-}
+  return 0
+)
 
 # Capture installation evidence before creating any files. See src/layout.rs
 # for the state paths. Defaults also count when an earlier shell used them
@@ -117,7 +131,6 @@ existing_install() {
   local bin="$1/bin" system="$2" path
   local -a paths=("$bin/enclos")
 
-  if interrupted_install "$1"; then return 0; fi
   if command -v enclos >/dev/null 2>&1; then return 0; fi
   case "${ENCLOS_HOME:-}" in /*) paths+=("$ENCLOS_HOME") ;; esac
   if [ "$system" = Darwin ]; then
@@ -190,7 +203,7 @@ install_latest() {
 }
 
 main() {
-  local prefix="${HOME:?HOME must be set}/.local" system macos machine systemd="" found existing=0 interrupted=0
+  local prefix="${HOME:?HOME must be set}/.local" system macos machine systemd="" found existing=0 leftovers
 
   while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -208,6 +221,18 @@ main() {
     *) fail "--prefix must be an absolute path." ;;
   esac
   [ -n "$prefix" ] || fail "Do not install into the filesystem root."
+
+  leftovers=0
+  interrupted_install "$prefix" || leftovers=$?
+  case "$leftovers" in
+    0) ;;
+    2) fail "Leftover artifacts from a previous or interrupted install were found in $prefix/bin.
+Leave all Enclos files and running processes untouched and open an issue for help:
+  $repository/issues/new" ;;
+    *) fail "Could not complete the check for leftover artifacts from a previous or interrupted install: $prefix/bin cannot be listed or searched. Nothing was installed.
+Leave all Enclos files and running processes untouched and open an issue for help:
+  $repository/issues/new" ;;
+  esac
 
   system=$(uname -s)
   case "$system" in
@@ -248,19 +273,13 @@ main() {
   trap 'exit 130' INT
   trap 'exit 143' TERM
 
-  if interrupted_install "$prefix"; then
-    interrupted=1
-  fi
-  if [ "$interrupted" -eq 1 ] || existing_install "$prefix" "$system"; then
+  if existing_install "$prefix" "$system"; then
     existing=1
   fi
   install_latest "$prefix"
 
   if [ "$existing" -eq 1 ]; then
     printf '\nExisting enclos installation detected.\n'
-  fi
-  if [ "$interrupted" -eq 1 ]; then
-    printf 'Leftover artifacts from a previous or interrupted install were found in %s/bin and left untouched.\n' "$prefix"
   fi
   printf '\nInstalled enclos in %s/bin.\n' "$prefix"
   case ":$PATH:" in
@@ -275,9 +294,6 @@ main() {
   if [ -n "$systemd" ]; then warn "$systemd"; fi
   if [ "$existing" -eq 1 ]; then
     printf '\nFollow the upgrade steps before starting sandboxes or the app bridge:\n  %s/blob/main/docs/release-notes/0.6.0.md#upgrading\n' "$repository"
-    if [ "$interrupted" -eq 1 ]; then
-      printf 'If you are unsure whether an earlier install or migration completed, stop, leave all enclos files and running processes untouched, and open an issue for help:\n  %s/issues/new\n' "$repository"
-    fi
   elif [ "$system" = Linux ]; then
     printf '\nNext, with the bubblewrap package installed:\n  enclos init\n  enclos doctor\n  enclos sandbox create lab --backend bubblewrap --template assistant\n'
     printf 'What Linux needs: %s/blob/main/docs/getting-started.md#linux-requirements\n' "$repository"

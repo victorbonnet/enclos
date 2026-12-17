@@ -11,6 +11,7 @@ const MAX_OUTBOX = 1000;
 const MAX_RECEIPTS = 10000;
 const MAX_ROUTES = 4096;
 const MAX_INFLIGHT = 8;
+const APPROVAL_RESULT_TIMEOUT_MS = 2000;
 
 function privateFolder(folder) {
   fs.mkdirSync(folder, { recursive: true, mode: 0o700 });
@@ -65,6 +66,7 @@ export class ChannelTransport {
     this.voice = voice;
     this.passedParts = undefined;
     this.inflight = new Map();
+    this.approvalWaiters = new Map();
     this.peer = null;
     this.server = null;
     this.closed = false;
@@ -216,6 +218,23 @@ export class ChannelTransport {
     return outgoing.id;
   }
 
+  async requestApproval(request, timeoutMs = APPROVAL_RESULT_TIMEOUT_MS) {
+    const peer = this.peer;
+    if (this.approvalWaiters.size >= MAX_OUTBOX) throw new Error('too many pending approval results');
+    this.enqueue(request);
+    if (!peer?.authenticated || peer.destroyed) return { status: 'unconfirmed' };
+    // Socket data callbacks run after this synchronous enqueue and registration.
+    return new Promise(resolve => {
+      const finish = (outcome = { status: 'unconfirmed' }) => {
+        clearTimeout(timer);
+        this.approvalWaiters.delete(request.id);
+        resolve(outcome);
+      };
+      const timer = setTimeout(finish, timeoutMs);
+      this.approvalWaiters.set(request.id, finish);
+    });
+  }
+
   write(value, peer = this.peer) {
     if (!peer || peer.destroyed || !peer.authenticated) return false;
     try {
@@ -266,6 +285,7 @@ export class ChannelTransport {
       // A clip whose bytes had not all come is dropped: the bridge sends the
       // whole message again.
       this.voice?.clips.drop();
+      for (const finish of this.approvalWaiters.values()) finish();
     });
     peer.on('data', bytes => {
       buffered = Buffer.concat([buffered, bytes]);
@@ -310,7 +330,17 @@ export class ChannelTransport {
     }
   }
 
+  settleApprovalWaiter(id, outcome) {
+    if (typeof id !== 'string' || !this.approvalWaiters.has(id)) return;
+    const finish = this.approvalWaiters.get(id);
+    if (typeof finish === 'function') finish(outcome);
+  }
+
   receive(incoming, peer) {
+    if (incoming.type === 'approval.result') {
+      if (peer === this.peer) this.settleApprovalWaiter(incoming.of, incoming);
+      return;
+    }
     if (incoming.type === 'ack') {
       const index = this.state.outbox.findIndex(p => p.id === incoming.of);
       if (index >= 0) {
@@ -319,7 +349,12 @@ export class ChannelTransport {
       }
       return;
     }
-    if (incoming.type === 'error') return;
+    if (incoming.type === 'error') {
+      if (peer === this.peer && incoming.code === 'not_allowed') {
+        this.settleApprovalWaiter(incoming.of, { status: 'rejected', reason: incoming.message });
+      }
+      return;
+    }
     if (incoming.type === 'message.part') return this.receivePart(incoming, peer);
     if (incoming.type === 'message.in' && (incoming.files != null || incoming.spoken === true)) return this.receiveSpoken(incoming, peer);
     if (incoming.type !== 'message.in') {

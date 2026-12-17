@@ -194,6 +194,27 @@ fn assert_round_trip<B: serde::Serialize>(name: &str, fixture: &str, message: &E
 }
 
 #[test]
+fn approval_request_reply_is_optional_and_results_round_trip() {
+    let legacy = r#"{"v":1,"id":"request","type":"approval.request","conversation":"c","access":{"kind":"network","target":"example.com","private":false},"action":"Fetch"}"#;
+    let opted_in = legacy.replace(r#""action":"Fetch""#, r#""action":"Fetch","reply":true"#);
+    for (fixture, expected) in [(legacy, false), (&opted_in, true)] {
+        let message = decode_from_plugin(fixture.as_bytes()).unwrap();
+        assert!(
+            matches!(message.body, FromPlugin::ApprovalRequest { reply, .. } if reply == expected)
+        );
+        assert_round_trip("approval.request", fixture, &message);
+    }
+
+    for fixture in [
+        r#"{"v":1,"id":"result","type":"approval.result","of":"request","status":"pending"}"#,
+        r#"{"v":1,"id":"result","type":"approval.result","of":"request","status":"rejected","reason":"Invalid target"}"#,
+    ] {
+        let message = decode_from_bridge(fixture.as_bytes()).unwrap();
+        assert_round_trip("approval.result", fixture, &message);
+    }
+}
+
+#[test]
 fn every_fixture_from_the_bridge_round_trips() {
     for (name, fixture) in FROM_BRIDGE {
         let message =

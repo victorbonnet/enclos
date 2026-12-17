@@ -2123,6 +2123,17 @@ class AdapterStopsPastAStalledBridge(StoppingAdapterFixture):
     are in the outbox: each is written once, the notice is sent once, nothing is decided
     again, and the outbox keeps both for the next connection."""
 
+    async def test_disconnect_without_a_socket_path_still_closes_the_bridge(self):
+        bridge = StallingBridge(lambda frame: False)
+        adapter = self.stopping_adapter(bridge, 0.0)
+        self.assertIsNone(adapter._path)
+
+        await self.assert_stops(adapter, bridge)
+
+        self.assertTrue(bridge.closed)
+        self.assertIsNone(adapter._bridge)
+        adapter._mark_disconnected.assert_called_once()
+
     async def watcher_held(self, stalls, stop_seconds=0.0):
         """A card whose app decision Hermes's resolver raised on, then whose queue stays
         unreadable past its grace: its watcher closes it cancelled and owes its notice,
