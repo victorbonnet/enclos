@@ -1631,8 +1631,12 @@ _WORKER_ROUTE = "If you are a worker, hand the complete question to the responsi
 # question to the person. Who may ask does not change: only the task's creator
 # can ask on its original card, and only while it is held.
 _NOT_HELD = "The task is not held now."
-_NOT_HELD_ACTION = "If the person still has to decide, block the task, then call enclos_ask_person on that hold."
+_NOT_HELD_ACTION = ("If the person still has to decide, call kanban_block on the task with kind=\"needs_input\", "
+                    "then call enclos_ask_person on that hold.")
 _SEPARATE_QUESTION_ACTION = "If the person still has to decide, create a separate blocked question task and ask on it."
+# The action names `needs_input`: Hermes's `kanban_block` refuses a goal-mode
+# task any kind but `needs_input` or `dependency`, and a `dependency` block with
+# an open parent moves the task to todo, where it is still not held.
 # Hermes's `block_task` blocks only a task in one of these statuses. Any other
 # task not held (todo, scheduled, review, done, archived, or triage not from
 # the loop breaker) cannot be blocked, so the question goes on a separate task.

@@ -778,12 +778,19 @@ class CreatorAuthorization(unittest.TestCase):
             with self.subTest(task=task):
                 self.assertEqual(self.ask(f"default/{task}", connected=True)["error"], (
                     "The task is not held now. No new question was sent. If the person still has to decide, "
-                    "block the task, then call enclos_ask_person on that hold."))
+                    "call kanban_block on the task with kind=\"needs_input\", then call enclos_ask_person "
+                    "on that hold."))
                 self.assertFalse(Path(self.channel._asks.path).exists())
                 self.assertEqual(self.channel._loop.called, [])
-        # The action works: blocked again, the task takes the ask.
-        self.kb.block("released", at=3_000)
-        self.assertEqual(self.ask("default/released", connected=True)["status"], "asked")
+        # The action works: blocked as Hermes's kanban_block records kind
+        # "needs_input" (the kind it also accepts on a goal-mode task, and one
+        # that stays blocked rather than waiting in todo), each task takes the ask.
+        self.kb.block("released", reason="Which client?", kind="needs_input", at=3_000)
+        self.kb.hold("working", payload={"reason": "Which region?", "kind": "needs_input", "recurrences": 1,
+                                         "source_status": "running"}, at=3_000)
+        for task in ("released", "working"):
+            with self.subTest(task=task):
+                self.assertEqual(self.ask(f"default/{task}", connected=True)["status"], "asked")
 
     def test_refusal_for_a_loop_hold_the_read_missed_says_to_call_again(self):
         self.kb.create("looped")
