@@ -117,7 +117,6 @@ existing_install() {
   local bin="$1/bin" system="$2" path
   local -a paths=("$bin/enclos")
 
-  if interrupted_install "$1"; then return 0; fi
   if command -v enclos >/dev/null 2>&1; then return 0; fi
   case "${ENCLOS_HOME:-}" in /*) paths+=("$ENCLOS_HOME") ;; esac
   if [ "$system" = Darwin ]; then
@@ -190,7 +189,7 @@ install_latest() {
 }
 
 main() {
-  local prefix="${HOME:?HOME must be set}/.local" system macos machine systemd="" found existing=0 interrupted=0
+  local prefix="${HOME:?HOME must be set}/.local" system macos machine systemd="" found existing=0
 
   while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -208,6 +207,12 @@ main() {
     *) fail "--prefix must be an absolute path." ;;
   esac
   [ -n "$prefix" ] || fail "Do not install into the filesystem root."
+
+  if interrupted_install "$prefix"; then
+    fail "Leftover artifacts from a previous or interrupted install were found in $prefix/bin.
+Leave all Enclos files and running processes untouched and open an issue for help:
+  $repository/issues/new"
+  fi
 
   system=$(uname -s)
   case "$system" in
@@ -248,19 +253,13 @@ main() {
   trap 'exit 130' INT
   trap 'exit 143' TERM
 
-  if interrupted_install "$prefix"; then
-    interrupted=1
-  fi
-  if [ "$interrupted" -eq 1 ] || existing_install "$prefix" "$system"; then
+  if existing_install "$prefix" "$system"; then
     existing=1
   fi
   install_latest "$prefix"
 
   if [ "$existing" -eq 1 ]; then
     printf '\nExisting enclos installation detected.\n'
-  fi
-  if [ "$interrupted" -eq 1 ]; then
-    printf 'Leftover artifacts from a previous or interrupted install were found in %s/bin and left untouched.\n' "$prefix"
   fi
   printf '\nInstalled enclos in %s/bin.\n' "$prefix"
   case ":$PATH:" in
@@ -275,9 +274,6 @@ main() {
   if [ -n "$systemd" ]; then warn "$systemd"; fi
   if [ "$existing" -eq 1 ]; then
     printf '\nFollow the upgrade steps before starting sandboxes or the app bridge:\n  %s/blob/main/docs/release-notes/0.6.0.md#upgrading\n' "$repository"
-    if [ "$interrupted" -eq 1 ]; then
-      printf 'If you are unsure whether an earlier install or migration completed, stop, leave all enclos files and running processes untouched, and open an issue for help:\n  %s/issues/new\n' "$repository"
-    fi
   elif [ "$system" = Linux ]; then
     printf '\nNext, with the bubblewrap package installed:\n  enclos init\n  enclos doctor\n  enclos sandbox create lab --backend bubblewrap --template assistant\n'
     printf 'What Linux needs: %s/blob/main/docs/getting-started.md#linux-requirements\n' "$repository"
