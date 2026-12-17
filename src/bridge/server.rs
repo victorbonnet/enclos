@@ -2406,6 +2406,7 @@ impl Hub {
             whole.task_event.as_ref(),
             whole.routine.as_ref(),
             whole.voice.as_ref(),
+            whole.spoken,
         ) {
             Ok(Some(seqs)) => seqs,
             // Stored meanwhile, with copies of its own: the plugin's are
@@ -2435,23 +2436,9 @@ impl Hub {
             }
             t.release();
         }
-        // Marked after it is stored, and only with its audio kept: not
-        // marked (no audio, a write that failed, a crash between the two),
-        // a spoken reply is shown as the message it also is, and is still
-        // delivered.
-        let spoken = whole.spoken
-            && !stored.is_empty()
-            && pieces.first().is_some_and(|(first, _)| {
-                store
-                    .mark_spoken(first)
-                    .inspect_err(|e| {
-                        eprintln!(
-                            "enclos app: {}: a spoken reply is not marked as one: {e}",
-                            whole.agent
-                        )
-                    })
-                    .is_ok()
-            });
+        // Marked as it is stored, and only with its audio kept: without it, a
+        // spoken reply is shown as the message it also is.
+        let spoken = whole.spoken && !stored.is_empty();
         let last = seqs.last().copied();
         let mut files: Vec<Attachment> = stored.into_iter().map(attachment_info).collect();
         if let Some(owner) = store.owner(conversation).map_err(|e| e.to_string())? {
@@ -7467,6 +7454,7 @@ mod connection_end_tests {
                 Some(&event),
                 None,
                 None,
+                false,
             )
             .unwrap()
             .unwrap()[0];
@@ -7518,6 +7506,7 @@ mod connection_end_tests {
                 Some(&event),
                 None,
                 None,
+                false,
             )
             .unwrap()
             .unwrap()[0];

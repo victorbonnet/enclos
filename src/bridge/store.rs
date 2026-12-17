@@ -2373,12 +2373,14 @@ impl Store {
             None,
             None,
             None,
+            false,
         )
     }
 
     /// As [`Store::add_pieces_with_replies`], with a runtime's task event
     /// (ADR 0071), the routine whose result it is and the voice conversation
-    /// it answers in kept on each piece.
+    /// it answers in kept on each piece; one `spoken` is marked on the piece
+    /// that carries its audio, when it has any.
     #[allow(clippy::too_many_arguments)]
     pub fn add_agent_pieces(
         &self,
@@ -2391,6 +2393,7 @@ impl Store {
         task_event: Option<&enclos_protocol::task_event::TaskEvent>,
         routine: Option<&enclos_protocol::routine::RoutineRef>,
         voice: Option<&VoiceConversation>,
+        spoken: bool,
     ) -> rusqlite::Result<Option<Vec<i64>>> {
         let transaction = self.db.unchecked_transaction()?;
         let mut seqs = Vec::new();
@@ -2404,6 +2407,11 @@ impl Store {
         if let Some((first, _)) = pieces.first() {
             for file in files {
                 self.add_attachment(file, first)?;
+            }
+            // In this transaction: a device reading between two writes would
+            // get the reply unmarked, and not play it.
+            if spoken && !files.is_empty() {
+                self.mark_spoken(first)?;
             }
         }
         if let Some(event) = task_event {
@@ -2647,7 +2655,7 @@ impl Store {
     }
 
     /// Marks stored message `id` as part of a spoken turn.
-    pub fn mark_spoken(&self, id: &str) -> rusqlite::Result<()> {
+    fn mark_spoken(&self, id: &str) -> rusqlite::Result<()> {
         self.db
             .execute("UPDATE messages SET spoken=1 WHERE id=?1", params![id])
             .map(|_| ())
@@ -4065,6 +4073,7 @@ mod tests {
                 Some(&event),
                 None,
                 None,
+                false,
             )
             .unwrap();
         assert_eq!(
