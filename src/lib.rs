@@ -32,6 +32,7 @@ pub mod relay;
 pub mod runtime;
 pub mod secrets;
 pub mod service;
+pub mod signals;
 pub mod state;
 #[cfg(test)]
 mod test_ports;
