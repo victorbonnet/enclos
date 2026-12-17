@@ -5,6 +5,7 @@
 use super::*;
 use enclos_protocol::incoming::{Begin, IncomingFile, Part, PartData};
 use enclos_protocol::plugin::OutAttachment;
+use enclos_protocol::{VoiceId, voice::VoiceConversation};
 
 const CLIP: &[u8] = b"RIFF\x24\x00\x00\x00WAVEfmt ";
 
@@ -138,6 +139,7 @@ fn say_clip(device: &mut PhoneLink, id: &str, conversation: &str) {
             text: String::new(),
             files: vec![clip()],
             spoken: true,
+            voice: None,
         }),
     );
 }
@@ -250,6 +252,7 @@ fn spoken_words_sent_again_are_not_refused_as_new_when_the_plugin_is_gone() {
         conversation: ConversationId::new("c-1").unwrap(),
         text: "Catch me up.".into(),
         spoken: true,
+        voice: None,
     };
     device.send("m-1", words());
     assert!(eventually(|| got.lock().unwrap().len() == 1));
@@ -292,6 +295,7 @@ fn a_plugin_that_does_not_name_voice_or_a_group_is_sent_no_spoken_turn() {
         conversation: ConversationId::new(conversation).unwrap(),
         text: "Catch me up.".into(),
         spoken: true,
+        voice: None,
     };
     device.send("m-2", words("c-1"));
     assert_eq!(answer_to(&mut device, "m-2"), Some(ErrorCode::Unsupported));
@@ -316,6 +320,7 @@ fn words_to_answer_aloud_go_as_a_spoken_message_without_a_file_and_unsigned() {
             conversation: ConversationId::new("c-1").unwrap(),
             text: "Catch me up.".into(),
             spoken: true,
+            voice: None,
         },
     );
     assert!(eventually(|| got.lock().unwrap().len() == 1));
@@ -332,6 +337,7 @@ fn words_to_answer_aloud_go_as_a_spoken_message_without_a_file_and_unsigned() {
             conversation: ConversationId::new("c-1").unwrap(),
             text: "typed".into(),
             spoken: false,
+            voice: None,
         },
     );
     assert!(eventually(|| got.lock().unwrap().len() == 2));
@@ -349,4 +355,93 @@ fn words_to_answer_aloud_go_as_a_spoken_message_without_a_file_and_unsigned() {
 fn a_voice_clip_is_refused_in_a_message_that_is_not_spoken() {
     let line = br#"{"v":1,"id":"m-1","type":"message.begin","conversation":"c-1","text":"listen","files":[{"name":"turn.wav","mime":"audio/wav","size":4}]}"#;
     assert!(enclos_protocol::device::decode_from_device(line).is_err());
+}
+
+fn voice(summary: bool) -> Option<VoiceConversation> {
+    Some(VoiceConversation {
+        id: VoiceId::new("v-1").unwrap(),
+        summary,
+    })
+}
+
+#[test]
+fn what_answers_a_turn_of_a_voice_conversation_is_part_of_it_and_nothing_else_is() {
+    let folder = tempfile::tempdir().unwrap();
+    let media = folder.path().join("home/.enclos-app/media");
+    std::fs::create_dir_all(&media).unwrap();
+    std::fs::write(media.join("reply.mp3"), b"audio").unwrap();
+    let (_got, _bridge, mut device) = ready(folder.path(), true, Answers::HeardAndReply);
+    device.send(
+        "m-1",
+        FromDevice::MessageBegin(Begin {
+            conversation: ConversationId::new("c-1").unwrap(),
+            text: String::new(),
+            files: vec![clip()],
+            spoken: true,
+            voice: voice(false),
+        }),
+    );
+    send_clip(&mut device, "m-1");
+    let mut live = Vec::new();
+    while live.len() < 2 {
+        if let ToDevice::Message(m) = device.receive().expect("closed") {
+            live.push((m.kind, m.voice));
+        }
+    }
+    assert!(live.iter().all(|(_, v)| *v == voice(false)), "{live:?}");
+    // The same after a sync; a turn outside of any has none, nor has its answer
+    say_clip(&mut device, "m-2", "c-1");
+    send_clip(&mut device, "m-2");
+    assert_eq!(answer_to(&mut device, "m-2"), None);
+    assert!(eventually(|| synced(&mut device, 0).0.len() == 4));
+    let (messages, _) = synced(&mut device, 0);
+    let of: Vec<_> = messages.iter().map(|m| m.voice.clone()).collect();
+    assert_eq!(of, [voice(false), voice(false), None, None]);
+}
+
+#[test]
+fn a_summary_is_asked_for_in_writing_unsigned_and_only_of_a_voice_conversation() {
+    let folder = tempfile::tempdir().unwrap();
+    let (got, bridge, mut device) = ready(folder.path(), true, Answers::Nothing);
+    let send = |spoken, voice| FromDevice::MessageSend {
+        conversation: ConversationId::new("c-1").unwrap(),
+        text: "Sum it up.".into(),
+        spoken,
+        voice,
+    };
+    device.send("m-1", send(false, voice(true)));
+    assert!(eventually(|| got.lock().unwrap().len() == 1));
+    assert!(matches!(
+        &got.lock().unwrap()[0],
+        FromBridge::MessageIn {
+            spoken: false,
+            signed: None,
+            ..
+        }
+    ));
+    let asked = synced(&mut device, 0).0.remove(0);
+    assert!(asked.voice == voice(true) && !asked.spoken);
+    // The reply is the summary; a runtime's notice on the way is not
+    let store = Store::open(&bridge.store).unwrap();
+    let id = store.since(PERSON, 0).unwrap()[0].id.clone();
+    let of = store.voice_of(&id, "c-1").unwrap().unwrap();
+    assert!(of.clone().answered("reply").summary);
+    assert!(!of.answered("status").summary);
+    assert_eq!(store.voice_of(&id, "c-2").unwrap(), None);
+    // Typed words are part of no voice conversation, and a turn is no summary
+    for (id, spoken, voice) in [("m-2", false, voice(false)), ("m-3", true, voice(true))] {
+        device.send(id, send(spoken, voice));
+        assert_eq!(answer_to(&mut device, id), Some(ErrorCode::BadMessage));
+    }
+    assert_eq!(got.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn a_message_with_files_names_a_voice_conversation_only_as_its_turn() {
+    for line in [
+        br#"{"v":1,"id":"m","type":"message.begin","conversation":"c","text":"","files":[{"name":"a.pdf","mime":"application/pdf","size":4}],"voice":{"id":"v"}}"#.as_slice(),
+        br#"{"v":1,"id":"m","type":"message.begin","conversation":"c","text":"","files":[{"name":"t.wav","mime":"audio/wav","size":4}],"spoken":true,"voice":{"id":"v","summary":true}}"#,
+    ] {
+        assert!(enclos_protocol::device::decode_from_device(line).is_err());
+    }
 }

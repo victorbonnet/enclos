@@ -1129,6 +1129,7 @@ mod tests {
             assert!(!fallback.contains("skip"));
             let body = ToDevice::Message(ConversationMessage {
                 heard: None,
+                voice: None,
                 spoken: false,
                 suggested_replies: Vec::new(),
                 conversation: info().conversation,

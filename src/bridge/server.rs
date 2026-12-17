@@ -75,6 +75,7 @@ mod task_details;
 #[path = "tasks.rs"]
 mod tasks;
 
+use enclos_protocol::voice::VoiceConversation;
 use std::collections::{HashMap, HashSet};
 use std::net::{TcpListener, TcpStream};
 use std::os::fd::OwnedFd;
@@ -2010,8 +2011,23 @@ impl Hub {
                         } else {
                             From::Agent
                         };
+                        // What answers a turn of a voice conversation is part of
+                        // it; what names no turn is the conversation's own.
+                        let voice = match &reply_to {
+                            Some(of) if group.is_none() => {
+                                match store.voice_of(of.as_str(), conversation.as_str()) {
+                                    Ok(voice) => voice.map(|voice| voice.answered(kind)),
+                                    Err(e) => {
+                                        hub.kept_by_plugin(&agent, &acks, &e.to_string());
+                                        break;
+                                    }
+                                }
+                            }
+                            _ => None,
+                        };
                         let whole = ConversationMessage {
                             heard: None,
+                            voice,
                             spoken,
                             suggested_replies: if kind == "status" || kind == "task_event" {
                                 vec![]
@@ -2384,6 +2400,7 @@ impl Hub {
             &whole.suggested_replies,
             whole.task_event.as_ref(),
             whole.routine.as_ref(),
+            whole.voice.as_ref(),
         ) {
             Ok(Some(seqs)) => seqs,
             // Stored meanwhile, with copies of its own: the plugin's are
@@ -2441,6 +2458,8 @@ impl Hub {
                 && whole.kind != "task_event"
                 // A spoken reply's audio alone says nothing to push
                 && !(whole.spoken && whole.text.is_empty())
+                // Nor is a summary news: the person said and heard it all
+                && !whole.voice.as_ref().is_some_and(|voice| voice.summary)
             {
                 self.push_if_away(store, &owner, &whole.agent, conversation, last, &whole.text);
             }
@@ -2908,6 +2927,7 @@ pub(super) fn message_frame(store: &Store, m: super::store::Message) -> Result<T
         .collect();
     Ok(ToDevice::Message(ConversationMessage {
         heard: m.heard,
+        voice: m.voice,
         spoken: m.spoken,
         suggested_replies: m.suggested_replies,
         question: m.question,
@@ -4826,8 +4846,17 @@ fn run_session_for_route(
                 conversation,
                 text,
                 spoken,
+                voice,
             } => {
-                let answered = if spoken {
+                let answered = if !VoiceConversation::fits(voice.as_ref(), spoken) {
+                    Ok(Some(ToDevice::Error(ErrorBody {
+                        of: Some(message.id),
+                        code: ErrorCode::BadMessage,
+                        message:
+                            "a message of a voice conversation is spoken, or asks for its summary"
+                                .to_owned(),
+                    })))
+                } else if spoken || voice.is_some() {
                     send_written(
                         hub,
                         store,
@@ -4836,7 +4865,11 @@ fn run_session_for_route(
                         message.id,
                         text,
                         SendWait::ForRestart,
-                        Wrote::Spoken,
+                        if spoken {
+                            Wrote::Spoken(voice)
+                        } else {
+                            Wrote::Summary(voice)
+                        },
                     )
                 } else {
                     send(
@@ -6625,7 +6658,7 @@ fn send(
 }
 
 /// Who wrote the text of a message a device sends.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Wrote {
     /// The person, in the app.
     Person,
@@ -6635,8 +6668,12 @@ enum Wrote {
     Bridge,
     /// The person, to be answered aloud: a spoken turn whose words need no
     /// transcription (ADR 0085, proposed). Only for one agent whose plugin
-    /// names `voice`; never signed.
-    Spoken,
+    /// names `voice`; never signed. The voice conversation it is a turn of.
+    Spoken(Option<VoiceConversation>),
+    /// The app, for the person: the request for the summary of a voice
+    /// conversation that ended. Taken and refused as a spoken turn is, and
+    /// answered in writing.
+    Summary(Option<VoiceConversation>),
 }
 
 /// [`send`], saying who wrote `text`.
@@ -6652,6 +6689,11 @@ fn send_written(
     wrote: Wrote,
 ) -> Result<Option<ToDevice>, String> {
     let person = device.person.as_str();
+    let (spoken, voice) = match &wrote {
+        Wrote::Person | Wrote::Bridge => (false, None),
+        Wrote::Spoken(voice) => (true, voice.clone()),
+        Wrote::Summary(voice) => (false, voice.clone()),
+    };
     if store
         .deletion_started(conversation.as_str())
         .map_err(|e| e.to_string())?
@@ -6723,7 +6765,7 @@ fn send_written(
         .map_err(|e| e.to_string())?
         .is_some();
     let name = format!("{sandbox}/{agent}");
-    if wrote == Wrote::Spoken {
+    if spoken || voice.is_some() {
         let refused = |code, message: &str| {
             Ok(Some(ToDevice::Error(ErrorBody {
                 of: Some(id.clone()),
@@ -6760,7 +6802,8 @@ fn send_written(
     }
     let echo = ConversationMessage {
         heard: None,
-        spoken: wrote == Wrote::Spoken,
+        voice: voice.clone(),
+        spoken,
         suggested_replies: Vec::new(),
         question: None,
         held_task: None,
@@ -6829,16 +6872,25 @@ fn send_written(
             person,
             &echo.text,
         ),
-        Wrote::Spoken => store.add_spoken_from_device(
+        Wrote::Spoken(_) => store.add_spoken_from_device(
             &origin,
             &stored_as,
             conversation.as_str(),
             person,
             &echo.text,
+            voice.as_ref(),
+        ),
+        Wrote::Summary(_) => store.add_summary_request(
+            &origin,
+            &stored_as,
+            conversation.as_str(),
+            person,
+            &echo.text,
+            voice.as_ref(),
         ),
     };
     let added = added.map_err(|e| e.to_string())?;
-    if wrote == Wrote::Spoken {
+    if spoken {
         hub.tell_stored(store, &origin)?;
     }
     if let Added::New(seq) = added {
@@ -7409,6 +7461,7 @@ mod connection_end_tests {
                 &[],
                 Some(&event),
                 None,
+                None,
             )
             .unwrap()
             .unwrap()[0];
@@ -7458,6 +7511,7 @@ mod connection_end_tests {
                 &[],
                 &[],
                 Some(&event),
+                None,
                 None,
             )
             .unwrap()
@@ -8257,6 +8311,7 @@ printf '%s\n' '{"sandbox":"lab","runtime":"hermes","installed":true,"login":"enc
             id,
             FromDevice::MessageSend {
                 spoken: false,
+                voice: None,
                 conversation: ConversationId::new("c-1").unwrap(),
                 text: text.to_owned(),
             },

@@ -2376,6 +2376,7 @@ fn a_typed_approval_is_read_as_the_agents_runtime_reads_it() {
                 conversation: ConversationId::new("owned").unwrap(),
                 text: text.into(),
                 spoken: false,
+                voice: None,
             },
         );
         assert!(
@@ -2391,6 +2392,7 @@ fn a_typed_approval_is_read_as_the_agents_runtime_reads_it() {
             conversation: ConversationId::new("owned").unwrap(),
             text: "/yolo".into(),
             spoken: false,
+            voice: None,
         },
     );
     assert!(matches!(native.receive().body, FromBridge::MessageIn { text, .. } if text == "/yolo"));
@@ -2428,6 +2430,7 @@ fn no_one_can_type_a_runtime_approval() {
             &id,
             FromDevice::MessageSend {
                 spoken: false,
+                voice: None,
                 conversation: ConversationId::new("foreign").unwrap(),
                 text: text.into(),
             },
@@ -2447,6 +2450,7 @@ fn no_one_can_type_a_runtime_approval() {
         "hello",
         FromDevice::MessageSend {
             spoken: false,
+            voice: None,
             conversation: ConversationId::new("foreign").unwrap(),
             text: "hello".into(),
         },
@@ -2463,6 +2467,7 @@ fn no_one_can_type_a_runtime_approval() {
             &id,
             FromDevice::MessageSend {
                 spoken: false,
+                voice: None,
                 conversation: ConversationId::new("owned").unwrap(),
                 text: text.into(),
             },
@@ -2477,6 +2482,7 @@ fn no_one_can_type_a_runtime_approval() {
         "host-hello",
         FromDevice::MessageSend {
             spoken: false,
+            voice: None,
             conversation: ConversationId::new("owned").unwrap(),
             text: "hello".into(),
         },
@@ -2581,6 +2587,7 @@ fn another_person_is_shown_no_agent_and_talks_to_none() {
         "guest-hello",
         FromDevice::MessageSend {
             spoken: false,
+            voice: None,
             conversation: ConversationId::new("foreign").unwrap(),
             text: "hello".into(),
         },
@@ -3163,6 +3170,7 @@ fn only_the_hosts_persons_direct_message_is_signed() {
         "guest-hello",
         FromDevice::MessageSend {
             spoken: false,
+            voice: None,
             conversation: ConversationId::new("foreign").unwrap(),
             text: "hello".into(),
         },
@@ -3177,6 +3185,7 @@ fn only_the_hosts_persons_direct_message_is_signed() {
         "host-hello",
         FromDevice::MessageSend {
             spoken: false,
+            voice: None,
             conversation: ConversationId::new("owned").unwrap(),
             text: "show my schedules".into(),
         },

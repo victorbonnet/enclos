@@ -817,6 +817,7 @@ fn chat(
             .ok_or_else(|| failed("cannot make a message id".to_owned()))?;
         let whole = ConversationMessage {
             heard: None,
+            voice: None,
             spoken: false,
             suggested_replies: Vec::new(),
             question: None,
@@ -951,6 +952,7 @@ fn read_agent(
                     &message.id,
                     &ConversationMessage {
                         heard: None,
+                        voice: None,
                         spoken: false,
                         suggested_replies: Vec::new(),
                         question: None,

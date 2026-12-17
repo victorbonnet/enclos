@@ -245,6 +245,10 @@ _Avoid_: session (a sandbox's word), chat (a native chat is the runtime's record
 A message a person says to an agent rather than types, with the agent's answer said back: the agent's runtime hears the one and speaks the other, and both stay in the conversation as text.
 _Avoid_: voice message, voice note, call, dictation
 
+**Voice conversation**:
+The spoken turns a person has with an agent between opening the app's voice mode and ending it. It is part of its conversation, so the agent knows both, and the app shows it there as one line with its summary, which opens all of it.
+_Avoid_: voice session (a session is a sandbox's word), call, voice chat
+
 **Voice clip**:
 The recording of what a person said in a spoken turn, as the app sends it.
 _Avoid_: audio file, voice note, recording (alone)

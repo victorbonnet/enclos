@@ -5,6 +5,7 @@
 //! outlives the device's connection but a stored message: a message whose
 //! bytes did not all come is dropped, and the device sends it again.
 
+use enclos_protocol::voice::VoiceConversation;
 use std::io::{Read, Write};
 
 use enclos_protocol::incoming::{Begin, IncomingFile, MAX_PART_BYTES, Part, PartData};
@@ -27,6 +28,8 @@ pub(super) struct Upload {
     files: Vec<IncomingFile>,
     /// A spoken turn, whose one file is a voice clip (ADR 0085, proposed).
     spoken: bool,
+    /// The voice conversation it is a turn of.
+    voice: Option<VoiceConversation>,
     /// The bridge's id of each file, and its copy in `.incoming`.
     copies: Vec<(String, PathBuf)>,
     /// The file being written, and how many of its bytes came.
@@ -68,6 +71,7 @@ pub(super) fn begin(
         text,
         files,
         spoken,
+        voice,
     }: Begin,
 ) -> Result<Option<ToDevice>, String> {
     use ErrorCode::*;
@@ -130,6 +134,7 @@ pub(super) fn begin(
         &files,
         "f".repeat(36),
         spoken,
+        voice.clone(),
     );
     if split_text(&echo).len() > 1 {
         return refuse(
@@ -192,6 +197,7 @@ pub(super) fn begin(
         text,
         files,
         spoken,
+        voice,
         copies: Vec::new(),
         at: 0,
         offset: 0,
@@ -314,7 +320,16 @@ fn finish(
     // Still the person's, to the same agent alone: else its copies go with `u`
     let to = (u.conversation.as_str(), u.to.0.as_str(), u.to.1.as_str());
     let added = match store
-        .add_from_device_with_files_as(&origin, &stored_as, to, person, &u.text, &stored, u.spoken)
+        .add_from_device_with_files_as(
+            &origin,
+            &stored_as,
+            to,
+            person,
+            &u.text,
+            &stored,
+            u.spoken,
+            u.voice.as_ref(),
+        )
         .map_err(|e| e.to_string())?
     {
         Ok(added) => added,
@@ -350,6 +365,7 @@ fn finish(
             &[],
             String::new(),
             u.spoken,
+            u.voice.clone(),
         );
         message.seq = seq;
         message.attachments = stored.into_iter().map(attachment_info).collect();
@@ -395,6 +411,7 @@ fn takes_files(hub: &Hub, agent: &str, images: bool) -> bool {
 
 /// The echo of a person's message with `files`, each named `id` until it is
 /// stored.
+#[allow(clippy::too_many_arguments)]
 fn echo(
     conversation: &ConversationId,
     agent: &str,
@@ -403,9 +420,11 @@ fn echo(
     files: &[IncomingFile],
     id: String,
     spoken: bool,
+    voice: Option<VoiceConversation>,
 ) -> ConversationMessage {
     ConversationMessage {
         heard: None,
+        voice,
         spoken,
         suggested_replies: Vec::new(),
         question: None,

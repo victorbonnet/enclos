@@ -400,6 +400,7 @@ impl Hub {
         let introduction = || {
             ToDevice::Message(ConversationMessage {
                 heard: None,
+                voice: None,
                 spoken: false,
                 suggested_replies: Vec::new(),
                 conversation: conversation.clone(),
@@ -962,6 +963,7 @@ impl Hub {
         let message = change.message.map(|message| {
             ToDevice::Message(ConversationMessage {
                 heard: None,
+                voice: None,
                 spoken: false,
                 suggested_replies: Vec::new(),
                 question: message.question,

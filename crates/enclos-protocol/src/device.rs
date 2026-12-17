@@ -270,6 +270,11 @@ pub enum FromDevice {
         /// transcription (ADR 0085, proposed).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         spoken: bool,
+        /// The voice conversation it is a turn of; or, not `spoken` and a
+        /// `summary`, the request for that conversation's summary. A bridge
+        /// that names [`VOICE_CONVERSATIONS`] in `authenticated` takes it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        voice: Option<crate::voice::VoiceConversation>,
     },
     /// A message with files (ADR 0076, proposed): its text and the files it
     /// carries, whose bytes follow on this connection in `message.part`s
@@ -375,6 +380,9 @@ pub const HELD_TASK_ANSWER: &str = "held_task.answer";
 /// The bridge takes a message with files (`message.begin`, ADR 0076,
 /// proposed), for an agent whose capabilities name `incoming_files`.
 pub const MESSAGE_BEGIN: &str = "message.begin";
+/// The bridge keeps which voice conversation a message is part of (`voice`,
+/// ADR 0085, proposed).
+pub const VOICE_CONVERSATIONS: &str = "voice.conversations";
 /// The bridge offers host-level `pause`/`resume` to the host's person, and
 /// a device that declares it receives `pause.state`.
 pub const PAUSE: &str = "pause";
@@ -438,6 +446,7 @@ pub const HOST_CAPABILITIES: &[&str] = &[
     USAGE_SERIES,
     USAGE_COST,
     MESSAGE_BEGIN,
+    VOICE_CONVERSATIONS,
     ARTEFACTS,
     AUDIT,
     HELD_TASK_DECISIONS,
@@ -1408,6 +1417,10 @@ pub struct ConversationMessage {
     /// What the agent's runtime heard in a person's spoken message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub heard: Option<String>,
+    /// The voice conversation it is part of: a spoken turn, or what the
+    /// agent answered to one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice: Option<crate::voice::VoiceConversation>,
 }
 
 /// The most characters of what a runtime heard in a voice clip
@@ -1494,6 +1507,7 @@ mod tests {
     fn agent_text(text: &str) -> ConversationMessage {
         ConversationMessage {
             heard: None,
+            voice: None,
             spoken: false,
             suggested_replies: Vec::new(),
             question: None,
@@ -1745,6 +1759,7 @@ mod tests {
             FromDevice::Audit { before: Some(42) },
             FromDevice::MessageSend {
                 spoken: false,
+                voice: None,
                 conversation: ConversationId::new("c-1").unwrap(),
                 text: "hi".into(),
             },
@@ -1788,6 +1803,7 @@ mod tests {
         ));
         let body = ToDevice::Message(ConversationMessage {
             heard: None,
+            voice: None,
             spoken: false,
             suggested_replies: Vec::new(),
             conversation: ConversationId::new("c-1").unwrap(),

@@ -96,6 +96,8 @@ pub enum IncomingError {
         "a spoken message carries one voice clip and no text, or text and no file; a voice clip comes only in a spoken message"
     )]
     Spoken,
+    #[error("only a spoken message with files is part of a voice conversation")]
+    Voice,
 }
 
 /// A file's name, which is only ever shown: one component (no `/` or `\`),
@@ -188,6 +190,9 @@ pub struct Begin {
     /// `text` is empty.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub spoken: bool,
+    /// The voice conversation a spoken turn is part of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice: Option<crate::voice::VoiceConversation>,
 }
 
 #[derive(Deserialize)]
@@ -198,6 +203,8 @@ struct RawBegin {
     files: Vec<IncomingFile>,
     #[serde(default)]
     spoken: bool,
+    #[serde(default)]
+    voice: Option<crate::voice::VoiceConversation>,
 }
 
 impl TryFrom<RawBegin> for Begin {
@@ -205,11 +212,16 @@ impl TryFrom<RawBegin> for Begin {
 
     fn try_from(raw: RawBegin) -> Result<Self, IncomingError> {
         check_spoken(raw.spoken, &raw.text, &raw.files, true)?;
+        // A message with files is never a request for a summary
+        if raw.voice.as_ref().is_some_and(|v| v.summary || !raw.spoken) {
+            return Err(IncomingError::Voice);
+        }
         Ok(Self {
             conversation: raw.conversation,
             text: raw.text,
             files: raw.files,
             spoken: raw.spoken,
+            voice: raw.voice,
         })
     }
 }

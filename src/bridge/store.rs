@@ -33,6 +33,8 @@ pub use question_store::{
 };
 pub use task_store::{TaskChanges, TaskKey, bridge_runs, hold_live, live_path};
 
+use enclos_protocol::voice::VoiceConversation;
+
 /// Who wrote a message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum From {
@@ -70,10 +72,18 @@ pub struct Message {
     pub spoken: bool,
     /// What the agent's runtime heard in a person's spoken message.
     pub heard: Option<String>,
+    /// The voice conversation it is part of.
+    pub voice: Option<VoiceConversation>,
 }
 
 /// The columns [`message_row`] reads, in its order.
-const MESSAGE_COLUMNS: &str = "SELECT seq, id, conversation, person, text, kind, at, speaker, question, held_task, suggested_replies, task_event, spoken, heard, routine FROM messages";
+const MESSAGE_COLUMNS: &str = "SELECT seq, id, conversation, person, text, kind, at, speaker, question, held_task, suggested_replies, task_event, spoken, heard, routine, voice FROM messages";
+
+/// A stored `voice`; one that no longer reads leaves its message in the
+/// conversation, shown as any other.
+fn voice_column(stored: Option<String>) -> Option<VoiceConversation> {
+    stored.and_then(|s| serde_json::from_str(&s).ok())
+}
 
 fn message_row(row: &rusqlite::Row) -> rusqlite::Result<Message> {
     let person: Option<String> = row.get(3)?;
@@ -81,6 +91,7 @@ fn message_row(row: &rusqlite::Row) -> rusqlite::Result<Message> {
     Ok(Message {
         spoken: row.get(12)?,
         heard: row.get(13)?,
+        voice: voice_column(row.get(15)?),
         suggested_replies: row
             .get::<_, Option<String>>(10)?
             .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
@@ -622,6 +633,8 @@ fn upgrade(db: &Connection) -> rusqlite::Result<()> {
     add_column(db, "messages", "heard", "TEXT")?;
     // A routine's result names its routine.
     add_column(db, "messages", "routine", "TEXT")?;
+    // The voice conversation a message is part of (ADR 0085, proposed).
+    add_column(db, "messages", "voice", "TEXT")?;
     // A question's owner is its conversation's, read from there: the copy
     // an earlier build kept went stale when a Home was claimed.
     let mut query = db.prepare("SELECT name FROM pragma_table_info('questions')")?;
@@ -2350,11 +2363,22 @@ impl Store {
         files: &[StoredAttachment],
         replies: &[String],
     ) -> rusqlite::Result<Option<Vec<i64>>> {
-        self.add_agent_pieces(pieces, conversation, from, kind, files, replies, None, None)
+        self.add_agent_pieces(
+            pieces,
+            conversation,
+            from,
+            kind,
+            files,
+            replies,
+            None,
+            None,
+            None,
+        )
     }
 
     /// As [`Store::add_pieces_with_replies`], with a runtime's task event
-    /// (ADR 0071) and the routine whose result it is kept on each piece.
+    /// (ADR 0071), the routine whose result it is and the voice conversation
+    /// it answers in kept on each piece.
     #[allow(clippy::too_many_arguments)]
     pub fn add_agent_pieces(
         &self,
@@ -2366,6 +2390,7 @@ impl Store {
         replies: &[String],
         task_event: Option<&enclos_protocol::task_event::TaskEvent>,
         routine: Option<&enclos_protocol::routine::RoutineRef>,
+        voice: Option<&VoiceConversation>,
     ) -> rusqlite::Result<Option<Vec<i64>>> {
         let transaction = self.db.unchecked_transaction()?;
         let mut seqs = Vec::new();
@@ -2398,6 +2423,9 @@ impl Store {
                     params![id, routine],
                 )?;
             }
+        }
+        for (id, _) in pieces {
+            self.mark_voice(id, voice)?;
         }
         if let Some((last, _)) = pieces.last()
             && !replies.is_empty()
@@ -2496,7 +2524,7 @@ impl Store {
         text: &str,
         files: &[StoredAttachment],
     ) -> rusqlite::Result<Result<Added, NotStored>> {
-        self.add_from_device_with_files_as(origin, id, to, person, text, files, false)
+        self.add_from_device_with_files_as(origin, id, to, person, text, files, false, None)
     }
 
     /// [`Store::add_from_device_with_files`], marked `spoken` in the same
@@ -2511,6 +2539,7 @@ impl Store {
         text: &str,
         files: &[StoredAttachment],
         spoken: bool,
+        voice: Option<&VoiceConversation>,
     ) -> rusqlite::Result<Result<Added, NotStored>> {
         let transaction = rusqlite::Transaction::new_unchecked(
             &self.db,
@@ -2533,6 +2562,7 @@ impl Store {
             if spoken {
                 self.mark_spoken(id)?;
             }
+            self.mark_voice(id, voice)?;
         }
         transaction.commit()?;
         Ok(Ok(added))
@@ -2547,6 +2577,7 @@ impl Store {
         conversation: &str,
         person: &str,
         text: &str,
+        voice: Option<&VoiceConversation>,
     ) -> rusqlite::Result<Added> {
         let transaction = rusqlite::Transaction::new_unchecked(
             &self.db,
@@ -2555,9 +2586,64 @@ impl Store {
         let added = self.add_from_device(origin, id, conversation, person, text)?;
         if let Added::New(_) = added {
             self.mark_spoken(id)?;
+            self.mark_voice(id, voice)?;
         }
         transaction.commit()?;
         Ok(added)
+    }
+
+    /// The app's request for the summary of `voice`, as
+    /// [`Store::add_composed_from_device`]: the app's words, never signed as
+    /// the person's own.
+    pub fn add_summary_request(
+        &self,
+        origin: &str,
+        id: &str,
+        conversation: &str,
+        person: &str,
+        text: &str,
+        voice: Option<&VoiceConversation>,
+    ) -> rusqlite::Result<Added> {
+        let transaction = rusqlite::Transaction::new_unchecked(
+            &self.db,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        let added = self.add_composed_from_device(origin, id, conversation, person, text)?;
+        if let Added::New(_) = added {
+            self.mark_voice(id, voice)?;
+        }
+        transaction.commit()?;
+        Ok(added)
+    }
+
+    /// Keeps which voice conversation stored message `id` is part of.
+    fn mark_voice(&self, id: &str, voice: Option<&VoiceConversation>) -> rusqlite::Result<()> {
+        if let Some(voice) = voice {
+            let voice = serde_json::to_string(voice).expect("a voice conversation serializes");
+            self.db.execute(
+                "UPDATE messages SET voice=?2 WHERE id=?1",
+                params![id, voice],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// The voice conversation of the person's message `id` of
+    /// `conversation`, which an agent's message names as the one it answers.
+    pub fn voice_of(
+        &self,
+        id: &str,
+        conversation: &str,
+    ) -> rusqlite::Result<Option<VoiceConversation>> {
+        let stored: Option<Option<String>> = self
+            .db
+            .query_row(
+                "SELECT voice FROM messages WHERE id=?1 AND conversation=?2 AND person IS NOT NULL",
+                params![id, conversation],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(voice_column(stored.flatten()))
     }
 
     /// Marks stored message `id` as part of a spoken turn.
@@ -2806,6 +2892,11 @@ impl Store {
             "INSERT INTO messages (id, conversation, text, kind, at) VALUES (?1, ?2, ?3, 'status', ?4)",
             params![format!("incoming-refusal/{id}"), conversation, text, now()],
         )?;
+        // A turn of a voice conversation that failed is said there
+        tx.execute(
+            "UPDATE messages SET voice=(SELECT voice FROM messages WHERE id=?1) WHERE id=?2",
+            params![id, format!("incoming-refusal/{id}")],
+        )?;
         tx.execute("UPDATE messages SET pending=0 WHERE id=?1", [id])?;
         tx.commit()?;
         Ok((inserted == 1).then(|| (device.to_owned(), operation.to_owned())))
@@ -2860,7 +2951,7 @@ impl Store {
     /// The messages of `owner`'s conversations after `since`, in order.
     pub fn since(&self, owner: &str, since: i64) -> rusqlite::Result<Vec<Message>> {
         let mut query = self.db.prepare(
-            "SELECT m.seq, m.id, m.conversation, m.person, m.text, m.kind, m.at, m.speaker, m.question, m.held_task, m.suggested_replies, m.task_event, m.spoken, m.heard, m.routine FROM messages m
+            "SELECT m.seq, m.id, m.conversation, m.person, m.text, m.kind, m.at, m.speaker, m.question, m.held_task, m.suggested_replies, m.task_event, m.spoken, m.heard, m.routine, m.voice FROM messages m
              JOIN conversations c ON c.id = m.conversation
              WHERE c.owner = ?1 AND m.seq > ?2 ORDER BY m.seq",
         )?;
@@ -2906,7 +2997,7 @@ impl Store {
         owner: &str,
     ) -> rusqlite::Result<Vec<Message>> {
         let mut query = self.db.prepare(
-            "SELECT m.seq, m.id, m.conversation, m.person, m.text, m.kind, m.at, m.speaker, m.question, m.held_task, m.suggested_replies, m.task_event, m.spoken, m.heard, m.routine
+            "SELECT m.seq, m.id, m.conversation, m.person, m.text, m.kind, m.at, m.speaker, m.question, m.held_task, m.suggested_replies, m.task_event, m.spoken, m.heard, m.routine, m.voice
              FROM withheld_questions w
              JOIN questions q ON q.id = w.question
              JOIN conversations c ON c.id = q.conversation
@@ -2929,7 +3020,7 @@ impl Store {
     /// The messages of conversation `id` after `since`, in order.
     pub fn messages_after(&self, id: &str, since: i64) -> rusqlite::Result<Vec<Message>> {
         let mut query = self.db.prepare(
-            "SELECT seq, id, conversation, person, text, kind, at, speaker, question, held_task, suggested_replies, task_event, spoken, heard, routine FROM messages
+            "SELECT seq, id, conversation, person, text, kind, at, speaker, question, held_task, suggested_replies, task_event, spoken, heard, routine, voice FROM messages
              WHERE conversation = ?1 AND seq > ?2 ORDER BY seq",
         )?;
         let rows = query.query_map(params![id, since], message_row)?;
@@ -2946,7 +3037,7 @@ impl Store {
         at_most: usize,
     ) -> rusqlite::Result<Vec<Message>> {
         let mut query = self.db.prepare(
-            "SELECT seq, id, conversation, person, text, kind, at, speaker, question, held_task, suggested_replies, task_event, spoken, heard, routine FROM messages
+            "SELECT seq, id, conversation, person, text, kind, at, speaker, question, held_task, suggested_replies, task_event, spoken, heard, routine, voice FROM messages
              WHERE conversation = ?1 AND seq > ?2 ORDER BY seq DESC LIMIT ?3",
         )?;
         let rows = query.query_map(params![id, since, at_most as i64], message_row)?;
@@ -3973,6 +4064,7 @@ mod tests {
                 &[],
                 Some(&event),
                 None,
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -4548,7 +4640,7 @@ mod tests {
         store.conversation("c", "lab", "main", "p").unwrap();
         assert!(!store.has_origin("d/op").unwrap());
         let Added::New(seq) = store
-            .add_spoken_from_device("d/op", "words", "c", "p", "Catch me up.")
+            .add_spoken_from_device("d/op", "words", "c", "p", "Catch me up.", None)
             .unwrap()
         else {
             panic!("stored before");
@@ -4609,7 +4701,14 @@ mod tests {
         let mut last = seq;
         for n in 0..20 {
             let Added::New(at) = store
-                .add_spoken_from_device(&format!("d/more-{n}"), &format!("more-{n}"), "c", "p", "x")
+                .add_spoken_from_device(
+                    &format!("d/more-{n}"),
+                    &format!("more-{n}"),
+                    "c",
+                    "p",
+                    "x",
+                    None,
+                )
                 .unwrap()
             else {
                 panic!("stored before");

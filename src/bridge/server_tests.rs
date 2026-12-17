@@ -5,6 +5,7 @@ use crate::bridge::store::MAX_MIME_BYTES;
 fn agent_text(text: &str) -> ConversationMessage {
     ConversationMessage {
         heard: None,
+        voice: None,
         spoken: false,
         suggested_replies: Vec::new(),
         conversation: ConversationId::new("c-1").unwrap(),
@@ -4110,6 +4111,7 @@ fn a_forgotten_device_is_unpaired_and_logged() {
 fn agent_says(text: &str) -> ConversationMessage {
     ConversationMessage {
         heard: None,
+        voice: None,
         spoken: false,
         suggested_replies: Vec::new(),
         question: None,

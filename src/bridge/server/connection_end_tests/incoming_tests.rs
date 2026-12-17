@@ -21,6 +21,7 @@ fn bytes(size: usize, seed: u8) -> Vec<u8> {
 fn begin(device: &mut PhoneLink, id: &str, conversation: &str, text: &str, files: &[IncomingFile]) {
     let begin = Begin {
         spoken: false,
+        voice: None,
         conversation: ConversationId::new(conversation).unwrap(),
         text: text.into(),
         files: files.to_vec(),
@@ -282,6 +283,7 @@ fn a_message_with_files_from_the_hosts_person_is_never_signed() {
         "m-0",
         FromDevice::MessageSend {
             spoken: false,
+            voice: None,
             conversation: ConversationId::new("c-1").unwrap(),
             text: "plain".into(),
         },
@@ -1122,6 +1124,7 @@ fn a_plugin_error_for_a_text_message_settles_it_and_tells_the_person() {
             conversation: ConversationId::new("c-1").unwrap(),
             text: "are you there".into(),
             spoken: false,
+            voice: None,
         },
     );
     assert_eq!(

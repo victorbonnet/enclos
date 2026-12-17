@@ -215,6 +215,7 @@ fn a_task_event_without_a_usable_task_is_kept_as_its_text_a_notify() {
 fn a_device_that_does_not_draw_task_events_gets_the_runtimes_text_as_a_notify() {
     let line = ConversationMessage {
         heard: None,
+        voice: None,
         spoken: false,
         suggested_replies: Vec::new(),
         question: None,
