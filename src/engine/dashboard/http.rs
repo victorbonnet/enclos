@@ -3,12 +3,12 @@
 //! HTTP connection checks its URL capability, loopback `Host`, and loopback
 //! `Origin`, rewrites its first request, and asks the runtime to close. Only
 //! a confirmed WebSocket 101 response turns the connection into a byte relay;
-//! a plain exchange is closed after its final response, so no later request
-//! reaches the runtime without its own capability, `Host` and `Origin`
-//! check. Interim `1xx` responses are forwarded and the final response still
-//! gets `Referrer-Policy: no-referrer`. The request body is uploaded while
-//! the runtime's responses are read, so a runtime may answer before, during
-//! or without reading the body.
+//! a plain exchange relays the final response and its body one way, then
+//! closes, so no later request reaches the runtime without its own
+//! capability, `Host` and `Origin` check. Interim `1xx` responses are
+//! forwarded and the final response still gets `Referrer-Policy: no-referrer`.
+//! The request body is uploaded while the runtime's responses are read, so
+//! a runtime may answer before, during or without reading the body.
 
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
@@ -716,6 +716,122 @@ impl Upload {
     }
 }
 
+/// What is left of a final response's body once its head reached the
+/// client. The mirror of `Upload`, one way: from the runtime to the
+/// client, never back, so a second request on the connection is never
+/// relayed; the caller closes the exchange when it ends.
+enum Download {
+    /// This many body bytes still have to be moved from the runtime.
+    Length(u64),
+    /// A chunked body; relay until the terminating zero-length chunk.
+    Chunked(ChunkedScanner),
+    /// Framing that ends only at the runtime's close: no length, or a
+    /// transfer coding this proxy cannot count. Relay until it closes.
+    Close,
+}
+
+impl Download {
+    /// The body left once the head's over-run reached the client, or `None`
+    /// when there is none: a HEAD request, a status that carries no body,
+    /// or a body already read in full with the head. `answer` is the final
+    /// response block as written to the client: head, then over-run.
+    fn after(answer: &[u8], head_only: bool) -> io::Result<Option<Self>> {
+        let Some(end) = header_end(answer) else {
+            return Ok(None);
+        };
+        let head = &answer[..end];
+        let forwarded = &answer[end..];
+        let code = response_status_code(head);
+        if head_only
+            || code.is_some_and(|c| (100..200).contains(&c) || c == 204 || c == 205 || c == 304)
+        {
+            return Ok(None);
+        }
+        let mut length: Option<u64> = None;
+        let mut transfer: Option<bool> = None;
+        for line in head.split(|byte| *byte == b'\n').skip(1) {
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            if line.is_empty() {
+                break;
+            }
+            let Some(colon) = line.iter().position(|byte| *byte == b':') else {
+                continue;
+            };
+            let (key, value) = (&line[..colon], line[colon + 1..].trim_ascii());
+            if key.eq_ignore_ascii_case(b"transfer-encoding") {
+                transfer = Some(
+                    value
+                        .split(|byte| *byte == b',')
+                        .next_back()
+                        .map(<[u8]>::trim_ascii)
+                        .is_some_and(|last| last.eq_ignore_ascii_case(b"chunked")),
+                );
+            } else if key.eq_ignore_ascii_case(b"content-length") && length.is_none() {
+                length = (!value.is_empty() && value.iter().all(u8::is_ascii_digit))
+                    .then(|| std::str::from_utf8(value).ok().and_then(|s| s.parse().ok()))
+                    .flatten();
+            }
+        }
+        if let Some(chunked) = transfer {
+            if !chunked {
+                return Ok(Some(Self::Close));
+            }
+            let mut scanner = ChunkedScanner::new();
+            if scanner.feed(forwarded)? {
+                return Ok(None);
+            }
+            return Ok(Some(Self::Chunked(scanner)));
+        }
+        match length {
+            Some(n) => {
+                let left = n.saturating_sub(forwarded.len() as u64);
+                Ok((left > 0).then_some(Self::Length(left)))
+            }
+            // No length: close-delimited, ending at the runtime's close.
+            None => Ok(Some(Self::Close)),
+        }
+    }
+
+    /// Relays what is left from the runtime to the client, ending at the
+    /// body's end, the runtime's close, or the read timeout `begin` set.
+    fn relay(&mut self, client: &TcpStream, upstream: &UnixStream) -> io::Result<()> {
+        let mut buf = [0u8; 8192];
+        loop {
+            let limit = match self {
+                Self::Length(left) => (*left).min(buf.len() as u64) as usize,
+                _ => buf.len(),
+            };
+            let mut from = upstream;
+            let n = from.read(&mut buf[..limit])?;
+            if n == 0 {
+                return Ok(());
+            }
+            let mut to = client;
+            to.write_all(&buf[..n])?;
+            match self {
+                Self::Length(left) => {
+                    *left -= n as u64;
+                    if *left == 0 {
+                        return Ok(());
+                    }
+                }
+                Self::Chunked(scanner) => {
+                    if scanner.feed(&buf[..n])? {
+                        return Ok(());
+                    }
+                }
+                Self::Close => {}
+            }
+        }
+    }
+}
+
+/// Whether the request is a HEAD, whose response carries no body however
+/// its headers read.
+fn head_only(request: &Request) -> bool {
+    request.bytes.split(|byte| *byte == b' ').next() == Some(b"HEAD".as_slice())
+}
+
 /// How an upload failed, which decides what becomes of the runtime connection.
 enum UploadFailure {
     /// The runtime refused or stalled the body: the upload ends alone and
@@ -894,9 +1010,9 @@ fn await_final<'scope, 'env>(
     }
 }
 
-/// Relays one ordinary HTTP exchange up to the final response, uploading the
-/// body alongside. Whether the final response reached the client (`false`
-/// after too many interim responses).
+/// Relays one ordinary HTTP exchange through the final response and its
+/// body, uploading the request body alongside. Whether the final response
+/// reached the client (`false` after too many interim responses).
 ///
 /// The final response is written while the upload still runs, so neither
 /// waits on the other; the upload is then stopped and joined. Once the client
@@ -912,7 +1028,15 @@ fn exchange(client: &TcpStream, upstream: &UnixStream, request: &Request) -> io:
                 .and_then(|answer| match answer {
                     Some(answer) => {
                         let mut client = client;
-                        client.write_all(&answer).map(|()| true)
+                        client.write_all(&answer)?;
+                        // The head is with the client; its body still
+                        // belongs to the runtime's socket. Relay it one
+                        // way — never back — so the exchange forwards the
+                        // whole response and no second request.
+                        if let Some(mut left) = Download::after(&answer, head_only(request))? {
+                            left.relay(client, upstream)?;
+                        }
+                        Ok(true)
                     }
                     None => Ok(false),
                 });
@@ -941,10 +1065,10 @@ pub(super) enum Begin {
     /// A confirmed WebSocket 101 response: the connection is a byte relay,
     /// for `carry` to take over.
     Upgrade,
-    /// A plain HTTP exchange, complete up to its final response: to be
-    /// closed with `close_exchange`, never relayed, so a runtime that keeps
-    /// the connection alive cannot receive a later request without its own
-    /// capability, `Host` and `Origin` check.
+    /// A plain HTTP exchange, complete through its final response's body:
+    /// to be closed with `close_exchange`, never relayed, so a runtime
+    /// that keeps the connection alive cannot receive a later request
+    /// without its own capability, `Host` and `Origin` check.
     Exchange,
 }
 
@@ -1181,6 +1305,99 @@ mod tests {
         browser.read_to_string(&mut answer).unwrap();
         assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"), "{answer:?}");
         assert!(answer.ends_with("\r\n\r\nok"), "{answer:?}");
+        proxy.join().unwrap();
+        server.join().unwrap();
+    }
+
+    /// A body that follows its head in a later write, as a server that
+    /// writes the two separately sends it: the client gets the whole
+    /// response, and the exchange closes at the body's end even though the
+    /// runtime holds the connection open.
+    #[test]
+    fn a_plain_exchange_relays_a_body_behind_its_head_and_closes_at_its_end() {
+        let listener = crate::test_ports::tcp_listener(std::net::Ipv4Addr::LOCALHOST);
+        let mut browser = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        browser.set_read_timeout(Some(HEADER_WAIT)).unwrap();
+        let (mut client, _) = listener.accept().unwrap();
+        let (mut upstream, mut runtime) = UnixStream::pair().unwrap();
+        let server = std::thread::spawn(move || {
+            runtime.set_read_timeout(Some(HEADER_WAIT)).unwrap();
+            let _request = read_headers(&mut runtime).unwrap();
+            runtime
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\n",
+                )
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+            runtime.write_all(b"later").unwrap();
+            // The runtime keeps the connection open; the exchange must
+            // still end at the body's end, and nothing may flow back.
+            let mut later = Vec::new();
+            runtime.read_to_end(&mut later).unwrap();
+            assert!(
+                later.is_empty(),
+                "relayed a request after a plain exchange: {later:?}"
+            );
+        });
+        let bytes = b"GET /capability/ HTTP/1.1\r\nHost: 127.0.0.1:41003\r\n\r\n";
+        let request = rewrite(bytes, bytes.len(), "/capability/").unwrap();
+        let proxy =
+            std::thread::spawn(
+                move || match begin(&mut client, &mut upstream, request).unwrap() {
+                    Begin::Upgrade => crate::relay::carry(&client, &upstream, HEADER_WAIT),
+                    Begin::Exchange => close_exchange(&mut client, &mut upstream),
+                },
+            );
+        let mut answer = String::new();
+        browser.read_to_string(&mut answer).unwrap();
+        assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"), "{answer:?}");
+        assert!(answer.ends_with("\r\n\r\nlater"), "{answer:?}");
+        proxy.join().unwrap();
+        server.join().unwrap();
+    }
+
+    /// A chunked body, also written behind its head: relayed through its
+    /// last chunk, then closed while the runtime still holds the connection.
+    #[test]
+    fn a_plain_exchange_relays_a_chunked_body_to_its_last_chunk() {
+        let listener = crate::test_ports::tcp_listener(std::net::Ipv4Addr::LOCALHOST);
+        let mut browser = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        browser.set_read_timeout(Some(HEADER_WAIT)).unwrap();
+        let (mut client, _) = listener.accept().unwrap();
+        let (mut upstream, mut runtime) = UnixStream::pair().unwrap();
+        let server = std::thread::spawn(move || {
+            runtime.set_read_timeout(Some(HEADER_WAIT)).unwrap();
+            let _request = read_headers(&mut runtime).unwrap();
+            runtime
+                .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+            runtime
+                .write_all(b"2\r\nok\r\n5\r\nlater\r\n0\r\n\r\n")
+                .unwrap();
+            let mut later = Vec::new();
+            runtime.read_to_end(&mut later).unwrap();
+            assert!(
+                later.is_empty(),
+                "relayed a request after a plain exchange: {later:?}"
+            );
+        });
+        let bytes = b"GET /capability/ HTTP/1.1\r\nHost: 127.0.0.1:41003\r\n\r\n";
+        let request = rewrite(bytes, bytes.len(), "/capability/").unwrap();
+        let proxy =
+            std::thread::spawn(
+                move || match begin(&mut client, &mut upstream, request).unwrap() {
+                    Begin::Upgrade => crate::relay::carry(&client, &upstream, HEADER_WAIT),
+                    Begin::Exchange => close_exchange(&mut client, &mut upstream),
+                },
+            );
+        let mut answer = String::new();
+        browser.read_to_string(&mut answer).unwrap();
+        assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"), "{answer:?}");
+        assert!(
+            answer.ends_with("2\r\nok\r\n5\r\nlater\r\n0\r\n\r\n"),
+            "{answer:?}"
+        );
         proxy.join().unwrap();
         server.join().unwrap();
     }
