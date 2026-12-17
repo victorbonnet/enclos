@@ -1165,12 +1165,13 @@ mod tests {
         let request = rewrite(bytes, bytes.len(), "/capability/").unwrap();
         assert!(!request.upgrade);
         // Relays the connection as the dashboard listener does.
-        let proxy = std::thread::spawn(move || {
-            match begin(&mut client, &mut upstream, request).unwrap() {
-                Begin::Upgrade => crate::relay::carry(&client, &upstream, HEADER_WAIT),
-                Begin::Exchange => close_exchange(&mut client, &mut upstream),
-            }
-        });
+        let proxy =
+            std::thread::spawn(
+                move || match begin(&mut client, &mut upstream, request).unwrap() {
+                    Begin::Upgrade => crate::relay::carry(&client, &upstream, HEADER_WAIT),
+                    Begin::Exchange => close_exchange(&mut client, &mut upstream),
+                },
+            );
         // A second request on the same connection, sent while the first
         // exchange runs: it must never reach the runtime.
         browser
@@ -1820,7 +1821,10 @@ mod tests {
             runtime.read_to_end(&mut body).unwrap();
             // At most the first slice arrived, relayed by the upload before
             // the final response stopped it; the rest was drained, not relayed.
-            assert!(body.len() <= request.len() - end + first.len(), "{framing}: {body:?}");
+            assert!(
+                body.len() <= request.len() - end + first.len(),
+                "{framing}: {body:?}"
+            );
             proxy.join().unwrap().unwrap();
         }
     }
