@@ -78,6 +78,26 @@ test('approval results and errors ignore unknown ids and settle only a matched w
   assert.equal(channel.approvalWaiters.size, 0);
 });
 
+for (const [name, reply, outcome] of [
+  ['an approval result', message('approval.result', { of: 'request-id', status: 'pending' }), reply => reply],
+  ['a not_allowed error', message('error', { of: 'request-id', code: 'not_allowed', message: 'Refused' }), () => ({ status: 'rejected', reason: 'Refused' })],
+]) {
+  test(`${name} ignores a matching waiter that is not callable and settles a callable one`, t => {
+    const account = accountFixture(t);
+    const channel = new ChannelTransport(account, {});
+    // No bridge is connected, so the current peer is null and receive(…, null) comes from it.
+    for (const entry of [{}, 'finish', 1, true]) {
+      channel.approvalWaiters.set('request-id', entry);
+      assert.doesNotThrow(() => channel.receive(reply, null));
+      assert.equal(channel.approvalWaiters.get('request-id'), entry);
+    }
+    const settled = [];
+    channel.approvalWaiters.set('request-id', value => settled.push(value));
+    channel.receive(reply, null);
+    assert.deepEqual(settled, [outcome(reply)]);
+  });
+}
+
 test('only one authenticated bridge connects and failed authentication is silent', async t => {
   const account = accountFixture(t);
   const channel = new ChannelTransport(account, { onMessage: async () => {} });
