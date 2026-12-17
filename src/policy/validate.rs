@@ -340,6 +340,12 @@ fn invalid_if_any(problems: Vec<Problem>) -> Result<(), PolicyError> {
     }
 }
 
+/// Paths are resolved before this check. Whole-filesystem grants have their
+/// own validation because some backends can keep protected paths under them.
+pub(crate) fn overlaps_protected_write(path: &Path, root: &Path, own_home: &Path) -> bool {
+    is_within(root, path) || (is_within(path, root) && !is_within(path, own_home))
+}
+
 fn check_writes(policy: &Policy, ctx: &ValidationContext, problems: &mut Vec<Problem>) {
     let own_home = real_path(&ctx.paths.sandbox_home);
     let protected: Vec<PathBuf> = ctx.protected.iter().map(|p| real_path(p)).collect();
@@ -372,9 +378,7 @@ fn check_writes(policy: &Policy, ctx: &ValidationContext, problems: &mut Vec<Pro
             continue;
         }
         for root in &protected {
-            let contains_root = is_within(root, &path);
-            let inside_root = is_within(&path, root) && !is_within(&path, &own_home);
-            if contains_root || inside_root {
+            if overlaps_protected_write(&path, root, &own_home) {
                 problems.push(Problem::Refused(format!(
                     "filesystem.write: `{entry}` ({}) would let the sandbox write enclos's own files in {}; only the sandbox's home is writable there",
                     path.display(),
