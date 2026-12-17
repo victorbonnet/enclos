@@ -1,6 +1,6 @@
 # OpenClaw on a Mac
 
-This guide requires enclos 0.6.0 or a source build containing the OpenClaw adapter. CI targets OpenClaw 2026.12.12
+This guide requires enclos 0.6.0 or a source build containing the OpenClaw adapter. CI targets OpenClaw 2026.12.13
 for channel SDK tests. Source observations cited for 2026.11.5 remain
 unverified for later releases.
 The steps below create sandbox `claw` with agents `main` and `scout`. Use the Mac
