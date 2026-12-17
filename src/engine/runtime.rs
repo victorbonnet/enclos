@@ -138,23 +138,39 @@ impl InstallEnd {
         }
     }
 
-    /// What [`InstallEnd::record_left`] means for the next install, as a
-    /// person reads it: None when no record was left.
-    pub fn record_left_note(&self, name: &SandboxName) -> Option<String> {
+    /// What [`InstallEnd::record_left`] means as a note for the person:
+    /// None when no record was left.
+    pub fn record_left_note(&self) -> Option<String> {
         self.record_left
             .as_deref()
-            .map(|path| created_record_left_note(name, self.kind, path))
+            .map(|path| created_record_left_note(self.kind, path))
     }
 }
 
 /// Says that a failed install kept the `created` fresh-install record at
-/// `path`, and the settings it says enclos created, and what the next
-/// install of `kind` does with them.
-fn created_record_left_note(name: &SandboxName, kind: RuntimeKind, path: &Path) -> String {
+/// `path` and the settings it says enclos created.
+fn created_record_left_note(kind: RuntimeKind, path: &Path) -> String {
     format!(
-        "{kind}'s initial settings, which enclos created in the sandbox home before the installer ran, stay as the installer left them, with the fresh-install record {} that says enclos created them: the next `enclos runtime install {kind} --sandbox {name}` runs the installer again without creating or changing them",
+        "{kind}'s initial settings, which enclos created in the sandbox home before the installer ran, stay as the installer left them, with the fresh-install record {} that says enclos created them",
         path.display()
     )
+}
+
+pub fn interrupted_install_guidance(name: &SandboxName, kind: RuntimeKind) -> String {
+    format!(
+        "Leave sandbox `{name}` as it is. First run `enclos sandbox stop {name}` to end any installer still running there. \
+         If enclos cannot confirm that the sandbox stopped with no survivors, do not proceed. \
+         Use `enclos sandbox show {name}` to inspect its backend and `enclos policy show {name}` to inspect its policy. \
+         Then create a sandbox under a different, genuinely unused name with `enclos sandbox create <new> --backend <backend> --template <template>`. Choose its backend and template deliberately; the old policy is not copied. Inspect the new policy with `enclos policy show <new>` and adjust its grants before installing. \
+         Install there with `enclos runtime install {kind} --sandbox <new>`. Policy, secrets and files from the old sandbox do not carry over. Do not use a name whose home was retained by an earlier removal. Use this procedure only for a sandbox that had no agents. Restore for sandboxes with agents is designed separately."
+    )
+}
+
+fn with_interrupted_install_guidance(error: Error, name: &SandboxName, kind: RuntimeKind) -> Error {
+    Error::WithContext {
+        what: format!("{error}. {}", interrupted_install_guidance(name, kind)),
+        error: Box::new(error),
+    }
 }
 
 /// What a failed install whose end could not be recorded, for `undo_err`,
@@ -960,6 +976,11 @@ impl Engine {
                     self.discard_installer_receipt(name, &receipt, ops);
                 }
                 let e = self.with_created_note(name, kind, &fresh, e);
+                let e = if spawned {
+                    with_interrupted_install_guidance(e, name, kind)
+                } else {
+                    e
+                };
                 return Err(self.undo_install_after(by, name, kind, &expected_instance_id, e));
             }
         };
@@ -993,8 +1014,9 @@ impl Engine {
                     let e = Error::Session {
                         what: format!("{why} in sandbox {name}. Nothing was recorded as installed"),
                     };
+                    let e = self.with_created_note(name, kind, &fresh, e);
                     Err(Error::CleanupFailed {
-                        error: Box::new(self.with_created_note(name, kind, &fresh, e)),
+                        error: Box::new(with_interrupted_install_guidance(e, name, kind)),
                         left: cleanup_left(name, kind, &undo_err),
                     })
                 }
@@ -1025,7 +1047,8 @@ impl Engine {
                             without_destinations(kind, ended)
                         ),
                     };
-                    self.with_created_note(name, kind, &fresh, e)
+                    let e = self.with_created_note(name, kind, &fresh, e);
+                    with_interrupted_install_guidance(e, name, kind)
                 },
             ));
         }
@@ -1125,6 +1148,7 @@ impl Engine {
                     true => e,
                     false => {
                         let e = self.with_created_note(name, kind, &fresh, e);
+                        let e = with_interrupted_install_guidance(e, name, kind);
                         self.undo_install_after(by, name, kind, &expected_instance_id, e)
                     }
                 });
@@ -4150,12 +4174,11 @@ impl Engine {
     }
 
     /// `error`, saying that the settings enclos created before the
-    /// installer ran stay, with the `created` record that says so, and what
-    /// that means for the next install.
+    /// installer ran stay, with the `created` record that says so.
     fn created_record_kept(&self, name: &SandboxName, kind: RuntimeKind, error: Error) -> Error {
         let path = self.fresh_install_record(name);
         Error::WithContext {
-            what: format!("{error}. {}", created_record_left_note(name, kind, &path)),
+            what: format!("{error}. {}", created_record_left_note(kind, &path)),
             error: Box::new(error),
         }
     }

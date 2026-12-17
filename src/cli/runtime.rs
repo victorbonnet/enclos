@@ -169,12 +169,15 @@ pub fn run(
             end.policy
         ),
     };
-    // A failed fresh install keeps the settings enclos created, and their
-    // record, which the next install relies on: say so before "run it again".
+    let guidance = enclos::engine::interrupted_install_guidance(&sandbox, runtime);
+    // A failed fresh install keeps the settings enclos created and their
+    // record; include that context before the shared recovery instructions.
     let left = end
-        .record_left_note(&sandbox)
+        .record_left_note()
         .map(|note| format!(". {note}"))
         .unwrap_or_default();
+    let (text_failure, json_failure) =
+        failed_install_messages(&sandbox, shown, &ended, &after, &left, &guidance);
     if output::json() {
         let code = match end.installed {
             true => exit::OK,
@@ -183,18 +186,12 @@ pub fn run(
         return Ok(output::conclude(
             install_json(&sandbox, runtime, &end),
             code,
-            || {
-                format!(
-                    "the {shown} installer {ended} in sandbox {sandbox}. {after}{left}. Fix the cause, then run `enclos runtime install {runtime} --sandbox {sandbox}` again"
-                )
-            },
+            || json_failure,
         ));
     }
     super::connect::report_end(&sandbox, &end.end);
     if !end.installed {
-        eprintln!(
-            "enclos: the {shown} installer {ended} in sandbox {sandbox}; its output above says why. {after}{left}. Fix the cause, then run `enclos runtime install {runtime} --sandbox {sandbox}` again."
-        );
+        eprintln!("{text_failure}");
         return Ok(exit::ERROR);
     }
     let installed = match &end.version {
@@ -221,6 +218,23 @@ pub fn run(
         );
     }
     Ok(exit::OK)
+}
+
+fn failed_install_messages(
+    sandbox: &SandboxName,
+    shown: &str,
+    ended: &str,
+    after: &str,
+    left: &str,
+    guidance: &str,
+) -> (String, String) {
+    let detail = format!("{after}{left}. {guidance}");
+    (
+        format!(
+            "enclos: the {shown} installer {ended} in sandbox {sandbox}; its output above says why. {detail}"
+        ),
+        format!("the {shown} installer {ended} in sandbox {sandbox}. {detail}"),
+    )
 }
 
 /// Who the audit log names for an install: the user running enclos, or
@@ -1048,9 +1062,9 @@ mod tests {
         );
         assert_eq!(shown["fresh_default_kept"], serde_json::Value::Null);
         assert_eq!(shown["fresh_default_unreadable"], serde_json::Value::Null);
-        assert!(end.record_left_note(&sandbox).is_some_and(|note| {
+        assert!(end.record_left_note().is_some_and(|note| {
             note.contains(&record.display().to_string())
-                && note.contains("runs the installer again without creating or changing them")
+                && !note.contains("runs the installer again")
         }));
 
         end.installed = true;
@@ -1082,6 +1096,28 @@ mod tests {
                 .as_str()
                 .is_some_and(|why| why.contains("cannot read whether"))
         );
+    }
+
+    #[test]
+    fn failed_install_text_and_json_give_stop_first_guidance() {
+        let sandbox: SandboxName = "claw".parse().unwrap();
+        let guidance =
+            enclos::engine::interrupted_install_guidance(&sandbox, RuntimeKind::OpenClaw);
+        let (text, json) = failed_install_messages(
+            &sandbox,
+            "OpenClaw",
+            "exited 1",
+            "Nothing is recorded as installed, and policy v4 is in force",
+            "",
+            &guidance,
+        );
+        assert!([&text, &json].iter().all(|message| {
+            message.contains("First run `enclos sandbox stop claw`")
+                && message.contains(
+                    "Install there with `enclos runtime install openclaw --sandbox <new>`",
+                )
+                && !message.contains("runtime install openclaw --sandbox claw` again")
+        }));
     }
 
     /// An install that fails after its installer session exited 0, whose
