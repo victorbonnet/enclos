@@ -4243,7 +4243,9 @@ fn still_authorized(store: &Store, device: &Device, person: &str) -> Result<bool
         .device(&device.id)
         .map_err(|e| e.to_string())?
         .is_some_and(|d| {
-            d.person == person && d.noise_key == device.noise_key && d.device_key == device.device_key
+            d.person == person
+                && d.noise_key == device.noise_key
+                && d.device_key == device.device_key
         }))
 }
 

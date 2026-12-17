@@ -316,7 +316,10 @@ fn a_pre_send_failure_releases_a_fresh_reservation() {
             .unwrap()
             .is_some()
     );
-    assert!(_requests.try_recv().is_err(), "no runtime was sent a Delete");
+    assert!(
+        _requests.try_recv().is_err(),
+        "no runtime was sent a Delete"
+    );
 }
 
 #[test]
