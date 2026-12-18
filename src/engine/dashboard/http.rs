@@ -742,9 +742,10 @@ impl Download {
         let head = &answer[..end];
         let forwarded = &answer[end..];
         let code = response_status_code(head);
-        if head_only
-            || code.is_some_and(|c| (100..200).contains(&c) || c == 204 || c == 205 || c == 304)
-        {
+        // Only 1xx, 204 and 304 are unconditionally bodyless: a 205 may
+        // still carry its framing (a zero-length chunk, say), which the
+        // client needs to see the body end.
+        if head_only || code.is_some_and(|c| (100..200).contains(&c) || c == 204 || c == 304) {
             return Ok(None);
         }
         let mut length: Option<u64> = None;
@@ -766,10 +767,20 @@ impl Download {
                         .map(<[u8]>::trim_ascii)
                         .is_some_and(|last| last.eq_ignore_ascii_case(b"chunked")),
                 );
-            } else if key.eq_ignore_ascii_case(b"content-length") && length.is_none() {
-                length = (!value.is_empty() && value.iter().all(u8::is_ascii_digit))
+            } else if key.eq_ignore_ascii_case(b"content-length") {
+                let parsed = (!value.is_empty() && value.iter().all(u8::is_ascii_digit))
                     .then(|| std::str::from_utf8(value).ok().and_then(|s| s.parse().ok()))
                     .flatten();
+                match (length, parsed) {
+                    (None, Some(n)) => length = Some(n),
+                    (Some(a), Some(b)) if a == b => {}
+                    // A length that is malformed or disagrees with an
+                    // earlier one bounds the body ambiguously: a wrong
+                    // bound would cut the response short or wait for bytes
+                    // that never come, so the exchange fails rather than
+                    // guess.
+                    _ => return Err(invalid()),
+                }
             }
         }
         if let Some(chunked) = transfer {
@@ -1034,6 +1045,13 @@ fn exchange(client: &TcpStream, upstream: &UnixStream, request: &Request) -> io:
                         // way — never back — so the exchange forwards the
                         // whole response and no second request.
                         if let Some(mut left) = Download::after(&answer, head_only(request))? {
+                            // A streaming body may pause between chunks and
+                            // a client may read slowly: the body relay waits
+                            // on the idle timeout, not the header wait the
+                            // head needed. A refused change (macOS, peer
+                            // closed) must not lose a response already read.
+                            let _ = upstream.set_read_timeout(Some(crate::proxy::IDLE_TIMEOUT));
+                            let _ = client.set_write_timeout(Some(crate::proxy::IDLE_TIMEOUT));
                             left.relay(client, upstream)?;
                         }
                         Ok(true)
@@ -1356,6 +1374,111 @@ mod tests {
         server.join().unwrap();
     }
 
+    /// The body a final head leaves, by its framing: no body for a HEAD or
+    /// a status that carries none, a 205 keeping its framing, a length net
+    /// of the head's over-run, close-delimited without one, and a malformed
+    /// or conflicting length refused rather than guessed.
+    #[test]
+    fn a_download_is_bound_by_its_framing() {
+        let after = |answer: &[u8], head_only: bool| Download::after(answer, head_only);
+        // A HEAD and the bodyless statuses leave nothing, however the head
+        // reads.
+        assert!(
+            after(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n", true)
+                .unwrap()
+                .is_none()
+        );
+        for head in [
+            &b"HTTP/1.1 204 No Content\r\nContent-Length: 5\r\n\r\n"[..],
+            b"HTTP/1.1 304 Not Modified\r\n\r\n",
+            b"HTTP/1.1 199 Miscellaneous\r\n\r\n",
+        ] {
+            assert!(after(head, false).unwrap().is_none(), "{head:?}");
+        }
+        // A 205 is not unconditionally bodyless: its framing is relayed.
+        assert!(matches!(
+            after(
+                b"HTTP/1.1 205 Reset Content\r\nTransfer-Encoding: chunked\r\n\r\n",
+                false
+            )
+            .unwrap(),
+            Some(Download::Chunked(_))
+        ));
+        // A length nets out the bytes the head's read already delivered.
+        assert!(matches!(
+            after(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nabc", false).unwrap(),
+            Some(Download::Length(2))
+        ));
+        assert!(
+            after(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc", false)
+                .unwrap()
+                .is_none()
+        );
+        // No length: close-delimited.
+        assert!(matches!(
+            after(b"HTTP/1.1 200 OK\r\n\r\n", false).unwrap(),
+            Some(Download::Close)
+        ));
+        // Repeated identical lengths are fine; a malformed or disagreeing
+        // one fails the exchange rather than guess a bound.
+        assert!(matches!(
+            after(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\n",
+                false
+            )
+            .unwrap(),
+            Some(Download::Length(5))
+        ));
+        assert!(
+            after(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n",
+                false
+            )
+            .is_err()
+        );
+        assert!(after(b"HTTP/1.1 200 OK\r\nContent-Length: x\r\n\r\n", false).is_err());
+    }
+
+    /// A HEAD whose response head carries a length: the client gets the
+    /// head and the close at once, not a wait for body bytes that never
+    /// come, while the runtime holds the connection open.
+    #[test]
+    fn a_plain_exchange_answers_a_head_without_waiting_for_a_body() {
+        let listener = crate::test_ports::tcp_listener(std::net::Ipv4Addr::LOCALHOST);
+        let mut browser = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        browser.set_read_timeout(Some(HEADER_WAIT)).unwrap();
+        let (mut client, _) = listener.accept().unwrap();
+        let (mut upstream, mut runtime) = UnixStream::pair().unwrap();
+        let server = std::thread::spawn(move || {
+            runtime.set_read_timeout(Some(HEADER_WAIT)).unwrap();
+            let request = read_headers(&mut runtime).unwrap();
+            assert!(request.starts_with(b"HEAD "), "{request:?}");
+            runtime
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\n",
+                )
+                .unwrap();
+            let mut later = Vec::new();
+            runtime.read_to_end(&mut later).unwrap();
+            assert!(later.is_empty(), "relayed after a HEAD: {later:?}");
+        });
+        let bytes = b"HEAD /capability/ HTTP/1.1\r\nHost: 127.0.0.1:41003\r\n\r\n";
+        let request = rewrite(bytes, bytes.len(), "/capability/").unwrap();
+        let proxy =
+            std::thread::spawn(
+                move || match begin(&mut client, &mut upstream, request).unwrap() {
+                    Begin::Upgrade => crate::relay::carry(&client, &upstream, HEADER_WAIT),
+                    Begin::Exchange => close_exchange(&mut client, &mut upstream),
+                },
+            );
+        let mut answer = String::new();
+        browser.read_to_string(&mut answer).unwrap();
+        assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"), "{answer:?}");
+        assert!(answer.ends_with("\r\n\r\n"), "{answer:?}");
+        proxy.join().unwrap();
+        server.join().unwrap();
+    }
+
     /// A chunked body, also written behind its head: relayed through its
     /// last chunk, then closed while the runtime still holds the connection.
     #[test]
@@ -1373,7 +1496,7 @@ mod tests {
                 .unwrap();
             std::thread::sleep(Duration::from_millis(50));
             runtime
-                .write_all(b"2\r\nok\r\n5\r\nlater\r\n0\r\n\r\n")
+                .write_all(b"2\r\nok\r\n5\r\nlater\r\n0\r\nX-T: v\r\n\r\n")
                 .unwrap();
             let mut later = Vec::new();
             runtime.read_to_end(&mut later).unwrap();
@@ -1395,7 +1518,7 @@ mod tests {
         browser.read_to_string(&mut answer).unwrap();
         assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"), "{answer:?}");
         assert!(
-            answer.ends_with("2\r\nok\r\n5\r\nlater\r\n0\r\n\r\n"),
+            answer.ends_with("2\r\nok\r\n5\r\nlater\r\n0\r\nX-T: v\r\n\r\n"),
             "{answer:?}"
         );
         proxy.join().unwrap();
