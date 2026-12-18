@@ -160,16 +160,32 @@ jobs:
               tail -n 500 titles.txt
             fi
           } > notes.md
-          # Create the draft only when GitHub says there is none; any other
-          # failure to look it up stops here.
-          if state="$(gh release view "$tag" --json isDraft --jq '.isDraft' 2>&1)"; then
-            if [[ "$state" != true ]]; then
+          draft_state() {
+            gh release view "$tag" --json isDraft,author --jq '
+              if .isDraft == false then "published"
+              elif .isDraft == true and .author.login == "github-actions[bot]" then "owned"
+              else "unknown" end'
+          }
+          require_our_draft() {
+            local current
+            if (( $# )); then current="$1"; else current="$(draft_state)"; fi
+            if [[ "$current" == published ]]; then
               echo "Dev build $tag is already published; refusing to replace its assets." >&2
               exit 1
+            elif [[ "$current" != owned ]]; then
+              echo "Cannot verify $tag is a draft by github-actions[bot]; refusing to change it." >&2
+              exit 1
             fi
-          elif [[ "$state" == *"release not found"* ]]; then
+          }
+          # A failed draft lookup can also yield "release not found".
+          # Require the release list from overtaken to agree before creating.
+          if state="$(draft_state 2>&1)"; then
+            require_our_draft "$state"
+          elif [[ "$state" == "release not found" ]] &&
+              jq -se --arg tag "$tag" 'length > 0 and all(.[][]; .tag_name != $tag)' pages.json > /dev/null; then
             gh release create "$tag" --target "$COMMIT" --draft --prerelease \
               --latest=false --title "Dev build $NUMBER" --notes-file notes.md
+            require_our_draft
           else
             echo "Could not look up $tag: $state" >&2
             exit 1
@@ -189,9 +205,11 @@ jobs:
           done
           if overtaken; then
             echo "::warning::$why; $NUMBER is not published."
+            require_our_draft
             gh release delete "$tag" --yes
             exit 0
           fi
+          require_our_draft
           gh release edit "$tag" --target "$COMMIT" --notes-file notes.md \
             --draft=false --prerelease --latest=false
 

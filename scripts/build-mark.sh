@@ -30,7 +30,10 @@ git merge-base --is-ancestor "$commit" refs/remotes/origin/main \
 if [ "$track" = release ]; then
   while read -r tag; do
     other=$(git rev-parse --verify "refs/tags/$tag^{commit}")
-    [ "$other" != "$commit" ] || continue
+    # Only the tag that triggered this build can share its number.
+    if [ "${GITHUB_REF:-}" = "refs/tags/$tag" ] && [ "$other" = "$commit" ]; then
+      continue
+    fi
     theirs=$(git rev-list --count "$other")
     [ "$theirs" -lt "$number" ] \
       || fail "this release's build number, $number, is not higher than $tag's, $theirs"

@@ -64,10 +64,11 @@ class Checkout(unittest.TestCase):
         shutil.rmtree(self.clone, ignore_errors=True)
         self.git(self.tmp, "clone", "-q", *options, self.origin.as_uri(), str(self.clone))
 
-    def mark(self, *args):
+    def mark(self, *args, ref=""):
         return subprocess.run(
             ["bash", str(SCRIPT), *args],
             cwd=self.clone,
+            env={**os.environ, "GITHUB_REF": ref},
             capture_output=True,
             text=True,
             check=False,
@@ -104,13 +105,22 @@ class BuildMarkTests(Checkout):
         self.git(self.origin, "tag", "dev-9")
         self.fetch()
         # Its own tag, and a Dev build's, do not stand in its way.
-        result = self.mark("release")
+        result = self.mark("release", ref="refs/tags/v0.2.0")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("ENCLOS_BUILD_NUMBER=3\n", result.stdout)
         self.git(self.clone, "checkout", "-q", "v0.1.0")
-        result = self.mark("release")
+        result = self.mark("release", ref="refs/tags/v0.1.0")
         self.assertEqual(result.returncode, 1)
         self.assertIn("2, is not higher than v0.2.0's, 3", result.stderr)
+
+    def test_another_release_on_the_same_commit_is_refused(self):
+        self.git(self.clone, "tag", "v0.1.0")
+        self.git(self.clone, "tag", "v0.2.0")
+        result = self.mark("release", ref="refs/tags/v0.2.0")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("3, is not higher than v0.1.0's, 3", result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(self.mark("dev").returncode, 0)
 
     def test_wants_a_track(self):
         for args in [(), ("nightly",), ("dev", "more")]:
@@ -190,11 +200,20 @@ class DevWorkflowTests(unittest.TestCase):
                     sys.exit(0)
                 if args[0] == "api":
                     sys.stdout.write(open(os.environ["GH_RELEASES"], encoding="utf-8").read())
+                if args[:2] == ["release", "create"]:
+                    with open("draft.json", "w", encoding="utf-8") as draft:
+                        json.dump({"isDraft": True, "author": {"login": "github-actions[bot]"}}, draft)
                 if args[:2] == ["release", "view"]:
-                    if not os.environ["GH_DRAFT"]:
+                    if not os.path.exists("draft.json"):
                         print("release not found", file=sys.stderr)
                         sys.exit(1)
-                    print(os.environ["GH_DRAFT"])
+                    release = json.load(open("draft.json", encoding="utf-8"))
+                    fields = args[args.index("--json") + 1].split(",")
+                    data = {k: release[k] for k in fields if k in release}
+                    sys.exit(subprocess.run(["jq", "-r", args[args.index("--jq") + 1]],
+                                            input=json.dumps(data), text=True).returncode)
+                if args[:2] == ["release", "upload"] and os.path.exists("replacement.json"):
+                    os.replace("replacement.json", "draft.json")
                 if args[:2] == ["release", "delete"] and args[2] == os.environ.get("GH_GONE"):
                     print("release not found", file=sys.stderr)
                     sys.exit(1)
@@ -222,7 +241,7 @@ class DevWorkflowTests(unittest.TestCase):
             }
         )
 
-    def run_step(self, job_name, name, draft="", main="same", gone="", **env):
+    def run_step(self, job_name, name, main="same", gone="", **env):
         # `gh api --paginate` prints one array after another, one per page.
         pages = self.tmp / "releases.json"
         pages.write_text(
@@ -242,7 +261,6 @@ class DevWorkflowTests(unittest.TestCase):
                 "GH_LOG": str(self.log),
                 "GH_RELEASES": str(pages),
                 "GH_COMMITS": str(self.tmp / "commits.json"),
-                "GH_DRAFT": draft,
                 "GH_MAIN_WORKFLOWS": main,
                 "GH_GONE": gone,
                 "GITHUB_OUTPUT": str(output),
@@ -276,7 +294,10 @@ class DevWorkflowTests(unittest.TestCase):
         self.assertEqual(self.newest("406"), "")
         self.assertEqual(self.newest("405"), "")
 
-    def publish(self, draft="", main="same"):
+    def publish(self, draft=None, main="same", author="github-actions[bot]"):
+        if draft is not None:
+            release = {"isDraft": draft, "author": {"login": author}}
+            (self.tmp / "draft.json").write_text(json.dumps(release), encoding="utf-8")
         (self.tmp / "dist").mkdir()
         for asset in workflow_assets(DEV).split():
             (self.tmp / "dist" / asset).write_text(asset, encoding="utf-8")
@@ -284,8 +305,7 @@ class DevWorkflowTests(unittest.TestCase):
         result, _ = self.run_step(
             "publish",
             "Upload, verify, then publish the Dev build",
-            draft,
-            main,
+            main=main,
             COMMIT="c" * 40,
             NUMBER="407",
             VERSION="0.6.0",
@@ -318,14 +338,48 @@ class DevWorkflowTests(unittest.TestCase):
             notes,
         )
 
-    def test_a_draft_is_finished_and_a_published_one_left_alone(self):
-        result = self.publish(draft="true")
+    def test_a_bot_draft_is_finished(self):
+        result = self.publish(draft=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.calls("create"), [])
-        self.assertEqual(len(self.calls("edit")), 1)
+        [upload] = self.calls("upload")
+        self.assertIn("--clobber", upload)
+        [edit] = self.calls("edit")
+        self.assertIn("--draft=false", edit)
+
+    def assert_draft_untouched(self, author):
+        result = self.publish(draft=True, author=author)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Cannot verify", result.stderr)
+        for verb in ("create", "upload", "edit", "delete"):
+            self.assertEqual(self.calls(verb), [])
+
+    def test_a_persons_draft_is_left_alone(self):
+        self.assert_draft_untouched("someone")
+
+    def test_a_draft_without_a_login_is_left_alone(self):
+        self.assert_draft_untouched("")
+
+    def test_a_listed_draft_that_view_cannot_find_is_left_alone(self):
+        self.add("dev-407", draft=True, author="someone")
+        result = self.publish()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Could not look up", result.stderr)
+        for verb in ("create", "upload", "edit", "delete"):
+            self.assertEqual(self.calls(verb), [])
+
+    def test_an_overtaken_draft_is_checked_again_before_deletion(self):
+        replacement = {"isDraft": True, "author": {"login": "someone"}}
+        (self.tmp / "replacement.json").write_text(json.dumps(replacement), encoding="utf-8")
+        result = self.publish(draft=True, main="same changed")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Cannot verify", result.stderr)
+        self.assertEqual(len(self.calls("upload")), 1)
+        self.assertEqual(self.calls("delete"), [])
+        self.assertEqual(self.calls("edit"), [])
 
     def test_a_published_one_is_left_alone(self):
-        result = self.publish(draft="false")
+        result = self.publish(draft=False)
         self.assertEqual(result.returncode, 1)
         self.assertIn("already published", result.stderr)
         self.assertEqual(self.calls("upload"), [])
