@@ -517,10 +517,13 @@ const FALLBACK_HOST: &str = "host";
 /// The host's name from the transport's address, else the one last read: a
 /// bridge started at login can come before its transport answers.
 fn push_host(store: &Store, transport: Transport) -> String {
-    let read = transport
-        .address()
-        .map(|address| link_host(&address))
-        .filter(|host| host != FALLBACK_HOST);
+    push_host_from(store, transport.address())
+}
+
+/// [`push_host`] for the address the transport gave, if any.
+fn push_host_from(store: &Store, address: Option<String>) -> String {
+    // A name read, even `host`, is not the fallback: only no name is.
+    let read = address.as_deref().and_then(read_host);
     if let Some(host) = &read {
         let _ = store.keep_host_name(host);
     }
@@ -532,12 +535,17 @@ fn push_host(store: &Store, transport: Transport) -> String {
 /// label of its address, without the port or path that may follow, when it
 /// is one a link can hold (`pairing::host_name`), else [`FALLBACK_HOST`].
 fn link_host(url: &str) -> String {
+    read_host(url).unwrap_or_else(|| FALLBACK_HOST.to_owned())
+}
+
+/// The first label of the address at `url` when it is one a link can hold,
+/// else none.
+fn read_host(url: &str) -> Option<String> {
     url.trim_start_matches("https://")
         .split(['.', ':', '/'])
         .next()
         .filter(|label| enclos_protocol::pairing::host_name(label))
-        .unwrap_or(FALLBACK_HOST)
-        .to_owned()
+        .map(str::to_owned)
 }
 
 fn pair(
@@ -1317,6 +1325,40 @@ mod tests {
         assert_eq!(link_host(&long), FALLBACK_HOST);
         let longest = format!("https://{}.tail.ts.net", "m".repeat(63));
         assert_eq!(link_host(&longest), "m".repeat(63));
+    }
+
+    /// A push carries the host name read from the transport's address, even
+    /// when that name is `host`, and keeps it; the name last read stands in
+    /// only when the address is missing or starts with no name a link holds.
+    #[test]
+    fn a_pushs_host_is_the_one_read_now_else_the_one_kept() {
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::open(&folder.path().join("app.db")).unwrap();
+        // Nothing read, nothing kept: the fallback.
+        assert_eq!(push_host_from(&store, None), FALLBACK_HOST);
+        assert_eq!(
+            push_host_from(&store, Some("https://".into())),
+            FALLBACK_HOST
+        );
+        assert_eq!(store.host_name().unwrap(), None);
+        // A name read is kept.
+        assert_eq!(
+            push_host_from(&store, Some("https://laptop.tail.ts.net".into())),
+            "laptop"
+        );
+        assert_eq!(store.host_name().unwrap().as_deref(), Some("laptop"));
+        // No address, or one with no name a link holds: the one kept.
+        assert_eq!(push_host_from(&store, None), "laptop");
+        assert_eq!(push_host_from(&store, Some("https://".into())), "laptop");
+        let long = format!("https://{}.tail.ts.net", "m".repeat(64));
+        assert_eq!(push_host_from(&store, Some(long)), "laptop");
+        assert_eq!(store.host_name().unwrap().as_deref(), Some("laptop"));
+        // A valid name that happens to be `host` replaces the one kept.
+        assert_eq!(
+            push_host_from(&store, Some("https://host.example".into())),
+            "host"
+        );
+        assert_eq!(store.host_name().unwrap().as_deref(), Some("host"));
     }
 
     /// A stand-in plugin: answers the hello, sends `messages`, and closes
