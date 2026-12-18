@@ -356,7 +356,7 @@ impl Hub {
                     failure(
                         original.clone(),
                         ErrorCode::Internal,
-                        "A stored conversation id cannot be read; refresh routines before retrying.",
+                        "A stored conversation id cannot be read; the bridge's database needs repair on the host before retrying.",
                     )
                 })
             })

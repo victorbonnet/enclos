@@ -581,11 +581,12 @@ impl Hub {
             ErrorCode::Internal
         };
         if device.person != person
-            || !store
-                .devices()
-                .map_err(storage)?
-                .iter()
-                .any(|d| d.id == device.id && d.person == person && d.noise_key == device.noise_key)
+            || !store.devices().map_err(storage)?.iter().any(|d| {
+                d.id == device.id
+                    && d.person == person
+                    && d.noise_key == device.noise_key
+                    && d.device_key == device.device_key
+            })
         {
             return Err(ErrorCode::NotFound);
         }

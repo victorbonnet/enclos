@@ -4328,11 +4328,18 @@ fn run_session_for_route(
         {
             hook(&message.body);
         }
-        // A mutating request that arrived while the device was unpaired or
-        // its authority changed — the check at the top of the loop ran
-        // before `receive`, which may have blocked — gets no answer and no
-        // mutation. Read-only requests still reach their handler, which
-        // refuses a stale authority with `NotAllowed`.
+        // Unpaired or re-keyed while this message was in flight — the check
+        // at the top of the loop ran before `receive`, which may have
+        // blocked — the connection ends here, on any request: it gets no
+        // answer, not even the refusal a handler would give.
+        if !still_paired(store, device)? {
+            return Err(cut_off(link));
+        }
+        // A mutating request from a device whose authority changed while it
+        // was in flight — `device_key` or person, which `still_paired` does
+        // not read — gets no answer and no mutation either. Read-only
+        // requests still reach their handler, which refuses a stale
+        // authority with `NotAllowed`.
         if matches!(
             message.body,
             FromDevice::ConversationNew { .. }
@@ -4344,6 +4351,9 @@ fn run_session_for_route(
                 | FromDevice::GroupStop { .. }
                 | FromDevice::MessageSend { .. }
                 | FromDevice::PushTokenUpdate(_)
+                | FromDevice::DeviceForget
+                | FromDevice::QuestionAnswer { .. }
+                | FromDevice::QuestionClose { .. }
         ) && !still_authorized(store, device, person)?
         {
             return Err(cut_off(link));
@@ -4440,9 +4450,6 @@ fn run_session_for_route(
                 revision,
                 answer,
             } => {
-                if !still_paired(store, device)? {
-                    return Err(cut_off(link));
-                }
                 let request = questions::AnswerRequest {
                     question,
                     revision,
@@ -5118,12 +5125,6 @@ fn run_session_for_route(
                 send_attachment(hub, store, link, route, &attachment, offset, message.id)?;
             }
             FromDevice::Artefacts { sandbox } => {
-                // As for a fetch below: pairing is read again now the
-                // request is in, so an unpaired device's list request gets
-                // no answer, neither the list nor its refusal.
-                if !still_paired(store, device)? {
-                    return Err(cut_off(link));
-                }
                 artefacts::list(hub, store, link, person, &sandbox, message.id)?;
             }
             // No bridge fetches artefacts yet: the offset is never read.
@@ -5132,13 +5133,6 @@ fn run_session_for_route(
                 artefact,
                 offset: _,
             } => {
-                // Pairing is read again now the request is in: the check at
-                // the top of the loop ran before `receive`, which may have
-                // waited while the device was unpaired. An unpaired device's
-                // fetch gets no answer, not even its refusal.
-                if !still_paired(store, device)? {
-                    return Err(cut_off(link));
-                }
                 artefacts::get(hub, store, link, person, &sandbox, &artefact, message.id)?;
             }
             FromDevice::PushTokenUpdate(push) => {
@@ -9558,6 +9552,65 @@ printf '%s\n' '{"sandbox":"lab","runtime":"hermes","installed":true,"login":"enc
                 .any(|l| l.event == "disconnected" && l.reason.as_deref() == Some(UNPAIRED)),
             "{log:?}"
         );
+    }
+
+    /// A read-only request is cut off the same way: unpaired while its
+    /// session was blocked in `receive`, the device gets no answer to a
+    /// read either — no list, not even a refusal.
+    #[test]
+    fn an_unpaired_device_blocked_in_receive_gets_no_answer_to_a_read() {
+        let folder = tempfile::tempdir().unwrap();
+        let bridge = bridge(folder.path());
+        let phone = paired(&bridge, "n-pixel");
+        let (mut device, _) = connect(&bridge, &phone);
+        start_conversation(&mut device);
+        synced(&mut device, 0);
+        let hook_store = Store::open(&bridge.store).unwrap();
+        let id = phone.id.clone();
+        *bridge.hub.received.lock().unwrap() = Some(Box::new(move |body| {
+            if matches!(body, FromDevice::Agents) {
+                hook_store.remove_device(&id).unwrap();
+            }
+        }));
+        device.send("a-1", FromDevice::Agents);
+        assert_eq!(device.receive(), None);
+    }
+
+    /// A device whose keys changed while its session was blocked in
+    /// `receive` cannot forget itself: the request is cut off before
+    /// `forget` removes the row or writes its `app forget` audit entry.
+    #[test]
+    fn a_rekeyed_device_blocked_in_receive_cannot_forget() {
+        let folder = tempfile::tempdir().unwrap();
+        let bridge = bridge(folder.path());
+        let phone = paired(&bridge, "n-pixel");
+        let (mut device, _) = connect(&bridge, &phone);
+        start_conversation(&mut device);
+        synced(&mut device, 0);
+        let hook_store = Store::open(&bridge.store).unwrap();
+        let id = phone.id.clone();
+        *bridge.hub.received.lock().unwrap() = Some(Box::new(move |body| {
+            if matches!(body, FromDevice::DeviceForget) {
+                hook_store
+                    .db
+                    .execute(
+                        "UPDATE devices SET device_key = ?1 WHERE id = ?2",
+                        rusqlite::params![vec![9u8; 65], id],
+                    )
+                    .unwrap();
+            }
+        }));
+        device.send("f-1", FromDevice::DeviceForget);
+        // Cut off before `forget` runs: no answer, the row stays, and no
+        // `app forget` entry reaches the audit log.
+        assert_eq!(device.receive(), None);
+        let store = Store::open(&bridge.store).unwrap();
+        assert!(
+            store.device(&phone.id).unwrap().is_some(),
+            "a rekeyed device's forget removed its row"
+        );
+        let audit = std::fs::read_to_string(audit_log(folder.path())).unwrap();
+        assert!(!audit.contains("app forget"), "{audit}");
     }
 
     /// Where the bridge in `folder` writes its audit log, made ready.

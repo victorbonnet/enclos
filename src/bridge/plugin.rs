@@ -265,6 +265,24 @@ fn connect_until(
     Ok(stream)
 }
 
+/// A peer name that cannot be read fails closed, as the refusal a channel
+/// that closed gives when the connection was torn down — macOS answers
+/// `EINVAL` once the peer has closed, as `tolerate_closed_timeout` notes
+/// for timeouts — and as a connect failure any other error is. No token
+/// goes to a peer this check could not name.
+fn unreadable_peer(socket: &Path, source: std::io::Error) -> PluginError {
+    match source.kind() {
+        std::io::ErrorKind::InvalidInput if source.raw_os_error().is_some() => PluginError::Refused,
+        std::io::ErrorKind::NotConnected | std::io::ErrorKind::ConnectionReset => {
+            PluginError::Refused
+        }
+        _ => PluginError::Connect {
+            path: socket.display().to_string(),
+            source,
+        },
+    }
+}
+
 /// Checks the connected `stream` reaches the socket at `socket`, before the
 /// token is sent on it ([`open_on`]). The name the peer bound is what the
 /// connect actually resolved to, so a link swapped in between the
@@ -276,17 +294,10 @@ fn connect_until(
 /// names ("a program that listens on the socket's path gets the token from
 /// the bridge"); what answers that case is the rule that no message from
 /// the bridge to the plugin carries authority the agent must not have.
-///
-/// A peer name that cannot be read is not a refusal: read on a socket this
-/// connect established, it means the connection was torn down — macOS
-/// answers `EINVAL` once the peer has closed, as `tolerate_closed_timeout`
-/// notes for timeouts — and a torn-down connection fails the hello write
-/// on its own, with the refusal a closed channel gives. No token reaches
-/// a peer this check could not name.
 fn connected_to(stream: &UnixStream, socket: &Path) -> Result<(), PluginError> {
     let peer = match stream.peer_addr() {
         Ok(peer) => peer,
-        Err(_) => return Ok(()),
+        Err(source) => return Err(unreadable_peer(socket, source)),
     };
     if peer.as_pathname() == Some(socket) {
         return Ok(());
@@ -1046,11 +1057,11 @@ mod tests {
 
     /// A channel that closes before the check reads the peer's name — the
     /// accept-and-drop race, which on macOS makes the name unreadable
-    /// (`EINVAL`, as `tolerate_closed_timeout` notes) — is not refused as a
-    /// link: the hello write fails on its own, with the refusal a closed
-    /// channel gives.
+    /// (`EINVAL`, as `tolerate_closed_timeout` notes) — is never verified as
+    /// the channel: the check either still reads the matching name or
+    /// refuses as the closed channel refuses, never as a link.
     #[test]
-    fn a_connect_whose_peer_went_away_before_the_check_is_left_to_the_hello() {
+    fn a_connect_whose_peer_went_away_before_the_check_is_never_verified() {
         use std::io::Write;
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("channel.sock");
@@ -1061,7 +1072,49 @@ mod tests {
         // closing it cleanly.
         stream.write_all(b"x").unwrap();
         drop(peer);
-        connected_to(&stream, &path).unwrap();
+        match connected_to(&stream, &path) {
+            Ok(()) | Err(PluginError::Refused) => {}
+            other => panic!("a torn-down channel was misread: {other:?}"),
+        }
+    }
+
+    /// A peer name that cannot be read fails closed: torn-down errors read
+    /// as the closed channel's refusal, anything else as a connect failure.
+    #[test]
+    fn an_unreadable_peer_name_fails_closed() {
+        let path = std::path::Path::new("/channel.sock");
+        // macOS's EINVAL on a torn-down socket carries an OS error.
+        assert!(matches!(
+            unreadable_peer(path, std::io::Error::from_raw_os_error(22)),
+            PluginError::Refused
+        ));
+        assert!(matches!(
+            unreadable_peer(
+                path,
+                std::io::Error::new(std::io::ErrorKind::NotConnected, "x")
+            ),
+            PluginError::Refused
+        ));
+        assert!(matches!(
+            unreadable_peer(
+                path,
+                std::io::Error::new(std::io::ErrorKind::ConnectionReset, "x")
+            ),
+            PluginError::Refused
+        ));
+        // An InvalidInput with no OS error behind it is not the torn-down
+        // case, and any other error is a connect failure.
+        assert!(matches!(
+            unreadable_peer(
+                path,
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "x")
+            ),
+            PluginError::Connect { .. }
+        ));
+        assert!(matches!(
+            unreadable_peer(path, std::io::Error::other("x")),
+            PluginError::Connect { .. }
+        ));
     }
 
     #[test]

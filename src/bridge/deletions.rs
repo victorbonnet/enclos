@@ -314,28 +314,36 @@ impl Hub {
                 }
             };
             let (answer, receiver) = channel();
-            {
+            let full = {
                 let mut pending = self
                     .deletions
                     .lock()
                     .unwrap_or_else(crate::bridge::poisoned);
                 if pending.len() >= MAX_PENDING {
-                    if fresh && !sent_any {
-                        store.cancel_deletion(id, person).map_err(storage)?;
-                    }
-                    return Err(failure(
-                        ErrorCode::AgentUnavailable,
-                        "Too many deletions pending. Retry shortly.",
-                    ));
+                    true
+                } else {
+                    pending.insert(
+                        request.to_string(),
+                        PendingDelete {
+                            agent: agent.clone(),
+                            generation,
+                            answer,
+                        },
+                    );
+                    false
                 }
-                pending.insert(
-                    request.to_string(),
-                    PendingDelete {
-                        agent: agent.clone(),
-                        generation,
-                        answer,
-                    },
-                );
+            };
+            if full {
+                // The guard is dropped before the store is touched: the
+                // in-memory mutex plugin reader threads take is not held
+                // across SQLite I/O.
+                if fresh && !sent_any {
+                    store.cancel_deletion(id, person).map_err(storage)?;
+                }
+                return Err(failure(
+                    ErrorCode::AgentUnavailable,
+                    "Too many deletions pending. Retry shortly.",
+                ));
             }
             let sent = out
                 .lock()
