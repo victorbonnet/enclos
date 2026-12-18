@@ -139,6 +139,18 @@ _Avoid_: run, job, instance
 A session whose end is not recorded though none of its members runs any more, because nothing was left to record it, as after a crash or a restart of the Mac.
 _Avoid_: stale session, zombie session
 
+**Update track**:
+Which builds of enclos a host is offered: Release or Dev. A host follows one, for all its sandboxes; it says nothing of their runtimes' versions.
+_Avoid_: channel, release channel (a channel is a messaging service)
+
+**Dev build**:
+A build of enclos published from a commit of `main` that passed CI, between releases.
+_Avoid_: nightly, canary (a runtime's word), prerelease (a release's own candidate)
+
+**Build number**:
+A build's place in the history of `main`, by which a release and a Dev build are compared.
+_Avoid_: version (a release's)
+
 **Pause**:
 A record on the host that the runtime services of all its sandboxes, or of named ones, were stopped by the user, and what is needed to start them again. A pause is not a lifecycle state of a sandbox, and it does not touch a sandbox's home, policy or secrets.
 _Avoid_: freeze, suspend, hibernate
