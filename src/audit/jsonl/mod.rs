@@ -10,6 +10,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use rustix::fs::{Mode, OFlags};
 
@@ -24,13 +25,31 @@ use crate::state::StateLock;
 /// How many bytes to read at a time when looking for the last line.
 const TAIL_CHUNK: u64 = 4096;
 
+/// The last line's place in the chain, cached so an append does not re-read
+/// the whole log: the record's seq and hash, with the file's identity, size
+/// and modification time as they were just after that record was written, so
+/// the next append can tell the file is still the one this log wrote.
+struct Tip {
+    seq: u64,
+    hash: String,
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+}
+
 pub struct JsonlAuditLog {
     path: PathBuf,
+    tip: Mutex<Option<Tip>>,
 }
 
 impl JsonlAuditLog {
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        JsonlAuditLog { path: path.into() }
+        JsonlAuditLog {
+            path: path.into(),
+            tip: Mutex::new(None),
+        }
     }
 
     fn io_err(&self, source: std::io::Error) -> AuditError {
@@ -119,11 +138,15 @@ impl JsonlAuditLog {
         file.set_len(keep)
             .and_then(|()| file.sync_all())
             .map_err(|e| self.io_err(e))?;
-        self.write_record(Body::Recovered {
-            removed_bytes: last.len() as u64,
-            removed_sha256: sha256_hex(&last),
-            saved_to,
-        })?;
+        self.write_record(
+            Body::Recovered {
+                removed_bytes: last.len() as u64,
+                removed_sha256: sha256_hex(&last),
+                saved_to,
+            },
+            // The truncation changed the file; the tail is read again.
+            None,
+        )?;
         Ok(())
     }
 
@@ -174,19 +197,64 @@ impl JsonlAuditLog {
         )
     }
 
-    /// Checks the whole chain, recovers an incomplete last line, then appends
-    /// one record. Any other damage, on any line, stops the write before the
-    /// file changes.
+    /// Appends one record. The whole chain is checked, and a torn last line
+    /// recovered, when the cached tip cannot be trusted — the first write,
+    /// or a file changed since the last one; otherwise the cached last
+    /// line's seq and hash chain the new record, so a write is O(1) in the
+    /// log's size. Called under the state lock, so appends never race and
+    /// the file cannot be a write still in progress. A file rewritten in
+    /// place at the same size with its modification time restored is not
+    /// noticed here; the whole-chain checks at command starts ([`Self::check`])
+    /// and `audit verify` still are.
     fn append(&self, body: Body) -> Result<u64> {
-        self.check_chain()?;
-        self.recover_torn_tail()?;
-        self.write_record(body)
+        let mut cached = self.tip.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.tip_holds(&cached) {
+            self.check_chain()?;
+            self.recover_torn_tail()?;
+            // The recovery may have rewritten the file; re-read its tail.
+            *cached = None;
+        }
+        // Taken before the write: a write that fails partway leaves no tip
+        // to trust, so the next append checks the whole chain again.
+        let tip = cached.take();
+        let (seq, hash, meta) = self.write_record(body, tip.as_ref())?;
+        *cached = Some(Tip {
+            seq,
+            hash,
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            mtime: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+        });
+        Ok(seq)
+    }
+
+    /// Whether the cached tip still describes the file: the same file, at
+    /// the same size and modification time. Anything else — a replaced,
+    /// truncated, extended or rewritten file — sends the append through the
+    /// whole-chain check again.
+    fn tip_holds(&self, cached: &Option<Tip>) -> bool {
+        let Some(tip) = cached else {
+            return false;
+        };
+        let Ok(meta) = std::fs::metadata(&self.path) else {
+            return false;
+        };
+        (
+            meta.dev(),
+            meta.ino(),
+            meta.len(),
+            meta.mtime(),
+            meta.mtime_nsec(),
+        ) == (tip.dev, tip.ino, tip.len, tip.mtime, tip.mtime_nsec)
     }
 
     /// Verifies every line, as `enclos audit verify` does, and fails on the
     /// first break. An incomplete last line and unfinished entries are not
     /// breaks. A missing file starts a new chain. This reads the whole file,
-    /// so each write takes time linear in the log's size.
+    /// so it runs when an append cannot trust its cached tip, at command
+    /// starts ([`Self::check`]), and on `audit verify` — not on every write.
     fn check_chain(&self) -> Result<()> {
         let report = match self.verify() {
             Ok(report) => report,
@@ -200,8 +268,22 @@ impl JsonlAuditLog {
     }
 
     /// Writes one record after the current last line, and flushes it to disk.
-    fn write_record(&self, body: Body) -> Result<u64> {
-        let (last_seq, prev) = self.tail()?;
+    /// The last line's seq and hash come from `tip` when the caller holds a
+    /// cached one it has checked, and are read from the file's end otherwise.
+    /// Returns the record's seq and hash, the next record's `prev`.
+    /// Writes one record and returns its seq, hash and the file's metadata
+    /// read from the open handle (fstat), so the caller caches the tip of
+    /// the file it actually wrote, not a path that could have been replaced
+    /// since.
+    fn write_record(
+        &self,
+        body: Body,
+        tip: Option<&Tip>,
+    ) -> Result<(u64, String, std::fs::Metadata)> {
+        let (last_seq, prev) = match tip {
+            Some(tip) => (tip.seq, tip.hash.clone()),
+            None => self.tail()?,
+        };
         let record = Record {
             schema_version: SCHEMA_VERSION,
             seq: last_seq + 1,
@@ -209,7 +291,8 @@ impl JsonlAuditLog {
             at: now(),
             body,
         };
-        let (mut line, _) = encode(&record).map_err(|e| self.io_err(std::io::Error::other(e)))?;
+        let (mut line, hash) =
+            encode(&record).map_err(|e| self.io_err(std::io::Error::other(e)))?;
         line.push('\n');
         let mut file = OpenOptions::new()
             .append(true)
@@ -220,7 +303,8 @@ impl JsonlAuditLog {
         file.write_all(line.as_bytes())
             .and_then(|()| file.sync_data())
             .map_err(|e| self.io_err(e))?;
-        Ok(record.seq)
+        let meta = file.metadata().map_err(|e| self.io_err(e))?;
+        Ok((record.seq, hash, meta))
     }
 }
 

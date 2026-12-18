@@ -148,6 +148,22 @@ class Home(unittest.TestCase):
         self.assertTrue(protocol.is_notice(
             "\u267b\ufe0f Gateway online \u2014 that is what the log said at 9:00."))
 
+    def test_a_message_that_comes_while_a_turn_runs_is_told_about_in_a_notice(self):
+        tail = "— your message is queued for when it finishes (use /stop to cancel everything)."
+        for text in ["⚡ Interrupting current task (iteration 2/60). I'll respond to your message shortly.",
+                     "⚡ Interrupting current task. I'll respond to your message shortly.\n\nChange this with /busy queue.",
+                     "⏳ Compressing context (1 min elapsed, iteration 2/60) " + tail, "⏳ Subagent working " + tail,
+                     "⏳ Queued for the next turn (running: terminal). I'll respond once the current task finishes.",
+                     "⏩ Steered into current run and its active subagent(s). Your message arrives after their next tool call."]:
+            with self.subTest(text[:40]):
+                self.assertTrue(protocol.is_busy_notice(text))
+        # The agent's own words, and Hermes's refusals, which nothing follows.
+        for text in ["⚡ Interrupting current task: I stopped the build, as asked.", "Interrupting current task.",
+                     "⏳ Queued for the next turn", "⏳ Gateway is restarting and is not accepting another turn right now.",
+                     "⏳ Another turn is still running on this session.", ""]:
+            with self.subTest(text[:40]):
+                self.assertFalse(protocol.is_busy_notice(text))
+
     def test_the_still_working_heartbeat_is_told_apart(self):
         for text in ["⏳ Working — 3 min — iteration 2/60, receiving stream response",
                      "⏳ Working — 0 min", "  ⏳ Working — 12 min — terminal  "]:
@@ -240,6 +256,7 @@ class NativeHermesNotices(unittest.TestCase):
         for key, start, fallback in zip(protocol.NOTICE_KEYS, starts, protocol.NOTICE_STARTS):
             with self.subTest(key):
                 self.assertTrue(start.startswith(fallback), (start, fallback))
+        self.assertEqual(protocol._translated_busy(), list(protocol.BUSY_TEXTS))
         heartbeat = protocol._translated_starts((protocol.HEARTBEAT_KEY,))
         self.assertEqual(heartbeat, [protocol.HEARTBEAT_START])
 
@@ -315,6 +332,39 @@ class ToTheBridge(unittest.TestCase):
             protocol.agent_usage({"input": 5120, "output": 240, "cache_read": 0}, model="gpt-6.1-sol",
                                  source="cron", model_provider="openai-codex"),
             "from_plugin_usage_agent.json")
+
+    def test_a_spoken_turns_messages_have_the_fixtures_shape(self):
+        heard = json.loads(fixture("from_plugin_message_heard.json"))
+        self.assert_like_fixture(protocol.heard(heard["of"], protocol.heard_text(heard["text"])),
+                                 "from_plugin_message_heard.json")
+        said = json.loads(fixture("from_plugin_message_out_spoken.json"))
+        self.assert_like_fixture(
+            protocol.message_out(said["conversation"], said["text"], said["reply_to"],
+                                 [protocol.attachment(**said["attachments"][0])], kind="reply", spoken=True),
+            "from_plugin_message_out_spoken.json")
+        # Only a spoken turn's answer carries the field
+        self.assertNotIn("spoken", protocol.message_out("c-42", "typed", said["reply_to"]))
+
+    def test_what_was_heard_is_plain_trimmed_and_cut(self):
+        self.assertEqual(protocol.heard_text("  What is\tthe\x00 weather?\r\nIn Paris. \n"),
+                         "What is the  weather? \nIn Paris.")
+        self.assertEqual(len(protocol.heard_text("é" * 5000)), protocol.MAX_HEARD_CHARS)
+        self.assertEqual(protocol.heard_text("a" * 3999 + " " + "b" * 10), "a" * 3999)
+        for nothing in ("", " \n\t ", "\x00\x1b", None, 7):
+            self.assertIsNone(protocol.heard_text(nothing))
+
+    def test_a_spoken_message_is_one_voice_clip_or_words(self):
+        clip = json.loads(fixture("from_bridge_message_in_spoken.json"))
+        words = json.loads(fixture("from_bridge_message_in_spoken_text.json"))
+        pdf = {"name": "a.pdf", "mime": "application/pdf", "size": 1}
+        for bad in ({**clip, "spoken": False}, {k: v for k, v in clip.items() if k != "spoken"},
+                    {**clip, "files": [pdf]}, {**clip, "files": clip["files"] * 2},
+                    {**clip, "files": [{**clip["files"][0], "mime": "audio/x-wav"}]},
+                    {**clip, "files": [{**clip["files"][0], "name": "turn.mp3", "mime": "audio/mpeg"}]},
+                    {**clip, "spoken": 1}, {**words, "text": " "}, {**words, "spoken": "true"}):
+            with self.subTest(bad=bad), self.assertRaises(protocol.DecodeError) as raised:
+                protocol.decode_from_bridge(json.dumps(bad).encode())
+            self.assertEqual((raised.exception.code, raised.exception.message_id), ("bad_message", bad["id"]))
 
     def test_held_tasks_have_the_fixtures_shape(self):
         tasks = json.loads(fixture("from_plugin_held_tasks.json"))["tasks"]

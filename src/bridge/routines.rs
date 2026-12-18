@@ -346,13 +346,24 @@ impl Hub {
             request: request.clone(),
             started: Instant::now(),
         };
+        // A stored conversation id that no longer parses is a corrupt row,
+        // not a panic: the request fails here, before anything is sent,
+        // audited or recorded.
+        let allowed_deliveries = deliveries
+            .into_iter()
+            .map(|d| {
+                ConversationId::new(d.id).map_err(|_| {
+                    failure(
+                        original.clone(),
+                        ErrorCode::Internal,
+                        "A stored conversation id cannot be read; the bridge's database needs repair on the host before retrying.",
+                    )
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         audit(store, &pending, "requested");
         requests.pending.insert(rpc.to_string(), pending);
         drop(requests);
-        let allowed_deliveries = deliveries
-            .into_iter()
-            .map(|d| ConversationId::new(d.id).expect("stored conversation id"))
-            .collect();
         let sent = out
             .lock()
             .unwrap_or_else(crate::bridge::poisoned)
@@ -961,6 +972,65 @@ mod tests {
             rpc_id("another-device", OWNER, AGENT, &original),
             rpc_id(&device.id, OWNER, AGENT, &original)
         );
+    }
+
+    /// A stored conversation id that no longer parses fails the request
+    /// with an error, not a panic, and leaves nothing sent or pending.
+    #[test]
+    fn a_corrupt_stored_conversation_id_fails_the_request_without_panicking() {
+        let (_dir, hub, store, device, _rx) = fixture();
+        let listener = UnixListener::bind(&hub.agents()[0].socket).unwrap();
+        let (done_tx, done_rx) = channel::<()>();
+        let plugin = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut writer = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut line = Vec::new();
+            reader.read_until(b'\n', &mut line).unwrap();
+            writer
+                .write_all(&encode_line(&Envelope::new(
+                    MessageId::new("hello").unwrap(),
+                    FromPlugin::Hello {
+                        runtime: "hermes".into(),
+                        agent: "coder".into(),
+                        capabilities: vec![Capability::Routines],
+                    },
+                )))
+                .unwrap();
+            // Stay connected until the test says the request is done, so
+            // the connection lookup cannot race the assertions.
+            let _ = done_rx.recv();
+        });
+        // A row whose id holds a control character, as a corrupted database
+        // leaves; the store reads it, the protocol refuses it.
+        store
+            .db
+            .execute(
+                "INSERT INTO conversations (id, sandbox, agent, owner, created) VALUES (?1, 'lab', 'coder', ?2, 0)",
+                rusqlite::params!["bad\u{1}id", OWNER],
+            )
+            .unwrap();
+        let error = hub
+            .routine_request(
+                &store,
+                &device,
+                OWNER,
+                AGENT,
+                MessageId::new("corrupt").unwrap(),
+                RoutineRequest::List { cursor: None },
+            )
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Internal, "{error:?}");
+        assert!(
+            error.message.contains("conversation id cannot be read"),
+            "the failure came from somewhere else: {error:?}"
+        );
+        assert!(
+            hub.routines.lock().unwrap().pending.is_empty(),
+            "a failed request left a pending entry"
+        );
+        done_tx.send(()).unwrap();
+        plugin.join().unwrap();
     }
 
     #[test]

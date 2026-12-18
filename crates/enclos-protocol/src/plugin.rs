@@ -108,6 +108,13 @@ pub enum FromBridge {
     /// Current active grants, refreshed at connect and after a policy decision.
     #[serde(rename = "policy.context")]
     PolicyContext { text: String },
+    /// The bridge's intake result, with no authority to grant access.
+    #[serde(rename = "approval.result")]
+    ApprovalResult {
+        of: MessageId,
+        #[serde(flatten)]
+        outcome: ApprovalOutcome,
+    },
     /// A person's message to the agent.
     #[serde(rename = "message.in")]
     MessageIn {
@@ -137,6 +144,12 @@ pub enum FromBridge {
         /// runtime's owner authority, after checking it (ADR 0077).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         signed: Option<crate::decision::SignedDecision>,
+        /// A spoken turn (ADR 0085, proposed), only to a plugin that names
+        /// [`Capability::Voice`]: `files` is one voice clip for its runtime
+        /// to transcribe, or there is none and `text` is to be answered
+        /// aloud. Never signed.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        spoken: bool,
     },
     /// The next bytes of a file of a `message.in` with files.
     #[serde(rename = "message.part")]
@@ -174,6 +187,7 @@ pub const FROM_BRIDGE_TYPES: &[&str] = &[
     "routine.request",
     "model.request",
     "policy.context",
+    "approval.result",
     "hello",
     "message.in",
     "message.part",
@@ -183,6 +197,16 @@ pub const FROM_BRIDGE_TYPES: &[&str] = &[
     "ack",
     "error",
 ];
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ApprovalOutcome {
+    Pending,
+    Rejected {
+        #[serde(deserialize_with = "line")]
+        reason: String,
+    },
+}
 
 /// What a plugin sends to the bridge.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -216,6 +240,8 @@ pub enum FromPlugin {
     },
     #[serde(rename = "held_tasks.snapshot")]
     HeldTaskSnapshot(crate::held_task::HoldSnapshot),
+    #[serde(rename = "held_tasks.attachments")]
+    HeldTaskAttachments(crate::held_task::HeldTaskAttachmentSnapshot),
     #[serde(rename = "feature_progress")]
     FeatureProgress(crate::feature_progress::Snapshot),
     /// The runtime resumed the task a `held_task.resume` named.
@@ -241,6 +267,8 @@ pub enum FromPlugin {
         conversation: ConversationId,
         access: crate::approval::Access,
         action: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        reply: bool,
     },
     /// What the agent says.
     #[serde(rename = "message.out")]
@@ -270,7 +298,25 @@ pub enum FromPlugin {
             skip_serializing_if = "Option::is_none"
         )]
         task_event: Option<crate::task_event::TaskEvent>,
+        /// With `kind: notify`, the routine whose result it is. A bridge
+        /// leaves it out with another kind, and when it does not parse or
+        /// its id is unusable: the message is then one sent on the agent's own.
+        #[serde(
+            default,
+            deserialize_with = "crate::routine::lenient_ref",
+            skip_serializing_if = "Option::is_none"
+        )]
+        routine: Option<crate::routine::RoutineRef>,
+        /// The reply to a spoken turn, said aloud (ADR 0085, proposed):
+        /// its one attachment is the audio of its runtime's speech
+        /// synthesis.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        spoken: bool,
     },
+    /// What the runtime heard in the voice clip of the spoken `message.in`
+    /// `of` (ADR 0085, proposed). Not acknowledged.
+    #[serde(rename = "message.heard")]
+    MessageHeard { of: MessageId, text: String },
     /// The agent is, or stops, working on an answer.
     #[serde(rename = "typing")]
     Typing {
@@ -324,6 +370,7 @@ pub enum FromPlugin {
 /// The `type`s of [`FromPlugin`].
 pub const FROM_PLUGIN_TYPES: &[&str] = &[
     "held_tasks.snapshot",
+    "held_tasks.attachments",
     "held_task.answered",
     "feature_progress",
     "question.ask",
@@ -335,6 +382,7 @@ pub const FROM_PLUGIN_TYPES: &[&str] = &[
     "hello",
     "approval.request",
     "message.out",
+    "message.heard",
     "typing",
     "conversation.title",
     "tool",
@@ -490,6 +538,9 @@ pub enum Capability {
     IncomingFiles,
     /// It accepts images as well as documents; requires `incoming_files`.
     IncomingImages,
+    /// It takes a spoken turn: its runtime transcribes the voice clip and
+    /// speaks the reply (ADR 0085, proposed).
+    Voice,
     /// It sends its runtime's task events as `message.out` of `kind:
     /// task_event`; a bridge that takes them names it in its `hello`, a
     /// device that draws them in its `auth`, and each gets them as `notify`
@@ -509,6 +560,8 @@ pub enum Capability {
     /// authenticated host person.
     #[serde(rename = "held_tasks.sync.v1")]
     HeldTasksSyncV1,
+    #[serde(rename = "held_task_attachments.v1")]
+    HeldTaskAttachmentsV1,
     #[serde(other)]
     Unknown,
 }
@@ -548,10 +601,12 @@ impl Capability {
         Capability::Model,
         Capability::IncomingFiles,
         Capability::IncomingImages,
+        Capability::Voice,
         Capability::TaskEvents,
         Capability::Pause,
         Capability::PauseSubset,
         Capability::HeldTasksSyncV1,
+        Capability::HeldTaskAttachmentsV1,
     ];
 }
 
@@ -656,10 +711,12 @@ mod capability_list_tests {
                 | Capability::Model
                 | Capability::IncomingFiles
                 | Capability::IncomingImages
+                | Capability::Voice
                 | Capability::TaskEvents
                 | Capability::Pause
                 | Capability::PauseSubset
-                | Capability::HeldTasksSyncV1 => true,
+                | Capability::HeldTasksSyncV1
+                | Capability::HeldTaskAttachmentsV1 => true,
                 Capability::Unknown => false,
             }
         }

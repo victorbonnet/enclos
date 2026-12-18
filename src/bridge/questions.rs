@@ -399,6 +399,9 @@ impl Hub {
         // Refuse before persistence if a future fallback renderer exceeds the device frame.
         let introduction = || {
             ToDevice::Message(ConversationMessage {
+                heard: None,
+                voice: None,
+                spoken: false,
                 suggested_replies: Vec::new(),
                 conversation: conversation.clone(),
                 agent: origin.agent.into(),
@@ -416,6 +419,7 @@ impl Hub {
                 question: Some(question.id.clone()),
                 held_task: None,
                 task_event: None,
+                routine: None,
             })
         };
         if !bounded(&introduction()) {
@@ -577,11 +581,12 @@ impl Hub {
             ErrorCode::Internal
         };
         if device.person != person
-            || !store
-                .devices()
-                .map_err(storage)?
-                .iter()
-                .any(|d| d.id == device.id && d.person == person && d.noise_key == device.noise_key)
+            || !store.devices().map_err(storage)?.iter().any(|d| {
+                d.id == device.id
+                    && d.person == person
+                    && d.noise_key == device.noise_key
+                    && d.device_key == device.device_key
+            })
         {
             return Err(ErrorCode::NotFound);
         }
@@ -958,10 +963,14 @@ impl Hub {
         }
         let message = change.message.map(|message| {
             ToDevice::Message(ConversationMessage {
+                heard: None,
+                voice: None,
+                spoken: false,
                 suggested_replies: Vec::new(),
                 question: message.question,
                 held_task: None,
                 task_event: None,
+                routine: None,
                 conversation: current.info.conversation.clone(),
                 agent: current.info.agent.clone(),
                 from: "agent".into(),

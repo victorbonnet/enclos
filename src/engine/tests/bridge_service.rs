@@ -288,38 +288,6 @@ fn a_sandbox_named_bridge_has_labels_of_its_own() {
     assert_eq!(w.fake.started.borrow().len(), 1);
 }
 
-/// Run again by the test below, as a process of its own to end.
-#[test]
-fn told_to_end_after_a_session() {
-    if std::env::var_os("ENCLOS_TEST_TOLD_TO_END").is_none() {
-        return;
-    }
-    crate::engine::end_when_told().unwrap();
-    // As reading usage does: its handler stays installed, doing nothing.
-    drop(crate::engine::session::KeepWaiting::new().unwrap());
-    signal_hook::low_level::raise(signal_hook::consts::SIGTERM).unwrap();
-    std::thread::sleep(Duration::from_secs(20));
-}
-
-/// Else `app stop` after one look at usage would wait, then kill it.
-#[test]
-fn a_bridge_that_waited_for_a_session_still_ends_when_told() {
-    use std::os::unix::process::ExitStatusExt;
-    let ended = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "engine::tests::bridge_service::told_to_end_after_a_session",
-        ])
-        .env("ENCLOS_TEST_TOLD_TO_END", "1")
-        .output()
-        .unwrap();
-    assert_eq!(
-        ended.status.signal(),
-        Some(signal_hook::consts::SIGTERM),
-        "{ended:?}"
-    );
-}
-
 /// Another program on the port, or a bridge that is not the service's
 /// process, is not taken for the one just started.
 #[test]
@@ -435,16 +403,17 @@ fn told_to_end_while_a_session_starts() {
     if std::env::var_os("ENCLOS_TEST_TOLD_AT_START").is_none() {
         return;
     }
-    crate::engine::end_when_told().unwrap();
-    let held = crate::engine::session::HeldSession::new();
+    crate::signals::end_when_free().unwrap();
+    let held = crate::signals::Held::new();
     signal_hook::low_level::raise(signal_hook::consts::SIGTERM).unwrap();
     std::thread::sleep(Duration::from_millis(500));
     // Still here, and the session's wait hears what came before it.
     let waiting = crate::engine::session::KeepWaiting::new().unwrap();
     assert_eq!(waiting.received().len(), 1);
     println!("recorded");
+    drop(waiting);
     drop(held);
-    std::thread::sleep(Duration::from_secs(20));
+    println!("it goes on");
 }
 
 /// A program just started is recorded before the process ends.
@@ -462,6 +431,7 @@ fn a_signal_between_a_sessions_start_and_its_record_waits() {
         .unwrap();
     let said = String::from_utf8_lossy(&ended.stdout);
     assert!(said.contains("recorded"), "{ended:?}");
+    assert!(!said.contains("it goes on"), "{ended:?}");
     assert_eq!(
         ended.status.signal(),
         Some(signal_hook::consts::SIGTERM),

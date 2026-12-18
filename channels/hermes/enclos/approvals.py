@@ -1,7 +1,7 @@
 """Policy context is advisory knowledge; only enclos on the host can grant access.
 
-Request messages use the existing durable outbox. No command, file contents or
-full tool output is sent to the host or the phone.
+Requests made on a live adapter use its durable outbox. No command, file
+contents or full tool output is sent to the host or the phone.
 
 A request made outside an app conversation (the agent works on a task or runs
 a routine) is the calling agent's, filed under its Home conversation and naming
@@ -9,12 +9,14 @@ the task it works on. Hermes runs a kanban task's turn in a worker process of
 its own (`gateway/session_managed_worker.py`), where the plugin is loaded but
 has no connection to the bridge: there the request is written to the agent's
 drop folder (`folder`, beside its socket; `drops`), which the agent's
-connection in the gateway reads (`send_kept`) and sends through its outbox.
+connection in the gateway reads (`send_kept`). The drop itself is the durable
+outbox for these requests, and becomes the next-turn notice when answered.
 """
 import asyncio
 import json
 import logging
 import os
+import re
 from pathlib import Path
 from typing import Any, Callable, Optional
 from . import drops, protocol
@@ -28,6 +30,8 @@ ANSWER_SECONDS = 10
 MAX_DROPS = 50
 # How much of a task's title a request names.
 MAX_TASK_CHARS = 80
+PENDING = ("The bridge accepted the sandbox access request for consideration. "
+           "It grants no access. Wait for the person's decision and updated policy context before trying again.")
 
 
 def save_context(socket: str, text: str) -> None:
@@ -90,36 +94,44 @@ def folder(socket: str) -> str:
     return drops.folder(socket, "requests")
 
 
-def drop(socket: str, kind: str, target: str, action: str, private: bool = False) -> None:
+def drop(socket: str, kind: str, target: str, action: str, private: bool = False, *,
+         wait_notified: bool = False) -> None:
     """Keeps a request for the agent's connection to send (`drops.put`).
     Raises when the folder holds `MAX_DROPS`."""
     _checked(kind, target, private)
     try:
-        drops.put(folder(socket), {"kind": kind, "target": target, "action": action[:240], "private": private},
-                  MAX_DROPS)
+        drops.put(folder(socket), {"kind": kind, "target": target, "action": action[:240],
+                                   "private": private, "wait_notified": wait_notified},
+                  MAX_DROPS, durable=True)
     except drops.Full:
         raise RuntimeError(f"{MAX_DROPS} requests already wait to reach the person; wait for them to decide.") from None
 
 
-def take_drops(socket: str, home: str, room: Callable[[dict], bool]) -> list[dict]:
-    """The requests the drop folder holds, oldest first, each as a message
-    filed under `home`, for which `room` (the outbox's `put`) found room. A
-    file this plugin did not write, or cannot read as a request, is removed
-    and logged; one with no room yet is kept for the next pass."""
-    taken = []
+def pending_drops(socket: str, home: str, sent: set[str]) -> list[dict]:
+    """Prepare unanswered drops for this connection, using their filenames as IDs."""
+    messages = []
+    path = folder(socket)
 
-    def handle(kept: dict) -> bool:
+    def handle(kept: dict, name: str) -> bool:
+        entry_id = name.removesuffix(".json")
+        if not drops.SUBMISSION_ID.fullmatch(entry_id):
+            raise drops.Deferred
+        if "notice" in kept or entry_id in sent:
+            raise drops.Deferred
         if not isinstance(kept.get("action", ""), str):
             raise ValueError("not a request")
         message = request(home, kept.get("kind"), kept.get("target"), kept.get("action", ""),
                           kept.get("private", False))
-        if not room(message):
-            return False
-        taken.append(message)
-        return True
+        message["id"] = entry_id
+        messages.append(message)
+        raise drops.Deferred
 
-    drops.take(folder(socket), handle, MAX_DROPS, "policy request")
-    return taken
+    try:
+        with drops.locked(path):
+            drops.take(path, handle, MAX_DROPS, "policy request", named=True)
+    except FileNotFoundError:
+        pass
+    return messages
 
 
 def home_of(adapter) -> Optional[str]:
@@ -127,14 +139,67 @@ def home_of(adapter) -> Optional[str]:
     return getattr(getattr(adapter, "_routines", None), "home_channel", None) or None
 
 
-async def send_kept(adapter) -> None:
+async def send_kept(adapter, writer, sent: set[str]) -> None:
     """A pass of the agent's connection (`drops.watch`): sends what its drop
     folder holds, filed under its Home. Without a Home the requests wait."""
     home = home_of(adapter)
-    if home:
-        for message in await asyncio.to_thread(take_drops, adapter._path, home, adapter._outbox.put):
-            logger.info("[%s] A policy request made outside the app was sent", adapter.name)
-            await adapter._write(message)
+    if not home:
+        return
+    for message in await asyncio.to_thread(pending_drops, adapter._path, home, sent.copy()):
+        if adapter._bridge is not writer:
+            break
+        sent.add(message["id"])
+        if not await adapter._write(message):
+            break
+
+
+def answer_kept(socket: str, message: dict) -> None:
+    """Record the first response before a worker can consume it."""
+    entry_id = message.get("of")
+    if not isinstance(entry_id, str) or not drops.SUBMISSION_ID.fullmatch(entry_id):
+        return
+    path = folder(socket)
+    file = os.path.join(path, entry_id + ".json")
+    try:
+        with drops.locked(path):
+            kept = drops.read(file)
+            if "notice" in kept:
+                return
+            if message["type"] == "error":
+                reason = " ".join(re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", message["message"]).split())[:512]
+                notice = f"The bridge rejected the sandbox access request. {reason}".rstrip()
+            elif kept.get("wait_notified") is True:
+                os.unlink(file)
+                drops.sync_folder(path)
+                return
+            else:
+                notice = PENDING
+            drops.write(file, {"notice": notice, "action": kept.get("action", "")})
+    except FileNotFoundError:
+        pass
+    except (ValueError, RecursionError):
+        logger.warning("[enclos] A policy request could not be read for its response", exc_info=True)
+
+
+def take_notices(socket: str) -> list[str]:
+    path = folder(socket)
+    notices = []
+
+    def handle(kept: dict, name: str) -> bool:
+        notice = kept.get("notice")
+        if not name.endswith(".ask.json") and isinstance(notice, str):
+            action = kept.get("action")
+            notices.append(f"Sandbox access request ({action}): {notice}" if action else notice)
+            return True
+        raise drops.Deferred
+
+    try:
+        with drops.locked(path):
+            if drops.take(path, handle, MAX_DROPS, "policy request", named=True):
+                drops.sync_folder(path)
+    except FileNotFoundError:
+        pass
+    return notices
 
 
 def answered(answers: dict, message: dict) -> None:
@@ -142,10 +207,14 @@ def answered(answers: dict, message: dict) -> None:
 
     The bridge sends an `error` before the `ack` of a request it refused, so
     the first answer wins: the error's text, or None when it kept it.
+    Unrecognized message types are ignored so they never count as an `ack`.
     """
-    future = answers.pop(message.get("of"), None) if message["type"] == "ack" else answers.get(message.get("of"))
+    kind = message.get("type")
+    if kind not in ("ack", "error"):
+        return
+    future = answers.pop(message.get("of"), None) if kind == "ack" else answers.get(message.get("of"))
     if future is not None and not future.done():
-        future.set_result(message["message"] if message["type"] == "error" else None)
+        future.set_result(message["message"] if kind == "error" else None)
 
 
 def outcome(answers: list) -> dict:
@@ -156,6 +225,8 @@ def outcome(answers: list) -> dict:
     refused = [a for a in answers if isinstance(a, str)]
     if refused and len(refused) == len(answers):
         return {"error": "The request was not filed: " + " ".join(dict.fromkeys(refused))}
+    if any(not isinstance(a, (TimeoutError, str)) for a in answers):
+        return {"status": "unconfirmed", "message": "The bridge returned an unrecognized answer. No access is granted; do not retry until the active policy context grants it."}
     return {"status": "queued", "message": "The request is saved, but the bridge has not answered yet, so it may not be in the person's inbox. Access has not been granted. Do not retry until the active policy context grants it."}
 
 
@@ -217,13 +288,18 @@ def register(ctx, adapters, socket_path, platform="enclos", current_agent: Optio
     def context(**_):
         conversation = session(platform)
         through = routes(adapters, conversation) if conversation else []
-        name = None if through else agent()
-        path = through[0]._path if through else agent_socket(socket_path(), name) if name else socket_path()
+        name, socket = agent(), socket_path()
+        own = next((a._path for a in list(adapters) if name and getattr(a, "_agent", None) == name),
+                   agent_socket(socket, name) if socket and name else None)
+        path = through[0]._path if through else own or socket
         try:
             text = Path(path + ".policy-context").read_text()[:48000]
         except OSError:
             text = "Enclos policy context is not available yet. A request never grants access."
-        return {"context": text + " If an action is blocked, call enclos_request_access with its exact destination or path, then wait for the person to approve in their inbox. Do not repeatedly retry or bypass the sandbox. The policy, not this description, enforces access."}
+        text += " If an action is blocked, call enclos_request_access with its exact destination or path, then wait for the person to approve in their inbox. Do not repeatedly retry or bypass the sandbox. The policy, not this description, enforces access."
+        if own:
+            text = "\n".join([text, *take_notices(own)])
+        return {"context": text}
 
     async def enqueue(adapter, message):
         if not adapter._outbox.put(message):
@@ -242,7 +318,7 @@ def register(ctx, adapters, socket_path, platform="enclos", current_agent: Optio
         finally:
             adapter._answers.pop(message["id"], None)
 
-    def outside(kind, target, action="", private=False):
+    def outside(kind, target, action="", private=False, *, wait_notified=False):
         """Where a request made outside an app conversation goes: the calling
         agent's connection with its Home, when it runs in this process, or
         else the agent's drop folder (None)."""
@@ -261,7 +337,7 @@ def register(ctx, adapters, socket_path, platform="enclos", current_agent: Optio
         # The agent's connection listens there: without it, nothing would ever send the request.
         if not os.path.exists(own):
             raise RuntimeError("This agent's enclos channel is not running, so the request cannot reach the person.")
-        drop(own, kind, target, action, private)
+        drop(own, kind, target, action, private, wait_notified=wait_notified)
         return None
 
     def ask(args, **_):
@@ -274,11 +350,11 @@ def register(ctx, adapters, socket_path, platform="enclos", current_agent: Optio
                     return json.dumps({"error": "This agent is not connected to the enclos app."})
                 message = request(conversation, kind, target, action, private)
             else:
-                filed = outside(kind, target, action, private)
+                filed = outside(kind, target, action, private, wait_notified=True)
                 if filed is None:
                     return json.dumps({"status": "queued", "message": (
-                        "The request is saved and reaches the person's inbox within seconds, from your Home "
-                        "conversation. Access has not been granted. Do not retry until the active policy context "
+                        "The request is saved for sending from your Home conversation. "
+                        "Access has not been granted. Do not retry until the active policy context "
                         "grants it; go on with other work, or say in your result that the work waits on this access.")})
                 through, message = [filed[0]], filed[1]
             # The bridge may refuse it (a scope already decided or closed

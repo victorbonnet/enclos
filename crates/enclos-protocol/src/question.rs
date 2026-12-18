@@ -1128,6 +1128,9 @@ mod tests {
             assert!(fallback.contains("Always allow"));
             assert!(!fallback.contains("skip"));
             let body = ToDevice::Message(ConversationMessage {
+                heard: None,
+                voice: None,
+                spoken: false,
                 suggested_replies: Vec::new(),
                 conversation: info().conversation,
                 agent: "lab/main".into(),
@@ -1139,6 +1142,7 @@ mod tests {
                 question: Some(question.id.clone()),
                 held_task: None,
                 task_event: None,
+                routine: None,
                 attachments: vec![],
             });
             assert!(

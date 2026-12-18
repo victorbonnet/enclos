@@ -42,8 +42,9 @@ pub mod task_detail;
 pub mod task_event;
 pub mod usage;
 pub mod visible;
+pub mod voice;
 
 pub use envelope::{DecodeError, Envelope, MAX_MESSAGE_BYTES, VERSION, decode, encode_line};
 pub use ids::{
-    ConversationId, HeldTaskId, HeldTaskRevision, IdError, MessageId, Person, QuestionId,
+    ConversationId, HeldTaskId, HeldTaskRevision, IdError, MessageId, Person, QuestionId, VoiceId,
 };

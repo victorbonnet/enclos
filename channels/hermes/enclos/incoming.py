@@ -39,6 +39,9 @@ TYPES = {
     ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
 }
+# A spoken turn's one file, its voice clip (the protocol crate's VOICE_TYPES): taken
+# in a message marked `spoken` only, which takes no other file.
+VOICE_TYPES = {".wav": "audio/wav"}
 _FOLDER = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _NEW_FILE = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
 
@@ -66,18 +69,23 @@ def check_name(name: Any) -> None:
         raise ValueError("a file's name is not one visible component")
 
 
-def check_files(files: Any) -> None:
-    """A message's declared files, as the bridge checks them; raises ValueError."""
+def check_files(files: Any, spoken: bool = False) -> None:
+    """A message's declared files, as the bridge checks them; raises ValueError. Those
+    of a `spoken` message are one voice clip, which no other message takes."""
     if not isinstance(files, list) or not 1 <= len(files) <= MAX_FILES:
         raise ValueError(f"files must list 1 to {MAX_FILES} files")
+    if spoken and len(files) != 1:
+        raise ValueError("a spoken message holds one voice clip")
+    types = VOICE_TYPES if spoken else TYPES
     for f in files:
         if not isinstance(f, dict):
             raise ValueError("a file is not an object")
         name, mime, size = f.get("name"), f.get("mime"), f.get("size")
         check_name(name)
         stem, dot, ext = name.rpartition(".")
-        if not stem or not dot or TYPES.get(f".{ext.lower()}") != mime:
-            raise ValueError("a file's type is not one an agent takes, or not its name's")
+        if not stem or not dot or types.get(f".{ext.lower()}") != mime:
+            raise ValueError("a spoken message's file is not a voice clip" if spoken else
+                             "a file's type is not one an agent takes, or not its name's")
         if not isinstance(size, int) or isinstance(size, bool) or not 1 <= size <= MAX_FILE_BYTES:
             raise ValueError(f"a file holds 1 to {MAX_FILE_BYTES} bytes")
 

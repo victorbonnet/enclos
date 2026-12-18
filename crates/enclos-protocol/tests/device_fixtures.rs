@@ -81,6 +81,22 @@ const TO_DEVICE: &[(&str, &str)] = &[
         "pause_result",
         include_str!("fixtures/device/to_device_pause_result.json"),
     ),
+    (
+        "to_device_message_spoken",
+        include_str!("fixtures/device/to_device_message_spoken.json"),
+    ),
+    (
+        "to_device_message_voice_summary",
+        include_str!("fixtures/device/to_device_message_voice_summary.json"),
+    ),
+    (
+        "to_device_message_heard",
+        include_str!("fixtures/device/to_device_message_heard.json"),
+    ),
+    (
+        "to_device_message_stored",
+        include_str!("fixtures/device/to_device_message_stored.json"),
+    ),
 ];
 
 const FROM_DEVICE: &[(&str, &str)] = &[
@@ -127,6 +143,26 @@ const FROM_DEVICE: &[(&str, &str)] = &[
     (
         "resume",
         include_str!("fixtures/device/from_device_resume.json"),
+    ),
+    (
+        "from_device_message_send_spoken",
+        include_str!("fixtures/device/from_device_message_send_spoken.json"),
+    ),
+    (
+        "from_device_message_begin_spoken",
+        include_str!("fixtures/device/from_device_message_begin_spoken.json"),
+    ),
+    (
+        "from_device_message_send_voice",
+        include_str!("fixtures/device/from_device_message_send_voice.json"),
+    ),
+    (
+        "from_device_message_send_voice_summary",
+        include_str!("fixtures/device/from_device_message_send_voice_summary.json"),
+    ),
+    (
+        "from_device_message_begin_voice",
+        include_str!("fixtures/device/from_device_message_begin_voice.json"),
     ),
 ];
 

@@ -614,3 +614,34 @@ class NativeHermesRoutines(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CronResultTest(unittest.TestCase):
+    """A cron job's result as Hermes delivers it, mapped to a routine's."""
+
+    HEADER = "Cronjob Response: nightly report\n(job_id: abc123)\n-------------\n\n"
+    FOOTER = '\n\nTo stop or manage this job, send me a new message (e.g. "stop reminder nightly report").'
+
+    def test_the_wrapper_goes_and_the_name_is_read_from_the_header(self):
+        self.assertEqual(routines.cron_result(self.HEADER + "Line one\n\nLine two" + self.FOOTER, "abc123"),
+                         ("Line one\n\nLine two", "nightly report"))
+        # A footer Hermes left out (a later release), or text after it, stays.
+        self.assertEqual(routines.cron_result(self.HEADER + "Body", "abc123"), ("Body", "nightly report"))
+        kept = self.HEADER + "Body" + self.FOOTER + "\nmore"
+        self.assertEqual(routines.cron_result(kept, "abc123")[0], "Body" + self.FOOTER + "\nmore")
+
+    def test_only_a_header_naming_the_delivered_job_is_taken(self):
+        text = self.HEADER + "Body" + self.FOOTER
+        self.assertEqual(routines.cron_result(text, "other"), (text, None))
+        self.assertEqual(routines.cron_result("Body" + self.FOOTER, "abc123"), ("Body" + self.FOOTER, None))
+        self.assertEqual(routines.cron_result("  " + text, "abc123"), ("  " + text, None))
+
+    def test_a_routine_reference_holds_what_the_bridge_takes(self):
+        self.assertEqual(routines.routine_ref("abc123", " nightly "), {"id": "abc123", "name": "nightly"})
+        self.assertEqual(routines.routine_ref("abc123", "  "), {"id": "abc123"})
+        for bad in ("", "  ", "a" * 129, "a‮b", None, 7):
+            self.assertIsNone(routines.routine_ref(bad, "n"))
+        message = protocol.message_out("c-1", "Body", routine={"id": "abc123"})
+        self.assertEqual(message["routine"], {"id": "abc123"})
+        # Only a notify names a routine.
+        self.assertNotIn("routine", protocol.message_out("c-1", "Body", "m1", routine={"id": "abc123"}))

@@ -3,6 +3,7 @@ it uses: long messages, one bridge at a time, bad lines, and messages the
 bridge cannot read."""
 
 import asyncio
+import fcntl
 import json
 import os
 import sys
@@ -68,6 +69,7 @@ def _hermes_stand_ins() -> dict:
         TEXT = "text"
         PHOTO = "photo"
         DOCUMENT = "document"
+        VOICE = "voice"
 
     modules = {
         "gateway": types.ModuleType("gateway"),
@@ -112,7 +114,7 @@ def setUpModule():
     from gateway.config import PlatformConfig
 
 
-from enclos import held_tasks, protocol, questions, runtime_approvals, task_events  # noqa: E402
+from enclos import approvals, asks, drops, held_tasks, protocol, questions, runtime_approvals, task_events, voice  # noqa: E402
 from test_protocol import hermes_like_silence  # noqa: E402
 
 TOKEN = "t" * 64
@@ -144,6 +146,77 @@ class AdapterTest(unittest.IsolatedAsyncioTestCase):
         await writer.drain()
         answer = json.loads(await asyncio.wait_for(reader.readline(), 5))
         self.assertEqual(answer["type"], "hello")
+
+    async def test_saved_policy_refusals_reach_only_the_originating_agents_next_turn(self):
+        other_path = os.path.join(self.dir, "app", "designer.sock")
+        other = EnclosAdapter(PlatformConfig({"socket": other_path, "token": TOKEN}))
+        self.addAsyncCleanup(other.disconnect)
+        self.assertTrue(await other.connect())
+
+        def hooks(agent, adapters):
+            ctx = Mock()
+            approvals.register(ctx, adapters, lambda: self.path, current_agent=lambda: agent)
+            return dict(call.args for call in ctx.register_hook.call_args_list), ctx.register_tool.call_args.kwargs["handler"]
+
+        async def handshake(path, home):
+            reader, writer = await asyncio.open_unix_connection(path)
+            self.addAsyncCleanup(writer.wait_closed)
+            self.addAsyncCleanup(writer.close)
+            writer.write(line("hello", token=TOKEN, home=home))
+            await writer.drain()
+            await receive(reader, "hello")
+            return reader, writer
+
+        async def receive(reader, kind):
+            async with asyncio.timeout(2):
+                while True:
+                    data = await reader.readline()
+                    self.assertTrue(data)
+                    message = json.loads(data)
+                    if message["type"] == kind:
+                        return message
+
+        _, ask = hooks("main", [])
+        reasons = {"/w/a": "Too many pending policy requests.",
+                   "/w/b": "The active policy already allows writing this path."}
+        with patch.object(approvals, "session", return_value=None), patch.object(drops, "SECONDS", 0.02):
+            for target in reasons:
+                self.assertEqual(json.loads(ask({"kind": "write", "target": target}))["status"], "queued")
+            await handshake(other_path, "other-home")
+            reader, _ = await handshake(self.path, "main-home")
+            sent = {m["access"]["target"]: m for m in
+                    [await receive(reader, "approval.request") for _ in reasons]}
+
+            await self.adapter.disconnect()
+            self.adapter = EnclosAdapter(PlatformConfig({"socket": self.path, "token": TOKEN}))
+            self.assertTrue(await self.adapter.connect())
+            reader, writer = await handshake(self.path, "main-home")
+            replayed = {m["access"]["target"]: m for m in
+                        [await receive(reader, "approval.request") for _ in reasons]}
+            self.assertEqual(replayed, sent)
+            for target, reason in reasons.items():
+                request_id = sent[target]["id"]
+                writer.write(line("error", of=request_id, code="not_allowed", message=reason))
+                writer.write(line("ack", of=request_id))
+            writer.write(line("policy.context", text="Current policy"))
+            await writer.drain()
+            await receive(reader, "ack")
+            await self.adapter.disconnect()
+            self.adapter = EnclosAdapter(PlatformConfig({"socket": self.path, "token": TOKEN}))
+            self.assertTrue(await self.adapter.connect())
+            reader, _ = await handshake(self.path, "main-home")
+            with self.assertRaises(TimeoutError):
+                await asyncio.wait_for(receive(reader, "approval.request"), 0.10)
+
+            adapters = [other, self.adapter]
+            wrong, _ = hooks("designer", adapters)
+            origin, _ = hooks("main", adapters)
+            self.assertNotIn("rejected", wrong["pre_llm_call"]()["context"])
+            notice = origin["pre_llm_call"]()["context"]
+            for reason in reasons.values():
+                self.assertEqual(notice.count("The bridge rejected the sandbox access request. " + reason), 1)
+            self.assertNotIn("accepted", notice)
+            self.assertNotIn("rejected", origin["pre_llm_call"]()["context"])
 
     async def test_a_connect_while_a_stop_closes_the_server_waits_for_that_stop(self):
         # Private review 2150, finding 2: `connect` bound the new listener while the old
@@ -635,6 +708,11 @@ class AdapterTest(unittest.IsolatedAsyncioTestCase):
         review = json.loads(await asyncio.wait_for(reader.readline(), 5))
         self.assertEqual(review["kind"], "status")
         self.assertNotIn("suggested_replies", review)
+        # Said as an answer to the message, and not the reply to it: that one comes after.
+        await self.adapter.send("c-1", "⚡ Interrupting current task (iteration 2/60). I'll respond to your message shortly.", "m1")
+        busy = json.loads(await asyncio.wait_for(reader.readline(), 5))
+        self.assertEqual(busy["kind"], "status")
+        self.assertNotIn("suggested_replies", busy)
         await self.adapter.send("c-1", "Inbox filters reset. Allow a fix?", "m1")
         sent = json.loads(await asyncio.wait_for(reader.readline(), 5))
         self.assertEqual(sent["suggested_replies"], replies)
@@ -642,6 +720,38 @@ class AdapterTest(unittest.IsolatedAsyncioTestCase):
         await self.adapter.send("c-1", "Another message", "m1")
         following = json.loads(await asyncio.wait_for(reader.readline(), 5))
         self.assertNotIn("suggested_replies", following)
+        writer.close()
+
+    async def test_a_routines_result_goes_without_hermes_wrapper_and_names_its_routine(self):
+        reader, writer = await self.bridge()
+        await self.hello(reader, writer)
+        wrapped = ("Cronjob Response: runtime-daily-check\n(job_id: 86bd7f8a34da)\n-------------\n\n"
+                   "OpenClaw 2026.12.12 failed its runtime check.\n\n"
+                   "To stop or manage this job, send me a new message "
+                   "(e.g. \"stop reminder runtime-daily-check\").")
+        result = await self.adapter.send("c-1", wrapped, None, metadata={"job_id": "86bd7f8a34da", "notify": True})
+        self.assertTrue(result.success)
+        sent = json.loads(await asyncio.wait_for(reader.readline(), 5))
+        self.assertEqual(
+            (sent["kind"], sent["text"], sent["routine"]),
+            ("notify", "OpenClaw 2026.12.12 failed its runtime check.",
+             {"id": "86bd7f8a34da", "name": "runtime-daily-check"}))
+        # Delivered unwrapped (`cron.wrap_response: false`): its name from Hermes's store.
+        with patch.object(self.adapter._routines, "name_of", return_value="nightly") as name_of:
+            await self.adapter.send("c-1", "All clear.", None, metadata={"job_id": "j2"})
+        name_of.assert_called_once_with("j2")
+        sent = json.loads(await asyncio.wait_for(reader.readline(), 5))
+        self.assertEqual((sent["text"], sent["routine"]), ("All clear.", {"id": "j2", "name": "nightly"}))
+        # A header that names another job is the agent's own text, kept whole.
+        with patch.object(self.adapter._routines, "name_of", return_value=None):
+            await self.adapter.send("c-1", wrapped, None, metadata={"job_id": "other"})
+        sent = json.loads(await asyncio.wait_for(reader.readline(), 5))
+        self.assertEqual((sent["text"], sent["routine"]), (wrapped, {"id": "other"}))
+        # Without Hermes's job id, nothing is taken from the text.
+        await self.adapter.send("c-1", wrapped, None)
+        sent = json.loads(await asyncio.wait_for(reader.readline(), 5))
+        self.assertEqual(sent["text"], wrapped)
+        self.assertNotIn("routine", sent)
         writer.close()
 
     async def test_the_still_working_heartbeat_is_kept_back(self):
@@ -936,6 +1046,53 @@ class AdapterTest(unittest.IsolatedAsyncioTestCase):
                 teardown.assert_called_once()
             self.assertIsNone(self.adapter._incoming_cleanup_pass)
 
+    async def test_staged_held_question_copies_expire_after_the_bridge_left(self):
+        # The kept-asks watcher runs only while a bridge is connected; the
+        # channel's own periodic expiry releases staged copies without one.
+        import time
+        import uuid
+        asks = sys.modules[EnclosAdapter.__module__].asks
+        reader, writer = await self.bridge()
+        await self.hello(reader, writer)
+        writer.close()
+        for _ in range(500):
+            if self.adapter._bridge is None:
+                break
+            await asyncio.sleep(0.01)
+        self.assertIsNone(self.adapter._bridge)
+        media = Path(self.path).parent / "media"
+        media.mkdir(mode=0o700, exist_ok=True)
+        copy = media / f"{uuid.uuid4()}.txt"
+        copy.write_text("x")
+        submission = "a" * 32
+        self.adapter._asks.stage(submission, {"task": "t_1", "since": 100, "hold": 7}, [copy.name])
+        staged_at = time.time()
+
+        async def expiry_pass(now):
+            self.adapter._incoming_cleanup.cancel()
+            await asyncio.gather(self.adapter._incoming_cleanup, return_exceptions=True)
+            before = self.adapter._incoming_cleanup_pass
+            with patch.object(asks, "time", types.SimpleNamespace(time=lambda: now)):
+                self.adapter._incoming_cleanup = asyncio.create_task(self.adapter._expire_incoming())
+                for _ in range(500):
+                    await asyncio.sleep(0.01)
+                    done = self.adapter._incoming_cleanup_pass
+                    if done is not None and done is not before and done.done():
+                        break
+                self.assertIsNot(self.adapter._incoming_cleanup_pass, before)
+                self.assertTrue(self.adapter._incoming_cleanup_pass.done())
+
+        await expiry_pass(staged_at + asks.STAGED_RETENTION_SECONDS - 5)
+        self.assertTrue(copy.exists())
+        self.assertEqual(self.adapter._asks.staged(submission), [copy.name])
+        await expiry_pass(staged_at + asks.STAGED_RETENTION_SECONDS + 5)
+        self.assertFalse(copy.exists())
+        self.assertIsNone(self.adapter._asks.staged(submission))
+        # The stop cancels and joins the periodic expiry it owns.
+        await self.adapter.disconnect()
+        self.assertIsNone(self.adapter._incoming_cleanup)
+        self.assertIsNone(self.adapter._incoming_cleanup_pass)
+
     async def test_a_message_with_files_reaches_the_runtime_whole_with_its_media(self):
         # Transport fixture; native capture has separate public-runtime tests.
         self.adapter._admit_files = self.adapter.handle_message
@@ -986,6 +1143,416 @@ class AdapterTest(unittest.IsolatedAsyncioTestCase):
         self.adapter._incoming.cleanup(now=10**12)
         self.assertFalse(os.path.exists(event.media_urls[0]))
         self.assertEqual(os.listdir(root), [])
+        writer.close()
+
+    # Spoken turns (ADR 0085, proposed), with a stand-in for Hermes's speech.
+
+    async def spoken_hello(self, reader, writer, bridge=("voice",), hermes=True) -> list:
+        """The hello of a bridge that sends spoken turns, and the capabilities named back.
+        Whether Hermes hears and speaks is `hermes`, never read from an installed Hermes:
+        reading it imports Hermes's speech modules into every later test."""
+        writer.write(line("hello", token=TOKEN, capabilities=list(bridge)))
+        await writer.drain()
+        if hermes is None:
+            answer = json.loads(await asyncio.wait_for(reader.readline(), 5))
+        else:
+            with patch.object(voice, "available", return_value=hermes):
+                answer = json.loads(await asyncio.wait_for(reader.readline(), 5))
+        self.assertEqual(answer["type"], "hello")
+        return answer["capabilities"]
+
+    def clip(self, data: bytes = b"RIFF", **fields) -> tuple[bytes, str]:
+        """A spoken `message.in` with its voice clip's bytes, and its id."""
+        import base64
+        begin = line("message.in", conversation="c-1", person="alice@example.com", text="",
+                     files=[{"name": "turn.wav", "mime": "audio/wav", "size": len(data)}], **{"spoken": True, **fields})
+        message_id = json.loads(begin)["id"]
+        part = line("message.part", message=message_id, file=0, offset=0,
+                    data=base64.urlsafe_b64encode(data).decode().rstrip("="))
+        return begin + part, message_id
+
+    async def frames(self, reader, count: int) -> list:
+        return [json.loads(await asyncio.wait_for(reader.readline(), 5)) for _ in range(count)]
+
+    def audio(self, name: str) -> str:
+        path = os.path.join(self.dir, name)
+        with open(path, "wb") as f:
+            f.write(b"ID3")
+        return path
+
+    async def test_voice_is_named_only_when_the_bridge_and_hermes_both_allow(self):
+        for bridge, hermes, named in ((("voice",), True, True), (("voice",), False, False), ((), True, False)):
+            with self.subTest(bridge=bridge, hermes=hermes):
+                reader, writer = await self.bridge()
+                self.assertEqual("voice" in await self.spoken_hello(reader, writer, bridge, hermes), named)
+                writer.close()
+                for _ in range(250):
+                    if self.adapter._bridge is None:
+                        break
+                    await asyncio.sleep(0.02)
+
+    async def test_hermes_without_its_speech_modules_names_no_voice(self):
+        # No speech module of Hermes's can be imported, whatever is installed.
+        absent = {name: None for name in ("speech", "speech.transcription", "speech.transcription.transcriber",
+                                          "tools", "tools.tts_tool")}
+        with patch.dict(sys.modules, absent):
+            self.assertFalse(voice.available(self.adapter))
+            reader, writer = await self.bridge()
+            self.assertNotIn("voice", await self.spoken_hello(reader, writer, hermes=None))
+            writer.close()
+
+    async def test_a_voice_clip_is_heard_then_given_to_the_runtime_as_the_persons_words(self):
+        reader, writer = await self.bridge()
+        await self.spoken_hello(reader, writer)
+        sent, message_id = self.clip()
+        heard_paths = []
+
+        def hear(adapter, path):
+            with open(path, "rb") as f:
+                heard_paths.append((path, f.read()))
+            return "What is the weather in Paris?"
+
+        with patch.object(voice, "heard", side_effect=hear):
+            writer.write(sent)
+            await writer.drain()
+            heard, ack = await self.frames(reader, 2)
+        root = os.path.join(self.dir, "app", "incoming", "main")
+        self.assertTrue(heard_paths[0][0].startswith(root + os.sep))
+        self.assertEqual(heard_paths[0][1], b"RIFF")
+        self.assertEqual({k: v for k, v in heard.items() if k not in ("v", "id")},
+                         {"type": "message.heard", "of": message_id, "text": "What is the weather in Paris?"})
+        self.assertEqual((ack["type"], ack["of"]), ("ack", message_id))
+        # Not kept: the bridge does not acknowledge it
+        self.assertEqual(self.adapter._outbox.pending(), [])
+        [event] = self.adapter.received
+        self.assertEqual((event.text, event.message_type, event.message_id),
+                         ("What is the weather in Paris?", "voice", message_id))
+        self.assertEqual(event.channel_prompt, protocol.SPOKEN_PROMPT)
+        self.assertFalse(hasattr(event, "media_urls"))
+        # The words it was given are the message's, as a typed one's are
+        self.assertEqual(event.raw_message["text"], event.text)
+        self.assertNotIn("signed", event.raw_message)
+        # Sent again once the runtime has it: acknowledged, not heard twice
+        with patch.object(voice, "heard", side_effect=AssertionError("heard twice")):
+            writer.write(sent)
+            await writer.drain()
+            [again] = await self.frames(reader, 1)
+        self.assertEqual((again["type"], again["of"]), ("ack", message_id))
+        self.assertEqual(len(self.adapter.received), 1)
+        writer.close()
+
+    async def test_a_clip_that_cannot_be_transcribed_is_refused_and_starts_no_turn(self):
+        reader, writer = await self.bridge()
+        await self.spoken_hello(reader, writer)
+        sent, message_id = self.clip()
+        with patch.object(voice, "heard", return_value=None):
+            writer.write(sent)
+            await writer.drain()
+            [error] = await self.frames(reader, 1)
+        self.assertEqual((error["type"], error["code"], error["of"]), ("error", "unsupported", message_id))
+        self.assertEqual(error["message"], voice.NOT_HEARD)
+        self.assertEqual(self.adapter.received, [])
+        self.assertIsNone(self.adapter._spoken_turn("c-1"))
+        self.assertNotIn(message_id, self.adapter._seen)
+        writer.close()
+
+    async def test_a_voice_clip_outside_a_spoken_message_or_another_file_in_one_is_refused(self):
+        import base64
+        reader, writer = await self.bridge()
+        await self.spoken_hello(reader, writer)
+        wav = {"name": "turn.wav", "mime": "audio/wav", "size": 4}
+        pdf = {"name": "doc.pdf", "mime": "application/pdf", "size": 4}
+        with patch.object(voice, "heard", side_effect=AssertionError("heard")):
+            for fields in ({"files": [wav]}, {"files": [wav], "spoken": False}, {"files": [pdf], "spoken": True},
+                           {"files": [wav, wav], "spoken": True}, {"spoken": True}, {"files": [wav], "spoken": "yes"}):
+                with self.subTest(fields=fields):
+                    begin = line("message.in", conversation="c-1", person="alice@example.com", text="", **fields)
+                    writer.write(begin)
+                    await writer.drain()
+                    [error] = await self.frames(reader, 1)
+                    self.assertEqual((error["type"], error["code"], error["of"]),
+                                     ("error", "bad_message", json.loads(begin)["id"]))
+                    # Its bytes, which follow, are passed over
+                    writer.write(line("message.part", message=json.loads(begin)["id"], file=0, offset=0,
+                                      data=base64.urlsafe_b64encode(b"RIFF").decode().rstrip("=")))
+            writer.write(line("message.in", conversation="c-1", person="alice@example.com", text="typed"))
+            await writer.drain()
+            [ack] = await self.frames(reader, 1)
+        self.assertEqual(ack["type"], "ack")
+        self.assertEqual([e.text for e in self.adapter.received], ["typed"])
+        self.assertEqual(os.listdir(os.path.join(self.dir, "app")).count("incoming"), 0)
+        writer.close()
+
+    async def test_spoken_words_need_no_transcription(self):
+        reader, writer = await self.bridge()
+        await self.spoken_hello(reader, writer)
+        begin = line("message.in", conversation="c-1", person="alice@example.com", text="Catch me up.", spoken=True)
+        with patch.object(voice, "heard", side_effect=AssertionError("heard")):
+            writer.write(begin)
+            await writer.drain()
+            # No `message.heard`: the bridge has the words
+            [ack] = await self.frames(reader, 1)
+        self.assertEqual((ack["type"], ack["of"]), ("ack", json.loads(begin)["id"]))
+        [event] = self.adapter.received
+        self.assertEqual((event.text, event.message_type, event.channel_prompt),
+                         ("Catch me up.", "voice", protocol.SPOKEN_PROMPT))
+        self.assertEqual(self.adapter._spoken_turn("c-1"), json.loads(begin)["id"])
+        writer.close()
+
+    async def test_the_answer_to_a_spoken_turn_is_sent_said_and_only_while_it_is_answered(self):
+        reader, writer = await self.bridge()
+        await self.spoken_hello(reader, writer)
+        self.assertFalse(self.adapter._should_auto_tts_for_chat("c-1"))
+        begin = line("message.in", conversation="c-1", person="alice@example.com", text="Catch me up.", spoken=True)
+        message_id = json.loads(begin)["id"]
+        writer.write(begin)
+        await writer.drain()
+        await self.frames(reader, 1)
+        [event] = self.adapter.received
+        self.assertTrue(self.adapter._should_auto_tts_for_chat("c-1"))
+        self.assertFalse(self.adapter._should_auto_tts_for_chat("c-2"))
+        # Hermes's automatic speech, as its adapter calls it, then the answer's text
+        result = await self.adapter.play_tts(chat_id="c-1", audio_path=self.audio("tts_reply_1.mp3"),
+                                             caption=None, metadata={"notify": True})
+        self.assertTrue(result.success)
+        await self.adapter.send("c-1", "Sunny, around twenty degrees.", reply_to=message_id)
+        said, text = await self.frames(reader, 2)
+        self.assertEqual((said["type"], said["kind"], said["reply_to"], said["text"], said["spoken"]),
+                         ("message.out", "reply", message_id, "", True))
+        [audio] = said["attachments"]
+        self.assertEqual((audio["mime"], audio["name"], audio["size"]), ("audio/mpeg", "tts_reply_1.mp3", 3))
+        self.assertTrue(os.path.isfile(os.path.join(self.dir, "app", "media", audio["file"])))
+        self.assertEqual((text["text"], text["reply_to"]), ("Sunny, around twenty degrees.", message_id))
+        self.assertNotIn("spoken", text)
+        self.assertNotIn("attachments", text)
+        # Kept until the bridge acknowledges it, as every message of the agent's
+        self.assertIn(said["id"], [kept["id"] for kept in self.adapter._outbox.pending()])
+        # An Ogg file the agent sends meanwhile is said too; a file that is no audio goes as a file
+        await self.adapter.send_voice("c-1", self.audio("own.ogg"), caption="Listen")
+        await self.adapter.send_voice("c-1", self.audio("notes.bin"))
+        own, other = await self.frames(reader, 2)
+        self.assertEqual((own["spoken"], own["text"], own["attachments"][0]["mime"]), (True, "Listen", "audio/ogg"))
+        self.assertNotIn("spoken", other)
+        # The turn ended: nothing is said any more
+        await self.adapter.on_processing_complete(event, None)
+        self.assertFalse(self.adapter._should_auto_tts_for_chat("c-1"))
+        await self.adapter.play_tts(chat_id="c-1", audio_path=self.audio("later.mp3"))
+        [later] = await self.frames(reader, 1)
+        self.assertNotIn("spoken", later)
+        self.assertEqual(len(later["attachments"]), 1)
+        writer.close()
+
+    async def test_a_spoken_message_that_comes_while_a_turn_runs_is_said_only_from_its_own_turn(self):
+        reader, writer = await self.bridge()
+        await self.spoken_hello(reader, writer)
+        with patch.object(self.adapter, "_session_busy", return_value=True):
+            begin = line("message.in", conversation="c-1", person="alice@example.com", text="And then?", spoken=True)
+            writer.write(begin)
+            await writer.drain()
+            await self.frames(reader, 1)
+        [event] = self.adapter.received
+        # The turn that runs is another message's: its answer is not said
+        self.assertFalse(self.adapter._should_auto_tts_for_chat("c-1"))
+        await self.adapter.on_processing_complete(types.SimpleNamespace(message_id="another"), None)
+        self.assertFalse(self.adapter._should_auto_tts_for_chat("c-1"))
+        # Hermes starts the spoken message's own turn: said from here, until it ends
+        await self.adapter.on_processing_start(event)
+        self.assertTrue(self.adapter._should_auto_tts_for_chat("c-1"))
+        await self.adapter.on_processing_complete(event, None)
+        self.assertFalse(self.adapter._should_auto_tts_for_chat("c-1"))
+        self.assertFalse(self.adapter._spoken_waiting)
+        writer.close()
+
+    async def test_a_final_answer_hermes_did_not_say_is_said_by_the_channel(self):
+        reader, writer = await self.bridge()
+        await self.spoken_hello(reader, writer)
+        writer.write(line("message.in", conversation="c-1", person="alice@example.com", text="Catch me up.", spoken=True))
+        await writer.drain()
+        await self.frames(reader, 1)
+        [event] = self.adapter.received
+        await self.adapter.on_processing_start(event)
+        asked = []
+
+        async def synthesize(text, source=None):
+            asked.append((text, source))
+            path = self.audio("final.mp3")
+            return [path], path
+        self.adapter._synthesize_auto_tts = synthesize
+        # What the agent says on the way is not its answer
+        await self.adapter.send("c-1", "Looking.")
+        [way] = await self.frames(reader, 1)
+        self.assertEqual((way["text"], asked), ("Looking.", []))
+        await self.adapter.send("c-1", "All done.", metadata={"notify": True})
+        said, text = await self.frames(reader, 2)
+        self.assertEqual((said["spoken"], said["text"], said["reply_to"]), (True, "", event.message_id))
+        self.assertEqual(text["text"], "All done.")
+        self.assertEqual(asked, [("All done.", event.source)])
+        # Said once: the rest of a long answer, or one Hermes said itself, is not said again
+        await self.adapter.send("c-1", "And more.", metadata={"notify": True})
+        [more] = await self.frames(reader, 1)
+        self.assertEqual((more["text"], len(asked)), ("And more.", 1))
+        writer.close()
+
+    async def test_an_answer_no_speech_can_be_made_of_goes_as_text_and_the_log_says_why(self):
+        reader, writer = await self.bridge()
+        await self.spoken_hello(reader, writer)
+
+        async def none(text, source=None):
+            return [], None
+
+        async def fails(text, source=None):
+            raise RuntimeError("no speech")
+        for synthesize, why in ((none, "text-to-speech is not available"), (fails, "could not be said")):
+            writer.write(line("message.in", conversation="c-1", person="alice@example.com", text="Catch me up.", spoken=True))
+            await writer.drain()
+            await self.frames(reader, 1)
+            self.adapter._synthesize_auto_tts = synthesize
+            with self.assertLogs(level="WARNING") as logs:
+                await self.adapter.send("c-1", "All done.", metadata={"notify": True})
+            self.assertIn(why, "".join(logs.output))
+            [text] = await self.frames(reader, 1)
+            self.assertEqual(text["text"], "All done.")
+            self.assertNotIn("spoken", text)
+        writer.close()
+
+    async def test_a_spoken_turn_is_said_to_its_end_while_a_second_one_waits(self):
+        reader, writer = await self.bridge()
+        await self.spoken_hello(reader, writer)
+        first = line("message.in", conversation="c-1", person="alice@example.com", text="First.", spoken=True)
+        writer.write(first)
+        await writer.drain()
+        await self.frames(reader, 1)
+        self.assertEqual(self.adapter._spoken_turn("c-1"), json.loads(first)["id"])
+        with patch.object(self.adapter, "_session_busy", return_value=True):
+            second = line("message.in", conversation="c-1", person="alice@example.com", text="Second.", spoken=True)
+            writer.write(second)
+            await writer.drain()
+            await self.frames(reader, 1)
+        a, b = self.adapter.received
+        # The first is still the one answered: its reply is said as its own
+        self.assertEqual(self.adapter._spoken_turn("c-1"), a.message_id)
+        await self.adapter.play_tts(chat_id="c-1", audio_path=self.audio("first.mp3"))
+        [said] = await self.frames(reader, 1)
+        self.assertEqual((said["spoken"], said["reply_to"]), (True, a.message_id))
+        # It ends while the second waits: nothing is said until the second starts
+        await self.adapter.on_processing_complete(a, None)
+        self.assertFalse(self.adapter._should_auto_tts_for_chat("c-1"))
+        await self.adapter.on_processing_start(b)
+        self.assertEqual(self.adapter._spoken_turn("c-1"), b.message_id)
+        await self.adapter.on_processing_complete(b, None)
+        self.assertFalse(self.adapter._should_auto_tts_for_chat("c-1"))
+        # A typed message that comes while a spoken turn runs leaves it said; its own
+        # turn, once Hermes starts it, is not
+        writer.write(line("message.in", conversation="c-1", person="alice@example.com", text="Third.", spoken=True))
+        await writer.drain()
+        await self.frames(reader, 1)
+        with patch.object(self.adapter, "_session_busy", return_value=True):
+            writer.write(line("message.in", conversation="c-1", person="alice@example.com", text="typed"))
+            await writer.drain()
+            await self.frames(reader, 1)
+        c, d = self.adapter.received[2:]
+        self.assertEqual(self.adapter._spoken_turn("c-1"), c.message_id)
+        await self.adapter.on_processing_start(d)
+        self.assertFalse(self.adapter._should_auto_tts_for_chat("c-1"))
+        writer.close()
+
+    async def test_a_spoken_turn_stopped_while_its_clip_is_transcribed_starts_no_turn(self):
+        import threading
+        reader, writer = await self.bridge()
+        await self.spoken_hello(reader, writer)
+        sent, message_id = self.clip()
+        transcribing, go_on = threading.Event(), threading.Event()
+
+        def hear(adapter, path):
+            transcribing.set()
+            go_on.wait(5)
+            return "Never mind."
+
+        with patch.object(voice, "heard", side_effect=hear):
+            writer.write(sent)
+            await writer.drain()
+            await asyncio.to_thread(transcribing.wait, 5)
+            stop = line("turn.abort", conversation="c-1", of=message_id)
+            writer.write(stop)
+            await writer.drain()
+            [stopped] = await self.frames(reader, 1)
+            self.assertEqual((stopped["type"], stopped["of"]), ("ack", json.loads(stop)["id"]))
+            go_on.set()
+            heard, ack = await self.frames(reader, 2)
+        # The person sees what was heard; the runtime is given nothing, and the
+        # message is done with
+        self.assertEqual((heard["type"], heard["text"]), ("message.heard", "Never mind."))
+        self.assertEqual((ack["type"], ack["of"]), ("ack", message_id))
+        self.assertEqual(self.adapter.received, [])
+        self.assertFalse(self.adapter._unheard)
+        self.assertFalse(self.adapter._should_auto_tts_for_chat("c-1"))
+        writer.close()
+
+    async def test_a_typed_message_or_a_turn_the_runtime_did_not_take_ends_the_spoken_turn(self):
+        reader, writer = await self.bridge()
+        await self.spoken_hello(reader, writer)
+        writer.write(line("message.in", conversation="c-1", person="alice@example.com", text="Go on.", spoken=True))
+        await writer.drain()
+        await self.frames(reader, 1)
+        self.assertTrue(self.adapter._should_auto_tts_for_chat("c-1"))
+        writer.write(line("message.in", conversation="c-1", person="alice@example.com", text="typed instead"))
+        await writer.drain()
+        await self.frames(reader, 1)
+        self.assertFalse(self.adapter._should_auto_tts_for_chat("c-1"))
+        # The runtime fails to take a spoken message: the connection ends, and nothing is said
+        self.adapter.failures.append(RuntimeError("no room"))
+        writer.write(line("message.in", conversation="c-1", person="alice@example.com", text="Again.", spoken=True))
+        await writer.drain()
+        self.assertEqual(await asyncio.wait_for(reader.readline(), 5), b"")
+        self.assertFalse(self.adapter._should_auto_tts_for_chat("c-1"))
+        writer.close()
+
+    async def test_a_clip_the_runtime_did_not_take_closes_the_connection_to_be_sent_again(self):
+        reader, writer = await self.bridge()
+        await self.spoken_hello(reader, writer)
+        sent, message_id = self.clip()
+        self.adapter.failures.append(RuntimeError("no room"))
+        with patch.object(voice, "heard", return_value="Hello."):
+            writer.write(sent)
+            await writer.drain()
+            [heard] = await self.frames(reader, 1)
+            self.assertEqual(heard["type"], "message.heard")
+            self.assertEqual(await asyncio.wait_for(reader.readline(), 5), b"")
+            writer.close()
+            self.assertNotIn(message_id, self.adapter._seen)
+            self.assertIsNone(self.adapter._spoken_turn("c-1"))
+            # Sent again whole on the next connection: one turn
+            for _ in range(250):
+                if self.adapter._bridge is None:
+                    break
+                await asyncio.sleep(0.02)
+            reader, writer = await self.bridge()
+            await self.spoken_hello(reader, writer)
+            writer.write(sent)
+            await writer.drain()
+            heard, ack = await self.frames(reader, 2)
+        self.assertEqual((ack["type"], ack["of"]), ("ack", message_id))
+        self.assertEqual([e.text for e in self.adapter.received], ["Hello."])
+        writer.close()
+
+    async def test_a_transcript_is_checked_as_the_typed_text_it_would_be(self):
+        reader, writer = await self.bridge()
+        await self.spoken_hello(reader, writer)
+        for transcript, answer in (("/approve", runtime_approvals.TYPED_ANSWER), ("/deny always", runtime_approvals.TYPED_ANSWER),
+                                   ("/sethome", protocol.HOME_ANSWER)):
+            with self.subTest(transcript=transcript):
+                sent, message_id = self.clip()
+                with patch.object(voice, "heard", return_value=transcript):
+                    writer.write(sent)
+                    await writer.drain()
+                    heard, refusal, ack = await self.frames(reader, 3)
+                self.assertEqual((heard["type"], heard["text"]), ("message.heard", transcript))
+                self.assertEqual((refusal["type"], refusal["text"], refusal["reply_to"]),
+                                 ("message.out", answer, message_id))
+                self.assertNotIn("spoken", refusal)
+                self.assertEqual((ack["type"], ack["of"]), ("ack", message_id))
+                self.assertEqual(self.adapter.received, [])
+                self.assertFalse(self.adapter._should_auto_tts_for_chat("c-1"))
         writer.close()
 
     async def test_a_line_over_the_limit_closes_the_connection(self):
@@ -1527,6 +2094,347 @@ class HeldTasksOverTheSocket(unittest.IsolatedAsyncioTestCase):
         # Nothing changed on the board: the next line is the message's ack
         self.assertEqual((await self.next(reader))["type"], "ack")
         self.assertEqual(self.adapter._outbox.pending(), [])
+        writer.close()
+
+    def worker_tools(self):
+        ctx = Mock()
+        asks.register(ctx, [], lambda: "main", lambda: self.path, lambda: self.board)
+        return {call.kwargs["name"]: call.kwargs["handler"] for call in ctx.register_tool.call_args_list}
+
+    async def test_failed_readiness_unlink_refuses_workers_until_healthy_reconnect(self):
+        self.board.current = True
+        self.board.tasks[0][held_tasks.HOLD] = 2
+        worker = self.worker_tools()
+        answer = {"task": "t_1"}
+        question = {**answer, "decision": "Proceed?", "blocked": "Waiting for a decision."}
+        marker = self.path + ".held-ready"
+        remove = drops._remove
+
+        def fail_marker_unlink(path):
+            if path == marker:
+                raise PermissionError("could not unlink readiness file")
+            return remove(path)
+
+        reader, writer = await self.connect(["held_tasks"])
+        self.addAsyncCleanup(writer.wait_closed)
+        self.addCleanup(writer.close)
+        self.assertEqual((await self.next(reader))["type"], "held_tasks")
+        await self.acknowledged_in_order(reader, writer)
+        asks._require_worker_ready(self.path)
+        with patch.object(drops, "_remove", side_effect=fail_marker_unlink):
+            with self.assertLogs("enclos.asks", "WARNING") as logged:
+                writer.write_eof()
+                self.assertEqual(await asyncio.wait_for(reader.read(), 5), b"")
+            self.assertIn("Could not remove held-task readiness file", logged.output[0])
+            self.assertTrue(Path(marker).is_file())
+            self.assertTrue(Path(self.path).is_socket())
+            for name, args in (("enclos_ask_person", question), ("enclos_person_answered", answer)):
+                self.assertIn(asks._STATUS_UNAVAILABLE, json.loads(worker[name](args))["error"])
+            folder = Path(drops.folder(self.path, "asks"))
+            self.assertEqual(list(folder.glob("*.json")), [])
+
+            # The next healthy hello can reuse the file even while unlink fails.
+            reader, writer = await self.connect(["held_tasks"])
+            self.addAsyncCleanup(writer.wait_closed)
+            self.addCleanup(writer.close)
+            self.assertEqual((await self.next(reader))["type"], "held_tasks")
+            await self.acknowledged_in_order(reader, writer)
+            self.assertEqual(json.loads(worker["enclos_ask_person"](question))["submission_status"], "queued")
+            self.assertEqual(json.loads(worker["enclos_person_answered"](answer))["status"], "answered")
+        writer.write_eof()
+        self.assertEqual(await asyncio.wait_for(reader.read(), 5), b"")
+        self.assertFalse(Path(marker).exists())
+
+    async def test_corrupt_submission_status_disables_held_tasks_across_hellos(self):
+        folder = drops.folder(self.path, "asks")
+        damaged = "a" * 32
+        pending = "b" * 32
+        self.board.tasks[0][held_tasks.HOLD] = 2
+        drops.put(folder, {"op": "ask", "task": "t_1", "since": 1, "hold": 2,
+                           "ask": {"decision": "Continue?", "blocked": "Waiting for a decision."},
+                           "submission_id": pending, "status": "queued"}, asks.MAX_KEPT,
+                  submission=pending)
+        queued = Path(folder, pending + drops.SUBMISSION_SUFFIX)
+        before = queued.read_bytes()
+        status = Path(folder, damaged + ".status")
+        status.write_bytes(b"not JSON")
+        ctx = Mock()
+        asks.register(ctx, [self.adapter], lambda: "main")
+        handlers = {call.kwargs["name"]: call.kwargs["handler"] for call in ctx.register_tool.call_args_list}
+        worker = self.worker_tools()
+
+        for _ in range(2):
+            reader, writer = await asyncio.open_unix_connection(self.path)
+            self.addAsyncCleanup(writer.wait_closed)
+            self.addCleanup(writer.close)
+            with self.assertLogs("enclos.adapter", "WARNING") as logged:
+                writer.write(line("hello", token=TOKEN, capabilities=sorted(asks.ATTACHMENT_CAPABILITIES)))
+                await writer.drain()
+                hello = await self.next(reader)
+            self.assertEqual(hello["type"], "hello")
+            self.assertTrue(asks.ATTACHMENT_CAPABILITIES.isdisjoint(hello["capabilities"]))
+            self.assertIn("submission status could not be restored", logged.output[0])
+
+            resume = line("held_task.resume", task="t_1", revision="e:2", person="alice@example.com", device="d-1")
+            writer.write(resume)
+            await writer.drain()
+            answer = await self.next(reader)
+            self.assertEqual((answer["type"], answer["code"], answer["of"]),
+                             ("error", "unsupported", json.loads(resume)["id"]))
+            await self.acknowledged_in_order(reader, writer)
+
+            result = json.loads(handlers["enclos_ask_status"]({"submission_id": damaged}))
+            self.assertEqual(result, {"error": "The local submission status store is unavailable."})
+            for tools in (handlers, worker):
+                refused = json.loads(tools["enclos_ask_person"](
+                    {"task": "t_1", "decision": "Continue?", "blocked": "Waiting for a decision."}))
+                self.assertIn("status store is unavailable", refused["error"])
+            self.assertEqual(self.board.resumed, [])
+            self.assertEqual(status.read_bytes(), b"not JSON")
+            self.assertEqual(queued.read_bytes(), before)
+            self.assertFalse(Path(folder, pending + ".status").exists())
+            writer.write_eof()
+            self.assertEqual(await asyncio.wait_for(reader.read(), 5), b"")
+            writer.close()
+
+    async def test_hello_with_a_busy_submission_lock_disables_held_tasks_until_reconnect(self):
+        manager = self.adapter._held
+        folder = drops.folder(self.path, "asks")
+        submission = "a" * 32
+        identity = {"task": "t_1", "since": 1, "hold": 2, "submission_id": submission}
+        self.board.current = True
+        self.board.tasks[0][held_tasks.HOLD] = 2
+        drops.put(folder, {**identity, "op": "ask", "status": "queued",
+                           "ask": {"decision": "Continue?", "blocked": "Waiting for a decision."}},
+                  asks.MAX_KEPT, submission=submission)
+        pending = Path(folder, submission + drops.SUBMISSION_SUFFIX)
+        status = Path(folder, submission + ".status")
+        drops.write(str(status), {**identity, "status": "deferred"})
+        pending_before, status_before = pending.read_bytes(), status.read_bytes()
+        capabilities = sorted(asks.ATTACHMENT_CAPABILITIES | {"hold_snapshot_limits"})
+        worker = self.worker_tools()
+        question = {"task": "t_1", "decision": "Proceed?", "blocked": "Waiting for a decision."}
+
+        reader, writer = await asyncio.open_unix_connection(self.path)
+        self.addAsyncCleanup(writer.wait_closed)
+        self.addCleanup(writer.close)
+        async with manager.submission_lock:
+            writer.write(line("hello", token=TOKEN, capabilities=capabilities))
+            await writer.drain()
+            hello = json.loads(await asyncio.wait_for(reader.readline(), 3))
+            self.assertEqual(hello["type"], "hello")
+            self.assertTrue(set(capabilities).isdisjoint(hello["capabilities"]))
+
+        # Releasing the lock does not enable held tasks on this connection.
+        await self.acknowledged_in_order(reader, writer)
+        refused = json.loads(await asyncio.to_thread(worker["enclos_ask_person"], question))
+        self.assertIn("status store is unavailable", refused["error"])
+        refused = json.loads(await asyncio.to_thread(worker["enclos_person_answered"], {"task": "t_1"}))
+        self.assertIn("status store is unavailable", refused["error"])
+        self.assertEqual(list(Path(folder).glob("*.ask.json")), [pending])
+        await asks.apply_kept(self.adapter)
+        self.assertEqual(pending.read_bytes(), pending_before)
+        self.assertEqual(status.read_bytes(), status_before)
+        writer.write_eof()
+        self.assertEqual(await asyncio.wait_for(reader.read(), 5), b"")
+        writer.close()
+
+        # A healthy hello reopens admission and the live watcher drains both
+        # the preserved record and the worker's new submission.
+        with patch.object(drops, "SECONDS", 0.01):
+            reader, writer = await self.connect(capabilities)
+            self.addAsyncCleanup(writer.wait_closed)
+            self.addCleanup(writer.close)
+            self.assertEqual((await self.next(reader))["type"], "held_tasks.snapshot")
+            queued = json.loads(await asyncio.to_thread(worker["enclos_ask_person"], question))
+            self.assertEqual((queued["status"], queued["submission_status"]), ("asked", "queued"))
+            async with asyncio.timeout(5):
+                while True:
+                    result = json.loads(await asyncio.to_thread(
+                        worker["enclos_ask_status"], {"submission_id": queued["submission_id"]}))
+                    if result["status"] != "queued":
+                        break
+                    await asyncio.sleep(0.01)
+            self.assertEqual(result["status"], "applied")
+            self.assertEqual(json.loads(status.read_bytes())["status"], "applied")
+            self.assertFalse(pending.exists())
+
+    def hold_shared_readiness(self):
+        """A worker's shared readiness check (`asks._require_worker_ready`),
+        kept open across the hello: the moment it overlaps the gateway's
+        exclusive open, made to last until the test closes it."""
+        fd = os.open(self.path + ".held-ready", os.O_CREAT | os.O_RDONLY | os.O_NOFOLLOW, 0o600)
+        marker = os.fdopen(fd, "rb")
+        self.addCleanup(marker.close)
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        return marker
+
+    def quick_readiness_retries(self):
+        module = sys.modules[EnclosAdapter.__module__]
+        for name, seconds in (("WORKER_READINESS_RETRY_SECONDS", 0.01),
+                              ("WORKER_READINESS_MAX_RETRY_SECONDS", 0.02)):
+            patcher = patch.object(module, name, seconds)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def assert_workers_refused(self, worker, error=asks._STATUS_UNAVAILABLE):
+        """Worker ask and answer refused, and nothing more kept for the gateway."""
+        folder = Path(drops.folder(self.path, "asks"))
+        kept = sorted(folder.glob("*.json"))
+        answer = {"task": "t_1"}
+        question = {**answer, "decision": "Proceed?", "blocked": "Waiting for a decision."}
+        for name, args in (("enclos_ask_person", question), ("enclos_person_answered", answer)):
+            self.assertIn(error, json.loads(worker[name](args))["error"])
+        self.assertEqual(sorted(folder.glob("*.json")), kept)
+
+    def assert_workers_admitted(self, worker):
+        answer = {"task": "t_1"}
+        question = {**answer, "decision": "Proceed?", "blocked": "Waiting for a decision."}
+        self.assertEqual(json.loads(worker["enclos_ask_person"](question))["submission_status"], "queued")
+        self.assertEqual(json.loads(worker["enclos_person_answered"](answer))["status"], "answered")
+
+    async def readiness_taken(self):
+        async with asyncio.timeout(5):
+            while self.adapter._worker_readiness is None:
+                await asyncio.sleep(0.01)
+
+    async def test_healthy_hello_takes_readiness_at_once(self):
+        self.board.current = True
+        self.board.tasks[0][held_tasks.HOLD] = 2
+        worker = self.worker_tools()
+        reader, writer = await self.connect(["held_tasks"])
+        self.addAsyncCleanup(writer.wait_closed)
+        self.addCleanup(writer.close)
+        self.assertEqual((await self.next(reader))["type"], "held_tasks")
+        await self.acknowledged_in_order(reader, writer)
+        self.assertIsNotNone(self.adapter._worker_readiness)
+        self.assertIsNone(self.adapter._worker_readiness_retry)
+        self.assert_workers_admitted(worker)
+        writer.write_eof()
+        self.assertEqual(await asyncio.wait_for(reader.read(), 5), b"")
+        self.assertIsNone(self.adapter._worker_readiness)
+        self.assert_workers_refused(worker)
+
+    async def test_worker_check_overlapping_the_readiness_open_recovers_on_the_same_connection(self):
+        self.board.current = True
+        self.board.tasks[0][held_tasks.HOLD] = 2
+        self.quick_readiness_retries()
+        worker = self.worker_tools()
+        shared = self.hold_shared_readiness()
+
+        with self.assertLogs("enclos.adapter", "INFO") as logged:
+            reader, writer = await self.connect(["held_tasks"])
+            self.addAsyncCleanup(writer.wait_closed)
+            self.addCleanup(writer.close)
+            self.assertEqual((await self.next(reader))["type"], "held_tasks")
+            await self.acknowledged_in_order(reader, writer)
+        self.assertTrue(any("readiness for board workers is busy" in entry for entry in logged.output))
+        self.assertIsNone(self.adapter._worker_readiness)
+        self.assertIsNotNone(self.adapter._worker_readiness_retry)
+        # While readiness is uncertain, workers are refused and nothing is kept,
+        # however many retries meet the same lock.
+        self.assert_workers_refused(worker)
+        await asyncio.sleep(0.1)
+        self.assertIsNone(self.adapter._worker_readiness)
+        self.assert_workers_refused(worker)
+
+        shared.close()
+        await self.readiness_taken()
+        self.assertIsNone(self.adapter._worker_readiness_retry)
+        self.assertIsNotNone(self.adapter._bridge)
+        self.assert_workers_admitted(worker)
+        writer.write_eof()
+        self.assertEqual(await asyncio.wait_for(reader.read(), 5), b"")
+        self.assertIsNone(self.adapter._worker_readiness)
+        self.assertFalse(Path(self.path + ".held-ready").exists())
+
+    async def test_listener_loss_while_readiness_is_held_off_keeps_workers_refused(self):
+        self.board.current = True
+        self.board.tasks[0][held_tasks.HOLD] = 2
+        self.quick_readiness_retries()
+        worker = self.worker_tools()
+        marker = self.path + ".held-ready"
+        shared = self.hold_shared_readiness()
+        remove = drops._remove
+
+        def fail_marker_unlink(path):
+            if path == marker:
+                raise PermissionError("could not unlink readiness file")
+            return remove(path)
+
+        reader, writer = await self.connect(["held_tasks"])
+        self.addAsyncCleanup(writer.wait_closed)
+        self.addCleanup(writer.close)
+        self.assertEqual((await self.next(reader))["type"], "held_tasks")
+        await self.acknowledged_in_order(reader, writer)
+        retry = self.adapter._worker_readiness_retry
+        self.assertIsNotNone(retry)
+        with patch.object(drops, "_remove", side_effect=fail_marker_unlink):
+            with self.assertLogs("enclos.asks", "WARNING") as logged:
+                writer.write_eof()
+                self.assertEqual(await asyncio.wait_for(reader.read(), 5), b"")
+            self.assertIn("Could not remove held-task readiness file", logged.output[0])
+            await asyncio.wait({retry}, timeout=5)
+            self.assertTrue(retry.cancelled())
+
+            # The worker's check ends after the connection: nothing reopens readiness.
+            shared.close()
+            await asyncio.sleep(0.1)
+            self.assertIsNone(self.adapter._worker_readiness)
+            self.assertIsNone(self.adapter._worker_readiness_retry)
+            self.assertTrue(Path(marker).is_file())
+            self.assert_workers_refused(worker)
+
+            # The next healthy hello takes readiness at once, reusing the file.
+            reader, writer = await self.connect(["held_tasks"])
+            self.addAsyncCleanup(writer.wait_closed)
+            self.addCleanup(writer.close)
+            self.assertEqual((await self.next(reader))["type"], "held_tasks")
+            await self.acknowledged_in_order(reader, writer)
+            self.assertIsNotNone(self.adapter._worker_readiness)
+            self.assert_workers_admitted(worker)
+        writer.write_eof()
+        self.assertEqual(await asyncio.wait_for(reader.read(), 5), b"")
+        self.assertFalse(Path(marker).exists())
+
+    async def test_stop_while_readiness_is_held_off_opens_nothing_later(self):
+        self.board.current = True
+        self.board.tasks[0][held_tasks.HOLD] = 2
+        self.quick_readiness_retries()
+        worker = self.worker_tools()
+        shared = self.hold_shared_readiness()
+        reader, writer = await self.connect(["held_tasks"])
+        self.addAsyncCleanup(writer.wait_closed)
+        self.addCleanup(writer.close)
+        self.assertEqual((await self.next(reader))["type"], "held_tasks")
+        await self.acknowledged_in_order(reader, writer)
+        retry = self.adapter._worker_readiness_retry
+        self.assertIsNotNone(retry)
+        await asyncio.wait_for(self.adapter.disconnect(), 5)
+        await asyncio.wait({retry}, timeout=5)
+        self.assertTrue(retry.cancelled())
+        shared.close()
+        await asyncio.sleep(0.1)
+        self.assertIsNone(self.adapter._worker_readiness)
+        self.assertFalse(Path(self.path + ".held-ready").exists())
+        # With the socket gone too, workers meet the not-connected refusal.
+        self.assert_workers_refused(worker, "not connected")
+
+    async def test_unusable_readiness_file_is_not_retried_and_refuses_workers(self):
+        self.board.current = True
+        self.board.tasks[0][held_tasks.HOLD] = 2
+        worker = self.worker_tools()
+        os.mkdir(self.path + ".held-ready")
+        with self.assertLogs("enclos.asks", "WARNING") as logged:
+            reader, writer = await self.connect(["held_tasks"])
+            self.addAsyncCleanup(writer.wait_closed)
+            self.addCleanup(writer.close)
+            self.assertEqual((await self.next(reader))["type"], "held_tasks")
+            await self.acknowledged_in_order(reader, writer)
+        self.assertIn("Could not record held-task availability", logged.output[0])
+        self.assertIsNone(self.adapter._worker_readiness)
+        self.assertIsNone(self.adapter._worker_readiness_retry)
+        self.assert_workers_refused(worker)
         writer.close()
 
     async def acknowledged_in_order(self, reader, writer):

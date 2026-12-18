@@ -382,7 +382,7 @@ class Reading(FakeBoardCase):
         self.assertEqual(self.board.read("main"), [{
             "task": "t_mine", "title": "Write the weekly report", "reason": "Which client is it for?",
             "since": 5_000, "revision": self.revision("t_mine"), "resume": held_tasks.RESUME, "resumable": True,
-            "waits_on": "person", "decision_owner": "unknown",
+            "waits_on": "person", "decision_owner": "team",
             # Never sent: the id of its hold's event, that no other hold of
             # the task began or ended in its second, and the subscriptions
             # that wake this agent for the task (none).
@@ -563,6 +563,25 @@ class Reading(FakeBoardCase):
             self.board.read("main")
         self.assertIn("reads again", logs.output[0])
 
+    def test_an_unreadable_board_only_returns_the_reading_profiles_cached_holds(self):
+        self.kb.create("t_main", created_by="main")
+        self.kb.hold("t_main")
+        fresh = self.board.read("main")
+        self.assertTrue(fresh.current)
+        self.assertEqual([task["task"] for task in fresh], ["t_main"])
+
+        self.kb.dbs["default"].write_bytes(b"not a database" * 100)
+        with self.assertLogs("enclos.held_tasks", "WARNING"):
+            other = self.board.read("research")
+        self.assertFalse(other.current)
+        self.assertEqual(other, [])
+        self.assertEqual(other.cached, frozenset())
+
+        original = self.board.read("main")
+        self.assertFalse(original.current)
+        self.assertEqual(original, fresh)
+        self.assertEqual(original.cached, frozenset({"t_main"}))
+
     def test_boards_that_cannot_be_listed_raise(self):
         self.kb.listing_error = RuntimeError("no root")
         with self.assertRaises(RuntimeError):
@@ -648,7 +667,7 @@ class Reading(FakeBoardCase):
         got = {entry["task"]: (entry["waits_on"], entry["decision_owner"])
                for entry in self.board.read("main")}
         self.assertEqual(got, {"t_blocked": ("team", "team"), "t_looped": ("team", "team"),
-                               "t_asked": ("person", "unknown"), "t_odd": ("person", "unknown")})
+                               "t_asked": ("person", "team"), "t_odd": ("person", "team")})
 
     def test_waits_on_transient(self):
         self.kb.create("t_tr")
@@ -699,8 +718,8 @@ class Reading(FakeBoardCase):
         self.kb.create("t_loop_bare")
         self.kb.loop("t_loop_bare", payload={"reason": "Looped"})
         got = {entry["task"]: (entry["waits_on"], entry["decision_owner"]) for entry in self.board.read("main")}
-        self.assertEqual(got, {"t_loop_team": ("team", "team"), "t_loop_input": ("person", "unknown"),
-                               "t_loop_bare": ("person", "unknown")})
+        self.assertEqual(got, {"t_loop_team": ("team", "team"), "t_loop_input": ("person", "team"),
+                               "t_loop_bare": ("person", "team")})
 
     def test_waits_on_blocked_with_no_bound_event(self):
         self.kb.create("t_nobound", status="blocked", at=4_000)
@@ -754,7 +773,7 @@ class Reading(FakeBoardCase):
         self.assertEqual(self.board.read("main"), [{
             "task": "t_loop", "title": "Write the weekly report", "reason": "Which client?", "since": 5_000,
             "revision": self.revision("t_loop"), "resume": "Decide on the agent's task board.", "resumable": False,
-            "waits_on": "person", "decision_owner": "unknown", held_tasks.HOLD: 2, held_tasks.ALONE: True,
+            "waits_on": "person", "decision_owner": "team", held_tasks.HOLD: 2, held_tasks.ALONE: True,
             held_tasks.WAKERS: {}}])
 
     def test_a_hermes_with_no_triage_status_still_reports_its_blocked_tasks(self):
@@ -936,6 +955,32 @@ class Resuming(FakeBoardCase):
                 self.assertEqual(self.resume_error("t_loop", self.revision("t_loop")), "unsupported")
                 self.assertEqual((self.kb.status("t_loop"), self.kb.opened, self.kb.specified), ("triage", [], []))
 
+    def test_default_cannot_resume_a_display_only_cli_hold(self):
+        self.kb.create("t_cli", created_by="user")
+        self.kb.hold("t_cli", payload={"reason": None, "kind": "needs_input"})
+        [entry] = self.board.read("default")
+        self.assertTrue(entry.get(held_tasks.DISPLAY_ONLY))
+        self.assertFalse(entry["resumable"])
+        self.assertEqual(self.resume_error("t_cli", entry["revision"], profile="default"), "not_found")
+        self.assertEqual((self.kb.status("t_cli"), self.kb.opened), ("blocked", []))
+
+    def test_profiles_named_user_and_dashboard_can_resume_their_own_holds_and_others_cannot(self):
+        self.kb.create("t_user", created_by="user")
+        self.kb.hold("t_user", payload={"reason": "Which client?", "kind": "needs_input"})
+        self.kb.create("t_dash", created_by="dashboard")
+        self.kb.hold("t_dash", payload={"reason": "Approve deploy?", "kind": "needs_input"})
+
+        for other in ("default", "main", "research", "dashboard"):
+            self.assertEqual(self.resume_error("t_user", self.revision("t_user"), profile=other), "not_found", other)
+        for other in ("default", "main", "research", "user"):
+            self.assertEqual(self.resume_error("t_dash", self.revision("t_dash"), profile=other), "not_found", other)
+        self.assertEqual((self.kb.status("t_user"), self.kb.status("t_dash"), self.kb.opened),
+                         ("blocked", "blocked", []))
+
+        self.board.resume("user", "t_user", self.revision("t_user"))
+        self.board.resume("dashboard", "t_dash", self.revision("t_dash"))
+        self.assertEqual((self.kb.status("t_user"), self.kb.status("t_dash")), ("ready", "ready"))
+
 
 class Sent(FakeBoardCase, unittest.IsolatedAsyncioTestCase):
     """What the manager sends the bridge."""
@@ -957,8 +1002,8 @@ class Sent(FakeBoardCase, unittest.IsolatedAsyncioTestCase):
             self.arrived.set()
         return True
 
-    def manager(self, bridge=True, refresh_seconds=3600):
-        manager = held_tasks.Manager("main", self.write, board=self.board, refresh_seconds=refresh_seconds)
+    def manager(self, bridge=True, refresh_seconds=3600, agent="main"):
+        manager = held_tasks.Manager(agent, self.write, board=self.board, refresh_seconds=refresh_seconds)
         manager.bridge_supports = bridge
         return manager
 
@@ -995,9 +1040,82 @@ class Sent(FakeBoardCase, unittest.IsolatedAsyncioTestCase):
         await self.manager().refresh()
         self.assertEqual(self.lists(), [[]])
 
+    async def test_only_default_reports_an_unassigned_cli_hold_without_a_question(self):
+        self.kb.create("t_cli", created_by="user")
+        self.kb.hold("t_cli", payload={"reason": None, "kind": "needs_input"})
+        self.kb.create("t_team", created_by="user")
+        self.kb.hold("t_team", payload={"reason": None, "kind": "transient"})
+        self.kb.create("t_with_reason", created_by="user")
+        self.kb.hold("t_with_reason", payload={"reason": "Which client?", "kind": "needs_input"})
+        self.kb.create("t_assigned", created_by="user", assignee="research")
+        self.kb.hold("t_assigned", payload={"reason": None, "kind": "needs_input"})
+        self.kb.create("t_dashboard", created_by="dashboard")
+        self.kb.hold("t_dashboard", payload={"reason": None, "kind": "needs_input"})
+
+        for snapshots in (False, True):
+            with self.subTest(snapshots=snapshots):
+                manager = self.manager(agent="default")
+                manager.decision_snapshots = snapshots
+                await manager.refresh()
+                [task] = self.sent[-1]["tasks"]
+                self.assertEqual((task["task"], task["reason"], task["waits_on"], task["resumable"]),
+                                 ("t_cli", "", "person", False))
+                self.assertNotIn("ask", task)
+                self.assertNotIn(held_tasks.DISPLAY_ONLY, task)
+                if snapshots:
+                    self.assertEqual(task["decision_owner"], "unknown")
+                for agent in ("main", "research"):
+                    manager = self.manager(agent=agent)
+                    manager.decision_snapshots = snapshots
+                    await manager.refresh()
+                    self.assertEqual(self.sent[-1]["tasks"], [], agent)
+
+    async def test_profiles_named_user_and_dashboard_report_their_own_holds_normally(self):
+        self.kb.create("t_user", created_by="user")
+        self.kb.hold("t_user", payload={"reason": "Which client?", "kind": "needs_input"}, error="User failure")
+        self.kb.create("t_dashboard", created_by="dashboard")
+        self.kb.hold("t_dashboard", payload={"reason": "Approve deploy?", "kind": "needs_input"},
+                     error="Dashboard failure")
+
+        for profile, task_id, reason, error in (
+            ("user", "t_user", "Which client?", "User failure"),
+            ("dashboard", "t_dashboard", "Approve deploy?", "Dashboard failure"),
+        ):
+            with self.subTest(profile=profile):
+                [raw] = self.board.read(profile)
+                self.assertNotIn(held_tasks.DISPLAY_ONLY, raw)
+                manager = self.manager(agent=profile)
+                await manager.refresh()
+                [task] = self.sent[-1]["tasks"]
+                self.assertEqual(
+                    (task["task"], task["reason"], task["waits_on"], task["resumable"], task["resume"],
+                     task["last_error"]),
+                    # Its own task held without an ask: the team's (ADR 0095).
+                    (task_id, reason, "team", True, held_tasks.RESUME, error),
+                )
+                self.assertNotIn(held_tasks.DISPLAY_ONLY, task)
+
+        for other in ("default", "main", "research"):
+            with self.subTest(other=other):
+                await self.manager(agent=other).refresh()
+                self.assertEqual(self.sent[-1]["tasks"], [])
+
+    async def test_a_display_only_cli_hold_reports_no_last_error(self):
+        self.kb.create("t_cli", created_by="user")
+        self.kb.hold("t_cli", payload={"kind": "needs_input"}, error="Previous failure detail")
+
+        await self.manager(agent="default").refresh()
+
+        [task] = self.sent[-1]["tasks"]
+        self.assertEqual(task["task"], "t_cli")
+        self.assertNotIn("last_error", task)
+
     async def test_negotiated_snapshots_do_not_infer_recipient_or_episode(self):
-        self.kb.create("t_unknown")
-        self.kb.hold("t_unknown", payload={"kind": "needs_input"})
+        # A blocked status no hold event began (an outside writer): nothing
+        # says whose the hold is, nor that an agent of the team made it.
+        self.kb.create("t_unknown", status="blocked")
+        self.kb.create("t_input")
+        self.kb.hold("t_input", payload={"kind": "needs_input"})
         self.kb.create("t_team")
         self.kb.hold("t_team", payload={"kind": "dependency"})
         manager = self.manager()
@@ -1013,7 +1131,7 @@ class Sent(FakeBoardCase, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.sent[-1]["revision"], 2)
         self.assertEqual(self.sent[-1]["observed_at"], 1_763_000_000)
         self.assertEqual({t["task"]: t["decision_owner"] for t in self.sent[-1]["tasks"]},
-                         {"t_team": "team", "t_unknown": "unknown"})
+                         {"t_team": "team", "t_input": "team", "t_unknown": "unknown"})
         self.assertTrue(all("episode" not in t for t in self.sent[-1]["tasks"]))
 
         self.kb.listing_error = RuntimeError("unavailable")
@@ -1421,16 +1539,16 @@ class AgentFirst(FakeBoardCase, unittest.IsolatedAsyncioTestCase):
     async def tasks(self):
         return [t["task"] for t in await self.listed()]
 
-    async def test_a_task_the_agent_created_blocked_is_the_person_s_at_once_and_its_ask_joins_the_card(self):
+    async def test_a_task_the_agent_created_blocked_is_listed_at_once_as_the_team_s_until_it_asks(self):
         # Its block's actor says who created the hold, not who must decide it:
-        # its ownership is unknown until the agent asks, and it stays visible
-        # (ADR 0080). The cost: the card shows its title alone until the ask.
+        # `needs_input` is also an agent waiting on another agent, so the hold
+        # is the team's until the agent asks, and then the person's (ADR 0095).
         self.manager.decision_snapshots = True
         at = self.self_question()
         read = {task["task"]: task.get(held_tasks.WOKEN, False) for task in self.board.read("main")}
         self.assertEqual(read, {"t_q": False, "t_1": False})
         owners = {t["task"]: (t["decision_owner"], "ask" in t) for t in await self.listed()}
-        self.assertEqual(owners, {"t_q": ("unknown", False), "t_1": ("unknown", False)})
+        self.assertEqual(owners, {"t_q": ("team", False), "t_1": ("team", False)})
         self.ask_about("t_q", at)
         [question, _] = await self.listed()
         self.assertEqual((question["task"], question["ask"]["decision"], question["waits_on"],
@@ -1684,7 +1802,7 @@ class AgentFirst(FakeBoardCase, unittest.IsolatedAsyncioTestCase):
         self.later_block("t_team", at, reason="Waiting for the API quota to reset.", kind="transient")
         self.now = at + 1
         tasks = {t["task"]: (t["waits_on"], t["decision_owner"]) for t in await self.listed()}
-        self.assertEqual(tasks, {"t_team": ("team", "team"), "t_1": ("person", "unknown")})
+        self.assertEqual(tasks, {"t_team": ("team", "team"), "t_1": ("person", "team")})
 
     async def test_a_subscription_made_after_a_hold_never_hides_it_whoever_the_task_is_assigned_to(self):
         # Hermes's subscription starts after the events already written, so
@@ -1724,7 +1842,7 @@ class AgentFirst(FakeBoardCase, unittest.IsolatedAsyncioTestCase):
         self.kb.subscribe("t_same", late=True, at=at)
         self.assertEqual({t["task"]: t.get(held_tasks.WOKEN, False) for t in self.board.read("main")},
                          dict.fromkeys(("t_q", "t_same", "t_team", "t_1"), False))
-        owners = {"t_q": "unknown", "t_same": "unknown", "t_team": "team", "t_1": "unknown"}
+        owners = {"t_q": "team", "t_same": "team", "t_team": "team", "t_1": "team"}
         self.assertEqual({t["task"]: t["decision_owner"] for t in await self.listed()}, owners)
         self.restart()
         self.assertEqual({t["task"]: t["decision_owner"] for t in await self.listed()}, owners)
@@ -1742,7 +1860,7 @@ class AgentFirst(FakeBoardCase, unittest.IsolatedAsyncioTestCase):
             self.kb.block(task_id, reason="Which client?", kind=kind, at=at + 5)
             self.kb.delivered(task_id)
         owners = {t["task"]: t["decision_owner"] for t in await self.listed()}
-        self.assertEqual(owners, {"t_q": "unknown", "t_team": "team", "t_1": "unknown"})
+        self.assertEqual(owners, {"t_q": "team", "t_team": "team", "t_1": "team"})
 
     async def test_a_subscription_made_after_a_hold_with_the_clock_set_back_never_hides_it(self):
         # Synthetic times: the wall clock goes back an hour between the hold
@@ -1899,7 +2017,7 @@ class AgentFirst(FakeBoardCase, unittest.IsolatedAsyncioTestCase):
         self.kb.block("t_quiet", kind="needs_input", at=at + 1)
         self.later_block("t_team", at + 2, reason="Waiting for the API quota to reset.", kind="transient")
         owners = {t["task"]: (t.get("ask", {}).get("decision"), t["decision_owner"]) for t in await self.listed()}
-        self.assertEqual(owners, {"t_q": (ASK["decision"], "person"), "t_1": (None, "unknown"),
+        self.assertEqual(owners, {"t_q": (ASK["decision"], "person"), "t_1": (None, "team"),
                                   "t_team": (None, "team")})
         saved = json.loads(self.asks_path.read_text())
         self.restart()
@@ -1970,8 +2088,8 @@ class AgentFirst(FakeBoardCase, unittest.IsolatedAsyncioTestCase):
         self.asks_path.unlink()
         self.asks_path.write_text(json.dumps(saved))
         owners = {t["task"]: (t.get("ask", {}).get("decision"), t["decision_owner"]) for t in await self.listed()}
-        self.assertEqual(owners, {"t_q": (ASK["decision"], "person"), "t_1": (None, "unknown"),
-                                  "t_team": (None, "team"), "t_new": (None, "unknown")})
+        self.assertEqual(owners, {"t_q": (ASK["decision"], "person"), "t_1": (None, "team"),
+                                  "t_team": (None, "team"), "t_new": (None, "team")})
 
     async def test_only_a_list_the_bridge_acknowledged_shows_its_holds(self):
         # Synthetic: the writer fails; the bridge refuses a list while it is
@@ -2158,6 +2276,52 @@ class ManagerAcrossEventLoops(FakeBoardCase):
         recorded = json.loads(path.read_text())
         self.assertEqual({task: entry.get("shown") for task, entry in recorded.items()},
                          {"t_1": True, "t_2": True, "t_3": True})
+
+
+class AnswerWording(unittest.TestCase):
+    def test_an_answer_is_the_bridges_wording_alone(self):
+        self.assertTrue(held_tasks.is_answer('About held task t_1 "Fix backups"\nMy answer: Go'))
+        for text in ("about held task t_1", " About held task t_1", "Plan my week", None):
+            self.assertFalse(held_tasks.is_answer(text), text)
+
+
+@unittest.skipUnless(os.environ.get("ENCLOS_HERMES_SOURCE"), "optional real Hermes checkout")
+class NativeHermesQueuedAnswers(unittest.TestCase):
+    """Answers while a turn runs, through Hermes's own in-process busy-session lane, `/queue` and
+    post-turn drain, the agent's turn stood in for (`native_answer_wake_fixture.py` says what is
+    real there and what is not)."""
+
+    def test_answers_never_interrupt_and_each_runs_as_its_own_turn(self):
+        import subprocess
+        fixture = Path(__file__).with_name("native_answer_wake_fixture.py")
+        result = subprocess.run([sys.executable, "-I", str(fixture)], capture_output=True, text=True,
+                                timeout=120)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        found = json.loads(result.stdout.strip().splitlines()[-1])
+        plan, first, second, ordinary, third, fourth = (turn["text"] for turn in found["turns"])
+        self.assertEqual((plan, ordinary), ("Plan my week", "Actually, plan only Monday"))
+        self.assertEqual((first, second, third, fourth), (
+            'About held task t_1 "Write the weekly report": Which client is it for?\nMy answer: Acme',
+            'About held task t_2 "Book the venue": Which venue?\nMy answer: The library',
+            'About held task t_3 "Pay the invoice"\nMy answer: Yes',
+            'About held task t_4 "Call the plumber": look into it and tell me what you need from me.',
+        ))  # exact text and order, not merely each task's prefix
+        steps = found["steps"]
+        # Two answers while the person's turn runs: queued in Hermes's FIFO, in order, nothing
+        # interrupted. An ordinary message still interrupts that turn, and queues behind them.
+        self.assertEqual(steps["answered"], {"queued": [first, second], "interrupts": []})
+        self.assertEqual(steps["redirected"], {"queued": [second, ordinary], "interrupts": [ordinary]})
+        # An answer with nothing running starts the turn; one that comes then waits for it.
+        self.assertEqual(steps["answer_runs"], {"queued": [fourth], "interrupts": [ordinary]})
+        # Each ran once, a turn of its own, in the conversation's one session; nothing is left.
+        self.assertEqual({turn["key"] for turn in found["turns"]}, {found["key"]})
+        self.assertEqual(found["interrupts"], [ordinary])
+        self.assertEqual(len(found["replies"]), 3)
+        self.assertEqual(found["acked"], [f"m-{n}" for n in range(1, 7)])
+        self.assertEqual({k: v for k, v in found["left"].items() if k != "interrupt_records"},
+                         {"slot": False, "overflow": 0, "active": False})
+        # No answer's interruption record outlives it (the ordinary follow-up's is as before).
+        self.assertFalse({"m-2", "m-3", "m-5", "m-6"} & set(found["left"]["interrupt_records"]))
 
 
 @unittest.skipUnless(os.environ.get("ENCLOS_HERMES_SOURCE"), "optional real Hermes checkout")
@@ -2940,7 +3104,7 @@ class NativeHermesHeldTasks(unittest.TestCase):
         async def run():
             await manager.refresh()
             owners = {t["task"]: t["decision_owner"] for t in sent[-1]["tasks"]}
-            self.assertEqual(owners, {task: "unknown" for task in everything})
+            self.assertEqual(owners, {task: "team" for task in everything})
             # The agent asks: the card has its question and is the person's.
             entry = self.entry(asked)
             task, ask = asks.validate({**ASK, "task": asked})
@@ -3033,12 +3197,12 @@ class NativeHermesHeldTasks(unittest.TestCase):
         self.claim(unseen)
         self.assertEqual({t["task"]: t.get(held_tasks.WOKEN, False) for t in self.board.read("main")},
                          {seen: False, unseen: False})
-        self.assertEqual(asyncio.run(run(manager)), {seen: "unknown", unseen: "unknown"})
+        self.assertEqual(asyncio.run(run(manager)), {seen: "team", unseen: "team"})
         # Older stores may still contain a marker for the subscription.
         manager, sent = self.manager(asks.Asks(store.path), snapshots=True)
-        self.assertEqual(asyncio.run(run(manager)), {seen: "unknown", unseen: "unknown"})
+        self.assertEqual(asyncio.run(run(manager)), {seen: "team", unseen: "team"})
         manager, sent = self.manager(None, snapshots=True)
-        self.assertEqual(asyncio.run(run(manager)), {seen: "unknown", unseen: "unknown"})
+        self.assertEqual(asyncio.run(run(manager)), {seen: "team", unseen: "team"})
 
     def test_a_subscription_made_after_a_hold_with_the_clock_set_back_never_hides_it(self):
         # Production subscription, made after the hold; its `created_at` is
@@ -3091,7 +3255,7 @@ class NativeHermesHeldTasks(unittest.TestCase):
             return later, {t["task"]: (t.get("ask"), t["decision_owner"]) for t in sent[-1]["tasks"]}
 
         later, listed = asyncio.run(restarted())
-        self.assertEqual(listed, {later: (None, "unknown")})
+        self.assertEqual(listed, {later: (None, "team")})
 
     def test_a_hold_begun_in_the_same_second_as_the_last_never_inherits_its_ask(self):
         # Production events; their times are set equal (synthetic schedule).

@@ -91,7 +91,7 @@ impl NormalizedAccess {
         }
         // Blocked-IP requests kept arbitrary raw spellings, including expanded
         // IPv6. Their original ids still apply outside the inbox history window.
-        if let Some(destination) = request_destination(&self.0.target)
+        if let Some(destination) = Destination::parse_target(&self.0.target)
             && let Some(ip) = destination.ip
             && matches!(
                 crate::net::addr::classify(ip),
@@ -123,11 +123,6 @@ impl NormalizedAccess {
     pub(super) fn into_access(self) -> Access {
         self.0
     }
-}
-
-fn request_destination(target: &str) -> Option<Destination> {
-    let (host, port) = crate::net::host::split_port(target.trim()).ok()?;
-    Destination::parse(host, port).ok()
 }
 
 /// Why request `a` cannot be closed yet, if it cannot: a failed application
@@ -166,7 +161,7 @@ fn scope_key(engine: &Engine, sandbox: &str, access: &Access) -> Result<String, 
 
 fn diagnostic_access(access: &Access) -> bool {
     access.kind == AccessKind::Network
-        && request_destination(&access.target)
+        && Destination::parse_target(&access.target)
             .is_some_and(|destination| destination.host == crate::probes::POLICY_PROBE_HOST)
 }
 
@@ -233,7 +228,7 @@ pub(super) fn only_probe_events(a: &Approval, (all, ordinary): &Refusals) -> boo
     if !from_the_proxy(a) {
         return false;
     }
-    let Some(target) = request_destination(&a.access.target) else {
+    let Some(target) = Destination::parse_target(&a.access.target) else {
         return false;
     };
     let matches = |d: &DeniedDestination| {
@@ -310,15 +305,21 @@ impl Hub {
     ) -> Result<(), String> {
         let sandbox = agent.split('/').next().unwrap_or(agent);
         let access = normalized.as_access();
-        // An agent asking to write or read where its sandbox already may is
-        // told so at once: the person could not approve it, and would only
-        // see a request to close (#456).
-        if agent.contains('/')
-            && matches!(access.kind, AccessKind::Write | AccessKind::Read)
+        let engine = self.engine(crate::state::Wait::Background);
+        let explicit = agent.contains('/');
+        let permanent = sandbox
+            .parse::<SandboxName>()
+            .ok()
+            .and_then(|name| engine.permanent_access_refusal(&name, access));
+        if explicit && let Some(reason) = permanent {
+            return Err(reason);
+        }
+        let reject = |reason| if explicit { Err(reason) } else { Ok(()) };
+        // Answer explicit requests that active policy already covers before
+        // storing or notifying. Proxy refusals follow their own collection rules.
+        if explicit
             && let Ok(name) = sandbox.parse::<SandboxName>()
-            && let Ok(Some(told)) =
-                Engine::open(self.layout.clone(), crate::state::Wait::Background)
-                    .already_allowed(&name, access)
+            && let Ok(Some(told)) = engine.already_allowed(&name, access)
         {
             return Err(told);
         }
@@ -334,6 +335,9 @@ impl Hub {
             })
             .cloned()
         {
+            if let Some(reason) = permanent {
+                return reject(reason);
+            }
             // An authenticated agent's explicit request must not be mistaken for a probe.
             if existing.state == "pending" && existing.agent.is_empty() && agent.contains('/') {
                 existing.agent = agent.into();
@@ -358,11 +362,12 @@ impl Hub {
             }
             return Ok(());
         }
-        if open
-            .iter()
-            .filter(|a| a.sandbox == sandbox && a.state == "pending")
-            .count()
-            >= MAX_PENDING
+        if permanent.is_none()
+            && open
+                .iter()
+                .filter(|a| a.sandbox == sandbox && a.state == "pending")
+                .count()
+                >= MAX_PENDING
         {
             // A proxy refusal waits for the next collection; an agent is told.
             return if agent.contains('/') {
@@ -373,7 +378,6 @@ impl Hub {
                 Ok(())
             };
         }
-        let engine = self.engine(crate::state::Wait::Background);
         let mut key = scope_key(&engine, sandbox, access)?;
         // Decided or closed under this policy: not asked again until it
         // changes. An agent is told so, not left waiting for a request
@@ -424,6 +428,9 @@ impl Hub {
         let reopen = reopened_access.is_some();
         if let Some(old) = old.filter(|_| !reopen) {
             return known(&old.state);
+        }
+        if let Some(reason) = permanent {
+            return reject(reason);
         }
         let mut a = Approval {
             request: key,
@@ -727,10 +734,23 @@ impl Hub {
         self.deliver(person, ToDevice::Approval(a.clone()));
         self.publish_open_items(store, person);
         let by = super::authority::device_actor(person, &device.id, Some(id));
-        let name = a
-            .sandbox
-            .parse::<SandboxName>()
-            .map_err(|e| e.to_string())?;
+        let name = match a.sandbox.parse::<SandboxName>() {
+            Ok(name) => name,
+            Err(e) => {
+                // The claim set the row to `applying`; a name that cannot
+                // parse never reaches the engine, so the decision is failed
+                // here rather than stranded until a restart mends it
+                // (`recover_approvals`).
+                a.state = "failed".into();
+                a.reason = Some(format!(
+                    "{e}. Review the active and pending policy on the host before retrying."
+                ));
+                store.put_approval(&a).map_err(|e| e.to_string())?;
+                self.deliver(person, ToDevice::Approval(a.clone()));
+                self.publish_open_items(store, person);
+                return Err(e.to_string());
+            }
+        };
         let result = if approve {
             engine
                 .approve_access(&by, &name, &a.access, revision)
@@ -738,6 +758,7 @@ impl Hub {
         } else {
             engine.deny_access(&by, &name, id)
         };
+        let made = result.is_ok();
         match result {
             Ok(()) => {
                 a.state = if approve { "approved" } else { "denied" }.into();
@@ -750,7 +771,26 @@ impl Hub {
                 ));
             }
         }
-        store.put_approval(&a).map_err(|e| e.to_string())?;
+        if let Err(e) = store.put_approval(&a) {
+            // The row stays `applying` in the store until a restart mends it
+            // (`recover_approvals`); say now, on the host and to the device,
+            // what became of the decision instead of stranding it silently.
+            eprintln!("enclos app: cannot save the decision of approval {id}: {e}");
+            // The engine made the decision whatever the row says: connected
+            // plugins learn the new policy now, not at their next request.
+            if made {
+                self.refresh_access_context(&a.sandbox);
+            }
+            return Err(if made {
+                format!(
+                    "The decision was made on the host, but its row could not be saved: {e}. Review the active policy on the host."
+                )
+            } else {
+                format!(
+                    "The decision could not be saved: {e}. Review the active and pending policy on the host before retrying."
+                )
+            });
+        }
         self.deliver(person, ToDevice::Approval(a.clone()));
         self.publish_open_items(store, person);
         // Knowledge is the active policy, never a speculative grant from a button press.

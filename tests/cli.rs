@@ -3742,7 +3742,7 @@ fn app_push_key_keeps_a_copy_for_the_user_alone_audited_and_push_off_removes_it(
 
     let given = home.root.join("downloaded.json");
     service_account_key(&given);
-    let out = home.run(&["app", "push", "key", given.to_str().unwrap()]);
+    let out = home.run(&["app", "push", "key", given.to_str().unwrap(), "--yes"]);
     assert!(
         out.ok()
             .stdout()
@@ -3781,7 +3781,7 @@ fn app_push_key_keeps_a_copy_for_the_user_alone_audited_and_push_off_removes_it(
     let (_, json) = home.json(&["app", "devices"]);
     assert!(json.get("push").is_none(), "{json}");
 
-    let out = home.run(&["app", "push", "off"]);
+    let out = home.run(&["app", "push", "off", "--yes"]);
     assert_eq!(
         out.ok().stdout(),
         "Push off: the bridge sends no push from now on.\n"
@@ -3814,6 +3814,53 @@ fn app_push_key_keeps_a_copy_for_the_user_alone_audited_and_push_off_removes_it(
             .contains("not `service_account`"),
         "{json}"
     );
+}
+
+/// A mutating `app` verb holds to the global confirmation flags once its
+/// validation has run: a plain run refuses naming the change and writes
+/// nothing, `--dry-run` shows the plan and writes nothing, and an invalid
+/// request fails with its own error before any confirmation is asked.
+#[test]
+fn app_push_key_holds_to_the_confirmation_flags_after_its_validation() {
+    let home = Home::new();
+    home.init(1);
+    let given = home.root.join("downloaded.json");
+    service_account_key(&given);
+    let kept = home.root.join("app-push-key.json");
+    let audited = home.audit_lines().len();
+
+    let out = home.run(&["app", "push", "key", given.to_str().unwrap()]);
+    assert_eq!(out.code(), 3, "{}", out.stderr());
+    assert!(
+        out.stderr()
+            .contains("needs confirmation: run it again with --yes"),
+        "{}",
+        out.stderr()
+    );
+    assert!(!kept.exists());
+    assert_eq!(home.audit_lines().len(), audited);
+
+    let out = home.run(&["app", "push", "key", given.to_str().unwrap(), "--dry-run"]);
+    assert_eq!(out.code(), 0, "{}", out.stderr());
+    assert!(
+        out.stdout().contains("Would give the bridge the push key"),
+        "{}",
+        out.stdout()
+    );
+    assert!(!kept.exists());
+    assert_eq!(home.audit_lines().len(), audited);
+
+    // An invalid file fails with its own error before any confirmation.
+    let wrong = home.root.join("not-a-key.json");
+    std::fs::write(&wrong, r#"{"type":"authorized_user"}"#).unwrap();
+    let out = home.run(&["app", "push", "key", wrong.to_str().unwrap()]);
+    assert_eq!(out.code(), 1);
+    assert!(
+        out.stderr().contains("not `service_account`"),
+        "{}",
+        out.stderr()
+    );
+    assert_eq!(home.audit_lines().len(), audited);
 }
 
 #[test]

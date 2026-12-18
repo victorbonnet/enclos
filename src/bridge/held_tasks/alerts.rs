@@ -109,7 +109,7 @@ impl Hub {
                     token,
                     push_key: device.push_key.clone(),
                     seq,
-                    preview: DECISION_PREVIEW.to_vec(),
+                    preview: decision_preview(&card.info),
                     decision_is_current: Some(Box::new(check)),
                 });
             }
@@ -138,6 +138,7 @@ impl Hub {
             if !store.quiet_decisions(&device.id).is_ok_and(|quiet| quiet) {
                 continue;
             }
+            let preview = decision_preview(&card.info);
             let (hub, connection, card, expected_device) = (
                 Arc::downgrade(source.hub),
                 source.connection.to_owned(),
@@ -156,7 +157,7 @@ impl Hub {
                 token,
                 push_key: device.push_key.clone(),
                 seq,
-                preview: DECISION_PREVIEW.to_vec(),
+                preview,
                 decision_is_current: Some(Box::new(check)),
             });
         }

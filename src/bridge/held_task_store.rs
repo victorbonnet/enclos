@@ -3,9 +3,11 @@
 //! history messages that say when a task was held and when it no longer is,
 //! stored together.
 use super::*;
+#[cfg(test)]
+use enclos_protocol::held_task::HeldTaskAsk;
 use enclos_protocol::held_task::{
-    ANSWERED_IN_CONVERSATION, DecisionOwner, HeldTask, HeldTaskAsk, HeldTaskInfo, HeldTaskState,
-    HoldEpisode, WaitsOn,
+    ANSWERED_IN_CONVERSATION, DecisionOwner, HeldTask, HeldTaskInfo, HeldTaskState, HoldEpisode,
+    WaitsOn,
 };
 use enclos_protocol::{ConversationId, HeldTaskId, HeldTaskRevision};
 
@@ -49,6 +51,19 @@ pub struct HeldAlertAdmission<'a> {
     pub person: Option<&'a str>,
     pub invalid_episodes: Option<&'a std::collections::HashSet<HeldTaskId>>,
 }
+
+pub struct HeldAttachmentAdmission<'a> {
+    pub task: &'a HeldTaskId,
+    pub card_revision: u64,
+}
+
+// Held IDs are only recorded inside a held ask. Ordinary IDs are only
+// recorded in the message attachment table and use a different file namespace.
+const HELD_FILES: &str = "FROM held_tasks h, json_each(
+         CASE WHEN json_valid(h.body) THEN h.body ELSE '{}' END, '$.ask.attachments'
+     ) file WHERE h.state='held' AND h.alert_fence IS NOT NULL AND json_type(
+         CASE WHEN json_valid(h.body) THEN h.body ELSE '{}' END, '$.episode'
+     )='object'";
 
 impl StoredHeldTask {
     fn person_decision(&self, person: &str) -> bool {
@@ -172,7 +187,12 @@ fn read_card(row: &rusqlite::Row) -> rusqlite::Result<Row> {
             resumable: task.resumable,
             // A device never reads `settled` (the card's state says it) or
             // `asked`.
-            ask: task.ask.map(HeldTaskAsk::for_device),
+            ask: task.ask.map(|mut ask| {
+                if state != HeldTaskState::Held {
+                    ask.attachments.clear();
+                }
+                ask.for_device()
+            }),
             answer: answer.filter(|_| state == HeldTaskState::Answered),
             state,
             revision,
@@ -235,6 +255,16 @@ fn card_in(db: &Connection, agent: &str, task: &str) -> rusqlite::Result<Option<
 /// app that does not know held tasks still tells the person.
 pub fn held_text(task: &HeldTask) -> String {
     if task.decision_owner.is_some() {
+        if task
+            .ask
+            .as_ref()
+            .is_some_and(|ask| !ask.attachments.is_empty())
+        {
+            return format!(
+                "{}\nA task is held. Open its card for details.",
+                enclos_protocol::held_task::FILES_UNAVAILABLE
+            );
+        }
         return "A task is held. Open its card for details.".into();
     }
     // What the agent wrote for the person comes first (ADR 0073).
@@ -358,6 +388,46 @@ fn write_alert_fence(
 }
 
 impl Store {
+    pub fn live_held_attachment_ids(&self) -> rusqlite::Result<std::collections::HashSet<String>> {
+        let mut query = self
+            .db
+            .prepare(&format!("SELECT file.value ->> 'id' {HELD_FILES}"))?;
+        query.query_map([], |row| row.get(0))?.collect()
+    }
+
+    pub fn held_attachment_size(
+        &self,
+        id: &str,
+        device: &Device,
+        person: &str,
+    ) -> rusqlite::Result<Option<u64>> {
+        let tx = self.db.unchecked_transaction()?;
+        let (host, paired) = self.host_device_authority(&device.id)?;
+        if host.as_deref() != Some(person)
+            || paired.is_none_or(|d| {
+                d.person != person
+                    || d.noise_key != device.noise_key
+                    || d.device_key != device.device_key
+            })
+        {
+            return Ok(None);
+        }
+        let size: Option<i64> = tx
+            .query_row(
+                &format!(
+                    "SELECT file.value ->> 'size' {HELD_FILES}
+             AND file.value ->> 'id' = ?1
+             AND h.conditional_answer_revision IS NULL
+             AND EXISTS (SELECT 1 FROM conversations c
+                JOIN held_decision_recipients r ON r.agent=h.agent AND r.task=h.task
+                WHERE c.id=h.conversation AND c.owner=?2 AND r.person=?2)"
+                ),
+                params![id, person],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(size.and_then(|size| u64::try_from(size).ok()))
+    }
     pub fn quiet_decisions(&self, device: &str) -> rusqlite::Result<bool> {
         self.db.query_row(
             "SELECT EXISTS(SELECT 1 FROM quiet_decision_devices WHERE device=?1)",
@@ -462,6 +532,17 @@ impl Store {
     /// Agent `agent`'s card for `task`.
     pub fn held_task(&self, agent: &str, task: &str) -> rusqlite::Result<Option<StoredHeldTask>> {
         Ok(card_in(&self.db, agent, task)?.filter(|card| card.visible_to(&card.owner)))
+    }
+
+    /// The stored report retains the producer's ask stamp, which the card omits.
+    pub fn held_report(&self, agent: &str, task: &str) -> rusqlite::Result<HeldTask> {
+        let body: String = self.db.query_row(
+            "SELECT body FROM held_tasks WHERE agent=?1 AND task=?2",
+            params![agent, task],
+            |row| row.get(0),
+        )?;
+        serde_json::from_str(&body)
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
     }
 
     /// The card a history message of conversation `conversation` links to.
@@ -640,6 +721,7 @@ impl Store {
         self.project_held_report(agent, home, tasks, truncated, None)
     }
 
+    #[cfg(test)]
     pub fn project_held_report(
         &self,
         agent: &str,
@@ -647,6 +729,18 @@ impl Store {
         tasks: &[HeldTask],
         truncated: bool,
         alert: Option<HeldAlertAdmission<'_>>,
+    ) -> rusqlite::Result<Vec<HeldTaskChange>> {
+        self.project_held_report_with_files(agent, home, tasks, truncated, alert, None)
+    }
+
+    pub fn project_held_report_with_files(
+        &self,
+        agent: &str,
+        home: &str,
+        tasks: &[HeldTask],
+        truncated: bool,
+        alert: Option<HeldAlertAdmission<'_>>,
+        files: Option<HeldAttachmentAdmission<'_>>,
     ) -> rusqlite::Result<Vec<HeldTaskChange>> {
         let tx = rusqlite::Transaction::new_unchecked(
             &self.db,
@@ -669,9 +763,72 @@ impl Store {
         }
         for task in tasks {
             listed.insert(task.task.as_str());
+            let current = card_in(&tx, agent, task.task.as_str())?;
+            let replacing_files = files.as_ref().filter(|files| files.task == &task.task);
+            let mut projected = task.clone();
+            if let Some(ask) = &mut projected.ask {
+                let before = current.as_ref().filter(|card| {
+                    card.info.conversation.as_str() == home
+                        && owner
+                            .as_deref()
+                            .is_some_and(|person| card.person_decision(person))
+                        && card
+                            .alert_fence
+                            .as_ref()
+                            .zip(alert.as_ref())
+                            .is_some_and(|(fence, alert)| fence.source == alert.source)
+                        && task.decision_owner == Some(DecisionOwner::Person)
+                        && card
+                            .episode
+                            .as_ref()
+                            .zip(task.episode())
+                            .is_some_and(|(a, b)| a.id == b.id && a.started_at == b.started_at)
+                });
+                if let Some(files) = replacing_files {
+                    if ask.settled
+                        || !before.is_some_and(|card| {
+                            card.info.revision == files.card_revision
+                                && card.runtime_revision == task.revision
+                                && !card.prior_answer_unresolved
+                                && matches!(
+                                    card.info.state,
+                                    HeldTaskState::Held | HeldTaskState::Answered
+                                )
+                        })
+                    {
+                        return Err(rusqlite::Error::QueryReturnedNoRows);
+                    }
+                    let old_body: String = tx.query_row(
+                        "SELECT body FROM held_tasks WHERE agent=?1 AND task=?2",
+                        params![agent, task.task.as_str()],
+                        |row| row.get(0),
+                    )?;
+                    let old: HeldTask = serde_json::from_str(&old_body)
+                        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+                    if old.ask.is_some_and(|old| old.asked == ask.asked) {
+                        return Err(rusqlite::Error::QueryReturnedNoRows);
+                    }
+                } else if !ask.settled
+                    && before.is_some_and(|card| card.info.state == HeldTaskState::Held)
+                {
+                    let old_body: String = tx.query_row(
+                        "SELECT body FROM held_tasks WHERE agent=?1 AND task=?2",
+                        params![agent, task.task.as_str()],
+                        |row| row.get(0),
+                    )?;
+                    if let Ok(old) = serde_json::from_str::<HeldTask>(&old_body)
+                        && let Some(mut old) = old.ask
+                    {
+                        let attachments = std::mem::take(&mut old.attachments);
+                        if !old.settled && old.same_question(ask) {
+                            ask.attachments = attachments;
+                        }
+                    }
+                }
+            }
+            let task = &projected;
             let body = serde_json::to_string(task)
                 .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
-            let current = card_in(&tx, agent, task.task.as_str())?;
             let settled = task.ask.as_ref().is_some_and(|ask| ask.settled);
             let exists = current.is_some()
                 || tx.query_row(
@@ -708,19 +865,20 @@ impl Store {
                             && !truncated
                     },
                 );
-            let reask = previous.zip(prior_fence).is_some_and(|(card, fence)| {
-                !fence.released
-                    && matches!(
-                        card.info.state,
-                        HeldTaskState::Held | HeldTaskState::Answered
-                    )
-                    && task.ask.as_ref().is_some_and(|ask| {
-                        !ask.settled
-                            && !card.info.ask.as_ref().is_some_and(|before| {
-                                before.same_question(&ask.clone().for_device())
-                            })
-                    })
-            });
+            let reask = replacing_files.is_some()
+                || previous.zip(prior_fence).is_some_and(|(card, fence)| {
+                    !fence.released
+                        && matches!(
+                            card.info.state,
+                            HeldTaskState::Held | HeldTaskState::Answered
+                        )
+                        && task.ask.as_ref().is_some_and(|ask| {
+                            !ask.settled
+                                && !card.info.ask.as_ref().is_some_and(|before| {
+                                    before.same_question(&ask.clone().for_device())
+                                })
+                        })
+                });
             let fence = alert.as_ref().zip(person).map(|(alert, person)| {
                 let episode = task
                     .episode()
@@ -1853,6 +2011,7 @@ mod tests {
                 recommended: Some(0),
                 settled,
                 asked: Some(1),
+                attachments: vec![],
             }),
             ..task(id, "r")
         }
@@ -1973,6 +2132,7 @@ mod tests {
         let again = HeldTask {
             ask: Some(HeldTaskAsk {
                 asked: Some(2),
+                attachments: vec![],
                 ..first.ask.clone().unwrap()
             }),
             ..first
