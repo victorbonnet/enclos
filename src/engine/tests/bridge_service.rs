@@ -413,6 +413,28 @@ fn a_stop_that_fails_halfway_puts_the_bridge_back() {
 /// it, so no retry is promised from the file alone.
 #[test]
 fn a_service_the_manager_refuses_is_not_said_to_be_tried_again() {
+    // Run both starts alone so a concurrent test cannot fork with the
+    // first start's lock still open and keep it held across the second.
+    const CHILD: &str = "ENCLOS_TEST_BRIDGE_MANAGER_REFUSAL";
+    if std::env::var_os(CHILD).is_none() {
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "engine::tests::bridge_service::a_service_the_manager_refuses_is_not_said_to_be_tried_again",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        // An exact filter matching no tests also exits successfully.
+        assert!(child.status.success(), "{child:?}");
+        assert!(
+            String::from_utf8_lossy(&child.stdout).contains("refusal checked"),
+            "{child:?}"
+        );
+        return;
+    }
+
     let w = World::new(true);
     let port = free_port();
     w.start(port).unwrap();
@@ -420,6 +442,7 @@ fn a_service_the_manager_refuses_is_not_said_to_be_tried_again() {
     let error = w.start(port).unwrap_err().to_string();
     assert!(error.contains("did not take it again"), "{error}");
     assert!(error.contains("run `enclos app start` again"), "{error}");
+    println!("refusal checked");
 }
 
 /// Run again by the test below, as a process of its own to end.
