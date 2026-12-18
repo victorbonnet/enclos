@@ -428,6 +428,15 @@ fn serve(engine: &Engine, port: u16, transport: Transport) -> Result<u8> {
             "cannot read or make the bridge's key for runtime approvals: {e}"
         ))
     })?;
+    // Opened before the bridge says it listens, let alone that it is ready:
+    // without its database it serves nobody, and run as a service it exits
+    // with an error, for the service manager to start it again.
+    let store = Store::open(&engine.app_store_path()).map_err(|e| {
+        failed(format!(
+            "the bridge cannot serve: cannot open its database, {}: {e}",
+            engine.app_store_path().display()
+        ))
+    })?;
     let turn = engine.serve_alone(port, &transport.to_string())?;
     // Before the tokens and the transport's settings are read, which can
     // take long: what calls meanwhile waits to be accepted.
@@ -447,7 +456,8 @@ fn serve(engine: &Engine, port: u16, transport: Transport) -> Result<u8> {
     }
     // The name each push carries, which the preview is bound to: the one
     // `app pair` gives the host when it reads the address from the transport.
-    let host = push_host(engine, transport);
+    let host = push_host(&store, transport);
+    drop(store);
     if host == FALLBACK_HOST {
         eprintln!(
             "Pushes call this host `{FALLBACK_HOST}`: the bridge's address could not be read from {transport} as it started, nor before. Previews still open on paired devices."
@@ -506,16 +516,15 @@ const FALLBACK_HOST: &str = "host";
 
 /// The host's name from the transport's address, else the one last read: a
 /// bridge started at login can come before its transport answers.
-fn push_host(engine: &Engine, transport: Transport) -> String {
+fn push_host(store: &Store, transport: Transport) -> String {
     let read = transport
         .address()
         .map(|address| link_host(&address))
         .filter(|host| host != FALLBACK_HOST);
-    let store = Store::open(&engine.app_store_path());
-    if let (Some(host), Ok(store)) = (&read, &store) {
+    if let Some(host) = &read {
         let _ = store.keep_host_name(host);
     }
-    read.or_else(|| store.ok()?.host_name().ok()?)
+    read.or_else(|| store.host_name().ok().flatten())
         .unwrap_or_else(|| FALLBACK_HOST.to_owned())
 }
 

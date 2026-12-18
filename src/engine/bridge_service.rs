@@ -148,10 +148,14 @@ impl Engine {
         Ok(self.services.installed(label.as_str())?.contains(label))
     }
 
-    /// Whether the bridge is a service here, and whether it runs.
+    /// Whether the bridge is a service here, and whether it runs. An error,
+    /// not [`BridgeService::NotInstalled`], when none is listed and the
+    /// manager may be looking elsewhere: systemd's reads its own
+    /// `XDG_CONFIG_HOME`, which can differ from this process's.
     pub fn bridge_service(&self) -> Result<BridgeService> {
         let label = self.bridge_label()?;
         if !self.bridge_installed(&label)? {
+            self.services.can_list()?;
             return Ok(BridgeService::NotInstalled);
         }
         Ok(match self.services.status(&label)? {

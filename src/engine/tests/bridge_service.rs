@@ -273,6 +273,31 @@ fn the_bridge_runs_with_the_persons_path() {
     assert!(w.fake.started.borrow()[0].env.contains(&path));
 }
 
+/// A manager that looks for units elsewhere than this process, as systemd's
+/// with another `XDG_CONFIG_HOME`, may run the bridge though none is listed
+/// here: whether it is a service is not known, not absent. One whose
+/// listing can be trusted still finds none, or the one installed.
+#[test]
+fn a_bridge_unlisted_by_a_manager_looking_elsewhere_is_not_known_to_be_absent() {
+    let w = World::new(true);
+    *w.fake.refuse_list.borrow_mut() = true;
+    let err = w.engine.bridge_service().unwrap_err();
+    assert!(err.to_string().contains("looks elsewhere"), "{err}");
+
+    *w.fake.refuse_list.borrow_mut() = false;
+    assert_eq!(
+        w.engine.bridge_service().unwrap(),
+        BridgeService::NotInstalled
+    );
+    w.start(free_port()).unwrap();
+    *w.fake.refuse_list.borrow_mut() = true;
+    assert_eq!(
+        w.engine.bridge_service().unwrap(),
+        BridgeService::Running { pid: PID },
+        "one listed is asked of the manager itself"
+    );
+}
+
 /// A sandbox may be called `bridge`: its services and the bridge's are
 /// never taken for each other.
 #[test]
