@@ -695,6 +695,50 @@ fn approval_authority_requires_the_host_person_and_a_still_paired_device() {
 }
 
 #[test]
+fn a_decision_that_cannot_start_does_not_strand_the_request_in_applying() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = Arc::new(Hub::new(
+        Transport::Tailscale,
+        no_whois(),
+        dir.path().join("app.db"),
+        crate::layout::Layout::at(dir.path().join("enclos")),
+        vec![],
+        vec![],
+        Some("owner@example.com".into()),
+        SILENCE,
+    ));
+    let store = hub.store().unwrap();
+    let device = Device {
+        id: "d1".into(),
+        name: "phone".into(),
+        person: "owner@example.com".into(),
+        noise_key: vec![],
+        device_key: vec![],
+        push_key: vec![],
+        push_token: None,
+        paired: now(),
+        seen: None,
+        node: None,
+    };
+    store.add_device(&device).unwrap();
+    // A request whose sandbox name cannot parse: the decision never reaches
+    // the engine, so the claim must not leave the row `applying` until a
+    // restart mends it.
+    let mut a = approval_sample();
+    a.sandbox = "Not A Sandbox".into();
+    store.create_approval(&a).unwrap();
+    let error = hub
+        .decide_access(&store, &device, "owner@example.com", "r1", "rev1", false)
+        .unwrap_err();
+    assert!(!error.is_empty(), "the refusal says nothing");
+    let row = store.approval("r1").unwrap().unwrap();
+    assert_eq!(row.state, "failed", "the row was left {}", row.state);
+    assert!(row.reason.is_some(), "the failure says no reason");
+    // Nothing is left claimed, so no device is told another is deciding.
+    assert!(!store.claim_approval("r1").unwrap());
+}
+
+#[test]
 fn accepted_access_labels_the_entry_the_engine_wrote() {
     use enclos_protocol::approval::{Access, AccessKind};
     let net = |target: &str, private| Access {

@@ -734,10 +734,23 @@ impl Hub {
         self.deliver(person, ToDevice::Approval(a.clone()));
         self.publish_open_items(store, person);
         let by = super::authority::device_actor(person, &device.id, Some(id));
-        let name = a
-            .sandbox
-            .parse::<SandboxName>()
-            .map_err(|e| e.to_string())?;
+        let name = match a.sandbox.parse::<SandboxName>() {
+            Ok(name) => name,
+            Err(e) => {
+                // The claim set the row to `applying`; a name that cannot
+                // parse never reaches the engine, so the decision is failed
+                // here rather than stranded until a restart mends it
+                // (`recover_approvals`).
+                a.state = "failed".into();
+                a.reason = Some(format!(
+                    "{e}. Review the active and pending policy on the host before retrying."
+                ));
+                store.put_approval(&a).map_err(|e| e.to_string())?;
+                self.deliver(person, ToDevice::Approval(a.clone()));
+                self.publish_open_items(store, person);
+                return Err(e.to_string());
+            }
+        };
         let result = if approve {
             engine
                 .approve_access(&by, &name, &a.access, revision)
@@ -745,6 +758,7 @@ impl Hub {
         } else {
             engine.deny_access(&by, &name, id)
         };
+        let made = result.is_ok();
         match result {
             Ok(()) => {
                 a.state = if approve { "approved" } else { "denied" }.into();
@@ -757,7 +771,26 @@ impl Hub {
                 ));
             }
         }
-        store.put_approval(&a).map_err(|e| e.to_string())?;
+        if let Err(e) = store.put_approval(&a) {
+            // The row stays `applying` in the store until a restart mends it
+            // (`recover_approvals`); say now, on the host and to the device,
+            // what became of the decision instead of stranding it silently.
+            eprintln!("enclos app: cannot save the decision of approval {id}: {e}");
+            // The engine made the decision whatever the row says: connected
+            // plugins learn the new policy now, not at their next request.
+            if made {
+                self.refresh_access_context(&a.sandbox);
+            }
+            return Err(if made {
+                format!(
+                    "The decision was made on the host, but its row could not be saved: {e}. Review the active policy on the host."
+                )
+            } else {
+                format!(
+                    "The decision could not be saved: {e}. Review the active and pending policy on the host before retrying."
+                )
+            });
+        }
         self.deliver(person, ToDevice::Approval(a.clone()));
         self.publish_open_items(store, person);
         // Knowledge is the active policy, never a speculative grant from a button press.
