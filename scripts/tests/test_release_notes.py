@@ -2,8 +2,8 @@
 pick a release's version, its notes and create the release (standard library
 only).
 
-The workflow tests run the `run:` blocks of .github/workflows/release.yml
-themselves, read from the file, with `cargo` and `gh` replaced by stubs: what
+The workflow tests run the `run:` blocks of .github/workflows/release.yml and
+archives.yml themselves, read from the files, with `cargo` and `gh` replaced by stubs: what
 runs here is what the workflow runs.
 """
 
@@ -21,6 +21,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / ".github" / "workflows" / "release.yml"
+# Builds the archives of a release and of a Dev build.
+ARCHIVES = WORKFLOW.with_name("archives.yml")
 SCRIPT = ROOT / "scripts" / "release-notes.sh"
 NOTES_OUT = "notes/release-notes.md"
 
@@ -55,12 +57,12 @@ def _children(lines, start):
     return out
 
 
-def workflow_lines():
-    return WORKFLOW.read_text(encoding="utf-8").splitlines()
+def workflow_lines(workflow=WORKFLOW):
+    return workflow.read_text(encoding="utf-8").splitlines()
 
 
-def job(name):
-    lines = workflow_lines()
+def job(name, workflow=WORKFLOW):
+    lines = workflow_lines(workflow)
     start = lines.index(f"  {name}:")
     return [lines[start]] + _children(lines, start)
 
@@ -101,8 +103,8 @@ def env_of(step_lines):
     return env
 
 
-def workflow_assets():
-    lines = workflow_lines()
+def workflow_assets(workflow=WORKFLOW):
+    lines = workflow_lines(workflow)
     start = lines.index("  ASSETS: >-")
     return " ".join(line.strip() for line in _children(lines, start) if line.strip())
 
@@ -246,7 +248,7 @@ class WorkflowShapeTests(unittest.TestCase):
     def test_the_notes_job_reads_the_tagged_commit_read_only(self):
         notes = job("notes")
         text = "\n".join(notes)
-        self.assertIn("    needs: build", notes)
+        self.assertIn("    needs: archives", notes)
         self.assertIn("    permissions:", notes)
         self.assertIn("      contents: read", notes)
         self.assertNotIn("write", text)
@@ -256,11 +258,11 @@ class WorkflowShapeTests(unittest.TestCase):
 
     def test_the_notes_come_from_the_version_build_checked(self):
         env = env_of(step(job("notes"), "Pick the release notes"))
-        self.assertEqual(env, {"RELEASE_VERSION": "${{ needs.build.outputs.version }}"})
+        self.assertEqual(env, {"RELEASE_VERSION": "${{ needs.archives.outputs.version }}"})
 
     def test_publish_waits_for_the_notes_and_checks_out_nothing(self):
         publish = job("publish")
-        self.assertIn("    needs: [build, try, notes]", publish)
+        self.assertIn("    needs: [archives, notes]", publish)
         self.assertNotIn("actions/checkout", "\n".join(publish))
 
     def test_the_notes_artifact_is_not_taken_for_a_release_asset(self):
@@ -326,6 +328,13 @@ class WorkflowRunTests(unittest.TestCase):
                 def notes_file():
                     with open(args[args.index("--notes-file") + 1], encoding="utf-8") as f:
                         return f.read()
+                if args[0] == "api" and args[1].endswith("/releases/latest"):
+                    if os.environ.get("GH_LATEST_ERROR"):
+                        print(os.environ["GH_LATEST_ERROR"], file=sys.stderr)
+                        sys.exit(1)
+                    print("v0.5.0")
+                if args[0] == "api" and "/compare/v0.5.0..." in args[1]:
+                    print(os.environ.get("GH_ORDER", "ahead"))
                 if args[:2] == ["release", "view"]:
                     if os.environ.get("GH_VIEW_ERROR"):
                         print(os.environ["GH_VIEW_ERROR"], file=sys.stderr)
@@ -371,7 +380,7 @@ class WorkflowRunTests(unittest.TestCase):
         return [json.loads(line) for line in self.gh_log.read_text(encoding="utf-8").splitlines()]
 
     # The build job's tag check, which sets the version every later job uses.
-    def check_tag(self, event, tag, cargo_version):
+    def check_tag(self, event, tag, cargo_version, track="release"):
         metadata = self.tmp / "metadata.json"
         metadata.write_text(
             json.dumps(
@@ -386,17 +395,22 @@ class WorkflowRunTests(unittest.TestCase):
         )
         output = self.tmp / "github_output"
         output.write_text("", encoding="utf-8")
-        tag_step = step(job("build"), "Check the release tag")
+        tag_step = step(job("build", ARCHIVES), "Check the release tag")
         self.assertEqual(
             env_of(tag_step),
-            {"RELEASE_TAG": "${{ github.ref_name }}", "EVENT": "${{ github.event_name }}"},
+            {
+                "RELEASE_TAG": "${{ github.ref_name }}",
+                "PUBLISH": "${{ inputs.publish }}",
+                "TRACK": "${{ inputs.track }}",
+            },
         )
         result = bash(
             run_of(tag_step),
             self.work,
             self.env(
                 RELEASE_TAG=tag,
-                EVENT=event,
+                PUBLISH="true" if event == "push" else "false",
+                TRACK=track,
                 GITHUB_OUTPUT=str(output),
                 CARGO_METADATA=str(metadata),
             ),
@@ -422,7 +436,7 @@ class WorkflowRunTests(unittest.TestCase):
         publish_step = step(job("publish"), "Upload, verify, then publish the release")
         env = env_of(publish_step)
         self.assertEqual(env["RELEASE_TAG"], "${{ github.ref_name }}")
-        self.assertEqual(env["RELEASE_VERSION"], "${{ needs.build.outputs.version }}")
+        self.assertEqual(env["RELEASE_VERSION"], "${{ needs.archives.outputs.version }}")
         self.assertEqual(env["NOTES_FILE"], NOTES_OUT)
         return bash(
             run_of(publish_step),
@@ -465,7 +479,7 @@ class WorkflowRunTests(unittest.TestCase):
         return [
             call
             for call in self.gh_calls()
-            if call[:2] not in (["release", "view"], ["release", "download"])
+            if call[0] != "api" and call[:2] not in (["release", "view"], ["release", "download"])
         ]
 
     def published_as(self, tag, prerelease):
@@ -483,6 +497,11 @@ class WorkflowRunTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("expected v0.6.0, got v0.6.1", result.stderr)
         self.assertIsNone(version)
+
+    def test_a_dev_build_is_held_to_no_tag(self):
+        result, version = self.check_tag("push", "main", "0.6.0", track="dev")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(version, "0.6.0")
 
     def test_a_dry_run_takes_the_cargo_version(self):
         result, version = self.check_tag("pull_request", "470/merge", "0.6.0")
@@ -512,6 +531,29 @@ class WorkflowRunTests(unittest.TestCase):
         )
         self.published_as("v0.6.0", prerelease=False)
         self.assertEqual(self.github_release(), {"draft": False, "body": NOTES["0.6.0"]})
+
+    def test_a_release_before_the_latest_is_refused(self):
+        # As when an older release's publish job alone is rerun.
+        self.assertEqual(self.pick_notes("0.6.0").returncode, 0)
+        for order in ["behind", "identical", "diverged"]:
+            with self.subTest(order=order):
+                self.existing(draft=True, body="")
+                result = self.publish("v0.6.0", "0.6.0", GH_ORDER=order)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("does not come after v0.5.0", result.stderr)
+                self.assertEqual(self.changes(), [])
+
+    def test_the_first_release_has_none_to_follow_and_a_failed_look_up_stops(self):
+        self.assertEqual(self.pick_notes("0.6.0").returncode, 0)
+        failed = self.publish("v0.6.0", "0.6.0", GH_LATEST_ERROR="gh: oops (HTTP 502)")
+        self.assertEqual(failed.returncode, 1)
+        self.assertIn("Could not look up the latest release", failed.stderr)
+        self.assertEqual(self.changes(), [])
+        first = self.publish("v0.6.0", "0.6.0", GH_LATEST_ERROR="gh: Not Found (HTTP 404)")
+        self.assertEqual(first.returncode, 0, first.stderr)
+
+    def test_releases_are_published_one_at_a_time(self):
+        self.assertIn("      group: publish-release\n      queue: max\n", "\n".join(job("publish")))
 
     def test_a_prerelease_is_created_with_its_own_notes(self):
         self.release("v0.7.0-rc.1")

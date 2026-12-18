@@ -23,10 +23,12 @@ pub struct StatusArgs {
 pub fn run(engine: &Engine, args: StatusArgs) -> Result<u8> {
     let view = engine.status(args.sandbox.as_ref())?;
     if super::output::json() {
-        let shown = serde_json::to_value(&view).map_err(|source| enclos::error::Error::Json {
-            what: "the status",
-            source,
-        })?;
+        let mut shown =
+            serde_json::to_value(&view).map_err(|source| enclos::error::Error::Json {
+                what: "the status",
+                source,
+            })?;
+        shown["enclos"] = enclos::build::json();
         super::output::emit(&shown);
         return Ok(exit::OK);
     }

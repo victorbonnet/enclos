@@ -18,7 +18,7 @@ use enclos::state::Wait;
 
 /// Create sandboxes, install agent runtimes in them and run agents there, with policy and an audit log.
 #[derive(Parser)]
-#[command(name = "enclos", version)]
+#[command(name = "enclos", version = enclos::build::version())]
 struct Cli {
     /// Make changes without asking for confirmation.
     #[arg(long, global = true)]

@@ -12,6 +12,7 @@ pub mod agent_export;
 pub mod audit;
 pub mod backend;
 pub mod bridge;
+pub mod build;
 pub mod config;
 pub mod engine;
 pub mod error;

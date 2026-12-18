@@ -1,0 +1,91 @@
+name: ci-passed
+
+# Whether the `ci` workflow passed on the commit a push to `main` or a
+# release's tag is at (docs/releases.md), for the workflows that publish it.
+on:
+  workflow_call:
+    inputs:
+      must:
+        description: Fail when ci did not pass, rather than leave `passed` unset.
+        type: boolean
+        required: true
+    outputs:
+      passed:
+        description: "`true` when ci passed on the commit."
+        value: ${{ jobs.wait.outputs.passed }}
+
+permissions: {}
+
+jobs:
+  # A run still going is waited for, and so is a run not yet listed, for ten
+  # minutes, since a commit pushed now can be checked before GitHub creates
+  # its run. A run that failed or was cancelled, or no run after ten minutes,
+  # is a refusal. A failed query is retried. Anything but a push checks
+  # nothing.
+  wait:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      actions: read
+    outputs:
+      passed: ${{ steps.ci.outputs.passed }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: The ci workflow passed on the commit
+        id: ci
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ github.sha }}
+          MUST: ${{ inputs.must }}
+        run: |
+          runs="repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$COMMIT&event=push&branch=main&per_page=100"
+          # Without a run that passed: the caller's failure, or a notice and
+          # the output left unset.
+          refuse() {
+            if [ "$MUST" = true ]; then
+              echo "::error::$1"
+              exit 1
+            fi
+            echo "::notice::$1"
+            exit 0
+          }
+          # How long to wait for a run to be listed at all.
+          grace=600
+          while :; do
+            if ! gh api "$runs" > runs.json; then
+              echo "::warning::Listing the ci runs failed; trying again in a minute"
+              sleep 60
+              continue
+            fi
+            jq -r '.workflow_runs[] | "\(.status) \(.conclusion // "-") \(.html_url)"' runs.json
+            verdict="$(jq -r '.workflow_runs
+              | if any(.[]; .conclusion == "success") then "passed"
+                elif any(.[]; .status != "completed") then "running"
+                elif length == 0 then "none"
+                else "refused" end' runs.json)"
+            if [ "$verdict" = none ] && [ "$SECONDS" -lt "$grace" ]; then
+              echo "No ci run on $COMMIT yet; checking again in a minute"
+              sleep 60
+              continue
+            fi
+            case "$verdict" in
+              passed)
+                echo "ci passed on $COMMIT"
+                echo "passed=true" >> "$GITHUB_OUTPUT"
+                exit 0
+                ;;
+              running)
+                echo "ci is still running on $COMMIT; checking again in a minute"
+                sleep 60
+                ;;
+              none)
+                refuse "No ci run on $COMMIT on main after $((grace / 60)) minutes. Push the commit to main and wait for ci to pass there, then rerun this workflow."
+                ;;
+              *)
+                refuse "No ci run passed on $COMMIT on main. Rerun ci there, or tag a commit it passed on, then rerun this workflow."
+                ;;
+            esac
+          done

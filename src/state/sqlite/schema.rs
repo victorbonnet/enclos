@@ -1,7 +1,8 @@
 //! The state database schema, one migration per version.
 //!
 //! The schema version is SQLite's `user_version`: the number of migrations
-//! applied. Never edit a released migration; append a new one.
+//! applied. Never edit a migration merged to `main`, which a
+//! Dev build may have run already (docs/releases.md); append a new one.
 
 /// Migration `i` takes the schema from version `i` to version `i + 1`.
 pub const MIGRATIONS: &[&str] = &[
