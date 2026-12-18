@@ -664,8 +664,11 @@ WantedBy=default.target
     #[test]
     fn a_manager_that_does_not_search_the_folder_is_refused_before_anything_is_written() {
         let stub = Stub::new("UnitPath=/etc/systemd/user /elsewhere/systemd/user", LOADED);
+        // An empty listing from here says nothing of what that manager runs.
+        assert!(stub.systemd.installed("enclos.").unwrap().is_empty());
         for err in [
             stub.systemd.available().unwrap_err(),
+            stub.systemd.can_list().unwrap_err(),
             stub.systemd.start(&proxy()).unwrap_err(),
         ] {
             let folder = stub.systemd.units_dir.display().to_string();
@@ -679,15 +682,22 @@ WantedBy=default.target
     #[test]
     fn a_manager_that_does_not_answer_says_how_to_reach_it() {
         let stub = Stub::new("exit 1", LOADED);
-        let err = stub.systemd.available().unwrap_err();
-        assert!(err.what.contains("not through `su` or `sudo`"), "{err}");
-        assert!(err.what.contains("XDG_RUNTIME_DIR"), "{err}");
+        for err in [
+            stub.systemd.available().unwrap_err(),
+            stub.systemd.can_list().unwrap_err(),
+        ] {
+            assert!(err.what.contains("not through `su` or `sudo`"), "{err}");
+            assert!(err.what.contains("XDG_RUNTIME_DIR"), "{err}");
+        }
     }
 
     #[test]
     fn a_manager_that_searches_the_folder_gets_the_unit() {
         let stub = Stub::new("UnitPath=/etc/systemd/user UNITS /run/systemd/user", LOADED);
         stub.systemd.available().unwrap();
+        // Its empty listing is one to trust: nothing is installed.
+        stub.systemd.can_list().unwrap();
+        assert!(stub.systemd.installed("enclos.").unwrap().is_empty());
         stub.systemd.start(&proxy()).unwrap();
         assert!(stub.systemd.unit_path(&proxy().label).exists());
         assert!(stub.called("enable --now enclos.12345678.home.proxy.service"));

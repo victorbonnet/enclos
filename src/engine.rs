@@ -53,7 +53,7 @@ pub use agent_rm::{AgentRemoved, FilesKept, Leftover};
 pub use agents::{Added, AgentAdded, AgentCheck, AgentDiff};
 pub use app::{AppAgent, AppAgents, AppEndpoint};
 pub use approvals::{AccessPlan, normalized};
-pub use bridge_service::{BridgeService, BridgeStarted};
+pub use bridge_service::{BridgeService, BridgeStarted, BridgeTurn};
 pub use configure::{ChannelRequest, ChannelSet, Configured, Setting};
 pub(crate) use dashboard::TaskBoardUpstream;
 pub use dashboard::{DashboardEnd, DashboardOpen};
@@ -79,12 +79,14 @@ pub use probe::TestReport;
 pub use releases::Releases;
 pub use runtime::{
     FreshDefaultSeen, INSTALL_STOP_TIME, InstallEnd, RunningWork, ServicesAfter, UpdateEnd,
-    UpdatePreflight, UpdatePreview,
+    UpdatePreflight, UpdatePreview, interrupted_install_guidance,
 };
 pub use sandbox::{SandboxSpec, SandboxView, SessionView, StopReport};
 pub use secrets::{Grant, SecretLeft, SecretSet, SecretView};
 pub use service::{PROXY_WAIT, SandboxStarted, Unit};
-pub use session::{Left, SessionEnd, end_when_told};
+#[cfg(test)]
+pub(crate) use session::KeepWaiting;
+pub use session::{Left, SessionEnd};
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) use staging::home_files_script;
 use staging::{Curl, Downloader};

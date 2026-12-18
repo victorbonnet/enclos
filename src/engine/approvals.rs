@@ -31,7 +31,7 @@ pub fn normalized(access: &Access) -> Access {
         }
         AccessKind::Write => {
             let path = std::path::Path::new(&access.target);
-            if path.is_absolute() {
+            if grant_path(path, &access.target) {
                 access.target = crate::policy::paths::real_path(path).display().to_string();
             }
         }
@@ -52,6 +52,12 @@ pub struct AccessPlan {
 }
 fn refused(what: impl Into<String>) -> Error {
     Error::Session { what: what.into() }
+}
+
+fn grant_path(path: &std::path::Path, target: &str) -> bool {
+    path.is_absolute()
+        && path.parent().is_some()
+        && !target.split('/').any(|p| p == "." || p == "..")
 }
 
 /// Local names an outside party cannot register, so cannot point at the
@@ -124,6 +130,10 @@ pub(crate) fn write_risk(
     None
 }
 
+/// Keep the policy result and its qualification within the reply limit,
+/// regardless of the requested path's length.
+const READ_ADVICE: &str = "The sandbox policy has no read denial covering the requested path, so no approval request was sent. The policy check does not tell whether the sandbox can read the path or why a read failed.";
+
 /// The host's `PATH`, each folder as a real path.
 fn host_path() -> Vec<std::path::PathBuf> {
     std::env::var_os("PATH")
@@ -158,13 +168,21 @@ impl Engine {
     ///   such answer: the sandbox cannot write it, and the request is
     ///   planned, and refused, as before.
     /// - A read of a path no read denial and no enclos folder covers: the
-    ///   sandbox reads everything else. A path a denial covers gets no such
-    ///   answer: the person still sees what the agent asked for, and only
-    ///   the host can lift a denial.
+    ///   plan refuses every read request, and an approval could only ever
+    ///   lift a denial, of which this path has none. The answer says only
+    ///   that, the same for every such path: it does not say whether the
+    ///   sandbox can read the path, nor the cause of any failed read. A path a
+    ///   denial covers gets no such answer: the person still sees what the
+    ///   agent asked for, and only the host can lift a denial.
+    /// - A public network scope whose host and port match the proxy's
+    ///   active policy, with no pending transaction or file edit.
     pub fn already_allowed(&self, name: &SandboxName, access: &Access) -> Result<Option<String>> {
         use crate::policy::paths::{FsPaths, Kept, PathContext, is_within, real_path};
+        if access.kind == AccessKind::Network {
+            return self.network_already_allowed(name, access);
+        }
         let path = std::path::Path::new(&access.target);
-        if !matches!(access.kind, AccessKind::Write | AccessKind::Read) || !path.is_absolute() {
+        if !path.is_absolute() {
             return Ok(None);
         }
         let policy = self.policy(name)?.snapshot.policy;
@@ -187,10 +205,7 @@ impl Engine {
             return Ok(None);
         }
         if access.kind == AccessKind::Read {
-            return Ok(Some(format!(
-                "{} is not covered by any read denial in {name}'s policy, so the sandbox can already read it: there is nothing for the person to approve and no request was sent. If reading it failed, the failure did not come from the enclos policy: check that the path exists (a typo, or a file saved somewhere else), the file's permissions, or the runtime's own tool rules.",
-                real.display()
-            )));
+            return Ok(Some(READ_ADVICE.into()));
         }
         if held(&paths.read_only) || held(&paths.program) || held(&paths.links) {
             return Ok(None);
@@ -208,7 +223,154 @@ impl Engine {
         )))
     }
 
+    fn network_already_allowed(
+        &self,
+        name: &SandboxName,
+        access: &Access,
+    ) -> Result<Option<String>> {
+        use crate::model::net::Reason;
+        use crate::net::{addr::AddrClass, local::classify_on_host};
+        use crate::proxy::decide::{Destination, allowed};
+
+        let Some(dest) = Destination::parse_target(&access.target) else {
+            return Ok(None);
+        };
+        if access.private
+            || dest
+                .ip
+                .is_some_and(|ip| classify_on_host(ip) != AddrClass::Global)
+            || LOCAL_NAME_SUFFIXES
+                .iter()
+                .any(|suffix| dest.host.ends_with(suffix))
+        {
+            return Ok(None);
+        }
+        // Read the proxy log before taking the policy lock: an agent can
+        // request an already-allowed destination repeatedly, and the log
+        // query must not hold up policy writers.
+        let denied = self.net_denied(name)?;
+        // A writer may have changed the file without publishing its snapshot
+        // yet. If it holds the lock, leave the request visible.
+        let Some(_lock) = self.state.try_lock()? else {
+            return Ok(None);
+        };
+        let view = self.policy(name)?;
+        if view.pending.is_some()
+            || !allowed(&view.snapshot.policy, &dest)
+            || view
+                .snapshot
+                .layer_without_its_runtime(self.record(name)?.runtime)
+                .is_some()
+            || self.layout.read_policy(name.as_str())? != view.snapshot.overrides_text()
+        {
+            return Ok(None);
+        }
+        // The proxy resolves names when it connects. Keep a request visible
+        // when its log gives evidence of an address refusal for that scope.
+        if dest.ip.is_none()
+            && denied.iter().any(|d| {
+                matches!(d.reason, Reason::PrivateAddress | Reason::BlockedAddress)
+                    && Destination::parse(&d.host, d.port)
+                        .is_ok_and(|logged| logged.host == dest.host)
+            })
+        {
+            return Ok(None);
+        }
+        Ok(Some(
+            "The active sandbox policy already lets the sandbox connect to the requested host and port on public addresses, so there is nothing for the person to approve and no approval request was sent. If the connection was refused, something other than a missing host or port grant caused the refusal. Check the proxy log for address refusals, name resolution, or connection errors."
+                .into(),
+        ))
+    }
+
+    /// Refusals that do not depend on the active or pending policy. Other
+    /// planning errors stay visible to the host's person.
+    pub(crate) fn permanent_access_refusal(
+        &self,
+        name: &SandboxName,
+        access: &Access,
+    ) -> Option<String> {
+        use crate::policy::paths::{is_within, real_path};
+        use std::path::Path;
+
+        match access.kind {
+            AccessKind::Network => {
+                if access.target.contains('*') {
+                    return Some("Name one destination, without a wildcard.".into());
+                }
+                AllowEntry::parse(&access.target).err().map(|err| {
+                    format!("Request one reachable host name or IP address, with a port if needed. {err}")
+                })
+            }
+            AccessKind::Write => {
+                let path = Path::new(&access.target);
+                if !grant_path(path, &access.target) {
+                    return Some(
+                        "Name one absolute path, without . or .. or a filesystem root.".into(),
+                    );
+                }
+                if access.private {
+                    return Some("Private addresses apply only to network access. Request the writable path without a private-address opt-in.".into());
+                }
+                let real = real_path(path);
+                let home = real_path(self.layout.user_home());
+                if within(&home, &real) {
+                    return Some("The requested path is your home folder or holds it. Request a specific writable path inside it.".into());
+                }
+                let own_home = real_path(&self.layout.sandbox_home(name.as_str()));
+                if self.layout.protected().iter().any(|root| {
+                    crate::policy::validate::overlaps_protected_write(
+                        &real,
+                        &real_path(root),
+                        &own_home,
+                    )
+                }) {
+                    return Some("This write would cover files protected by enclos. Request a writable path outside those protected paths.".into());
+                }
+                None
+            }
+            AccessKind::Read => {
+                let path = Path::new(&access.target);
+                if !path.is_absolute() {
+                    return Some("A relative read path cannot be reviewed. Use the absolute path so the host's person can review a denied read.".into());
+                }
+                let real = real_path(path);
+                // Some protected roots only deny writes. Use the paths
+                // hidden from reads on both backends.
+                let sandboxes = real_path(&self.layout.sandboxes_dir());
+                let own = real_path(&self.layout.sandbox_dir(name.as_str()));
+                let other_sandbox =
+                    real != sandboxes && is_within(&real, &sandboxes) && !is_within(&real, &own);
+                if other_sandbox
+                    || self.layout.hidden_files().iter().any(|p| {
+                        real.as_os_str()
+                            .as_encoded_bytes()
+                            .starts_with(real_path(p).as_os_str().as_encoded_bytes())
+                    })
+                    || self
+                        .layout
+                        .hidden_dirs()
+                        .iter()
+                        .any(|p| is_within(&real, &real_path(p)))
+                {
+                    return Some("The requested path is protected by enclos and a policy change cannot grant read access. Ask the host's person to provide shareable files in a workspace.".into());
+                }
+                None
+            }
+        }
+    }
+
     pub fn access_plan(&self, name: &SandboxName, access: &Access) -> Result<AccessPlan> {
+        use crate::policy::paths::real_path;
+
+        if access.target.len() > 4096 || enclos_protocol::visible::has_hidden(&access.target, false)
+        {
+            return Err(refused(
+                "The requested target is too long or contains hidden characters.",
+            ));
+        }
+        if let Some(reason) = self.permanent_access_refusal(name, access) {
+            return Err(refused(reason));
+        }
         let view = self.policy(name)?;
         if view.pending.is_some() {
             return Err(refused(
@@ -222,12 +384,6 @@ impl Engine {
                 "The policy file has unapplied edits. Review them on the host first.",
             ));
         }
-        if access.target.len() > 4096 || enclos_protocol::visible::has_hidden(&access.target, false)
-        {
-            return Err(refused(
-                "The requested target is too long or contains hidden characters.",
-            ));
-        }
         let mut doc = before
             .parse::<DocumentMut>()
             .map_err(|e| refused(e.to_string()))?;
@@ -237,9 +393,6 @@ impl Engine {
             AccessKind::Network => {
                 let entry =
                     AllowEntry::parse(&access.target).map_err(|e| refused(e.to_string()))?;
-                if matches!(entry.host, HostPattern::Subdomains(_)) {
-                    return Err(refused("Name one destination, without a wildcard."));
-                }
                 let target = entry.to_string();
                 let local_name = match &entry.host {
                     HostPattern::Exact(host) => {
@@ -282,40 +435,10 @@ impl Engine {
                 )
             }
             AccessKind::Write => {
-                let path = std::path::Path::new(&access.target);
-                if !path.is_absolute()
-                    || path.parent().is_none()
-                    || access.target.split('/').any(|p| p == "." || p == "..")
-                    || path.components().any(|c| {
-                        matches!(
-                            c,
-                            std::path::Component::ParentDir | std::path::Component::CurDir
-                        )
-                    })
-                {
-                    return Err(refused(
-                        "Name one absolute path, without .. or a filesystem root.",
-                    ));
-                }
-                if access.private {
-                    return Err(refused("Private addresses apply only to network access."));
-                }
                 // Store the resolved destination: changing a symlink after approval cannot
                 // redirect the persistent grant to another host folder.
-                let real = crate::policy::paths::real_path(path);
-                // The host's person reviews the grant, as in the app's policy
-                // editor, and the shared validator below holds the protected
-                // paths and backend restrictions. One narrowing is the
-                // agent's alone: the home folder, or a folder holding it,
-                // would let it change everything there in one approval, and
-                // only enclos's own folders inside it would otherwise stop it.
-                let home = crate::policy::paths::real_path(self.layout.user_home());
-                if within(&home, &real) {
-                    return Err(refused(format!(
-                        "{} is your home folder or holds it, so approving it would let every agent change everything in your home folder. Only a folder inside it can be approved here.",
-                        real.display()
-                    )));
-                }
+                let real = real_path(std::path::Path::new(&access.target));
+                let home = real_path(self.layout.user_home());
                 let risk = write_risk(&real, &home, &host_path());
                 let target = real.display().to_string();
                 scope = target.clone();

@@ -40,6 +40,7 @@ from . import drops
 from . import asks
 from . import held_tasks
 from . import model, image_eligibility
+from . import voice
 from . import routines
 from . import questions
 from . import suggested_replies
@@ -53,6 +54,12 @@ logger = logging.getLogger(__name__)
 
 PLATFORM = "enclos"
 HELLO_TIMEOUT_SECONDS = 10
+# Leave room to send the reply before the bridge's 10-second hello deadline.
+SUBMISSION_LOCK_TIMEOUT_SECONDS = 1.0
+# A worker's readiness check holds a shared lock for an instant: the
+# connection's exclusive lock is tried again after it, backing off to the cap.
+WORKER_READINESS_RETRY_SECONDS = 0.05
+WORKER_READINESS_MAX_RETRY_SECONDS = 1.0
 _APPROVAL_SEND = contextvars.ContextVar("enclos_runtime_approval_send", default=False)
 # The bridge sends a message again, with its id, until it has the ack: the
 # ids of the last ones the runtime had, to drop one that comes again
@@ -86,9 +93,25 @@ class EnclosAdapter(BasePlatformAdapter):
     # bridge that does not take task events (ADR 0071).
     _pings: Optional["task_events.Recogniser"] = None
     _bridge_task_events = False
+    _worker_readiness: Optional[int] = None
+    _worker_readiness_retry: Optional[asyncio.Task] = None
     # By conversation: the session keys Hermes sent its runtime approvals with, so
     # that a bare approval word is refused while one of them blocks.
     _approval_sessions: Optional[dict[str, set[str]]] = None
+    # By conversation: the spoken turn being answered there (its `message.in`'s id),
+    # whose answer Hermes says and the channel sends as spoken (ADR 0085, proposed).
+    _spoken: Optional[dict[str, str]] = None
+    # By conversation: a spoken message that came while another turn ran there, whose
+    # answer is said only once its own turn starts.
+    _spoken_waiting: Optional[dict[str, str]] = None
+    # By conversation: the turn Hermes runs there and its source, and the last spoken
+    # turn whose answer was said, so that one Hermes did not say is told (`_say_final`).
+    _turn_source: Optional[dict[str, Any]] = None
+    _said: Optional[dict[str, str]] = None
+    # The spoken turns stopped while their voice clip was transcribed.
+    _unheard: Optional[set[str]] = None
+    # The spoken turns whose voice clip Hermes is transcribing, by `message.in` id.
+    _hearing: Optional[set[str]] = None
     # Once the channel stops, how long its writes may wait for the bridge to read them.
     STOP_DRAIN_SECONDS = 5.0
     # How long stopping waits for an incoming-files cleanup pass or a native
@@ -173,9 +196,11 @@ class EnclosAdapter(BasePlatformAdapter):
                           for hook in ("on_processing_start", "on_processing_complete")))
         # This agent's blocked tasks on Hermes's kanban board (ADR 0066): the
         # agent is the Hermes profile its socket names.
-        self._held = held_tasks.Manager(self._agent, self._write)
+        self._held = asks.AttachmentManager(self._agent, self._write)
         # What the agent writes for the person on those tasks (ADR 0073),
         # kept beside its socket so a restart keeps it.
+        self._held.files_marker = f"{self._path}.held-files"
+        self._held.files_supported = False
         self._asks = asks.Asks(f"{self._path}.held-asks.json")
         self._held.asks = self._asks
         # What the agent is doing, and its tasks on Hermes's board (ADR 0068).
@@ -232,6 +257,7 @@ class EnclosAdapter(BasePlatformAdapter):
             os.makedirs(os.path.dirname(self._path), mode=0o700, exist_ok=True)
             if os.path.exists(self._path):
                 os.unlink(self._path)
+            asks.clear_worker_readiness(self._path)
             # Bound and made the user's alone before it listens, so no
             # connection gets in under the mode the process's umask gives
             listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -287,11 +313,27 @@ class EnclosAdapter(BasePlatformAdapter):
                 # A pass a stop gave up waiting for is still running: restarted after that
                 # stop, this waits for it rather than start a second beside it.
                 if self._incoming_cleanup_pass is None or self._incoming_cleanup_pass.done():
-                    self._incoming_cleanup_pass = asyncio.create_task(asyncio.to_thread(self._incoming.cleanup))
+                    self._incoming_cleanup_pass = asyncio.create_task(asyncio.to_thread(self._expiry_pass))
                 await asyncio.shield(self._incoming_cleanup_pass)
             except Exception:
                 logger.exception("Incoming expiry pass failed")
             await asyncio.sleep(60)
+
+    def _expiry_pass(self) -> None:
+        """One pass of the channel's periodic expiry, which runs while it
+        listens, a bridge connected or not: expired incoming files, then the
+        staged copies of held questions past their bound (`asks.sweep_staged`),
+        which the kept-asks watcher, running only while a bridge is
+        connected, may never reach. The sweep never fails the pass: a stop
+        joins it (`_stop`)."""
+        try:
+            self._incoming.cleanup()
+        finally:
+            if getattr(self, "_asks", None) is not None:
+                try:
+                    asks.sweep_staged(self)
+                except Exception:
+                    logger.warning("[%s] Staged held-question files could not be swept", self.name, exc_info=True)
 
     async def disconnect(self) -> None:
         # A bridge that stops reading would hold every write, each waiting on the
@@ -381,6 +423,7 @@ class EnclosAdapter(BasePlatformAdapter):
         await self._held.close()
         self._mark_disconnected()
         if self._bridge:
+            self._clear_worker_readiness()
             self._bridge.close()
             self._bridge = None
             self._bridge_usage = False
@@ -457,6 +500,43 @@ class EnclosAdapter(BasePlatformAdapter):
         finally:
             self._connections = self._connections - {writer}
 
+    def _clear_worker_readiness(self) -> None:
+        retry, self._worker_readiness_retry = self._worker_readiness_retry, None
+        if retry is not None:
+            retry.cancel()
+        fd, self._worker_readiness = self._worker_readiness, None
+        asks.clear_worker_readiness(self._path, fd)
+
+    def _open_worker_readiness(self, writer: asyncio.StreamWriter) -> None:
+        """Takes the lock board workers check before they submit. When a
+        worker's momentary check holds it off, it is tried again while this
+        connection holds the slot; workers are refused meanwhile."""
+        try:
+            self._worker_readiness = asks.open_worker_readiness(self._path)
+        except BlockingIOError:
+            logger.info("[%s] Held-task readiness for board workers is busy; trying again", self.name)
+            retry = asyncio.create_task(self._retry_worker_readiness(writer))
+            self._worker_readiness_retry = retry
+            self._routine_tasks.add(retry)
+            retry.add_done_callback(self._routine_tasks.discard)
+
+    async def _retry_worker_readiness(self, writer: asyncio.StreamWriter) -> None:
+        delay = WORKER_READINESS_RETRY_SECONDS
+        while True:
+            await asyncio.sleep(delay)
+            # A connection that ended, or a clear, cancels this; checked again
+            # so nothing is opened for a connection that no longer holds the slot.
+            if self._bridge is not writer or self._worker_readiness_retry is not asyncio.current_task():
+                return
+            try:
+                fd = asks.open_worker_readiness(self._path)
+            except BlockingIOError:
+                delay = min(delay * 2, WORKER_READINESS_MAX_RETRY_SECONDS)
+                continue
+            self._worker_readiness_retry = None
+            self._worker_readiness = fd
+            return
+
     def _accepts_bridge(self) -> bool:
         """Whether a connection may become the bridge: none holds the slot, the channel
         serves (`connect`, not yet stopped) and no stop is under way."""
@@ -489,11 +569,11 @@ class EnclosAdapter(BasePlatformAdapter):
             writer.close()
             return
         self._bridge = writer
+        bridge_capabilities = set(hello.get("capabilities", []))
         logger.info("[%s] Bridge connected", self.name)
         self._adopt_home(hello.get("home"))
         self._questions.bridge_supports = "questions" in hello.get("capabilities", [])
         self._questions.bridge_runtime_supports = "runtime_approvals" in hello.get("capabilities", [])
-        self._held.bridge_supports = "held_tasks" in hello.get("capabilities", [])
         self._held.decision_snapshots = "held_task_decisions" in hello.get("capabilities", [])
         self._held.snapshot_limits = "hold_snapshot_limits" in hello.get("capabilities", [])
         self._reporter.bridge = frozenset(hello.get("capabilities", []))
@@ -502,6 +582,29 @@ class EnclosAdapter(BasePlatformAdapter):
         self._bridge_agent_usage = "agent_usage" in hello.get("capabilities", [])
         self._bridge_task_events = "task_events" in hello.get("capabilities", [])
         try:
+            # Recover uncertain submissions before advertising or reporting
+            # held tasks. A busy lock or failed restore disables that feature for this
+            # connection while the rest of the bridge can serve.
+            status_available = True
+            if isinstance(self._held, asks.AttachmentManager):
+                try:
+                    async with asyncio.timeout(SUBMISSION_LOCK_TIMEOUT_SECONDS):
+                        await self._held.submission_lock.acquire()
+                except TimeoutError:
+                    status_available = False
+                    logger.warning("[%s] Held tasks are unavailable: timed out waiting for the submission lock",
+                                   self.name)
+                else:
+                    try:
+                        await asyncio.to_thread(self._held.restore_submissions, self._path)
+                    except OSError:
+                        status_available = False
+                        logger.warning("[%s] Held tasks are unavailable: submission status could not be restored",
+                                       self.name, exc_info=True)
+                    finally:
+                        self._held.submission_lock.release()
+                self._held.status_available = status_available
+            self._held.bridge_supports = status_available and "held_tasks" in bridge_capabilities
             listed = _hermes_commands()
             capabilities = ["commands"] if listed else []
             if _USAGE_HOOKS:
@@ -520,10 +623,13 @@ class EnclosAdapter(BasePlatformAdapter):
                 capabilities.append("runtime_approvals")
             if self._interrupts.available:
                 capabilities.append("abort")
-            if self._held.native:
+            if status_available and self._held.native:
                 capabilities.append("held_tasks")
                 if self._held.decision_snapshots:
                     capabilities.append("held_task_decisions")
+                    if asks.ATTACHMENT_CAPABILITIES <= bridge_capabilities:
+                        capabilities.extend(("hold_episodes", asks.ATTACHMENT_CAPABILITY))
+                        self._held.files_supported = self._asks.episodes = True
                     if self._held.snapshot_limits:
                         capabilities.append("hold_snapshot_limits")
             if self._pings is not None:
@@ -533,7 +639,11 @@ class EnclosAdapter(BasePlatformAdapter):
                 capabilities.append("incoming_files")
                 if await asyncio.to_thread(self._images_available):
                     capabilities.append("incoming_images")
-            await self._write(protocol.hello("hermes", self._agent, tuple(capabilities)))
+            # A spoken turn is heard and answered by Hermes's own speech: named to a
+            # bridge that sends one, while Hermes has both set up (ADR 0085, proposed).
+            if "voice" in hello.get("capabilities", []) and await asyncio.to_thread(voice.available, self):
+                capabilities.append("voice")
+            hello_sent = await self._write(protocol.hello("hermes", self._agent, tuple(capabilities)))
             if listed:
                 await self._write(protocol.commands(listed))
             for message in self._questions.prepare_replay():
@@ -564,9 +674,16 @@ class EnclosAdapter(BasePlatformAdapter):
             # What the agent's turns kept where this connection is not (a
             # task's worker process): policy requests and asks on held tasks,
             # at once and then every few seconds.
-            kept = asyncio.create_task(drops.watch(self, writer, (approvals.send_kept, asks.apply_kept)))
+            sent_requests: set[str] = set()
+
+            async def send_requests(adapter):
+                await approvals.send_kept(adapter, writer, sent_requests)
+
+            kept = asyncio.create_task(drops.watch(self, writer, (send_requests, asks.apply_kept)))
             self._routine_tasks.add(kept)
             kept.add_done_callback(self._routine_tasks.discard)
+            if hello_sent and self._bridge is writer and self._held.bridge_supports and "held_tasks" in capabilities:
+                self._open_worker_readiness(writer)
             while True:
                 try:
                     line = await lines.read_line(reader)
@@ -578,7 +695,7 @@ class EnclosAdapter(BasePlatformAdapter):
                     logger.warning("[%s] The bridge sent a line over 1 MiB; the connection was closed", self.name)
                     await self._write(protocol.error("bad_message", str(e), e.message_id))
                     break
-                if not line or not await self._on_line(line):
+                if not line or not await self._on_line(line, sent_requests):
                     break
         except ConnectionError:
             pass
@@ -590,9 +707,13 @@ class EnclosAdapter(BasePlatformAdapter):
         finally:
             # Only the connection that holds the slot gives it back
             if self._bridge is writer:
+                self._clear_worker_readiness()
                 # A message whose bytes did not all come: the bridge sends it again
                 self._incoming.drop()
                 self._held.stop()
+                self._held.bridge_supports = False
+                if isinstance(self._held, asks.AttachmentManager):
+                    self._held.files_supported = self._asks.episodes = False
                 self._bridge = None
                 self._bridge_usage = False
                 self._bridge_agent_usage = False
@@ -664,7 +785,7 @@ class EnclosAdapter(BasePlatformAdapter):
                            self.name, message.get("type"), message.get("id"))
             return False
 
-    async def _on_line(self, line: bytes) -> bool:
+    async def _on_line(self, line: bytes, sent_requests: set[str] | None = None) -> bool:
         """Acts on one line; False when the connection is to end."""
         try:
             message = protocol.decode_from_bridge(line)
@@ -678,7 +799,12 @@ class EnclosAdapter(BasePlatformAdapter):
             # (docs/protocol.md, Errors); any other bad message does not
             return e.code != "version"
         kind = message["type"]
+        if kind in ("ack", "error") and sent_requests and message.get("of") in sent_requests:
+            await asyncio.to_thread(approvals.answer_kept, self._path, message)
+            sent_requests.discard(message["of"])
         if kind == "ack":
+            if isinstance(self._held, asks.AttachmentManager):
+                self._held.file_reply(message["of"])
             freed = self._outbox.acknowledge(message["of"])
             self._questions.acknowledge(message["of"])
             approvals.answered(self._answers, message)
@@ -707,11 +833,18 @@ class EnclosAdapter(BasePlatformAdapter):
             except incoming.Refused as e:
                 await self._write(protocol.error(e.code, str(e), e.message_id))
                 return True
-            if received is not None:
+            if received is not None and received[0].get("spoken") is True:
+                self._hear(received[0], received[1][0])
+            elif received is not None:
                 await self._on_message(received[0], received[1:])
         elif kind == "turn.abort":
             try:
-                await self._interrupts.abort(message)
+                if message.get("of") in (self._hearing or ()):
+                    # Its voice clip is still being transcribed: no turn exists to
+                    # stop yet, so none is started once the words are known.
+                    _stopped_while_heard(self, message["of"])
+                else:
+                    await self._interrupts.abort(message)
                 await self._write(protocol.ack(message["id"]))
             except protocol.DecodeError as e:
                 await self._write(protocol.error(e.code, str(e), message["id"]))
@@ -753,6 +886,8 @@ class EnclosAdapter(BasePlatformAdapter):
             # A task it refused is sent again at the board's next reading.
             self._reporter.refused(message.get("of"))
             logger.warning("[%s] The bridge reported %s: %s", self.name, message["code"], message["message"])
+            if isinstance(self._held, asks.AttachmentManager):
+                self._held.file_reply(message.get("of"), message["message"])
             # A question or runtime approval the bridge refused would wait unseen: a
             # question goes as text, an approval is denied or sent as text.
             await self._questions.refused(message.get("of"), message.get("code"))
@@ -795,16 +930,70 @@ class EnclosAdapter(BasePlatformAdapter):
             logger.error("[%s] A model request could not answer", self.name, exc_info=True)
             await self._write(protocol.error("unknown", model.UNKNOWN, message["id"]))
 
-    async def _on_message(self, message: dict[str, Any], media: Optional[tuple] = None) -> None:
+    def _hear(self, message: dict[str, Any], path: str) -> None:
+        """A spoken turn's voice clip came whole, written at `path`: Hermes transcribes
+        it beside the connection, as its speech-to-text can take seconds and the
+        bridge's other messages are read meanwhile. One sent again while it is
+        transcribed is passed over: the first is answered."""
+        if self._hearing is None:
+            self._hearing = set()
+        if message["id"] in self._hearing:
+            return
+        self._hearing.add(message["id"])
+        task = asyncio.create_task(self._heard(message, path, self._bridge))
+        self._routine_tasks.add(task)
+        task.add_done_callback(self._routine_tasks.discard)
+
+    async def _heard(self, message: dict[str, Any], path: str, bridge: Optional[asyncio.StreamWriter]) -> None:
+        """Gives the runtime the words of a spoken turn's voice clip as the person's
+        message, once the bridge is told them (`message.heard`, which it does not
+        acknowledge). A clip Hermes cannot transcribe, or hears no word in, is answered
+        as a file the plugin could not take is, and starts no turn. The clip stays in
+        the channel's folder until it expires, as a file whose turn ended does."""
+        try:
+            text = await asyncio.to_thread(voice.heard, self, path)
+            if text is None:
+                await self._write(protocol.error("unsupported", voice.NOT_HEARD, message["id"]))
+                return
+            await self._write(protocol.heard(message["id"], text))
+            if message["id"] in (getattr(self, "_unheard", None) or ()):
+                # Stopped while it was transcribed (`turn.abort`): the person sees what
+                # was heard, and the runtime is given nothing.
+                await _settled(self, message["id"])
+                return
+            await self._on_message(message, heard=text)
+        except Exception:
+            # The runtime did not take the message. As for one handed over on the
+            # connection (`_serve`), the connection is closed: the bridge, not
+            # acknowledged, sends it again on its next one.
+            logger.exception("[%s] A spoken message could not be handed to the runtime; the connection was closed",
+                             self.name)
+            if bridge is not None and self._bridge is bridge:
+                bridge.close()
+        finally:
+            self._hearing.discard(message["id"])
+            (getattr(self, "_unheard", None) or set()).discard(message["id"])
+
+    async def _on_message(self, message: dict[str, Any], media: Optional[tuple] = None,
+                          heard: Optional[str] = None) -> None:
         """Gives the runtime a person's message; `media` is its files' paths in
-        the sandbox, their media types and their names, when it has files."""
+        the sandbox, their media types and their names, when it has files. A
+        spoken turn's text is `heard`, what Hermes heard in its voice clip, or the
+        message's own when it came with words; it gets every check a typed message
+        of that text gets, and is no more the person's signed word than one."""
         if message["id"] in self._seen:
             # The runtime has it: the ack was lost on the way
             await self._write(protocol.ack(message["id"]))
             return
+        spoken = message.get("spoken") is True
+        text = message["text"] if heard is None else heard
+        if spoken and voice.voice_type() is None:
+            # Named in no hello of this plugin's: this Hermes has no voice message.
+            await self._write(protocol.error("unsupported", voice.NOT_SPOKEN, message["id"]))
+            return
         # enclos keeps the home channel (the agent's Home): /sethome is
         # answered here, not run, which would move it into this conversation.
-        if protocol.is_home_command(message["text"]):
+        if protocol.is_home_command(text):
             # The bridge refuses files with it; any that came are said to go nowhere
             answer = protocol.HOME_ANSWER + (" The files sent with it were not given to the agent." if media else "")
             await self.send(message["conversation"], answer, reply_to=message["id"])
@@ -835,9 +1024,19 @@ class EnclosAdapter(BasePlatformAdapter):
             if hasattr(event, "media_text_inlined"):
                 # None of their text is in `text`: unflagged, Hermes says it is
                 event.media_text_inlined = [False] * len(paths)
+        elif spoken:
+            # As Hermes hands itself a voice message it has the words of: the words, with
+            # no media left to transcribe, so that its adapter speaks the answer
+            # (`_wants_auto_tts`), and told for this turn alone that it is said aloud.
+            # The message as it would have come typed: the words Hermes is given are
+            # the ones a `turn.abort` finds its turn by (`interrupts.Manager.start`).
+            event = MessageEvent(
+                text=text, message_type=voice.voice_type(), source=source, message_id=message["id"],
+                raw_message={**message, "text": text}, timestamp=datetime.now(tz=UTC))
+            event.channel_prompt = protocol.SPOKEN_PROMPT
         else:
             event = MessageEvent(
-                text=message["text"], message_type=MessageType.TEXT, source=source, message_id=message["id"],
+                text=text, message_type=MessageType.TEXT, source=source, message_id=message["id"],
                 raw_message=message, timestamp=datetime.now(tz=UTC))
         # Hermes reads its approval commands from whoever it is told speaks, and a
         # message carries no proof of its person: `host` is the bridge's word, which
@@ -880,6 +1079,10 @@ class EnclosAdapter(BasePlatformAdapter):
                                self.name, exc_info=True)
             await self._write(protocol.ack(message["id"]))
             return
+        if not media and held_tasks.is_answer(event.text) and self._queues_answer(event, conversation):
+            # A held task's answer never interrupts the turn in progress: Hermes's own /queue
+            # runs it as a turn of its own after that one, behind what is already queued.
+            event.text = f"/queue {event.text}"
         try:
             self._interrupts.admit(event)
         except protocol.DecodeError as e:
@@ -887,6 +1090,23 @@ class EnclosAdapter(BasePlatformAdapter):
             return
         if media:
             self._incoming.admit(event.media_urls)
+        # The conversation's answer is said from here until this turn ends
+        # (`on_processing_complete`); a typed message there ends that, and its own
+        # answer is not said.
+        # Asked only where it matters: for a spoken message, or where a spoken turn is
+        # answered or waits.
+        concerned = spoken or any(conversation in (getattr(self, name, None) or {})
+                                  for name in ("_spoken", "_spoken_waiting"))
+        if concerned and self._session_busy(self._approval_session_keys(event, conversation)):
+            # Another turn runs there, and stays what it is: a spoken one is still
+            # said to its end. This message's answer is said, or not, from the moment
+            # Hermes starts its own turn (`on_processing_start`). A spoken one merged
+            # into the running turn instead is answered as text.
+            _spoken_turn_waits(self, conversation, message["id"] if spoken else None)
+        else:
+            _spoken_turn_ended(self, conversation)
+            if spoken:
+                _spoken_turn_began(self, conversation, message["id"])
         try:
             if media:
                 await self._admit_files(event)
@@ -898,9 +1118,11 @@ class EnclosAdapter(BasePlatformAdapter):
             return
         except BaseException:
             self._interrupts.complete(event)
+            _spoken_turn_ended(self, conversation)
             raise
         if getattr(event, "_gateway_accepted", True) is False:
             self._interrupts.complete(event)
+            _spoken_turn_ended(self, conversation)
             if media:
                 self._incoming.release(event.media_urls)
         # Only once the runtime has it: if handle_message raised, the bridge
@@ -1030,6 +1252,20 @@ class EnclosAdapter(BasePlatformAdapter):
                     return True
         return False
 
+    def _queues_answer(self, event, conversation: str) -> bool:
+        """Whether a held task's answer goes to Hermes as its `/queue`: a turn runs in its
+        session (`_session_busy`) and this Hermes's `/queue` queues while one runs (its busy
+        handler). Otherwise it is an ordinary message, and starts a turn when none runs."""
+        try:
+            from hermes_cli.commands import resolve_command
+            queue = resolve_command("queue")
+        except Exception:
+            _warn_once("queue-command", "[%s] Hermes's /queue could not be read; a held task's answer "
+                       "is an ordinary message", self.name, exc_info=True)
+            return False
+        return (getattr(queue, "busy_handler", None) == "queue"
+                and self._session_busy(self._approval_session_keys(event, conversation)))
+
     def _approval_command_answer(self, event, conversation: str, command: str) -> str:
         """Why a typed approval command was not passed on: `/approve` or `/deny` sent
         to answer a command confirmation, while no runtime approval blocks, gets the
@@ -1060,12 +1296,21 @@ class EnclosAdapter(BasePlatformAdapter):
 
     async def on_processing_start(self, event) -> None:
         self._interrupts.start(event)
+        source = getattr(event, "source", None)
+        chat_id = source.get("chat_id") if isinstance(source, dict) else getattr(source, "chat_id", None)
+        _spoken_turn_started(self, getattr(event, "message_id", None), chat_id)
+        if chat_id is not None and self._spoken_turn(chat_id) is not None:
+            if self._turn_source is None:
+                self._turn_source = {}
+            self._turn_source[str(chat_id)] = source
         native_hook = getattr(super(), "on_processing_start", None)
         if callable(native_hook):
             await native_hook(event)
 
     async def on_processing_complete(self, event, outcome) -> None:
         self._interrupts.complete(event)
+        # A spoken turn ended, answered, aborted or failed: its answer was said by now.
+        self._spoken_turn_ended(message_id=getattr(event, "message_id", None))
         self._incoming.release(getattr(event, "media_urls", None))
         native_hook = getattr(super(), "on_processing_complete", None)
         if callable(native_hook):
@@ -1108,9 +1353,10 @@ class EnclosAdapter(BasePlatformAdapter):
 
     async def send_slash_confirm(self, chat_id, title, message, session_key, confirm_id, metadata=None):
         # Hermes asks the person to confirm some commands (`/new`, `/undo`,
-        # `/reload-mcp`, a guarded `/model`): a question card, answered through
-        # Hermes's own `tools.slash_confirm.resolve`, or the channel's own text.
-        # Neither shown, Hermes sends its text.
+        # `/reload mcp` or `/reload-mcp` on older Hermes, a guarded `/model`):
+        # a question card, answered through Hermes's own
+        # `tools.slash_confirm.resolve`, or the channel's own text. Neither
+        # shown, Hermes sends its text.
         shown = await self._questions.ask_confirm(chat_id, title, message, session_key, confirm_id)
         return SendResult(success=shown, message_id=confirm_id if shown else None,
                           error=None if shown else "Not supported")
@@ -1140,7 +1386,7 @@ class EnclosAdapter(BasePlatformAdapter):
     # bridge takes it (Hermes sweeps some of its caches after a day, and the
     # message may wait in the outbox longer).
 
-    MAX_FILE_BYTES = 25 * 1024 * 1024
+    MAX_FILE_BYTES = asks.MAX_FILE_BYTES
     # How long after the person's message a file without reply_to still answers it.
     FILES_ANSWER_SECONDS = 600
 
@@ -1165,8 +1411,24 @@ class EnclosAdapter(BasePlatformAdapter):
             logger.info("[%s] Not sent: %s: %s", self.name, path, e)
             return None
 
+    async def _held_file_failure(self, task: str, submission: str, reason: str) -> None:
+        """Wake this profile in its Home with a local channel event."""
+        home = self._routines.home_channel
+        if not home:
+            raise OSError("the agent Home is unavailable for the held-question result")
+        source = self.build_source(chat_id=home, chat_name=home, chat_type="dm",
+                                   user_id="enclos", user_name="Enclos", message_id=submission)
+        event = MessageEvent(
+            text=f"Held question {submission} for {task}: {reason}",
+            message_type=MessageType.TEXT, source=source, message_id=submission,
+            timestamp=datetime.now(tz=UTC))
+        event.allow_gateway_control = False
+        await self.handle_message(event)
+        if getattr(event, "_gateway_accepted", True) is False:
+            raise OSError("Hermes did not accept the held-question result")
+
     async def _send_files(self, chat_id: str, paths: list[tuple[str, Optional[str]]], text: str,
-                          reply_to: Optional[str]) -> SendResult:
+                          reply_to: Optional[str], routine: Optional[dict[str, Any]] = None) -> SendResult:
         # A file whose caption is a silence marker goes without the marker.
         if protocol.is_silence(text):
             text = ""
@@ -1184,7 +1446,8 @@ class EnclosAdapter(BasePlatformAdapter):
             last, at = self._last_in[chat_id]
             if asyncio.get_running_loop().time() - at < self.FILES_ANSWER_SECONDS:
                 reply_to = last
-        message = protocol.message_out(chat_id, text, reply_to, files)
+        message = protocol.message_out(chat_id, text, reply_to, files,
+                                       routine=None if reply_to else routine)
         pending_replies = suggested_replies.peek(self, chat_id, reply_to)
         replies = pending_replies.replies if pending_replies else []
         if replies:
@@ -1214,7 +1477,101 @@ class EnclosAdapter(BasePlatformAdapter):
     async def send_voice(self, chat_id: str, audio_path: str, caption: Optional[str] = None,
                          reply_to: Optional[str] = None, metadata: Optional[dict[str, Any]] = None,
                          **kwargs) -> SendResult:
+        # During a spoken turn, the audio Hermes sends is its answer, said: its own
+        # automatic speech (`play_tts`), its runner's after a streamed answer, or the
+        # agent's own use of the text-to-speech tool.
+        of = self._spoken_turn(chat_id)
+        if of is not None:
+            sent = await self._send_spoken(chat_id, audio_path, caption or "", of)
+            if sent is not None:
+                return sent
         return await self._send_files(chat_id, [(audio_path, None)], caption or "", reply_to)
+
+    # Spoken turns (ADR 0085, proposed). Hermes's adapter speaks its answer to a voice
+    # message where `_should_auto_tts_for_chat` says so: it synthesizes the answer,
+    # hands each audio file to `play_tts`, then sends the answer's text as its own
+    # message. These are Hermes internals, not a plugin API: `voice.available` reads
+    # them before the hello names `voice`.
+
+    def _spoken_turn(self, chat_id: Any) -> Optional[str]:
+        """The spoken turn being answered in a conversation: its `message.in`'s id, or None."""
+        return (self._spoken or {}).get(str(chat_id))
+
+    def _spoken_turn_ended(self, conversation: Optional[str] = None, message_id: Optional[str] = None) -> None:
+        _spoken_turn_ended(self, conversation, message_id)
+
+    def _should_auto_tts_for_chat(self, chat_id: str) -> bool:
+        # A spoken turn is answered aloud whatever the conversation's `/voice` setting,
+        # which decides alone for every other turn.
+        if self._spoken_turn(chat_id) is not None:
+            return True
+        native = getattr(super(), "_should_auto_tts_for_chat", None)
+        return bool(native(chat_id)) if callable(native) else False
+
+    async def play_tts(self, chat_id: str, audio_path: str, **kwargs) -> SendResult:
+        # Hermes's automatic speech, called with (chat_id=, audio_path=, caption=, metadata=).
+        of = self._spoken_turn(chat_id)
+        if of is not None:
+            sent = await self._send_spoken(chat_id, audio_path, kwargs.get("caption") or "", of)
+            if sent is not None:
+                return sent
+        native = getattr(super(), "play_tts", None)
+        if callable(native):
+            return await native(chat_id=chat_id, audio_path=audio_path, **kwargs)
+        return await self.send_voice(chat_id=chat_id, audio_path=audio_path, **kwargs)
+
+    async def _send_spoken(self, chat_id: str, audio_path: str, text: str, of: str) -> Optional[SendResult]:
+        """Sends the audio of the answer to the spoken turn `of`: one `message.out` marked
+        `spoken`, that audio its one attachment, `text` empty when the answer's text follows
+        in a message of its own, as Hermes sends it. None when the file is not audio a
+        spoken answer may be, which then goes as any file does."""
+        mime = voice.audio_type(audio_path)
+        if mime is None:
+            return None
+        audio = self._stage(audio_path)
+        if audio is None:
+            return SendResult(success=False, error="the audio could not be sent")
+        # Its type by the extension Hermes's synthesis gave it, not this host's table.
+        message = protocol.message_out(chat_id, text, of, [{**audio, "mime": mime}], kind="reply", spoken=True)
+        if not self._outbox.put(message):
+            return SendResult(success=False, error="too many messages waiting for the bridge")
+        if self._said is None:
+            self._said = {}
+        self._said[str(chat_id)] = of
+        await self._write(message)
+        self._check_title_soon(chat_id)
+        return SendResult(success=True, message_id=message["id"])
+
+    async def _say_final(self, chat_id: str, content: str) -> None:
+        """Says the final answer to a spoken turn where Hermes did not: its automatic speech
+        comes before the answer's text, and gives no reason when it makes none. Tried once
+        more with Hermes's own synthesis; the log has why when that makes none either. It
+        never raises: the answer's text goes whatever happens here."""
+        of = self._spoken_turn(chat_id)
+        if of is None or (self._said or {}).get(str(chat_id)) == of:
+            return
+        paths, requested = [], None
+        try:
+            synthesize = getattr(self, "_synthesize_auto_tts", None)
+            if not callable(synthesize):
+                logger.warning("[%s] A spoken turn's answer goes as text: this Hermes has no speech to call", self.name)
+                return
+            paths, requested = await synthesize(content, (self._turn_source or {}).get(str(chat_id)))
+            if not paths:
+                logger.warning("[%s] A spoken turn's answer goes as text: Hermes's speech made no audio (%s)", self.name,
+                               "its provider was asked" if requested else "its text-to-speech is not available")
+                return
+            logger.info("[%s] A spoken turn's answer that Hermes did not say was said by the channel", self.name)
+            for path in paths:
+                await self._send_spoken(chat_id, path, "", of)
+        except Exception:
+            logger.warning("[%s] A spoken turn's answer could not be said; it goes as text", self.name, exc_info=True)
+        finally:
+            for path in {*paths, requested} - {None}:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
 
     def _local_image(self, path: str) -> Optional[str]:
         """A markdown image's file, when it is one Hermes may send: by its path,
@@ -1244,6 +1601,17 @@ class EnclosAdapter(BasePlatformAdapter):
             # Kept back, said sent: the working indicator shows it. No id, so
             # Hermes does not try to edit it and sends the next one here too.
             return SendResult(success=True)
+        # A routine's result: Hermes names the cron job it delivers for. It goes
+        # without the header and footer Hermes wraps it in, naming its routine.
+        routine = None
+        job = (metadata or {}).get("job_id")
+        if not literal_approval and reply_to is None and isinstance(job, str):
+            content, name = routines.cron_result(content, job)
+            if name is None:
+                name = await asyncio.to_thread(self._routines.name_of, job)
+            routine = routines.routine_ref(job, name)
+            if protocol.is_silence(content):
+                return SendResult(success=True)
         if literal_approval and len(protocol.encode_line(protocol.message_out(chat_id, content, reply_to))) > questions.MAX_APPROVAL_FRAME_BYTES:
             # Refuse before persistence. Base's visibility gate then keeps Deny
             # alone; our fallback sends complete, independently fenced parts.
@@ -1262,14 +1630,18 @@ class EnclosAdapter(BasePlatformAdapter):
         rest, images = (content, []) if literal_approval else protocol.local_images(content, take)
         files = [(sendable[p], None) for _, p in images]
         if files:
-            return await self._send_files(chat_id, files, rest, reply_to)
-        # Hermes about itself (gateway online, shutting down): a quiet line.
-        notice = False if literal_approval else protocol.is_notice(content)
+            return await self._send_files(chat_id, files, rest, reply_to, routine=routine)
+        # Hermes about itself (gateway online, shutting down), or about a message that
+        # came while a turn runs, whose reply is still to come: a quiet line.
+        notice = False if literal_approval or routine else (
+            protocol.is_notice(content) or protocol.is_busy_notice(content))
         # Hermes about one of its tasks (its kanban ping): a task line, with
         # the task as the board has it (ADR 0071).
-        event = None if literal_approval or notice or reply_to else await self._task_event(chat_id, content)
+        event = None if literal_approval or notice or reply_to or routine else await self._task_event(chat_id, content)
+        if not (literal_approval or routine or notice or event) and (metadata or {}).get("notify"):
+            await self._say_final(chat_id, content)
         message = protocol.message_out(chat_id, content, reply_to, kind="status" if notice else None,
-                                       task_event=event)
+                                       task_event=event, routine=routine)
         # A part of a runtime approval held as text (`questions.Manager._send_held`): kept
         # under the id it was held with, and said kept as soon as the outbox keeps it, before
         # the write below lets the bridge acknowledge it.
@@ -1633,6 +2005,65 @@ def _current_agent() -> Optional[str]:
     home Hermes has for it, which a gateway serving several sets per turn."""
     from hermes_constants import get_hermes_home, profile_name_for_home
     return profile_name_for_home(get_hermes_home())
+
+
+
+def _spoken_turn_began(adapter, conversation: str, message_id: str) -> None:
+    """A spoken turn is being answered in `conversation` (ADR 0085, proposed). On the
+    adapter as it is given, which a test may stand in for, as `_remember` is."""
+    spoken = getattr(adapter, "_spoken", None)
+    if spoken is None:
+        spoken = adapter._spoken = {}
+    spoken[conversation] = message_id
+
+
+def _spoken_turn_waits(adapter, conversation: str, message_id: Optional[str]) -> None:
+    """A message came while another turn runs in `conversation`: the turn that runs
+    keeps what it is. A spoken message (`message_id`) is said only once its own turn
+    starts (`_spoken_turn_started`); one per conversation, a later message replaces it,
+    and a typed one (None) leaves none waiting."""
+    waiting = getattr(adapter, "_spoken_waiting", None)
+    if waiting is None:
+        waiting = adapter._spoken_waiting = {}
+    if message_id is None:
+        waiting.pop(conversation, None)
+    else:
+        waiting[conversation] = message_id
+
+
+def _spoken_turn_started(adapter, message_id: Optional[str], conversation: Optional[str] = None) -> None:
+    """Hermes starts the turn of `message_id` in `conversation`: when it is a spoken
+    message that waited, its answer is said from here; when it is any other message,
+    the spoken turn answered there before it is over."""
+    if message_id is None:
+        return
+    waiting = getattr(adapter, "_spoken_waiting", None) or {}
+    for chat, of in tuple(waiting.items()):
+        if of == message_id:
+            del waiting[chat]
+            _spoken_turn_began(adapter, chat, of)
+            return
+    spoken = getattr(adapter, "_spoken", None) or {}
+    if conversation is not None and spoken.get(str(conversation)) not in (None, message_id):
+        del spoken[str(conversation)]
+
+
+def _spoken_turn_ended(adapter, conversation: Optional[str] = None, message_id: Optional[str] = None) -> None:
+    """No spoken turn is answered any more in `conversation`, and none waits there; or,
+    by `message_id` alone, that message's turn is over, whichever it was."""
+    for name in ("_spoken", "_spoken_waiting"):
+        spoken = getattr(adapter, name, None) or {}
+        for chat, of in tuple(spoken.items()):
+            if chat == conversation or (message_id is not None and of == message_id):
+                del spoken[chat]
+
+
+def _stopped_while_heard(adapter, message_id: str) -> None:
+    """The person stopped a spoken turn whose voice clip is still transcribed."""
+    unheard = getattr(adapter, "_unheard", None)
+    if unheard is None:
+        unheard = adapter._unheard = set()
+    unheard.add(message_id)
 
 
 def _remember(adapter, message_id: str) -> None:

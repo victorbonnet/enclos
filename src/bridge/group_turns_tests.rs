@@ -108,6 +108,7 @@ fn member(
 
 fn says(group: &str, text: &str, kind: OutKind, reply_to: Option<&MessageId>) -> FromPlugin {
     FromPlugin::MessageOut {
+        spoken: false,
         suggested_replies: Vec::new(),
         conversation: ConversationId::new(group).unwrap(),
         text: text.to_owned(),
@@ -115,6 +116,7 @@ fn says(group: &str, text: &str, kind: OutKind, reply_to: Option<&MessageId>) ->
         reply_to: reply_to.cloned(),
         attachments: Vec::new(),
         task_event: None,
+        routine: None,
     }
 }
 

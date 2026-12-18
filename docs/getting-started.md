@@ -80,6 +80,12 @@ From enclos 0.6.0, the first runtime installer uses the sandbox's active policy.
 2. Before running the installer, grant each required download host with `enclos policy allow <sandbox> <destination>`, for example `enclos policy allow lab github.com` for Hermes. Check that the grants are active with `enclos policy show lab`. A grant applies to the whole sandbox. Broad hosts such as `github.com` and `storage.googleapis.com` can also carry data out.
 3. If the install fails, check the installer output and `enclos net denied lab`. Compare refused destinations with the installer's expected downloads before granting anything else. Explicit grants persist even after a failed install. Review them and remove any you no longer want with `enclos policy edit lab`.
 
+### If a runtime install was interrupted
+
+If the install command disappeared before it reported success, or it reported that it failed or could not confirm installation, treat the install as incomplete. An abrupt power cut or a process kill may leave no message.
+
+Leave sandbox `<old>` as it is. First run `enclos sandbox stop <old>` to end any installer still running there. If enclos cannot confirm that the sandbox stopped with no survivors, do not proceed. Use `enclos sandbox show <old>` to inspect its backend and `enclos policy show <old>` to inspect its policy. Then create a sandbox under a different, genuinely unused name with `enclos sandbox create <new> --backend <backend> --template <template>`. Choose its backend and template deliberately; the old policy is not copied. Inspect the new policy with `enclos policy show <new>` and adjust its grants before installing. Install there with `enclos runtime install <runtime> --sandbox <new>`. Policy, secrets and files from the old sandbox do not carry over. Do not use a name whose home was retained by an earlier removal. Use this procedure only for a sandbox that had no agents. Restore for sandboxes with agents is designed separately.
+
 ## Add agents
 
 Hermes already has one agent once it is installed: its built-in `default`, the root of its home, which `hermes` uses when you name no agent, unless `hermes profile use` picked another. Once the setup above has picked a provider and a model, `enclos agent add` adds more, each starting on them:

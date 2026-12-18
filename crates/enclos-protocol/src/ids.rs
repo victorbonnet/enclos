@@ -96,6 +96,10 @@ id!(
     /// resume names, never the bridge's card revision (a number).
     HeldTaskRevision
 );
+id!(
+    /// A voice conversation's id, made by the app (a UUID; ADR 0085, proposed).
+    VoiceId
+);
 
 #[cfg(test)]
 mod tests {

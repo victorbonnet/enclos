@@ -1,0 +1,47 @@
+[
+  {
+    "id": "already-allowed",
+    "boundary": "bridge-intake",
+    "plugin_outcome": true,
+    "trigger": "The request is already covered by active policy; bridge intake refuses it and sends the engine's explanation back to the plugin.",
+    "bridge_reason": "The active sandbox policy already lets the sandbox connect to the requested host and port on public addresses, so there is nothing for the person to approve and no approval request was sent. If the connection was refused, something other than a missing host or port grant caused the refusal. Check the proxy log for address refusals, name resolution, or connection errors.",
+    "agent_must_be_told": "The active sandbox policy already lets the sandbox connect to the requested host and port on public addresses, so there is nothing for the person to approve and no approval request was sent. If the connection was refused, something other than a missing host or port grant caused the refusal. Check the proxy log for address refusals, name resolution, or connection errors."
+  },
+  {
+    "id": "cannot-be-approved-as-asked",
+    "boundary": "bridge-intake",
+    "plugin_outcome": true,
+    "trigger": "The requested scope cannot be granted as submitted.",
+    "bridge_reason": "Name one destination, without a wildcard.",
+    "agent_must_be_told": "Name one destination, without a wildcard."
+  },
+  {
+    "id": "waiting-for-person",
+    "boundary": "bridge-intake",
+    "plugin_outcome": true,
+    "trigger": "The bridge keeps the policy request for the person's decision.",
+    "agent_must_be_told": "Waiting for approval in the person's inbox. Access has not been granted. Do not retry until the active policy context grants it."
+  },
+  {
+    "id": "needs-host",
+    "boundary": "phone-host",
+    "plugin_outcome": false,
+    "trigger": "The request cannot be completed from the phone and needs host-side policy work (phone/host-side outcome; not a plugin bridge reply).",
+    "phone_must_be_told": "A policy change waits on the host for <sandbox>. Apply it with `enclos policy apply <sandbox>` or drop it with `enclos policy discard <sandbox>`, then close this request.",
+    "agent_fallback": "Waiting for approval in the person's inbox. Access has not been granted. Do not retry until the active policy context grants it."
+  },
+  {
+    "id": "bridge-unreachable-sent-later",
+    "boundary": "plugin-transport",
+    "plugin_outcome": true,
+    "trigger": "The bridge has not confirmed the request yet (for example, offline/disconnected or no reply before timeout).",
+    "agent_must_be_told": "The bridge has not answered yet, so it may not be in the person's inbox. Access has not been granted. Do not retry until the active policy context grants it."
+  },
+  {
+    "id": "unknown-answer",
+    "boundary": "plugin-protocol",
+    "plugin_outcome": true,
+    "trigger": "A future or unrecognized bridge reply is rejected by the protocol decoder, leaving the request unconfirmed until timeout.",
+    "agent_fallback": "The bridge has not answered yet, so it may not be in the person's inbox. Access has not been granted. Do not retry until the active policy context grants it."
+  }
+]

@@ -174,6 +174,17 @@ const MAX_REMINDER_DEVICES: usize = 16;
 const DECISION_PREVIEW: &[u8] =
     br#"{"kind":"held_decision_reminder","text":"A decision is waiting. Open enclos to refresh."}"#;
 
+fn decision_preview(card: &HeldTaskInfo) -> Vec<u8> {
+    if held_attachments::needs_warning(card) {
+        serde_json::json!({
+            "kind": "held_decision_reminder",
+            "text": held_attachments::notification(card, "A decision is waiting. Open enclos to refresh."),
+        }).to_string().into_bytes()
+    } else {
+        DECISION_PREVIEW.to_vec()
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct HoldObservation {
     revision: u64,
@@ -504,7 +515,10 @@ impl Hub {
                     change.card.info.conversation.as_str(),
                     (
                         message.seq,
-                        &format!("Needs you: {}", change.card.info.title),
+                        &held_attachments::notification(
+                            &change.card.info,
+                            &format!("Needs you: {}", change.card.info.title),
+                        ),
                     ),
                     change.card.decision_owner.is_some(),
                 );
@@ -2221,6 +2235,7 @@ mod tests {
             recommended: None,
             settled: false,
             asked: Some(1),
+            attachments: vec![],
         });
         report(&mut plugin, &replies, 1, Some(held.clone()));
         let initial = jobs.try_recv().expect("initial quiet-phone alert");
@@ -2441,6 +2456,7 @@ mod tests {
             recommended: None,
             settled: false,
             asked: Some(1),
+            attachments: vec![],
         });
 
         let (mut plugin, replies) = connect(unsupported.clone());
@@ -3284,6 +3300,7 @@ mod tests {
                 recommended: Some(0),
                 settled: false,
                 asked: None,
+                attachments: vec![],
             }),
             ..task("t1")
         };
@@ -4132,6 +4149,7 @@ mod tests {
                 pause_state: false,
                 pause_subset: false,
                 held_tasks_sync: false,
+                held_task_attachments: false,
             };
             let store = server_hub.store().unwrap();
             run_session(&server_hub, &store, &mut link, &phone, OWNER, &rx)
@@ -6229,6 +6247,7 @@ mod tests {
                 recommended: Some(0),
                 settled: false,
                 asked: None,
+                attachments: vec![],
             }),
             ..task("t1")
         };

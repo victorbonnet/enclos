@@ -3712,6 +3712,56 @@ fn service_account_key(at: &Path) {
     std::fs::write(at, json.to_string()).unwrap();
 }
 
+/// A bridge whose database cannot be opened serves nobody: it fails at once,
+/// saying why, without saying it listens or is ready, so `app start` does
+/// not take it for started, and the service manager starts it again.
+#[test]
+fn app_serve_whose_database_cannot_be_opened_fails_before_it_is_ready() {
+    let home = Home::new();
+    home.init(1);
+    let layout = enclos::layout::Layout::at(&home.root);
+    // A folder where the database's file goes: no database opens there.
+    std::fs::create_dir_all(layout.app_store()).unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut serve = home
+        .command(&["app", "serve", "--port", &port.to_string()])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // One that serves anyway would never end on its own.
+    let start = std::time::Instant::now();
+    while serve.try_wait().unwrap().is_none() && start.elapsed() < Duration::from_secs(20) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if serve.try_wait().unwrap().is_none() {
+        let _ = serve.kill();
+        let _ = serve.wait();
+        panic!("`app serve` went on without its database");
+    }
+    let out = Run(serve.wait_with_output().unwrap());
+    assert_eq!(out.code(), 1, "{}", out.stderr());
+    assert!(
+        out.stderr().contains("cannot open its database"),
+        "{}",
+        out.stderr()
+    );
+    assert!(
+        out.stderr()
+            .contains(&layout.app_store().display().to_string()),
+        "{}",
+        out.stderr()
+    );
+    let said =
+        std::fs::read_to_string(layout.run_dir().join("app-bridge.serving")).unwrap_or_default();
+    assert!(!said.contains("ready"), "{said}");
+    assert!(!said.contains("listening"), "{said}");
+}
+
 #[test]
 fn app_push_key_keeps_a_copy_for_the_user_alone_audited_and_push_off_removes_it() {
     use std::os::unix::fs::PermissionsExt;
@@ -3742,7 +3792,7 @@ fn app_push_key_keeps_a_copy_for_the_user_alone_audited_and_push_off_removes_it(
 
     let given = home.root.join("downloaded.json");
     service_account_key(&given);
-    let out = home.run(&["app", "push", "key", given.to_str().unwrap()]);
+    let out = home.run(&["app", "push", "key", given.to_str().unwrap(), "--yes"]);
     assert!(
         out.ok()
             .stdout()
@@ -3781,7 +3831,7 @@ fn app_push_key_keeps_a_copy_for_the_user_alone_audited_and_push_off_removes_it(
     let (_, json) = home.json(&["app", "devices"]);
     assert!(json.get("push").is_none(), "{json}");
 
-    let out = home.run(&["app", "push", "off"]);
+    let out = home.run(&["app", "push", "off", "--yes"]);
     assert_eq!(
         out.ok().stdout(),
         "Push off: the bridge sends no push from now on.\n"
@@ -3814,6 +3864,53 @@ fn app_push_key_keeps_a_copy_for_the_user_alone_audited_and_push_off_removes_it(
             .contains("not `service_account`"),
         "{json}"
     );
+}
+
+/// A mutating `app` verb holds to the global confirmation flags once its
+/// validation has run: a plain run refuses naming the change and writes
+/// nothing, `--dry-run` shows the plan and writes nothing, and an invalid
+/// request fails with its own error before any confirmation is asked.
+#[test]
+fn app_push_key_holds_to_the_confirmation_flags_after_its_validation() {
+    let home = Home::new();
+    home.init(1);
+    let given = home.root.join("downloaded.json");
+    service_account_key(&given);
+    let kept = home.root.join("app-push-key.json");
+    let audited = home.audit_lines().len();
+
+    let out = home.run(&["app", "push", "key", given.to_str().unwrap()]);
+    assert_eq!(out.code(), 3, "{}", out.stderr());
+    assert!(
+        out.stderr()
+            .contains("needs confirmation: run it again with --yes"),
+        "{}",
+        out.stderr()
+    );
+    assert!(!kept.exists());
+    assert_eq!(home.audit_lines().len(), audited);
+
+    let out = home.run(&["app", "push", "key", given.to_str().unwrap(), "--dry-run"]);
+    assert_eq!(out.code(), 0, "{}", out.stderr());
+    assert!(
+        out.stdout().contains("Would give the bridge the push key"),
+        "{}",
+        out.stdout()
+    );
+    assert!(!kept.exists());
+    assert_eq!(home.audit_lines().len(), audited);
+
+    // An invalid file fails with its own error before any confirmation.
+    let wrong = home.root.join("not-a-key.json");
+    std::fs::write(&wrong, r#"{"type":"authorized_user"}"#).unwrap();
+    let out = home.run(&["app", "push", "key", wrong.to_str().unwrap()]);
+    assert_eq!(out.code(), 1);
+    assert!(
+        out.stderr().contains("not `service_account`"),
+        "{}",
+        out.stderr()
+    );
+    assert_eq!(home.audit_lines().len(), audited);
 }
 
 #[test]

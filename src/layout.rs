@@ -371,6 +371,13 @@ impl Layout {
         self.sandbox_run_dir(name).join("proxy.lock")
     }
 
+    /// The lock a sandbox's namespace holder holds while it runs, beside its
+    /// sockets: one holder at a time (ADR 0039), from before they are bound
+    /// until it ends.
+    pub fn holder_lock(&self, name: &str) -> PathBuf {
+        self.sandbox_run_dir(name).join("holder.lock")
+    }
+
     /// The socket on which the sandbox's namespace holder hands out its
     /// namespaces (ADR 0039): in the host-only part of the sandbox's run
     /// folder, which no session mounts.

@@ -25,6 +25,57 @@ class Approvals(unittest.TestCase):
             decoded = protocol.decode_from_bridge(protocol.encode_line({"v": 1, "id": "m", "type": "policy.context", "text": "policy 2"}))
             self.assertEqual(decoded["text"], "policy 2")
 
+    def test_context_read_os_error_uses_safe_fallback_and_keeps_notice_processing(self):
+        module = types.ModuleType("gateway.session_context")
+        module.get_session_env = lambda name: None
+        with tempfile.TemporaryDirectory() as d, patch.dict(
+            sys.modules, {"gateway": types.ModuleType("gateway"), "gateway.session_context": module}
+        ):
+            socket = str(Path(d) / "main.sock")
+            drops.put(
+                approvals.folder(socket),
+                {"notice": approvals.PENDING, "action": "Write /work/a"},
+                approvals.MAX_DROPS,
+                durable=True,
+            )
+            adapter = Mock(_path=socket, _agent="designer", _last_in={})
+            ctx = Mock()
+            approvals.register(ctx, [adapter], lambda: socket, "enclos", lambda: "designer")
+            context = next(call.args[1] for call in ctx.register_hook.call_args_list
+                           if call.args[0] == "pre_llm_call")
+            with patch.object(approvals.Path, "read_text", side_effect=PermissionError("denied")):
+                value = context()["context"]
+                second = context()["context"]
+            self.assertIn("policy context is not available", value)
+            self.assertIn("never grants access", value)
+            self.assertIn("Sandbox access request (Write /work/a): " + approvals.PENDING, value)
+            self.assertNotIn("Write /work/a", second)
+
+    def test_notice_folder_os_error_propagates_from_pre_llm_call(self):
+        module = types.ModuleType("gateway.session_context")
+        module.get_session_env = lambda name: None
+        with tempfile.TemporaryDirectory() as d, patch.dict(
+            sys.modules, {"gateway": types.ModuleType("gateway"), "gateway.session_context": module}
+        ):
+            socket = str(Path(d) / "main.sock")
+            adapter = Mock(_path=socket, _agent="designer", _last_in={})
+            ctx = Mock()
+            approvals.register(ctx, [adapter], lambda: socket, "enclos", lambda: "designer")
+            context = next(call.args[1] for call in ctx.register_hook.call_args_list
+                           if call.args[0] == "pre_llm_call")
+            with patch.object(approvals.drops, "locked", side_effect=PermissionError("denied")):
+                with self.assertRaises(PermissionError):
+                    context()
+
+    def test_save_context_os_error_preserves_old_context_and_propagates(self):
+        with tempfile.TemporaryDirectory() as d:
+            socket = str(Path(d) / "main.sock")
+            approvals.save_context(socket, "previous policy")
+            with patch.object(approvals.os, "replace", side_effect=PermissionError("denied")):
+                with self.assertRaises(PermissionError):
+                    approvals.save_context(socket, "new policy")
+            self.assertEqual(Path(socket + ".policy-context").read_text(), "previous policy")
+
     def test_handler_uses_hermes_dictionary_call_contract(self):
         ctx = Mock()
         approvals.register(ctx, set(), lambda: "/absent/main.sock")
@@ -207,30 +258,30 @@ class OutsideAConversation(unittest.TestCase):
             self.assertIn("wait for them to decide", self.tool(ctx, {"kind": "write", "target": "/w/2"})["error"])
         self.assertEqual(len(self.kept()), 2)
 
-    def test_the_agents_connection_sends_what_it_finds_under_its_home(self):
+    def test_legacy_drops_use_stable_ids_and_the_agents_home(self):
         ctx = self.register()
         for target in ("/w/a", "/w/b"):
             self.tool(ctx, {"kind": "write", "target": target})
         socket = str(self.dir / "designer.sock")
         folder = Path(approvals.folder(socket))
+        ids = {file.stem for file in folder.glob("*.json")}
+        for file in folder.glob("*.json"):
+            record = drops.read(str(file))
+            del record["wait_notified"]
+            drops.write(str(file), record)
         (folder / ("0" * 32 + ".json")).write_text("not json")
         (folder / "notes.txt").write_text("left alone")
-        sent = approvals.take_drops(socket, "home-1", lambda message: True)
-        self.assertEqual([m["access"]["target"] for m in sent], ["/w/a", "/w/b"])
+        sent = approvals.pending_drops(socket, "home-1", set())
+        self.assertCountEqual([m["access"]["target"] for m in sent], ["/w/a", "/w/b"])
         self.assertTrue(all(m["type"] == "approval.request" and m["conversation"] == "home-1" for m in sent))
         self.assertIn("Draw the onboarding screens", sent[0]["action"])
-        # Sent or unreadable, each is gone; a file it did not write is not its own.
-        self.assertEqual(sorted(os.listdir(folder)), ["notes.txt"])
+        self.assertEqual({m["id"] for m in sent}, ids)
+        self.assertEqual(approvals.pending_drops(socket, "home-1", ids), [])
+        self.assertEqual(approvals.pending_drops(socket, "home-1", set()), sent)
+        self.assertFalse((folder / ("0" * 32 + ".json")).exists())
+        self.assertTrue((folder / "notes.txt").exists())
 
-    def test_a_request_the_outbox_has_no_room_for_waits_for_the_next_pass(self):
-        self.tool(self.register(), {"kind": "write", "target": "/w/a"})
-        socket = str(self.dir / "designer.sock")
-        self.assertEqual(approvals.take_drops(socket, "home-1", lambda message: False), [])
-        self.assertEqual(len(self.kept()), 1)
-        self.assertEqual(len(approvals.take_drops(socket, "home-1", lambda message: True)), 1)
-        self.assertEqual(self.kept(), [])
-
-    def test_the_watch_sends_through_the_outbox_once_a_home_is_known(self):
+    def test_the_watch_sends_once_a_home_is_known(self):
         import asyncio
         self.tool(self.register(), {"kind": "write", "target": "/w/a"})
         written = []
@@ -239,7 +290,6 @@ class OutsideAConversation(unittest.TestCase):
             name = "enclos"
             _path = str(self.dir / "designer.sock")
             _routines = types.SimpleNamespace(home_channel=None)
-            _outbox = Mock()
 
             async def _write(self, message):
                 written.append(message)
@@ -247,11 +297,12 @@ class OutsideAConversation(unittest.TestCase):
                 return True
 
         adapter = Connection()
-        adapter._outbox.put.return_value = True
         adapter._bridge = writer = object()
+        sent = set()
 
         async def run():
-            task = asyncio.ensure_future(drops.watch(adapter, writer, [approvals.send_kept]))
+            task = asyncio.ensure_future(drops.watch(adapter, writer, [
+                lambda adapter: approvals.send_kept(adapter, writer, sent)]))
             await asyncio.sleep(0.05)
             self.assertEqual(written, [])        # no Home yet: it waits
             adapter._routines.home_channel = "home-1"
@@ -261,8 +312,27 @@ class OutsideAConversation(unittest.TestCase):
             asyncio.run(run())
         [message] = written
         self.assertEqual(message["conversation"], "home-1")
-        adapter._outbox.put.assert_called_once_with(message)
-        self.assertEqual(self.kept(), [])
+        self.assertEqual(sent, {message["id"]})
+        self.assertEqual(len(self.kept()), 1)
+
+    def test_next_turn_gets_a_wait_notice_only_if_the_tool_did_not_already_give_one(self):
+        ctx = self.register()
+        after = next(c.args[1] for c in ctx.register_hook.call_args_list if c.args[0] == "post_tool_call")
+        context = next(c.args[1] for c in ctx.register_hook.call_args_list if c.args[0] == "pre_llm_call")
+        answer = self.tool(ctx, {"kind": "write", "target": "/w/explicit"})
+        self.assertIn("Do not retry", answer["message"])
+        after(tool_name="write_file", args={"path": "/w/automatic"}, result={"error": "Permission denied"})
+        socket = str(self.dir / "designer.sock")
+        sent = approvals.pending_drops(socket, "home-1", set())
+        self.assertEqual(len(sent), 2)
+        for message in sent:
+            approvals.answer_kept(socket, protocol.ack(message["id"]))
+            approvals.answer_kept(socket, protocol.ack(message["id"]))
+        notice = context()["context"]
+        self.assertEqual(notice.count("The bridge accepted the sandbox access request for consideration."), 1)
+        self.assertIn("/w/automatic", notice)
+        self.assertNotIn("/w/explicit", notice)
+        self.assertNotIn("/w/automatic", context()["context"])
 
     def test_a_routine_in_the_gateway_goes_straight_to_the_agents_home(self):
         import asyncio

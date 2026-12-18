@@ -105,7 +105,7 @@ ENCLOS_OPENCLAW_PACKAGE=/path/to/openclaw \
 
 Without this variable, native-package tests explicitly skip. Standard transport,
 protocol, routing, files and authority tests still run. CI runs the native SDK
-suite against both the tested release (2026.12.10) and retained minimum
+suite against both the tested release (2026.12.13) and retained minimum
 (2026.11.5) in separate matrix legs on Linux and macOS. SDK tests exercise
 selected interfaces. Source contracts cited for 2026.11.5 remain unverified for
 later releases. See the loader fixture results below. Live Gateway loading
@@ -120,13 +120,13 @@ ENCLOS_OPENCLAW_EXPECTED_VERSION=2026.12.10 \
 ```
 
 The override must be a nonempty release version and must exactly match the
-installed package. Without it, the expectation is `TESTED_OPENCLAW` (2026.12.10).
+installed package. Without it, the expectation is the current `TESTED_OPENCLAW` (2026.12.13).
 The exact match catches cases where the package under test differs from the
 requested release. For a manual SDK run against the retained minimum, set
 `ENCLOS_OPENCLAW_EXPECTED_VERSION=2026.11.5` and point
 `ENCLOS_OPENCLAW_PACKAGE` at that release. The override applies only to tests.
 
-### Current OpenClaw 2026.12.10 checked-release record
+### Historical OpenClaw 2026.12.10 checked-release record
 
 On 2026-12-12, `org-runtime-check openclaw latest --enclos <worktree>` passed
 against OpenClaw 2026.12.10 on Linux with enclos `f70f8b304d2f` plus the

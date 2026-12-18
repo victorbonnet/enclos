@@ -9,7 +9,7 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 use std::process::{Child, ExitStatus};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -32,6 +32,7 @@ use crate::model::plan::{Confirm, Plan, Planned};
 use crate::model::sandbox::{SandboxName, SandboxState};
 use crate::model::session::{Member, ProcessRef, SessionId, SessionRecord};
 use crate::runtime::SandboxCommand;
+use crate::signals::Held;
 use crate::state::{StateError, StateLock, StateStore, Wait};
 
 /// How a session ended.
@@ -297,6 +298,9 @@ impl Engine {
         ) -> Result<()>,
         spawned: &mut bool,
     ) -> Result<(SessionEnd, bool)> {
+        // First, so dropped last: a signal that would end the bridge waits
+        // from before the program starts until the session's end is recorded.
+        let _held = Held::new();
         let (command, reads) = command.into_parts();
         let summary = |started: &Started<KeepWaiting>| format!("session {}", started.session.id);
         let me = std::process::id();
@@ -1325,41 +1329,10 @@ impl UpdateLog {
     }
 }
 
-pub(super) struct KeepWaiting(Vec<(Signal, Arc<AtomicBool>, signal_hook::SigId)>);
-
-/// How many [`KeepWaiting`] this process holds.
-static KEPT_WAITING: AtomicUsize = AtomicUsize::new(0);
-/// How long a session told to end by [`end_when_told`]'s signal may take.
-const SESSION_END_WAIT: Duration = Duration::from_secs(8);
-
-/// Makes this process end on TERM, and on Ctrl-C in a terminal, for as long
-/// as it runs: the handlers of a session it waited for stay installed and do
-/// nothing ([`KeepWaiting`]), so a program that goes on after one, as the
-/// bridge does after reading usage, would ignore both. A session it waits
-/// for, which hears the signal too, gets a moment to end and be recorded.
-pub fn end_when_told() -> std::io::Result<()> {
-    use std::io::IsTerminal as _;
-    // Elsewhere INT may be ignored on purpose, as by a shell for a job it
-    // runs in the background.
-    let int = std::io::stdin().is_terminal().then_some(SIGINT);
-    let mut signals = signal_hook::iterator::Signals::new([SIGTERM].into_iter().chain(int))?;
-    std::thread::Builder::new()
-        .name("signals".into())
-        .spawn(move || {
-            for number in signals.forever() {
-                let told = Instant::now();
-                let waits = || KEPT_WAITING.load(Ordering::Relaxed) > 0;
-                if waits() {
-                    while waits() && told.elapsed() < SESSION_END_WAIT {
-                        std::thread::sleep(EXIT_POLL);
-                    }
-                    // Its end is recorded after it is waited for.
-                    std::thread::sleep(Duration::from_millis(500));
-                }
-                let _ = signal_hook::low_level::emulate_default_handler(number);
-            }
-        })?;
-    Ok(())
+pub(crate) struct KeepWaiting {
+    caught: Vec<(Signal, Arc<AtomicBool>, signal_hook::SigId)>,
+    /// Dropped after `caught` is unregistered: it may end the process.
+    _held: Held,
 }
 
 /// Ends this process when dropped, as the signal it holds would by
@@ -1389,13 +1362,15 @@ impl Drop for ThenEnd {
 }
 
 impl KeepWaiting {
-    pub(super) fn new() -> Result<Self> {
+    pub(crate) fn new() -> Result<Self> {
         let caught = [
             (SIGINT, Signal::Int),
             (SIGQUIT, Signal::Quit),
             (SIGHUP, Signal::Hup),
             (SIGTERM, Signal::Term),
         ];
+        // Before any is caught: from here, one that would end the bridge waits.
+        let held = Held::new();
         let mut handled = Vec::new();
         for (number, signal) in caught {
             let flag = Arc::new(AtomicBool::new(false));
@@ -1406,13 +1381,22 @@ impl KeepWaiting {
             })?;
             handled.push((signal, flag, id));
         }
-        KEPT_WAITING.fetch_add(1, Ordering::Relaxed);
-        Ok(KeepWaiting(handled))
+        // One that came while the program was being started, before these
+        // handlers: the session hears it all the same.
+        for ((number, _), (_, flag, _)) in caught.iter().zip(&handled) {
+            if crate::signals::came(*number) {
+                flag.store(true, Ordering::Relaxed);
+            }
+        }
+        Ok(KeepWaiting {
+            caught: handled,
+            _held: held,
+        })
     }
 
     /// The signals this process received since the last call.
-    fn received(&self) -> Vec<Signal> {
-        self.0
+    pub(super) fn received(&self) -> Vec<Signal> {
+        self.caught
             .iter()
             .filter(|(_, flag, _)| flag.swap(false, Ordering::Relaxed))
             .map(|(signal, ..)| *signal)
@@ -1422,9 +1406,8 @@ impl KeepWaiting {
 
 impl Drop for KeepWaiting {
     fn drop(&mut self) {
-        for (_, _, id) in self.0.drain(..) {
+        for (_, _, id) in self.caught.drain(..) {
             signal_hook::low_level::unregister(id);
         }
-        KEPT_WAITING.fetch_sub(1, Ordering::Relaxed);
     }
 }

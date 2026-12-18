@@ -162,22 +162,47 @@ pub fn run(engine: &Engine, by: &Actor, confirm: Confirm, args: AppArgs) -> Resu
         AppVerb::Start { listen } => start(engine, by, listen),
         AppVerb::Stop => stop(engine, by),
         AppVerb::Serve { listen } => serve(engine, listen.port, listen.transport),
-        AppVerb::Pair { url, transport } => pair(engine, by, url, transport),
+        AppVerb::Pair { url, transport } => pair(engine, by, url, transport, confirm),
         AppVerb::Devices => devices(engine, false),
         AppVerb::Status => devices(engine, true),
-        AppVerb::Unpair { device } => unpair(engine, by, &device),
-        AppVerb::Host { person } => host(engine, by, person),
+        AppVerb::Unpair { device } => unpair(engine, by, &device, confirm),
+        AppVerb::Host { person } => host(engine, by, person, confirm),
         AppVerb::Log { lines } => log(engine, lines),
         AppVerb::Push {
             verb: PushVerb::Key { file },
-        } => push_key(engine, by, &file),
+        } => push_key(engine, by, &file, confirm),
         AppVerb::Push {
             verb: PushVerb::Off,
-        } => push_off(engine, by),
+        } => push_off(engine, by, confirm),
     }
 }
 
-fn push_key(engine: &Engine, by: &Actor, file: &std::path::Path) -> Result<u8> {
+/// Holds a mutating `app` verb to the global confirmation flags once its
+/// validation has run, as the engine holds its own changes (design §10):
+/// an invalid request fails with its own error before this is reached, and
+/// a verb with nothing to change does not reach it either. `--dry-run`
+/// shows what would change and changes nothing (returns false); a plain
+/// run refuses, naming the change, until `--yes` makes it (returns
+/// true) — enclos never prompts. `what` names the change as the refusal
+/// reads it ("{what} needs confirmation"), a gerund; `change` is the same
+/// change as the plan reads it ("Would {change}."), a bare infinitive.
+fn hold(confirm: Confirm, what: &str, change: &str) -> Result<bool> {
+    match confirm {
+        Confirm::Yes => Ok(true),
+        Confirm::Ask => Err(Error::NeedsConfirmation {
+            what: what.to_owned(),
+        }),
+        Confirm::DryRun => {
+            output::show_plan(&Plan {
+                changes: vec![change.to_owned()],
+                ..Plan::default()
+            });
+            Ok(false)
+        }
+    }
+}
+
+fn push_key(engine: &Engine, by: &Actor, file: &std::path::Path, confirm: Confirm) -> Result<u8> {
     use enclos::bridge::push;
     let json = push::read_bounded(file)
         .map_err(|e| failed(format!("cannot read {}: {e}", file.display())))?;
@@ -186,6 +211,21 @@ fn push_key(engine: &Engine, by: &Actor, file: &std::path::Path) -> Result<u8> {
         .map_err(|e| failed(format!("{} cannot be used: {e}", file.display())))?
         .project()
         .to_owned();
+    // Validation first: a file that is no key fails with its own error,
+    // not with a refusal to confirm.
+    if !hold(
+        confirm,
+        &format!(
+            "giving the bridge the push key in {}, for project {project}",
+            file.display()
+        ),
+        &format!(
+            "give the bridge the push key in {}, for project {project}",
+            file.display()
+        ),
+    )? {
+        return Ok(exit::OK);
+    }
     let key = engine.app_access(
         by,
         "app push key",
@@ -213,8 +253,25 @@ fn push_key(engine: &Engine, by: &Actor, file: &std::path::Path) -> Result<u8> {
     Ok(exit::OK)
 }
 
-fn push_off(engine: &Engine, by: &Actor) -> Result<u8> {
+fn push_off(engine: &Engine, by: &Actor, confirm: Confirm) -> Result<u8> {
     let path = engine.app_push_key_path();
+    // A key to remove is a change, held to the confirmation flags; with no
+    // key there is nothing to change, so no confirmation is asked, as the
+    // engine's own commands hold only their changes.
+    if path.exists()
+        && !hold(
+            confirm,
+            "removing the bridge's push key, so it sends no push from now on",
+            "remove the bridge's push key, so it sends no push from now on",
+        )?
+    {
+        return Ok(exit::OK);
+    }
+    // With no key and --dry-run nothing would change: say so without
+    // writing even the audit entry.
+    if !path.exists() && confirm == Confirm::DryRun {
+        return Ok(report_push_off(false));
+    }
     let removed = engine.app_access(
         by,
         "app push off",
@@ -230,12 +287,16 @@ fn push_off(engine: &Engine, by: &Actor) -> Result<u8> {
             Ok(removed)
         },
     )?;
+    Ok(report_push_off(removed))
+}
+
+fn report_push_off(removed: bool) -> u8 {
     match output::json() {
         true => output::emit(&json!({"push": "off", "removed": removed})),
         false if removed => println!("Push off: the bridge sends no push from now on."),
         false => println!("Push was off already: the bridge has no push key."),
     }
-    Ok(exit::OK)
+    exit::OK
 }
 
 /// Forgets why each device's last push failed, once the key it failed with
@@ -356,6 +417,10 @@ fn reach(transport: Transport, port: u16) -> String {
 }
 
 fn serve(engine: &Engine, port: u16, transport: Transport) -> Result<u8> {
+    // The bridge runs sessions (a model saved, a check), each of which
+    // catches signals for good: without this, it would end only by KILL.
+    enclos::signals::end_when_free()
+        .map_err(|e| failed(format!("the bridge cannot be told to stop: {e}")))?;
     let key = bridge_keypair(&engine.app_key_path())
         .map_err(|e| failed(format!("cannot read or make the bridge's key: {e}")))?;
     let approvals = approval_key(&engine.app_approval_key_path()).map_err(|e| {
@@ -363,12 +428,21 @@ fn serve(engine: &Engine, port: u16, transport: Transport) -> Result<u8> {
             "cannot read or make the bridge's key for runtime approvals: {e}"
         ))
     })?;
-    enclos::engine::end_when_told()
-        .map_err(|e| failed(format!("cannot listen for signals: {e}")))?;
+    // Opened before the bridge says it listens, let alone that it is ready:
+    // without its database it serves nobody, and run as a service it exits
+    // with an error, for the service manager to start it again.
+    let store = Store::open(&engine.app_store_path()).map_err(|e| {
+        failed(format!(
+            "the bridge cannot serve: cannot open its database, {}: {e}",
+            engine.app_store_path().display()
+        ))
+    })?;
+    let turn = engine.serve_alone(port, &transport.to_string())?;
     // Before the tokens and the transport's settings are read, which can
     // take long: what calls meanwhile waits to be accepted.
     let listener = std::net::TcpListener::bind(("127.0.0.1", port))
         .map_err(|e| failed(format!("the bridge cannot listen on 127.0.0.1:{port}: {e}")))?;
+    turn.listening()?;
     // Read again while the bridge runs, as enclos's state changes.
     let watch = AgentWatch::start(AgentSource::of_state(engine.app_layout())).map_err(failed)?;
     // A port open to the internet is said by the bridge as it closes.
@@ -382,7 +456,8 @@ fn serve(engine: &Engine, port: u16, transport: Transport) -> Result<u8> {
     }
     // The name each push carries, which the preview is bound to: the one
     // `app pair` gives the host when it reads the address from the transport.
-    let host = push_host(engine, transport);
+    let host = push_host(&store, transport);
+    drop(store);
     if host == FALLBACK_HOST {
         eprintln!(
             "Pushes call this host `{FALLBACK_HOST}`: the bridge's address could not be read from {transport} as it started, nor before. Previews still open on paired devices."
@@ -400,6 +475,7 @@ fn serve(engine: &Engine, port: u16, transport: Transport) -> Result<u8> {
             "cannot locate enclos for runtime installation: {e}"
         ))
     })?;
+    turn.ready()?;
     server::serve(
         transport,
         listener,
@@ -440,16 +516,18 @@ const FALLBACK_HOST: &str = "host";
 
 /// The host's name from the transport's address, else the one last read: a
 /// bridge started at login can come before its transport answers.
-fn push_host(engine: &Engine, transport: Transport) -> String {
-    let read = transport
-        .address()
-        .map(|address| link_host(&address))
-        .filter(|host| host != FALLBACK_HOST);
-    let store = Store::open(&engine.app_store_path());
-    if let (Some(host), Ok(store)) = (&read, &store) {
+fn push_host(store: &Store, transport: Transport) -> String {
+    push_host_from(store, transport.address())
+}
+
+/// [`push_host`] for the address the transport gave, if any.
+fn push_host_from(store: &Store, address: Option<String>) -> String {
+    // A name read, even `host`, is not the fallback: only no name is.
+    let read = address.as_deref().and_then(read_host);
+    if let Some(host) = &read {
         let _ = store.keep_host_name(host);
     }
-    read.or_else(|| store.ok()?.host_name().ok()?)
+    read.or_else(|| store.host_name().ok().flatten())
         .unwrap_or_else(|| FALLBACK_HOST.to_owned())
 }
 
@@ -457,21 +535,41 @@ fn push_host(engine: &Engine, transport: Transport) -> String {
 /// label of its address, without the port or path that may follow, when it
 /// is one a link can hold (`pairing::host_name`), else [`FALLBACK_HOST`].
 fn link_host(url: &str) -> String {
+    read_host(url).unwrap_or_else(|| FALLBACK_HOST.to_owned())
+}
+
+/// The first label of the address at `url` when it is one a link can hold,
+/// else none.
+fn read_host(url: &str) -> Option<String> {
     url.trim_start_matches("https://")
         .split(['.', ':', '/'])
         .next()
         .filter(|label| enclos_protocol::pairing::host_name(label))
-        .unwrap_or(FALLBACK_HOST)
-        .to_owned()
+        .map(str::to_owned)
 }
 
-fn pair(engine: &Engine, by: &Actor, url: Option<String>, transport: Transport) -> Result<u8> {
+fn pair(
+    engine: &Engine,
+    by: &Actor,
+    url: Option<String>,
+    transport: Transport,
+    confirm: Confirm,
+) -> Result<u8> {
     let url = url.or_else(|| transport.address()).ok_or_else(|| {
         failed(format!(
             "cannot read the bridge's address from {transport}: give it with --url {}",
             transport.address_form()
         ))
     })?;
+    // Validation first: an address that cannot be read fails with its own
+    // error, before anything is written or confirmed.
+    if !hold(
+        confirm,
+        "pairing a device with the bridge: recording a one-time code and showing its link",
+        "pair a device with the bridge: record a one-time code and show its link",
+    )? {
+        return Ok(exit::OK);
+    }
     let key = bridge_keypair(&engine.app_key_path())
         .map_err(|e| failed(format!("cannot read or make the bridge's key: {e}")))?;
     let store = open_store(engine)?;
@@ -618,9 +716,10 @@ fn pair(engine: &Engine, by: &Actor, url: Option<String>, transport: Transport) 
     Ok(exit::OK)
 }
 
-fn host(engine: &Engine, by: &Actor, person: Option<String>) -> Result<u8> {
+fn host(engine: &Engine, by: &Actor, person: Option<String>, confirm: Confirm) -> Result<u8> {
     let store = open_store(engine)?;
     let Some(person) = person else {
+        // With no person, `app host` only shows the current one: a read.
         let host = store.host_person().map_err(|e| failed(e.to_string()))?;
         match (output::json(), host) {
             (true, host) => output::emit(&json!({"host_person": host})),
@@ -639,6 +738,15 @@ fn host(engine: &Engine, by: &Actor, person: Option<String>) -> Result<u8> {
             "{} has no paired device: `enclos app devices` lists who has",
             shown(&person)
         )));
+    }
+    // Validation first: a person with no paired device fails with its own
+    // error, not with a refusal to confirm.
+    if !hold(
+        confirm,
+        &format!("making {} the host's person", shown(&person)),
+        &format!("make {} the host's person", shown(&person)),
+    )? {
+        return Ok(exit::OK);
     }
     engine.app_access(
         by,
@@ -790,9 +898,24 @@ fn devices(engine: &Engine, status: bool) -> Result<u8> {
     Ok(exit::OK)
 }
 
-fn unpair(engine: &Engine, by: &Actor, device: &str) -> Result<u8> {
+fn unpair(engine: &Engine, by: &Actor, device: &str, confirm: Confirm) -> Result<u8> {
     let store = open_store(engine)?;
-    let person = store.device(device).ok().flatten().map(|d| d.person);
+    // Validation first: a device that is not paired fails with its own
+    // error, not with a refusal to confirm.
+    let found = store.device(device).map_err(|e| failed(e.to_string()))?;
+    let Some(found) = found else {
+        return Err(failed(format!(
+            "no paired device {device}: `enclos app devices` lists them"
+        )));
+    };
+    let person = Some(found.person);
+    if !hold(
+        confirm,
+        &format!("unpairing device {device}, which can then no longer connect"),
+        &format!("unpair device {device}, which can then no longer connect"),
+    )? {
+        return Ok(exit::OK);
+    }
     // A connected device's session ends once its row is gone: the bridge
     // looks for it before each message
     engine.app_access(
@@ -960,10 +1083,14 @@ fn chat(
             .and_then(|id| MessageId::new(id).ok())
             .ok_or_else(|| failed("cannot make a message id".to_owned()))?;
         let whole = ConversationMessage {
+            heard: None,
+            voice: None,
+            spoken: false,
             suggested_replies: Vec::new(),
             question: None,
             held_task: None,
             task_event: None,
+            routine: None,
             conversation: conversation.clone(),
             agent: format!("{sandbox}/{agent}"),
             from: person.to_string(),
@@ -1005,6 +1132,7 @@ fn chat(
 /// buttons alone (ADR 0060).
 fn typed_message(conversation: &ConversationId, person: &Person, text: &str) -> FromBridge {
     FromBridge::MessageIn {
+        spoken: false,
         conversation: conversation.clone(),
         person: person.clone(),
         text: text.to_owned(),
@@ -1090,10 +1218,14 @@ fn read_agent(
                 &server::pieces(
                     &message.id,
                     &ConversationMessage {
+                        heard: None,
+                        voice: None,
+                        spoken: false,
                         suggested_replies: Vec::new(),
                         question: None,
                         held_task: None,
                         task_event: None,
+                        routine: None,
                         conversation: conversation.clone(),
                         agent: format!("{sandbox}/{agent}"),
                         from: "agent".to_owned(),
@@ -1195,6 +1327,40 @@ mod tests {
         assert_eq!(link_host(&longest), "m".repeat(63));
     }
 
+    /// A push carries the host name read from the transport's address, even
+    /// when that name is `host`, and keeps it; the name last read stands in
+    /// only when the address is missing or starts with no name a link holds.
+    #[test]
+    fn a_pushs_host_is_the_one_read_now_else_the_one_kept() {
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::open(&folder.path().join("app.db")).unwrap();
+        // Nothing read, nothing kept: the fallback.
+        assert_eq!(push_host_from(&store, None), FALLBACK_HOST);
+        assert_eq!(
+            push_host_from(&store, Some("https://".into())),
+            FALLBACK_HOST
+        );
+        assert_eq!(store.host_name().unwrap(), None);
+        // A name read is kept.
+        assert_eq!(
+            push_host_from(&store, Some("https://laptop.tail.ts.net".into())),
+            "laptop"
+        );
+        assert_eq!(store.host_name().unwrap().as_deref(), Some("laptop"));
+        // No address, or one with no name a link holds: the one kept.
+        assert_eq!(push_host_from(&store, None), "laptop");
+        assert_eq!(push_host_from(&store, Some("https://".into())), "laptop");
+        let long = format!("https://{}.tail.ts.net", "m".repeat(64));
+        assert_eq!(push_host_from(&store, Some(long)), "laptop");
+        assert_eq!(store.host_name().unwrap().as_deref(), Some("laptop"));
+        // A valid name that happens to be `host` replaces the one kept.
+        assert_eq!(
+            push_host_from(&store, Some("https://host.example".into())),
+            "host"
+        );
+        assert_eq!(store.host_name().unwrap().as_deref(), Some("host"));
+    }
+
     /// A stand-in plugin: answers the hello, sends `messages`, and closes
     /// once each is acknowledged; the acknowledged ids come back.
     fn plugin_sending(
@@ -1230,6 +1396,7 @@ mod tests {
                 send(
                     id,
                     FromPlugin::MessageOut {
+                        spoken: false,
                         suggested_replies: Vec::new(),
                         conversation: ConversationId::new(*conversation).unwrap(),
                         text: (*text).into(),
@@ -1237,6 +1404,7 @@ mod tests {
                         reply_to: None,
                         attachments: vec![],
                         task_event: None,
+                        routine: None,
                     },
                 );
             }
@@ -1340,6 +1508,7 @@ mod tests {
             assert_eq!(
                 typed_message(&conversation, &person, text),
                 FromBridge::MessageIn {
+                    spoken: false,
                     conversation: conversation.clone(),
                     person: person.clone(),
                     text: text.into(),
@@ -1378,5 +1547,20 @@ mod tests {
         assert!(!shown.chars().any(char::is_control), "{shown}");
         assert!(shown.contains("phone\\u{1b}[2J"), "{shown}");
         assert!(shown.contains("confirmed as x\\n1970-01-01"), "{shown}");
+    }
+
+    /// The hold a mutating verb takes once its validation has run, as the
+    /// other commands hold their changes: `--yes` proceeds, a plain run
+    /// refuses naming the change, and `--dry-run` shows the plan and
+    /// proceeds no further.
+    #[test]
+    fn a_mutating_verb_honors_the_confirmation_flags() {
+        assert!(hold(Confirm::Yes, "changing something", "change something").unwrap());
+        let refused = hold(Confirm::Ask, "changing something", "change something").unwrap_err();
+        match &refused {
+            Error::NeedsConfirmation { what } => assert_eq!(what, "changing something"),
+            other => panic!("not a refusal to confirm: {other:?}"),
+        }
+        assert!(!hold(Confirm::DryRun, "changing something", "change something").unwrap());
     }
 }

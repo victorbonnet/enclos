@@ -5,7 +5,8 @@
 //! does replaces one that answers: its network namespace holds the sandbox's
 //! open sessions and services, and a new one would split them.
 
-use std::fs::File;
+use std::fs::{File, OpenOptions, TryLockError};
+use std::os::unix::fs::OpenOptionsExt;
 use std::process::ExitStatus;
 use std::time::{Duration, Instant};
 
@@ -13,6 +14,7 @@ use super::Engine;
 use super::service::{PROXY_WAIT, Unit};
 use crate::backend::{HeldNamespace, NamespaceHolder};
 use crate::error::{Error, Result};
+use crate::layout::LayoutError;
 use crate::model::sandbox::{BackendKind, SandboxName, SandboxRecord};
 use crate::service::ServiceLabel;
 
@@ -639,9 +641,49 @@ impl Engine {
                 source,
             })?;
         let ctx = self.sandbox_context(name, record.proxy_port);
+        // One namespace holder per sandbox (ADR 0039): the lock is taken
+        // before its sockets are probed or bound and held until the holder
+        // ends, where the connect probe in `bound_socket` alone cannot see
+        // a holder bound but not yet listening — a second `holder run` in
+        // that window would remove the first one's sockets, bind its own,
+        // and split the sandbox's sessions between two network namespaces.
+        let _lock = self.hold_holder_lock(name)?;
         holder
             .run(&ctx, stderr)
             .map_err(|e| Error::Holder { why: e.to_string() })
+    }
+
+    /// The lock only the sandbox's running namespace holder holds, taken by
+    /// `holder run` before its sockets are probed or bound and held for the
+    /// holder's whole life: it keeps a second `holder run` — started by hand
+    /// or by the service manager while one lives — off the first one's
+    /// sockets, as `hold_proxy_lock` in `super::net` does for a proxy that
+    /// holds no port.
+    pub(super) fn hold_holder_lock(&self, name: &SandboxName) -> Result<File> {
+        let path = self.layout.holder_lock(name.as_str());
+        let io = |source| LayoutError::Io {
+            path: path.clone(),
+            source,
+        };
+        self.layout
+            .create_proxy_socket_dir(name.as_str())
+            .map_err(io)?;
+        let file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&path)
+            .map_err(io)?;
+        match file.try_lock() {
+            Ok(()) => Ok(file),
+            Err(TryLockError::WouldBlock) => Err(Error::Holder {
+                why: format!(
+                    "a namespace holder already runs for sandbox {name}: a second one would split the sandbox's sessions between two network namespaces"
+                ),
+            }),
+            Err(TryLockError::Error(e)) => Err(io(e).into()),
+        }
     }
 }
 

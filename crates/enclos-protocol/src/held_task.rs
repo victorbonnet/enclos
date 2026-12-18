@@ -45,6 +45,24 @@ pub const MAX_ANSWER_TEXT_CHARS: usize = 2_000;
 pub const ANSWERED_IN_CONVERSATION: &str = "Answered in the conversation.";
 /// What an answered card says when the person asked the agent to look.
 pub const ASKED_THE_AGENT: &str = "Asked the agent to look into it.";
+pub const MAX_HELD_ATTACHMENTS: usize = 4;
+pub const FILES_UNAVAILABLE: &str = "Files cannot be shown with this question.";
+
+/// A full snapshot replacing the ask of one previously observed hold.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldTaskAttachmentSnapshot {
+    pub base_revision: u64,
+    pub task: HeldTaskId,
+    pub files: Vec<HeldTaskFile>,
+    pub snapshot: HoldSnapshot,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum HeldTaskFile {
+    Ready(crate::plugin::OutAttachment),
+    Unavailable,
+}
 
 /// What the agent that started a held task wrote for the person when it
 /// handed the hold to them (ADR 0073): the card shows it first,
@@ -73,6 +91,9 @@ pub struct HeldTaskAsk {
     /// again. Only on the plugin leg.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asked: Option<i64>,
+    /// Bridge-assigned files. Plugin reports cannot supply these IDs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<crate::device::Attachment>,
 }
 
 impl HeldTaskAsk {
@@ -104,11 +125,12 @@ impl HeldTaskAsk {
         }
         Some(Self {
             decision,
-            blocked: cut(&visible::stripped(&self.blocked, true), MAX_BLOCKED_CHARS),
+            blocked: normalize_blocked(&self.blocked),
             choices,
             recommended,
             settled: self.settled,
             asked: self.asked,
+            attachments: self.attachments,
         })
     }
 
@@ -122,16 +144,23 @@ impl HeldTaskAsk {
         }
     }
 
-    /// The same question, whether or not the agent says it was answered:
-    /// what tells an agent asking again from a mere `settled`.
-    pub fn same_question(&self, other: &Self) -> bool {
-        Self {
-            settled: false,
-            ..self.clone()
-        } == Self {
-            settled: false,
-            ..other.clone()
+    /// Keep a full warning line within the legacy blocked-text limit.
+    pub fn hide_attachments(&mut self) {
+        if self.attachments.is_empty() {
+            return;
         }
+        self.attachments.clear();
+        self.blocked = blocked_with_warning(&self.blocked);
+    }
+
+    /// Compare the producer's question independently of settlement and
+    /// bridge-assigned file IDs. A replacement has a new `asked` value.
+    pub fn same_question(&self, other: &Self) -> bool {
+        self.decision == other.decision
+            && self.blocked == other.blocked
+            && self.choices == other.choices
+            && self.recommended == other.recommended
+            && self.asked == other.asked
     }
 
     /// The ask as readable text, for a history message and an older app.
@@ -150,6 +179,54 @@ impl HeldTaskAsk {
         text.push_str(&format!("\nHeld task: {title}"));
         text
     }
+}
+
+fn normalize_blocked(text: &str) -> String {
+    let text = visible::stripped(text, true);
+    if text.lines().any(|line| line.trim() == FILES_UNAVAILABLE) {
+        blocked_with_warning(&text)
+    } else {
+        cut(&text, MAX_BLOCKED_CHARS)
+    }
+}
+
+fn blocked_with_warning(text: &str) -> String {
+    let text = text
+        .lines()
+        .filter(|line| line.trim() != FILES_UNAVAILABLE)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let kept = cut(
+        &text,
+        MAX_BLOCKED_CHARS - FILES_UNAVAILABLE.chars().count() - 1,
+    );
+    if kept.is_empty() {
+        FILES_UNAVAILABLE.into()
+    } else {
+        format!("{FILES_UNAVAILABLE}\n{kept}")
+    }
+}
+
+#[test]
+fn held_attachment_warning_survives_normalization_and_text_projection() {
+    let ask = HeldTaskAsk {
+        decision: "Choose an option".into(),
+        blocked: format!(
+            "{}\n{FILES_UNAVAILABLE}",
+            "é\u{200b}".repeat(MAX_BLOCKED_CHARS)
+        ),
+        choices: vec!["First".into(), "Second".into()],
+        recommended: Some(1),
+        settled: false,
+        asked: None,
+        attachments: vec![],
+    }
+    .normalized()
+    .unwrap();
+    assert_eq!(ask.blocked.lines().next(), Some(FILES_UNAVAILABLE));
+    assert_eq!(ask.blocked.chars().count(), MAX_BLOCKED_CHARS);
+    assert_eq!(ask.clone().normalized(), Some(ask.clone()));
+    assert!(ask.text("Task").contains("\n2. Second (recommended)"));
 }
 
 /// A person's answer to a held card (`held_task.answer`, ADR 0073).
@@ -501,7 +578,15 @@ pub fn check_snapshot(tasks: &[HeldTask]) -> Result<(), String> {
 /// unchecked or uncut.
 pub fn accept(tasks: Vec<HeldTask>) -> Result<Vec<HeldTask>, String> {
     check_snapshot(&tasks)?;
-    Ok(tasks.into_iter().map(HeldTask::normalized).collect())
+    Ok(tasks
+        .into_iter()
+        .map(|mut task| {
+            if let Some(ask) = &mut task.ask {
+                ask.attachments.clear();
+            }
+            task.normalized()
+        })
+        .collect())
 }
 
 /// Where a card is. `held` is the only state eligible for a Resume, and
@@ -1034,6 +1119,7 @@ mod tests {
                     recommended: Some(u32::MAX),
                     settled: false,
                     asked: None,
+                    attachments: vec![],
                 }),
                 answer: Some(wide(MAX_ANSWER_CHARS)),
                 state: HeldTaskState::Released,
@@ -1065,6 +1151,7 @@ mod tests {
             recommended,
             settled: false,
             asked: None,
+            attachments: vec![],
         }
     }
 
@@ -1135,6 +1222,7 @@ mod tests {
         // Asked again in the same words: another question.
         assert!(!asked.same_question(&HeldTaskAsk {
             asked: Some(2),
+            attachments: vec![],
             ..asked.clone()
         }));
         assert!(!asked.same_question(&ask(&["A", "C"], Some(0))));
