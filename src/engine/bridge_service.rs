@@ -22,6 +22,8 @@ const LISTEN_WAIT: Duration = Duration::from_secs(30);
 const LISTEN_POLL: Duration = Duration::from_millis(100);
 /// How long the port of a bridge just stopped may take to be free.
 const FREE_WAIT: Duration = Duration::from_secs(5);
+/// How long a bridge's lock may look held after the bridge ended.
+const LOCK_WAIT: Duration = Duration::from_millis(500);
 /// How long the service manager waits for the bridge to end before it
 /// kills it: it ends at once when told to, or once a session it waits for
 /// has ended (`signals::end_when_free`).
@@ -498,12 +500,25 @@ impl Engine {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(io(e).into()),
         };
-        match file.try_lock_shared() {
-            Ok(()) => Ok(None),
-            Err(TryLockError::WouldBlock) => self.read_serving().map(Some).ok_or_else(|| {
+        // A bridge holds it for as long as it runs. For an instant after one
+        // ended, so may a program it was starting, or another thread of this
+        // process is: a child holds its parent's open files until it runs
+        // its own program.
+        let mut held = None;
+        let free = within(LOCK_WAIT, || match file.try_lock_shared() {
+            Ok(()) => true,
+            Err(TryLockError::WouldBlock) => false,
+            Err(TryLockError::Error(e)) => {
+                held = Some(e);
+                true
+            }
+        });
+        match (free, held) {
+            (_, Some(e)) => Err(io(e).into()),
+            (true, None) => Ok(None),
+            (false, None) => self.read_serving().map(Some).ok_or_else(|| {
                 failed("a bridge of this install is starting: try again in a moment".into())
             }),
-            Err(TryLockError::Error(e)) => Err(io(e).into()),
         }
     }
 
@@ -615,7 +630,7 @@ fn port_is_free(port: u16) -> bool {
 }
 
 /// Whether `done` says so within `wait`, asked at least once.
-fn within(wait: Duration, done: impl Fn() -> bool) -> bool {
+fn within(wait: Duration, mut done: impl FnMut() -> bool) -> bool {
     let deadline = Instant::now() + wait;
     loop {
         if done() {
