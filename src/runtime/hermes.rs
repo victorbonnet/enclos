@@ -502,7 +502,7 @@ impl RuntimeAdapter for Hermes {
         let mut words: Vec<OsString> = vec![
             "/bin/sh".into(),
             "-c".into(),
-            "python=python3; best=$(for c in \"$HOME\"/.hermes/tools/python-*/bin/python3; do [ -x \"$c\" ] || continue; printf '%s\\n' \"$c\"; done | awk -F/ '{v=$(NF-2); sub(/^python-/,\"\",v); split(v,a,\".\"); printf \"%010d.%010d.%010d %s\\n\", a[1], a[2], a[3], $0}' | sort | tail -1); [ -n \"$best\" ] && python=${best#* }; script=\"$1\"; shift; exec \"$python\" -I -c \"$script\" \"$@\" </dev/null >/dev/null 2>&1".into(),
+            "python=python3; best=$(for c in \"$HOME\"/.hermes/tools/python-*/bin/python3; do [ -x \"$c\" ] || continue; printf '%s\\n' \"$c\"; done | awk -F/ '{v=$(NF-2); sub(/^python-/,\"\",v); split(v,a,\".\"); printf \"%010d.%010d.%010d %s\\n\", a[1], a[2], a[3], $0}' | sort | tail -n 1); [ -n \"$best\" ] && python=${best#* }; script=\"$1\"; shift; exec \"$python\" -I -c \"$script\" \"$@\" </dev/null >/dev/null 2>&1".into(),
             "enclos-hermes-usage".into(),
             include_str!("hermes/usage.py").into(),
             report.as_os_str().to_owned(),

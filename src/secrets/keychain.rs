@@ -285,12 +285,15 @@ impl SecretStore for Keychain {
         if !out.status.success() {
             return Err(self.fail("read", secret, stderr(&out.stderr, out.status)));
         }
-        // The value comes back as hex; both it and its decoding are kept
-        // zeroized, and the text moves into `SecretValue`, which zeroizes
-        // itself on drop.
-        let text = Zeroizing::new(String::from_utf8_lossy(&out.stdout).into_owned());
+        // The value comes back as hex; the bytes, their decoding and the
+        // text are all kept zeroized, and the text moves into `SecretValue`,
+        // which zeroizes itself on drop. The UTF-8 checks borrow, so a
+        // failure holds no copy of the value.
+        let stdout = Zeroizing::new(out.stdout);
+        let hex = std::str::from_utf8(&stdout)
+            .map_err(|_| self.fail("read", secret, "its value was not stored by enclos"))?;
         let bytes = Zeroizing::new(
-            unhex(text.trim_end_matches('\n'))
+            unhex(hex.trim_end_matches('\n'))
                 .ok_or_else(|| self.fail("read", secret, "its value was not stored by enclos"))?,
         );
         let text = std::str::from_utf8(&bytes)

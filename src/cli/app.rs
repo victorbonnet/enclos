@@ -148,8 +148,10 @@ pub fn run(engine: &Engine, by: &Actor, confirm: Confirm, args: AppArgs) -> Resu
 /// a verb with nothing to change does not reach it either. `--dry-run`
 /// shows what would change and changes nothing (returns false); a plain
 /// run refuses, naming the change, until `--yes` makes it (returns
-/// true) — enclos never prompts.
-fn hold(confirm: Confirm, what: &str) -> Result<bool> {
+/// true) — enclos never prompts. `what` names the change as the refusal
+/// reads it ("{what} needs confirmation"), a gerund; `change` is the same
+/// change as the plan reads it ("Would {change}."), a bare infinitive.
+fn hold(confirm: Confirm, what: &str, change: &str) -> Result<bool> {
     match confirm {
         Confirm::Yes => Ok(true),
         Confirm::Ask => Err(Error::NeedsConfirmation {
@@ -157,7 +159,7 @@ fn hold(confirm: Confirm, what: &str) -> Result<bool> {
         }),
         Confirm::DryRun => {
             output::show_plan(&Plan {
-                changes: vec![what.to_owned()],
+                changes: vec![change.to_owned()],
                 ..Plan::default()
             });
             Ok(false)
@@ -180,6 +182,10 @@ fn push_key(engine: &Engine, by: &Actor, file: &std::path::Path, confirm: Confir
         confirm,
         &format!(
             "giving the bridge the push key in {}, for project {project}",
+            file.display()
+        ),
+        &format!(
+            "give the bridge the push key in {}, for project {project}",
             file.display()
         ),
     )? {
@@ -221,6 +227,7 @@ fn push_off(engine: &Engine, by: &Actor, confirm: Confirm) -> Result<u8> {
         && !hold(
             confirm,
             "removing the bridge's push key, so it sends no push from now on",
+            "remove the bridge's push key, so it sends no push from now on",
         )?
     {
         return Ok(exit::OK);
@@ -405,6 +412,7 @@ fn pair(
     if !hold(
         confirm,
         "pairing a device with the bridge: recording a one-time code and showing its link",
+        "pair a device with the bridge: record a one-time code and show its link",
     )? {
         return Ok(exit::OK);
     }
@@ -582,6 +590,7 @@ fn host(engine: &Engine, by: &Actor, person: Option<String>, confirm: Confirm) -
     if !hold(
         confirm,
         &format!("making {} the host's person", shown(&person)),
+        &format!("make {} the host's person", shown(&person)),
     )? {
         return Ok(exit::OK);
     }
@@ -742,6 +751,7 @@ fn unpair(engine: &Engine, by: &Actor, device: &str, confirm: Confirm) -> Result
     if !hold(
         confirm,
         &format!("unpairing device {device}, which can then no longer connect"),
+        &format!("unpair device {device}, which can then no longer connect"),
     )? {
         return Ok(exit::OK);
     }
@@ -1350,12 +1360,12 @@ mod tests {
     /// proceeds no further.
     #[test]
     fn a_mutating_verb_honors_the_confirmation_flags() {
-        assert!(hold(Confirm::Yes, "changing something").unwrap());
-        let refused = hold(Confirm::Ask, "changing something").unwrap_err();
+        assert!(hold(Confirm::Yes, "changing something", "change something").unwrap());
+        let refused = hold(Confirm::Ask, "changing something", "change something").unwrap_err();
         match &refused {
             Error::NeedsConfirmation { what } => assert_eq!(what, "changing something"),
             other => panic!("not a refusal to confirm: {other:?}"),
         }
-        assert!(!hold(Confirm::DryRun, "changing something").unwrap());
+        assert!(!hold(Confirm::DryRun, "changing something", "change something").unwrap());
     }
 }

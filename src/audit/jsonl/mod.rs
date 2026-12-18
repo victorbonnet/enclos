@@ -214,8 +214,19 @@ impl JsonlAuditLog {
             // The recovery may have rewritten the file; re-read its tail.
             *cached = None;
         }
-        let (seq, hash) = self.write_record(body, cached.as_ref())?;
-        *cached = self.file_tip(seq, hash);
+        // Taken before the write: a write that fails partway leaves no tip
+        // to trust, so the next append checks the whole chain again.
+        let tip = cached.take();
+        let (seq, hash, meta) = self.write_record(body, tip.as_ref())?;
+        *cached = Some(Tip {
+            seq,
+            hash,
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            mtime: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+        });
         Ok(seq)
     }
 
@@ -239,21 +250,6 @@ impl JsonlAuditLog {
         ) == (tip.dev, tip.ino, tip.len, tip.mtime, tip.mtime_nsec)
     }
 
-    /// The tip to cache after a write: the record just written, with the
-    /// file's identity, size and modification time as they are now.
-    fn file_tip(&self, seq: u64, hash: String) -> Option<Tip> {
-        let meta = std::fs::metadata(&self.path).ok()?;
-        Some(Tip {
-            seq,
-            hash,
-            dev: meta.dev(),
-            ino: meta.ino(),
-            len: meta.len(),
-            mtime: meta.mtime(),
-            mtime_nsec: meta.mtime_nsec(),
-        })
-    }
-
     /// Verifies every line, as `enclos audit verify` does, and fails on the
     /// first break. An incomplete last line and unfinished entries are not
     /// breaks. A missing file starts a new chain. This reads the whole file,
@@ -275,7 +271,15 @@ impl JsonlAuditLog {
     /// The last line's seq and hash come from `tip` when the caller holds a
     /// cached one it has checked, and are read from the file's end otherwise.
     /// Returns the record's seq and hash, the next record's `prev`.
-    fn write_record(&self, body: Body, tip: Option<&Tip>) -> Result<(u64, String)> {
+    /// Writes one record and returns its seq, hash and the file's metadata
+    /// read from the open handle (fstat), so the caller caches the tip of
+    /// the file it actually wrote, not a path that could have been replaced
+    /// since.
+    fn write_record(
+        &self,
+        body: Body,
+        tip: Option<&Tip>,
+    ) -> Result<(u64, String, std::fs::Metadata)> {
         let (last_seq, prev) = match tip {
             Some(tip) => (tip.seq, tip.hash.clone()),
             None => self.tail()?,
@@ -299,7 +303,8 @@ impl JsonlAuditLog {
         file.write_all(line.as_bytes())
             .and_then(|()| file.sync_data())
             .map_err(|e| self.io_err(e))?;
-        Ok((record.seq, hash))
+        let meta = file.metadata().map_err(|e| self.io_err(e))?;
+        Ok((record.seq, hash, meta))
     }
 }
 
