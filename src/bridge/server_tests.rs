@@ -4,6 +4,9 @@ use crate::bridge::store::MAX_MIME_BYTES;
 /// An agent's text in its own conversation, as the bridge stores it.
 fn agent_text(text: &str) -> ConversationMessage {
     ConversationMessage {
+        heard: None,
+        voice: None,
+        spoken: false,
         suggested_replies: Vec::new(),
         conversation: ConversationId::new("c-1").unwrap(),
         agent: "lab/main".to_owned(),
@@ -15,6 +18,7 @@ fn agent_text(text: &str) -> ConversationMessage {
         question: None,
         held_task: None,
         task_event: None,
+        routine: None,
         attachments: Vec::new(),
     }
 }
@@ -691,6 +695,50 @@ fn approval_authority_requires_the_host_person_and_a_still_paired_device() {
 }
 
 #[test]
+fn a_decision_that_cannot_start_does_not_strand_the_request_in_applying() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = Arc::new(Hub::new(
+        Transport::Tailscale,
+        no_whois(),
+        dir.path().join("app.db"),
+        crate::layout::Layout::at(dir.path().join("enclos")),
+        vec![],
+        vec![],
+        Some("owner@example.com".into()),
+        SILENCE,
+    ));
+    let store = hub.store().unwrap();
+    let device = Device {
+        id: "d1".into(),
+        name: "phone".into(),
+        person: "owner@example.com".into(),
+        noise_key: vec![],
+        device_key: vec![],
+        push_key: vec![],
+        push_token: None,
+        paired: now(),
+        seen: None,
+        node: None,
+    };
+    store.add_device(&device).unwrap();
+    // A request whose sandbox name cannot parse: the decision never reaches
+    // the engine, so the claim must not leave the row `applying` until a
+    // restart mends it.
+    let mut a = approval_sample();
+    a.sandbox = "Not A Sandbox".into();
+    store.create_approval(&a).unwrap();
+    let error = hub
+        .decide_access(&store, &device, "owner@example.com", "r1", "rev1", false)
+        .unwrap_err();
+    assert!(!error.is_empty(), "the refusal says nothing");
+    let row = store.approval("r1").unwrap().unwrap();
+    assert_eq!(row.state, "failed", "the row was left {}", row.state);
+    assert!(row.reason.is_some(), "the failure says no reason");
+    // Nothing is left claimed, so no device is told another is deciding.
+    assert!(!store.claim_approval("r1").unwrap());
+}
+
+#[test]
 fn accepted_access_labels_the_entry_the_engine_wrote() {
     use enclos_protocol::approval::{Access, AccessKind};
     let net = |target: &str, private| Access {
@@ -910,7 +958,7 @@ fn approval_closed_after_a_policy_change_stays_closed_under_that_policy() {
     let owner = "owner@example.com";
     let agent = format!("{name}/main");
     let ask =
-        |who: &str| hub.request_access(&store, who, None, network("api.example.com"), "Fetch");
+        |who: &str| hub.request_access(&store, who, None, network("api.example.com:8443"), "Fetch");
     ask(&agent).unwrap();
     let request = store.approvals().unwrap().remove(0).request;
     // Asked under one policy, closed under the next, as when another
@@ -958,23 +1006,65 @@ fn a_write_request_inside_the_sandbox_home_is_answered_to_the_agent_not_sent() {
 }
 
 #[test]
-fn a_read_request_for_a_readable_path_is_answered_to_the_agent_not_sent() {
+fn a_read_request_for_a_path_no_read_denial_covers_is_answered_to_the_agent_not_sent() {
     use enclos_protocol::approval::{Access, AccessKind};
-    let (_dir, engine, name, hub, store, _device) = sandbox_approval_hub();
+    let (dir, engine, name, hub, store, _device) = sandbox_approval_hub();
     let agent = format!("{name}/main");
-    let read = |path: std::path::PathBuf| Access {
+    let read = |target: String| Access {
         kind: AccessKind::Read,
-        target: path.display().to_string(),
+        target,
         private: false,
     };
-    let report = engine
-        .sandbox_home(&name)
-        .join("org/reports/security/t_5e1dadca/assessment.md");
-    let told = hub
-        .request_access(&store, &agent, None, read(report), "Read the assessment")
-        .unwrap_err();
-    assert!(told.contains("can already read it"), "{told}");
+    let ask = |target| hub.request_access(&store, &agent, None, read(target), "Read notes");
+    // Apply the 512-character approval rejection limit from the reviewed base.
+    let bounded_reply = |reason: &str| -> String {
+        enclos_protocol::visible::stripped(reason, false)
+            .chars()
+            .take(512)
+            .collect()
+    };
+    let home = engine.sandbox_home(&name);
+    let short = home.join("notes.txt").display().to_string();
+    let nested = format!("{}/", "a".repeat(100)).repeat(41);
+    let long = format!(
+        "{}/{}",
+        home.display(),
+        &nested[..4096 - home.as_os_str().len() - 1]
+    );
+    assert_eq!(long.len(), 4096);
+
+    for target in [short, long.clone()] {
+        let told = ask(target).unwrap_err();
+        let reply = bounded_reply(&told);
+        assert_eq!(reply, told);
+        assert!(
+            reply.contains("no read denial covering the requested path"),
+            "{reply}"
+        );
+        assert!(reply.contains("no approval request was sent"), "{reply}");
+        assert!(
+            reply.ends_with("The policy check does not tell whether the sandbox can read the path or why a read failed."),
+            "{reply}"
+        );
+    }
+
+    let refused = ask(format!("{long}x")).unwrap_err();
+    assert_eq!(bounded_reply(&refused), "invalid access target");
     assert!(store.approvals().unwrap().is_empty());
+
+    let layout = crate::layout::Layout::at(dir.path().join("enclos"));
+    let denied = layout.user_home().join(".ssh/id_ed25519");
+    ask(denied.display().to_string()).unwrap();
+    let requests = store.approvals().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(!requests[0].available);
+    assert!(
+        requests[0]
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("Read denials protect sensitive paths")
+    );
 }
 
 #[test]
@@ -2136,6 +2226,25 @@ fn access_checks_succeed_during_writer_contention_without_store_open_timeout() {
         token: "fixture".into(),
     }]);
 
+    // Each individual check must stay well below `Store::open`'s 5-second busy
+    // timeout (read-only checks use `Hub::HOST_READ_BUSY_TIMEOUT`, 200ms).
+    let per_check_bound = Duration::from_secs(3);
+    assert!(
+        Hub::HOST_READ_BUSY_TIMEOUT < per_check_bound && per_check_bound < Duration::from_secs(5),
+        "test bound ({per_check_bound:?}) must sit between HOST_READ_BUSY_TIMEOUT ({:?}) and Store::open's 5s timeout",
+        Hub::HOST_READ_BUSY_TIMEOUT
+    );
+    fn timed_check<T>(label: &str, bound: Duration, check: impl FnOnce() -> T) -> T {
+        let started = std::time::Instant::now();
+        let result = check();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < bound,
+            "{label} took {elapsed:?}, exceeding per-check bound {bound:?} (Store::open timeout is 5s)"
+        );
+        result
+    }
+
     // Hold a RESERVED write lock on a separate connection. Ordinary SELECTs
     // over a read-only connection succeed immediately without blocking on
     // `Store::open`'s DDL/write setup or 5-second busy timeout.
@@ -2148,27 +2257,47 @@ fn access_checks_succeed_during_writer_contention_without_store_open_timeout() {
         )
         .unwrap();
 
-    let started = std::time::Instant::now();
-    assert!(hub.sees_agent("owner@example.com", "lab/main").unwrap());
-    assert!(!hub.sees_agent("guest@example.com", "lab/main").unwrap());
-    assert!(hub.may_talk_to("owner@example.com", "lab/main").unwrap());
-    assert!(!hub.may_talk_to("guest@example.com", "lab/main").unwrap());
     assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "read-only access checks must succeed during writer contention without waiting for Store::open's 5s timeout"
+        timed_check("RESERVED sees_agent(owner)", per_check_bound, || {
+            hub.sees_agent("owner@example.com", "lab/main")
+        })
+        .unwrap()
+    );
+    assert!(
+        !timed_check("RESERVED sees_agent(guest)", per_check_bound, || {
+            hub.sees_agent("guest@example.com", "lab/main")
+        })
+        .unwrap()
+    );
+    assert!(
+        timed_check("RESERVED may_talk_to(owner)", per_check_bound, || {
+            hub.may_talk_to("owner@example.com", "lab/main")
+        })
+        .unwrap()
+    );
+    assert!(
+        !timed_check("RESERVED may_talk_to(guest)", per_check_bound, || {
+            hub.may_talk_to("guest@example.com", "lab/main")
+        })
+        .unwrap()
     );
     writer.execute_batch("ROLLBACK;").unwrap();
 
-    // Under an EXCLUSIVE lock, reads cannot proceed; the check must return a
+    // Under an EXCLUSIVE lock, reads cannot proceed; each check must return a
     // database error (distinct from Ok(false)) within the bounded timeout
     // rather than waiting 5 seconds.
     writer.execute_batch("BEGIN EXCLUSIVE;").unwrap();
-    let started = std::time::Instant::now();
-    assert!(hub.sees_agent("owner@example.com", "lab/main").is_err());
-    assert!(hub.may_talk_to("owner@example.com", "lab/main").is_err());
     assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "exclusive-lock failure must stay bounded well under Store::open's 5s timeout"
+        timed_check("EXCLUSIVE sees_agent(owner)", per_check_bound, || {
+            hub.sees_agent("owner@example.com", "lab/main")
+        })
+        .is_err()
+    );
+    assert!(
+        timed_check("EXCLUSIVE may_talk_to(owner)", per_check_bound, || {
+            hub.may_talk_to("owner@example.com", "lab/main")
+        })
+        .is_err()
     );
     writer.execute_batch("ROLLBACK;").unwrap();
 
@@ -3262,6 +3391,404 @@ mod refusal_collection {
     }
 
     #[test]
+    fn permanent_access_refusals_skip_storage_and_notification() {
+        use enclos_protocol::approval::{Access, AccessKind};
+
+        let (_dir, _engine, name, hub, store, device) = fixture();
+        let (tx, rx) = channel();
+        hub.devices
+            .lock()
+            .unwrap()
+            .insert(device.id, (device.person, tx, 0));
+        let agent = format!("{name}/main");
+        let path = |kind, target| Access {
+            kind,
+            target,
+            private: false,
+        };
+        let write = |target: &str| path(AccessKind::Write, target.into());
+        let read = |target: &str| path(AccessKind::Read, target.into());
+        let home = hub.layout.user_home().display().to_string();
+        let protected = hub.layout.state_db();
+        for (access, expected) in [
+            (
+                network("*.example.com:8443"),
+                "one destination, without a wildcard",
+            ),
+            (network("*"), "one destination, without a wildcard"),
+            (network("127.0.0.1"), "never reachable"),
+            (write("/"), "one absolute path"),
+            (write("relative/project"), "one absolute path"),
+            (write(&format!("{home}/./project")), "one absolute path"),
+            (write(&home), "specific writable path inside it"),
+            (read("relative/notes.txt"), "Use the absolute path"),
+            (
+                write(protected.to_str().unwrap()),
+                "files protected by enclos",
+            ),
+            (read(protected.to_str().unwrap()), "provide shareable files"),
+            (
+                read(
+                    protected
+                        .with_file_name("state.db-journal")
+                        .to_str()
+                        .unwrap(),
+                ),
+                "provide shareable files",
+            ),
+        ] {
+            let told = hub
+                .request_access(&store, &agent, None, access, "Request access")
+                .unwrap_err();
+            assert!(told.contains(expected), "{told}");
+        }
+
+        // There is no agent to answer for a proxy refusal.
+        refusal(&hub, &name, "127.0.0.1", 443, Reason::NotAllowed, 100);
+        hub.collect_refusals(&store).unwrap();
+        assert!(store.approvals().unwrap().is_empty());
+        assert!(
+            store
+                .approval_history_since(name.as_str(), i64::MIN)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            rx.try_recv().unwrap_err(),
+            std::sync::mpsc::TryRecvError::Empty
+        );
+    }
+
+    #[test]
+    fn other_unavailable_access_requests_are_stored_and_notified() {
+        use enclos_protocol::approval::{Access, AccessKind};
+
+        let (_dir, _engine, name, hub, store, device) = fixture();
+        let (tx, rx) = channel();
+        hub.devices
+            .lock()
+            .unwrap()
+            .insert(device.id, (device.person, tx, 0));
+        let agent = format!("{name}/main");
+        let denied = hub.layout.user_home().join(".ssh/id_ed25519");
+        let mut private = network("api.example.com");
+        private.private = true;
+        for (access, expected) in [
+            (private, "policy editor"),
+            (
+                Access {
+                    kind: AccessKind::Read,
+                    target: hub
+                        .layout
+                        .state_db()
+                        .with_file_name("state-db-journal")
+                        .display()
+                        .to_string(),
+                    private: false,
+                },
+                "Read denials protect sensitive paths",
+            ),
+            (
+                Access {
+                    kind: AccessKind::Read,
+                    target: denied.display().to_string(),
+                    private: false,
+                },
+                "Read denials protect sensitive paths",
+            ),
+            // A write rejected by policy validation must stay visible.
+            (
+                Access {
+                    kind: AccessKind::Write,
+                    target: denied.display().to_string(),
+                    private: false,
+                },
+                "filesystem.write",
+            ),
+        ] {
+            hub.request_access(&store, &agent, None, access.clone(), "Request access")
+                .unwrap();
+            let requests = store.approvals().unwrap();
+            let expected_access = crate::engine::normalized(&access);
+            let stored = requests
+                .iter()
+                .find(|a| a.access == expected_access)
+                .unwrap();
+            assert_eq!(stored.state, "pending");
+            assert!(!stored.available);
+            assert!(
+                stored.reason.as_deref().unwrap().contains(expected),
+                "{:?}",
+                stored.reason
+            );
+            assert!(matches!(rx.try_recv().unwrap(), ToDevice::Approval(a)
+                if a.request == stored.request && !a.available && a.reason == stored.reason));
+        }
+    }
+
+    #[test]
+    fn explicit_network_already_allowed_skips_storage_and_notification() {
+        let (_dir, engine, name, hub, store, device) = fixture();
+        allow(&engine, &name, "*.example.com:8443");
+        let (tx, rx) = channel();
+        hub.devices
+            .lock()
+            .unwrap()
+            .insert(device.id, (device.person, tx, 0));
+        let agent = format!("{name}/main");
+        let told = hub
+            .request_access(
+                &store,
+                &agent,
+                None,
+                network("API.Example.com.:8443"),
+                "Fetch",
+            )
+            .unwrap_err();
+        assert!(told.contains("already lets the sandbox connect"), "{told}");
+        assert!(told.contains("no approval request was sent"), "{told}");
+        assert!(
+            told.contains("something other than a missing host or port grant"),
+            "{told}"
+        );
+        assert!(told.chars().count() <= 512);
+        assert!(store.approvals().unwrap().is_empty());
+        assert!(
+            store
+                .approval_history_since(name.as_str(), i64::MIN)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            rx.try_recv().unwrap_err(),
+            std::sync::mpsc::TryRecvError::Empty
+        );
+
+        // The same wildcard covers the name but only on the port granted.
+        hub.request_access(
+            &store,
+            &agent,
+            None,
+            network("api.example.com:8444"),
+            "Fetch",
+        )
+        .unwrap();
+        assert_eq!(store.approvals().unwrap().len(), 1);
+        assert!(matches!(rx.try_recv().unwrap(), ToDevice::Approval(a) if a.state == "pending"));
+    }
+
+    #[test]
+    fn explicit_network_address_refusals_keep_allowed_requests_visible() {
+        for reason in [Reason::PrivateAddress, Reason::BlockedAddress] {
+            let (_dir, engine, name, hub, store, device) = fixture();
+            allow(&engine, &name, "*.example.com:8443");
+            let (tx, rx) = channel();
+            hub.devices
+                .lock()
+                .unwrap()
+                .insert(device.id, (device.person, tx, 0));
+            let agent = format!("{name}/main");
+            let access = network("api.example.com:8443");
+
+            let told = hub
+                .request_access(&store, &agent, None, access.clone(), "Fetch")
+                .unwrap_err();
+            assert!(told.contains("already lets the sandbox connect"), "{told}");
+            assert!(store.approvals().unwrap().is_empty());
+            assert_eq!(
+                rx.try_recv().unwrap_err(),
+                std::sync::mpsc::TryRecvError::Empty
+            );
+
+            refusal(&hub, &name, "other.example.com", 8443, reason, 99);
+            let told = hub
+                .request_access(&store, &agent, None, access.clone(), "Fetch")
+                .expect_err("a refusal for another host should leave the shortcut available");
+            assert!(told.contains("already lets the sandbox connect"), "{told}");
+            assert!(store.approvals().unwrap().is_empty());
+            assert_eq!(
+                rx.try_recv().unwrap_err(),
+                std::sync::mpsc::TryRecvError::Empty
+            );
+
+            refusal(&hub, &name, "API.Example.com.", 8443, reason, 100);
+            hub.request_access(&store, &agent, None, access.clone(), "Fetch")
+                .unwrap();
+            let requests = store.approvals().unwrap();
+            assert_eq!(requests.len(), 1);
+            let stored = &requests[0];
+            assert_eq!(stored.access, access);
+            assert_eq!(stored.agent, agent);
+            assert_eq!(stored.state, "pending");
+            assert!(matches!(
+                rx.try_recv().unwrap(),
+                ToDevice::Approval(a) if a.request == stored.request
+                    && a.access == access && a.state == "pending"
+            ));
+        }
+    }
+
+    #[test]
+    fn explicit_network_address_refusals_keep_other_ports_on_the_same_host_visible() {
+        let (_dir, engine, name, hub, store, device) = fixture();
+        allow(&engine, &name, "*.example.com:443");
+        allow(&engine, &name, "*.example.com:8443");
+        let (tx, rx) = channel();
+        hub.devices
+            .lock()
+            .unwrap()
+            .insert(device.id, (device.person, tx, 0));
+        let agent = format!("{name}/main");
+        refusal(
+            &hub,
+            &name,
+            "api.example.com",
+            443,
+            Reason::PrivateAddress,
+            100,
+        );
+
+        let ungranted = network("api.example.com:8444");
+        hub.request_access(&store, &agent, None, ungranted.clone(), "Fetch")
+            .unwrap();
+        let requests = store.approvals().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].access, ungranted);
+        assert_eq!(requests[0].state, "pending");
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ToDevice::Approval(a) if a.request == requests[0].request
+                && a.access == ungranted && a.state == "pending"
+        ));
+
+        let granted = network("api.example.com:8443");
+        hub.request_access(&store, &agent, None, granted.clone(), "Fetch")
+            .expect("the same-host refusal on port 443 should keep port 8443 approval-visible");
+        let after = store.approvals().unwrap();
+        assert_eq!(after.len(), 2);
+        let stored = after
+            .iter()
+            .find(|approval| approval.access == granted)
+            .unwrap();
+        assert_eq!(stored.state, "pending");
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ToDevice::Approval(a) if a.request == stored.request
+                && a.access == granted && a.state == "pending"
+        ));
+    }
+
+    #[test]
+    fn explicit_network_already_allowed_keeps_private_requests_visible() {
+        let (_dir, engine, name, hub, store, _device) = fixture();
+        allow(&engine, &name, "printer.lan:8443");
+        let literal = network("192.168.1.20:8443");
+        let mut opt_in = literal.clone();
+        opt_in.private = true;
+        let plan = engine.access_plan(&name, &opt_in).unwrap();
+        engine
+            .approve_access(
+                &crate::model::audit::Actor {
+                    user: "alice".into(),
+                    host: "mac".into(),
+                },
+                &name,
+                &opt_in,
+                &plan.revision,
+            )
+            .unwrap();
+        let mut private = network("printer.lan:8443");
+        private.private = true;
+        let agent = format!("{name}/main");
+        hub.request_access(&store, &agent, None, private, "Print")
+            .unwrap();
+        // A local-name suffix stays visible even when the agent omitted the
+        // private flag and the active policy includes the name.
+        hub.request_access(&store, &agent, None, network("printer.lan:8443"), "Print")
+            .unwrap();
+        // Even if the agent omits the private flag, keep the request when the
+        // literal is private or the proxy logged a private-address refusal.
+        refusal(
+            &hub,
+            &name,
+            "printer.lan",
+            8443,
+            Reason::PrivateAddress,
+            100,
+        );
+        for request in [network("printer.lan:8443"), literal] {
+            hub.request_access(&store, &agent, None, request, "Print")
+                .unwrap();
+        }
+        assert_eq!(store.approvals().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn explicit_network_already_allowed_keeps_unsettled_policy_requests_visible() {
+        use crate::state::{StateStore, Wait, sqlite::SqliteStateStore};
+        for pending in [false, true] {
+            let (_dir, engine, name, hub, store, device) = fixture();
+            let (tx, rx) = channel();
+            hub.devices
+                .lock()
+                .unwrap()
+                .insert(device.id, (device.person, tx, 0));
+            allow(&engine, &name, "api.example.com:8443");
+            let view = engine.policy(&name).unwrap();
+            let edited = view
+                .snapshot
+                .overrides_text()
+                .replace("api.example.com:8443", "other.example.com:8443");
+            assert_ne!(edited, view.snapshot.overrides_text());
+            if pending {
+                let state = SqliteStateStore::new(
+                    hub.layout.state_db(),
+                    hub.layout.state_lock(),
+                    Wait::Command,
+                );
+                let snapshot = crate::policy::resolve(&edited, None).unwrap();
+                state
+                    .save_pending(
+                        &state.lock().unwrap(),
+                        &name,
+                        &snapshot,
+                        None,
+                        &crate::model::audit::Actor {
+                            user: "alice".into(),
+                            host: "mac".into(),
+                        },
+                        None,
+                    )
+                    .unwrap();
+                // The file still matches active policy, so only the pending
+                // record can prevent the immediate answer.
+            } else {
+                std::fs::write(view.file, edited).unwrap();
+            }
+            hub.request_access(
+                &store,
+                &format!("{name}/main"),
+                None,
+                network("api.example.com:8443"),
+                "Fetch",
+            )
+            .unwrap();
+            let requests = store.approvals().unwrap();
+            assert_eq!(requests.len(), 1, "pending: {pending}");
+            let stored = &requests[0];
+            assert!(!stored.available);
+            let expected = if pending {
+                "pending"
+            } else {
+                "unapplied edits"
+            };
+            assert!(stored.reason.as_deref().unwrap().contains(expected));
+            assert!(matches!(rx.try_recv().unwrap(), ToDevice::Approval(a)
+                if a.request == stored.request && !a.available && a.reason == stored.reason));
+        }
+    }
+
+    #[test]
     fn retries_while_pending_are_covered_by_the_later_decision() {
         let (_dir, engine, name, hub, store, device) = fixture();
         refusal(
@@ -3481,7 +4008,7 @@ mod refusal_collection {
     }
 
     #[test]
-    fn legacy_blocked_decisions_keep_their_original_scope_keys() {
+    fn legacy_blocked_decisions_keep_their_state_and_scope_keys() {
         for state in ["denied", "closed", "failed"] {
             let (_dir, engine, name, hub, store, device) = fixture();
             let access = network("127.0.0.1");
@@ -3516,24 +4043,20 @@ mod refusal_collection {
                 let stored = &requests[0];
                 assert_eq!(stored.request, key);
                 assert_eq!(stored.access.target, "127.0.0.1");
-                assert_eq!(
-                    stored.state,
-                    if state == "failed" { "pending" } else { state }
-                );
-                if state == "failed" {
-                    assert!(store.claim_approval(&key).unwrap());
-                    let mut failed = stored.clone();
-                    failed.state = "failed".into();
-                    store.put_approval(&failed).unwrap();
-                }
+                assert_eq!(stored.state, state);
             }
         }
     }
 
     #[test]
-    fn legacy_blocked_ipv6_decisions_outside_the_inbox_window_keep_their_scope_keys() {
+    fn permanent_access_refusal_precedes_legacy_ipv6_decisions_outside_the_inbox_window() {
         for state in ["denied", "closed"] {
             let (_dir, engine, name, hub, store, device) = fixture();
+            let (tx, rx) = channel();
+            hub.devices
+                .lock()
+                .unwrap()
+                .insert(device.id.clone(), (device.person.clone(), tx, 0));
             let raw = "[0:0:0:0:0:0:0:1]";
             let access = network(raw);
             let policy = engine.policy(&name).unwrap().snapshot.id;
@@ -3570,6 +4093,10 @@ mod refusal_collection {
                 store.create_approval(&later).unwrap();
             }
             assert!(store.approvals().unwrap().iter().all(|a| a.request != key));
+            let history_len = store
+                .approval_history_since(name.as_str(), i64::MIN)
+                .unwrap()
+                .len();
             let told = hub
                 .request_access(
                     &store,
@@ -3579,8 +4106,23 @@ mod refusal_collection {
                     "Retry the same legacy request",
                 )
                 .unwrap_err();
-            assert!(told.contains(&format!("already {state}")), "{told}");
+            assert!(told.contains("never reachable"), "{state}: {told}");
+            assert!(
+                told.contains("Request one reachable host name or IP address"),
+                "{state}: {told}"
+            );
             assert_eq!(store.approval(&key).unwrap().unwrap().state, state);
+            assert_eq!(
+                store
+                    .approval_history_since(name.as_str(), i64::MIN)
+                    .unwrap()
+                    .len(),
+                history_len
+            );
+            assert_eq!(
+                rx.try_recv().unwrap_err(),
+                std::sync::mpsc::TryRecvError::Empty
+            );
             assert!(
                 store
                     .approvals()
@@ -4067,10 +4609,14 @@ fn a_forgotten_device_is_unpaired_and_logged() {
 /// An agent's message in `c-1` of `lab/main`, as the plugin leg gives it.
 fn agent_says(text: &str) -> ConversationMessage {
     ConversationMessage {
+        heard: None,
+        voice: None,
+        spoken: false,
         suggested_replies: Vec::new(),
         question: None,
         held_task: None,
         task_event: None,
+        routine: None,
         conversation: ConversationId::new("c-1").unwrap(),
         agent: "lab/main".to_owned(),
         from: "agent".to_owned(),
@@ -4599,6 +5145,92 @@ fn scripted_plugin(
         let _ = out.shutdown(std::net::Shutdown::Both);
     });
     (script, from_bridge)
+}
+
+#[test]
+fn approval_request_results_correlate_and_leave_access_pending() {
+    use enclos_protocol::plugin::ApprovalOutcome;
+
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path(), &["main"]);
+    let store = hub.store().unwrap();
+    hub.ensure_homes(&store);
+    let (plugin, from_bridge) = scripted_plugin(&dir.path().join("main.sock"), vec![]);
+    hub.plugin("lab/main").unwrap();
+    let send = |conversation: &str, target, reply| {
+        plugin
+            .send(Some(FromPlugin::ApprovalRequest {
+                conversation: ConversationId::new(conversation).unwrap(),
+                access: network(target),
+                action: "Fetch data".into(),
+                reply,
+            }))
+            .unwrap();
+    };
+    let next = || from_bridge.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    send("home.lab.main", "accepted.example.com", true);
+    let FromBridge::ApprovalResult {
+        of,
+        outcome: ApprovalOutcome::Pending,
+    } = next()
+    else {
+        panic!("expected a pending result");
+    };
+    assert_eq!(next(), FromBridge::Ack { of: of.clone() });
+
+    send("foreign", "foreign.example.com", true);
+    let FromBridge::ApprovalResult {
+        of: refused,
+        outcome: ApprovalOutcome::Rejected { reason },
+    } = next()
+    else {
+        panic!("expected a rejected result");
+    };
+    assert_ne!(of, refused);
+    assert!(reason.contains("conversation of this agent"));
+    assert_eq!(next(), FromBridge::Ack { of: refused });
+
+    send("home.lab.main", "*.example.com", true);
+    let FromBridge::ApprovalResult {
+        of,
+        outcome: ApprovalOutcome::Rejected { reason },
+    } = next()
+    else {
+        panic!("expected intake to reject the wildcard");
+    };
+    assert!(reason.contains("one destination, without a wildcard"));
+    assert_eq!(next(), FromBridge::Ack { of });
+
+    send("home.lab.main", "", true);
+    let FromBridge::ApprovalResult {
+        of,
+        outcome: ApprovalOutcome::Rejected { reason },
+    } = next()
+    else {
+        panic!("expected intake to reject the invalid target");
+    };
+    assert_eq!(reason, "invalid access target");
+    assert_eq!(next(), FromBridge::Ack { of });
+
+    send("foreign", "foreign.example.com", false);
+    let FromBridge::Error(ErrorBody {
+        of: Some(legacy),
+        code: ErrorCode::NotAllowed,
+        ..
+    }) = next()
+    else {
+        panic!("expected the legacy error");
+    };
+    assert_eq!(next(), FromBridge::Ack { of: legacy });
+
+    send("home.lab.main", "accepted.example.com", false);
+    assert!(matches!(next(), FromBridge::Ack { .. }));
+
+    let approvals = store.approvals().unwrap();
+    assert_eq!(approvals.len(), 1);
+    assert_eq!(approvals[0].access.target, "accepted.example.com");
+    assert_eq!(approvals[0].state, "pending");
 }
 
 fn reported(

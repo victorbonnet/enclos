@@ -4876,7 +4876,9 @@ fn portable_export_materializes_file_credentials_while_stopped_and_cleans_them_o
         .unwrap();
     let python = lab.home.join(".hermes/hermes-agent/.hermes/bin/python");
     std::fs::create_dir_all(python.parent().unwrap()).unwrap();
-    let wrapper = r#"python3 - "$6" <<'PY'
+    let wrapper = r#"# Run as: python -I -c <script> <operation> <name> <path> <context>,
+# so the context JSON is $7.
+python3 - "$7" <<'PY'
 import json, os, pathlib, sys
 home = pathlib.Path(os.environ['HOME'])
 source = home.parent / 'secrets/source.env'
@@ -7289,11 +7291,9 @@ fn a_failed_installer_keeps_the_created_settings_and_the_retry_writes_nothing_in
         );
         assert!(!end.installed);
         assert_eq!(end.record_left.as_deref(), Some(record.as_path()));
-        let note = end.record_left_note(&lab.name).unwrap();
-        assert!(
-            note.contains("runs the installer again without creating or changing them"),
-            "{note}"
-        );
+        let note = end.record_left_note().unwrap();
+        assert!(note.contains(&record.display().to_string()), "{note}");
+        assert!(!note.contains("runs the installer again"), "{note}");
         assert_eq!(lab.runtime(), None);
         assert!(!lab.allows("registry.npmjs.org"));
         let left = std::fs::read_to_string(&record).unwrap();
@@ -7368,6 +7368,14 @@ fn a_zero_exit_without_the_installer_running_records_nothing_and_keeps_the_creat
         "{said}"
     );
     assert!(said.contains("Nothing was recorded as installed"), "{said}");
+    let guidance = include_str!("../../../docs/getting-started.md")
+        .lines()
+        .find(|line| line.starts_with("Leave sandbox `<old>` as it is."))
+        .unwrap()
+        .replace("<old>", lab.name.as_str())
+        .replace("<runtime>", "openclaw");
+    assert!(said.contains(&guidance), "{said}");
+    assert!(!said.contains("runs the installer again"), "{said}");
     assert!(
         said.contains(&format!(
             "with the fresh-install record {} that says enclos created them",
@@ -8575,8 +8583,8 @@ fn a_fresh_install_creates_nothing_beside_a_running_session() {
 
 /// The installer ran, then recording the runtime fails: no destination of
 /// the runtime is in force with no runtime, as none was allowed before
-/// recording. The `created` record stays, and a retry installs without
-/// writing the settings again.
+/// recording. The `created` record stays, so the error gives the stop-first
+/// guidance before a person continues in a different sandbox.
 #[test]
 fn a_runtime_record_that_cannot_be_written_leaves_no_destination_in_force() {
     let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
@@ -8604,10 +8612,11 @@ fn a_runtime_record_that_cannot_be_written_leaves_no_destination_in_force() {
         read_openclaw_allow_legacy_auth(&lab.home),
         Some(serde_json::Value::Bool(false))
     );
-    assert!(
-        err.to_string().contains("that says enclos created them"),
-        "{err}"
-    );
+    let said = err.to_string();
+    assert!(said.contains("that says enclos created them"), "{said}");
+    let guide = crate::engine::interrupted_install_guidance(&lab.name, RuntimeKind::OpenClaw);
+    assert!(said.contains(&guide), "{said}");
+    assert!(!said.contains("runs the installer again"), "{said}");
     assert!(String::from_utf8_lossy(&std::fs::read(&record).unwrap()).ends_with("phase=created\n"));
     let calls = || std::fs::read_to_string(lab.home.join("openclaw-calls")).unwrap_or_default();
     let writes_before = calls().matches("config set").count();
@@ -15529,4 +15538,111 @@ fn a_partly_started_refusal_says_what_it_left_unchanged() {
     assert!(refuse_partly_started(&name, &failed, false).is_ok());
     assert!(refuse_partly_started(&name, &SandboxState::Stopped, true).is_ok());
     assert!(refuse_partly_started(&name, &SandboxState::Running, true).is_ok());
+}
+
+#[test]
+fn kill_after_spawn_child_helper() {
+    let Ok(layout_root) = std::env::var("ENCLOS_KILL_AFTER_SPAWN_LAYOUT") else {
+        return;
+    };
+    let proxy = PathBuf::from(std::env::var("ENCLOS_KILL_AFTER_SPAWN_PROXY").unwrap());
+    let script_dir = PathBuf::from(std::env::var("ENCLOS_KILL_AFTER_SPAWN_DIR").unwrap());
+    let name: SandboxName = std::env::var("ENCLOS_KILL_AFTER_SPAWN_SANDBOX")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let engine = super::engine_on(
+        vec![Box::new(FakeBackend::available(BackendKind::Seatbelt))],
+        crate::layout::Layout::at(PathBuf::from(layout_root)),
+    )
+    .with_exe(proxy);
+    let hang = "#!/bin/sh\nprintf 'partial\\n' > \"$HOME/partial-install.txt\"\n\
+        printf '%s\\n' \"$$\" > \"$HOME/installer-spawned.part\"\n\
+        mv \"$HOME/installer-spawned.part\" \"$HOME/installer-spawned\"\nexec /bin/sleep 60\n";
+    let runtime = TestRuntime::new(&script_dir, hang);
+    let _ = engine.install_runtime_with(&alice(), &name, &runtime, Confirm::Yes);
+}
+
+#[test]
+fn stopping_after_an_interrupted_install_allows_a_fresh_install() {
+    use std::os::unix::process::ExitStatusExt;
+    use std::time::{Duration, Instant};
+
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let lab = Lab::new();
+    std::fs::write(lab.home.join("user-notes.txt"), b"keep-me-byte-for-byte\n").unwrap();
+    std::os::unix::fs::symlink("user-notes.txt", lab.home.join("user-notes.link")).unwrap();
+
+    let script_dir = lab._dir.path().join("child-runtime");
+    std::fs::create_dir_all(&script_dir).unwrap();
+    let proxy = lab._dir.path().join("proxy.sh");
+    let test = "engine::tests::runtime::kill_after_spawn_child_helper";
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture"])
+        .env("ENCLOS_KILL_AFTER_SPAWN_LAYOUT", lab.engine.layout.data())
+        .env("ENCLOS_KILL_AFTER_SPAWN_PROXY", &proxy)
+        .env("ENCLOS_KILL_AFTER_SPAWN_DIR", &script_dir)
+        .env("ENCLOS_KILL_AFTER_SPAWN_SANDBOX", lab.name.as_str())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let spawned_file = lab.home.join("installer-spawned");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !spawned_file.is_file() {
+        assert!(Instant::now() < deadline, "installer did not spawn");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let pid = std::fs::read_to_string(&spawned_file).unwrap();
+    let pid = pid.trim().to_owned();
+    let _: i32 = pid.parse().unwrap();
+
+    child.kill().unwrap();
+    assert_eq!(child.wait().unwrap().signal(), Some(9));
+
+    let running = || {
+        let out = std::process::Command::new("/bin/ps")
+            .args(["-p", &pid, "-o", "stat="])
+            .output()
+            .unwrap();
+        assert!(matches!(out.status.code(), Some(0 | 1)));
+        assert!(out.stderr.is_empty(), "{out:?}");
+        let state = std::str::from_utf8(&out.stdout).unwrap().trim();
+        !state.is_empty() && !state.starts_with('Z')
+    };
+    assert!(running(), "installer must survive SIGKILL of enclos");
+
+    let stop = lab.engine.stop_sandbox(&alice(), &lab.name, Confirm::Yes);
+    let report = done(stop.unwrap());
+    assert!(report.survivors.is_empty(), "{report:?}");
+    assert!(
+        !running(),
+        "stop left installer PID {pid} alive: {report:?}"
+    );
+    assert!(lab.home.join("partial-install.txt").is_file());
+    let old_dir = lab.engine.layout.sandbox_dir(lab.name.as_str());
+    let before = home_snapshot(&old_dir);
+
+    let old_view = lab.engine.show_sandbox(&lab.name).unwrap();
+    let _old_policy = lab.engine.policy(&lab.name).unwrap();
+    let fresh: SandboxName = "fresh-lab".parse().unwrap();
+    let spec = crate::engine::SandboxSpec {
+        name: fresh.clone(),
+        backend: old_view.record.backend,
+        template: old_view.record.created_from,
+    };
+    let created = lab.engine.create_sandbox(&alice(), spec, Confirm::Yes);
+    done(created.unwrap());
+    let working = TestRuntime::new(lab._dir.path(), INSTALLS);
+    let ran = lab
+        .engine
+        .install_runtime_with(&alice(), &fresh, &working, Confirm::Yes);
+    assert!(done(ran.unwrap()).installed);
+    assert_eq!(
+        lab.engine.runtime(&fresh).unwrap(),
+        Some(RuntimeKind::Hermes)
+    );
+    assert_eq!(home_snapshot(&old_dir), before);
+    assert_eq!(lab.runtime(), None);
 }

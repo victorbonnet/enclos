@@ -278,6 +278,26 @@ fn appends_continue_the_chain_across_long_lines() {
     assert_eq!(log.entries(&AuditFilter::default()).unwrap().len(), 2);
 }
 
+/// A write whose cached tip still holds reads nothing: with the file
+/// unreadable but writable, the append succeeds, where re-reading the tail
+/// or the whole chain would fail. The damage tests above cover the other
+/// side — a file changed between writes loses its tip and is re-verified.
+#[test]
+fn a_write_with_a_trusted_tip_reads_nothing() {
+    let (_dir, log) = log();
+    run(&log, 2);
+    std::fs::set_permissions(&log.path, std::fs::Permissions::from_mode(0o200)).unwrap();
+    if std::fs::read(&log.path).is_ok() {
+        // Run as root, which reads everything.
+        std::fs::set_permissions(&log.path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        return;
+    }
+    run(&log, 1);
+    std::fs::set_permissions(&log.path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(lines(&log).len(), 6);
+    assert!(log.verify().unwrap().intact());
+}
+
 /// Recovers a torn line with `existing` already in the folder, as a crash
 /// during an earlier recovery leaves them, and checks that every existing
 /// file keeps its bytes, the torn bytes end up in `saved_to`, the

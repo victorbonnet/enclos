@@ -203,13 +203,22 @@ pub enum InvalidSecretValue {
 }
 
 impl SecretValue {
-    pub fn new(value: String) -> Result<SecretValue, InvalidSecretValue> {
-        if value.is_empty() {
-            Err(InvalidSecretValue::Empty)
+    pub fn new(mut value: String) -> Result<SecretValue, InvalidSecretValue> {
+        let invalid = if value.is_empty() {
+            Some(InvalidSecretValue::Empty)
         } else if value.contains('\0') {
-            Err(InvalidSecretValue::Nul)
+            Some(InvalidSecretValue::Nul)
         } else {
-            Ok(SecretValue(value))
+            None
+        };
+        match invalid {
+            // A refused value is still a secret: overwrite it before the
+            // String drops, as `Drop` does for a kept one.
+            Some(error) => {
+                zeroize::Zeroize::zeroize(&mut value);
+                Err(error)
+            }
+            None => Ok(SecretValue(value)),
         }
     }
 

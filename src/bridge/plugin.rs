@@ -38,12 +38,13 @@ pub enum PluginError {
         source: std::io::Error,
     },
     /// The path is not the channel's own socket: the socket, or the folder it
-    /// is in, is a link (`refuse_linked_folder`), or it is a file that is not
-    /// a socket, a folder, or a path this bridge cannot read
-    /// (`connect_within`, `not_a_channel`). A link is nothing a restart
-    /// explains, and neither is a path that is not a socket, so this failure
-    /// is never called one (#376). It says what `Connect` says: the person's
-    /// diagnostic does not change.
+    /// is in, is a link (`refuse_linked_folder`), the connect reached a
+    /// socket whose own bound name is another path (`connected_to`), or it
+    /// is a file that is not a socket, a folder, or a path this bridge
+    /// cannot read (`connect_within`, `not_a_channel`). A link is nothing a
+    /// restart explains, and neither is a path that is not a socket, so this
+    /// failure is never called one (#376). It says what `Connect` says: the
+    /// person's diagnostic does not change.
     #[error(
         "cannot reach the agent's app channel at {path}: {source} (is the sandbox started, and the channel set up?)"
     )]
@@ -258,7 +259,58 @@ fn connect_until(
     let flags = rustix::fs::fcntl_getfl(&fd).map_err(|e| map_connect_err(e.into()))?;
     rustix::fs::fcntl_setfl(&fd, flags.difference(rustix::fs::OFlags::NONBLOCK))
         .map_err(|e| map_connect_err(e.into()))?;
-    Ok(UnixStream::from(fd))
+    let stream = UnixStream::from(fd);
+    // The token goes out only on a connection to the socket at `socket`.
+    connected_to(&stream, socket)?;
+    Ok(stream)
+}
+
+/// A peer name that cannot be read fails closed, as the refusal a channel
+/// that closed gives when the connection was torn down — macOS answers
+/// `EINVAL` once the peer has closed, as `tolerate_closed_timeout` notes
+/// for timeouts — and as a connect failure any other error is. No token
+/// goes to a peer this check could not name.
+fn unreadable_peer(socket: &Path, source: std::io::Error) -> PluginError {
+    match source.kind() {
+        std::io::ErrorKind::InvalidInput if source.raw_os_error().is_some() => PluginError::Refused,
+        std::io::ErrorKind::NotConnected | std::io::ErrorKind::ConnectionReset => {
+            PluginError::Refused
+        }
+        _ => PluginError::Connect {
+            path: socket.display().to_string(),
+            source,
+        },
+    }
+}
+
+/// Checks the connected `stream` reaches the socket at `socket`, before the
+/// token is sent on it ([`open_on`]). The name the peer bound is what the
+/// connect actually resolved to, so a link swapped in between the
+/// pre-connect check ([`refuse_linked_folder`]) and the connect shows its
+/// target here rather than `socket`, whenever the swap is made; the check
+/// is not a race. A mismatch is refused as `Linked` is, and says what
+/// `Connect` says. A program that binds its own socket at the path itself
+/// needs no link and passes this check, as `docs/protocol.md` already
+/// names ("a program that listens on the socket's path gets the token from
+/// the bridge"); what answers that case is the rule that no message from
+/// the bridge to the plugin carries authority the agent must not have.
+fn connected_to(stream: &UnixStream, socket: &Path) -> Result<(), PluginError> {
+    let peer = match stream.peer_addr() {
+        Ok(peer) => peer,
+        Err(source) => return Err(unreadable_peer(socket, source)),
+    };
+    if peer.as_pathname() == Some(socket) {
+        return Ok(());
+    }
+    Err(PluginError::Linked {
+        path: socket.display().to_string(),
+        source: std::io::Error::other(format!(
+            "the connection reached {}, not the channel's own socket",
+            peer.as_pathname()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| "an unnamed socket".to_owned())
+        )),
+    })
 }
 
 /// Runs the plugin `hello` exchange on an already-connected `stream`.
@@ -291,10 +343,12 @@ fn open_on(
                 Capability::HeldTaskDecisions,
                 Capability::HoldSnapshotLimits,
                 Capability::HoldEpisodes,
+                Capability::HeldTaskAttachmentsV1,
                 Capability::HoldReminders,
                 Capability::FeatureProgress,
                 Capability::AgentUsage,
                 Capability::TaskEvents,
+                Capability::Voice,
             ],
             home: ConversationId::new(home).ok(),
         })
@@ -408,6 +462,7 @@ impl PluginWriter {
         host: bool,
     ) -> Result<MessageId, PluginError> {
         self.send(FromBridge::MessageIn {
+            spoken: false,
             conversation: conversation.clone(),
             person: person.clone(),
             text: text.to_owned(),
@@ -455,17 +510,16 @@ impl PluginCloser {
 /// to whatever listens there).
 ///
 /// The check runs before each `connect` attempt inside [`connect_until`]
-/// (including across retries when the accept queue is full), so the race
-/// window is the gap between check and connect on each attempt, and this
-/// holds across retries. A sandbox that rewrites its own folder or socket
-/// link between them can still win on one attempt. A security review of
-/// commit `a59cb1c9` won about one attempt in three on Linux with a
-/// full-rate swap loop in a native program that repeats the same
-/// check-then-connect sequence; it did not measure this Rust code or macOS.
-///
-/// The race is not closed. A directory descriptor alone would not
-/// close it: the leaf `main.sock` stays followable, so closing it needs the
-/// peer checked after connect (its own card), not only a descriptor.
+/// (including across retries when the accept queue is full). It cannot
+/// close the race on its own — a link swapped in between the check and the
+/// connect still wins that attempt — so `connect_until` also checks the
+/// peer after connecting ([`connected_to`]), before the token is sent: the
+/// name the peer bound is what the connect actually resolved to, and a
+/// swapped link shows its target there rather than `socket`. A program
+/// that binds its own socket at the path itself needs no link and passes
+/// both checks; `docs/protocol.md` names that case and answers it with the
+/// rule that no bridge-to-plugin message carries authority the agent must
+/// not have.
 fn refuse_linked_folder(socket: &Path) -> Result<(), PluginError> {
     let Some(folder) = socket.parent() else {
         return Ok(());
@@ -700,6 +754,7 @@ mod tests {
                     send(
                         &mut out,
                         FromPlugin::MessageOut {
+                            spoken: false,
                             suggested_replies: Vec::new(),
                             conversation,
                             text: format!("echo: {text}"),
@@ -707,6 +762,7 @@ mod tests {
                             reply_to: Some(message.id),
                             attachments: Vec::new(),
                             task_event: None,
+                            routine: None,
                         },
                     );
                 }
@@ -854,6 +910,7 @@ mod tests {
 
     fn out_line(id: &str, text: &str) -> Vec<u8> {
         let body = FromPlugin::MessageOut {
+            spoken: false,
             suggested_replies: Vec::new(),
             conversation: ConversationId::new("c-1").unwrap(),
             text: text.into(),
@@ -861,6 +918,7 @@ mod tests {
             reply_to: None,
             attachments: vec![],
             task_event: None,
+            routine: None,
         };
         encode_line(&Envelope::new(MessageId::new(id).unwrap(), body))
     }
@@ -972,6 +1030,127 @@ mod tests {
             "{source}"
         );
         drop(plugin);
+    }
+
+    #[test]
+    fn a_connect_that_followed_a_link_is_refused_before_the_token_is_sent() {
+        let folder = tempfile::tempdir().unwrap();
+        let real = folder.path().join("real.sock");
+        let plugin = echo_plugin(UnixListener::bind(&real).unwrap(), "t0ken");
+        let link = folder.path().join("link.sock");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        // A connect that followed the link reaches the listener at `real`;
+        // the peer's own bound name says so, whatever path was connected to.
+        let stream = UnixStream::connect(&link).unwrap();
+        let Err(PluginError::Linked { source, .. }) = connected_to(&stream, &link) else {
+            panic!("a connect through a link passed the peer check");
+        };
+        assert!(
+            source.to_string().contains("not the channel's own socket"),
+            "{source}"
+        );
+        // The same stream is the channel's own socket under its real name.
+        connected_to(&stream, &real).unwrap();
+        drop(stream);
+        drop(plugin);
+    }
+
+    /// A channel that closes before the check reads the peer's name — the
+    /// accept-and-drop race, which on macOS makes the name unreadable
+    /// (`EINVAL`, as `tolerate_closed_timeout` notes) — is never verified as
+    /// the channel: the check either still reads the matching name or
+    /// refuses as the closed channel refuses, never as a link.
+    #[test]
+    fn a_connect_whose_peer_went_away_before_the_check_is_never_verified() {
+        use std::io::Write;
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("channel.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let mut stream = UnixStream::connect(&path).unwrap();
+        let (peer, _) = listener.accept().unwrap();
+        // Unread by the peer, so its drop resets the connection rather than
+        // closing it cleanly.
+        stream.write_all(b"x").unwrap();
+        drop(peer);
+        match connected_to(&stream, &path) {
+            Ok(()) | Err(PluginError::Refused) => {}
+            other => panic!("a torn-down channel was misread: {other:?}"),
+        }
+    }
+
+    /// A peer name that cannot be read fails closed: torn-down errors read
+    /// as the closed channel's refusal, anything else as a connect failure.
+    #[test]
+    fn an_unreadable_peer_name_fails_closed() {
+        let path = std::path::Path::new("/channel.sock");
+        // macOS's EINVAL on a torn-down socket carries an OS error.
+        assert!(matches!(
+            unreadable_peer(path, std::io::Error::from_raw_os_error(22)),
+            PluginError::Refused
+        ));
+        assert!(matches!(
+            unreadable_peer(
+                path,
+                std::io::Error::new(std::io::ErrorKind::NotConnected, "x")
+            ),
+            PluginError::Refused
+        ));
+        assert!(matches!(
+            unreadable_peer(
+                path,
+                std::io::Error::new(std::io::ErrorKind::ConnectionReset, "x")
+            ),
+            PluginError::Refused
+        ));
+        // An InvalidInput with no OS error behind it is not the torn-down
+        // case, and any other error is a connect failure.
+        assert!(matches!(
+            unreadable_peer(
+                path,
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "x")
+            ),
+            PluginError::Connect { .. }
+        ));
+        assert!(matches!(
+            unreadable_peer(path, std::io::Error::other("x")),
+            PluginError::Connect { .. }
+        ));
+    }
+
+    #[test]
+    fn a_connect_that_reached_another_paths_socket_is_refused_before_the_token() {
+        let folder = tempfile::tempdir().unwrap();
+        let bound = folder.path().join("bound.sock");
+        let listener = UnixListener::bind(&bound).unwrap();
+        // The socket file is renamed after the bind: a connect to the new
+        // name still reaches the listener, whose own bound name is the old
+        // one — the same signature a link swapped in before the connect
+        // leaves, and one the pre-connect check cannot see (the path is a
+        // real socket file). The peer check refuses it before the token.
+        let socket = folder.path().join("main.sock");
+        std::fs::rename(&bound, &socket).unwrap();
+        let (seen, lines) = std::sync::mpsc::channel();
+        let plugin = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut line = Vec::new();
+            let _ = BufReader::new(stream).read_until(b'\n', &mut line);
+            let _ = seen.send(line);
+        });
+        let Err(PluginError::Linked { source, .. }) =
+            connect_within(&socket, "t0ken", "home.lab.main", Duration::from_secs(1))
+        else {
+            panic!("connected to a socket whose own name is another path");
+        };
+        assert!(
+            source.to_string().contains("not the channel's own socket"),
+            "{source}"
+        );
+        // The connection was made, but the token never went out on it.
+        let line = lines
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the plugin saw no connection");
+        assert!(line.is_empty(), "the token was sent: {line:?}");
+        plugin.join().unwrap();
     }
 
     #[test]

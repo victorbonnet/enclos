@@ -266,6 +266,15 @@ pub enum FromDevice {
     MessageSend {
         conversation: ConversationId,
         text: String,
+        /// To be answered aloud, as a spoken turn whose words need no
+        /// transcription (ADR 0085, proposed).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        spoken: bool,
+        /// The voice conversation it is a turn of; or, not `spoken` and a
+        /// `summary`, the request for that conversation's summary. A bridge
+        /// that names [`VOICE_CONVERSATIONS`] in `authenticated` takes it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        voice: Option<crate::voice::VoiceConversation>,
     },
     /// A message with files (ADR 0076, proposed): its text and the files it
     /// carries, whose bytes follow on this connection in `message.part`s
@@ -371,6 +380,9 @@ pub const HELD_TASK_ANSWER: &str = "held_task.answer";
 /// The bridge takes a message with files (`message.begin`, ADR 0076,
 /// proposed), for an agent whose capabilities name `incoming_files`.
 pub const MESSAGE_BEGIN: &str = "message.begin";
+/// The bridge keeps which voice conversation a message is part of (`voice`,
+/// ADR 0085, proposed).
+pub const VOICE_CONVERSATIONS: &str = "voice.conversations";
 /// The bridge offers host-level `pause`/`resume` to the host's person, and
 /// a device that declares it receives `pause.state`.
 pub const PAUSE: &str = "pause";
@@ -381,6 +393,7 @@ pub const PAUSE_SUBSET: &str = "pause.subset";
 /// snapshot transaction (`held_tasks.sync.begin`/`item`/`end`) for the
 /// authenticated host person.
 pub const HELD_TASKS_SYNC_V1: &str = "held_tasks.sync.v1";
+pub const HELD_TASK_ATTACHMENTS_V1: &str = "held_task_attachments.v1";
 /// Scope version for `held_tasks.sync.v1` (`held` + `answered` cards).
 pub const HELD_TASKS_SYNC_SCOPE_VERSION: u32 = 1;
 /// Exact fixed lifecycle states covered by `held_tasks.sync.v1` scope version 1.
@@ -433,6 +446,7 @@ pub const HOST_CAPABILITIES: &[&str] = &[
     USAGE_SERIES,
     USAGE_COST,
     MESSAGE_BEGIN,
+    VOICE_CONVERSATIONS,
     ARTEFACTS,
     AUDIT,
     HELD_TASK_DECISIONS,
@@ -446,6 +460,7 @@ pub const HOST_CAPABILITIES: &[&str] = &[
     PAUSE,
     PAUSE_SUBSET,
     HELD_TASKS_SYNC_V1,
+    HELD_TASK_ATTACHMENTS_V1,
 ];
 
 /// Every capability a device's `auth` may name that a bridge acts on: the
@@ -457,6 +472,7 @@ pub const DEVICE_CAPABILITIES: &[Capability] = &[
     Capability::Pause,
     Capability::PauseSubset,
     Capability::HeldTasksSyncV1,
+    Capability::HeldTaskAttachmentsV1,
 ];
 
 pub const FROM_DEVICE_TYPES: &[&str] = &[
@@ -770,6 +786,24 @@ pub enum ToDevice {
     Conversation(ConversationInfo),
     #[serde(rename = "message")]
     Message(ConversationMessage),
+    /// What the agent's runtime heard in the spoken message `seq` (ADR
+    /// 0085, proposed).
+    #[serde(rename = "message.heard")]
+    MessageHeard {
+        conversation: ConversationId,
+        seq: i64,
+        text: String,
+    },
+    /// The spoken message this device sent as `of` (its `message.begin`
+    /// or `message.send`) is stored as `seq` of `conversation` (ADR 0085,
+    /// proposed): to that device alone, before the message's own copy,
+    /// and again when it sends the same id again.
+    #[serde(rename = "message.stored")]
+    MessageStored {
+        of: MessageId,
+        conversation: ConversationId,
+        seq: i64,
+    },
     #[serde(rename = "typing")]
     Typing {
         conversation: ConversationId,
@@ -930,6 +964,8 @@ pub const TO_DEVICE_TYPES: &[&str] = &[
     "conversation",
     "conversation.deleted",
     "message",
+    "message.heard",
+    "message.stored",
     "typing",
     "tool",
     "usage",
@@ -1362,10 +1398,34 @@ pub struct ConversationMessage {
     /// `notify`, its text alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_event: Option<crate::task_event::TaskEvent>,
+    /// With `kind: notify`, the routine whose result it is, as its runtime
+    /// named it then; none for anything else the agent sent on its own.
+    #[serde(
+        default,
+        deserialize_with = "crate::routine::lenient_ref",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub routine: Option<crate::routine::RoutineRef>,
     /// Its files, which the device fetches with `attachment.get`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<Attachment>,
+    /// Part of a spoken turn (ADR 0085, proposed): a person's, whose
+    /// attachment is the voice clip, or the agent's, whose attachment is
+    /// the reply said aloud.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub spoken: bool,
+    /// What the agent's runtime heard in a person's spoken message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heard: Option<String>,
+    /// The voice conversation it is part of: a spoken turn, or what the
+    /// agent answered to one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice: Option<crate::voice::VoiceConversation>,
 }
+
+/// The most characters of what a runtime heard in a voice clip
+/// (`message.heard`).
+pub const MAX_HEARD_CHARS: usize = 4_000;
 
 /// A file of a message, as a device sees it before fetching it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1446,10 +1506,14 @@ mod tests {
 
     fn agent_text(text: &str) -> ConversationMessage {
         ConversationMessage {
+            heard: None,
+            voice: None,
+            spoken: false,
             suggested_replies: Vec::new(),
             question: None,
             held_task: None,
             task_event: None,
+            routine: None,
             conversation: ConversationId::new("c-1").unwrap(),
             agent: "lab/main".into(),
             from: "agent".into(),
@@ -1694,6 +1758,8 @@ mod tests {
             FromDevice::Audit { before: None },
             FromDevice::Audit { before: Some(42) },
             FromDevice::MessageSend {
+                spoken: false,
+                voice: None,
                 conversation: ConversationId::new("c-1").unwrap(),
                 text: "hi".into(),
             },
@@ -1736,6 +1802,9 @@ mod tests {
             Err(DecodeError::Bad { .. })
         ));
         let body = ToDevice::Message(ConversationMessage {
+            heard: None,
+            voice: None,
+            spoken: false,
             suggested_replies: Vec::new(),
             conversation: ConversationId::new("c-1").unwrap(),
             agent: "lab/main".into(),
@@ -1747,6 +1816,7 @@ mod tests {
             question: None,
             held_task: None,
             task_event: None,
+            routine: None,
             attachments: vec![Attachment {
                 id: "a-1".into(),
                 mime: "image/png".into(),

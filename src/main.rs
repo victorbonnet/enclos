@@ -367,7 +367,7 @@ fn run(cli: Cli) -> Result<u8> {
         Command::Runtime(args) => {
             cli::runtime::run(&engine, &layout, &current_actor(), confirm, args)
         }
-        Command::App(args) => cli::app::run(&engine, &current_actor(), args),
+        Command::App(args) => cli::app::run(&engine, &current_actor(), confirm, args),
         Command::Agent(args) => cli::agent::run(&engine, &current_actor(), confirm, args),
         Command::Policy(args) => cli::policy::run(&engine, &current_actor(), confirm, args),
         Command::Net(args) => cli::net::run(&engine, args),

@@ -32,6 +32,7 @@ use crate::model::plan::{Confirm, Plan, Planned};
 use crate::model::sandbox::{SandboxName, SandboxState};
 use crate::model::session::{Member, ProcessRef, SessionId, SessionRecord};
 use crate::runtime::SandboxCommand;
+use crate::signals::Held;
 use crate::state::{StateError, StateLock, StateStore, Wait};
 
 /// How a session ended.
@@ -1325,7 +1326,11 @@ impl UpdateLog {
     }
 }
 
-struct KeepWaiting(Vec<(Signal, Arc<AtomicBool>, signal_hook::SigId)>);
+pub(crate) struct KeepWaiting {
+    caught: Vec<(Signal, Arc<AtomicBool>, signal_hook::SigId)>,
+    /// Dropped after `caught` is unregistered: it may end the process.
+    _held: Held,
+}
 
 /// Ends this process when dropped, as the signal it holds would by
 /// default ([`Engine::run_exec_in_sandbox_then_signalled`]).
@@ -1354,13 +1359,15 @@ impl Drop for ThenEnd {
 }
 
 impl KeepWaiting {
-    fn new() -> Result<Self> {
+    pub(crate) fn new() -> Result<Self> {
         let caught = [
             (SIGINT, Signal::Int),
             (SIGQUIT, Signal::Quit),
             (SIGHUP, Signal::Hup),
             (SIGTERM, Signal::Term),
         ];
+        // Before any is caught: from here, one that would end the bridge waits.
+        let held = Held::new();
         let mut handled = Vec::new();
         for (number, signal) in caught {
             let flag = Arc::new(AtomicBool::new(false));
@@ -1371,12 +1378,15 @@ impl KeepWaiting {
             })?;
             handled.push((signal, flag, id));
         }
-        Ok(KeepWaiting(handled))
+        Ok(KeepWaiting {
+            caught: handled,
+            _held: held,
+        })
     }
 
     /// The signals this process received since the last call.
     fn received(&self) -> Vec<Signal> {
-        self.0
+        self.caught
             .iter()
             .filter(|(_, flag, _)| flag.swap(false, Ordering::Relaxed))
             .map(|(signal, ..)| *signal)
@@ -1386,7 +1396,7 @@ impl KeepWaiting {
 
 impl Drop for KeepWaiting {
     fn drop(&mut self) {
-        for (_, _, id) in self.0.drain(..) {
+        for (_, _, id) in self.caught.drain(..) {
             signal_hook::low_level::unregister(id);
         }
     }

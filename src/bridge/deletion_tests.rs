@@ -276,6 +276,53 @@ fn older_plugins_and_home_are_refused_without_locking_or_erasing_the_chat() {
 }
 
 #[test]
+fn a_pre_send_failure_releases_a_fresh_reservation() {
+    let (dir, hub, store) = fixture(&["main"]);
+    let _requests = native(&dir.path().join("main.sock"), true);
+    store
+        .conversation("c-delete", "lab", "main", "alice")
+        .unwrap();
+    // The pending map is full, so the deletion fails at its pre-send bound,
+    // before any runtime is sent a `Delete`.
+    {
+        let mut pending = hub.deletions.lock().unwrap();
+        for n in 0..MAX_PENDING {
+            let (answer, _) = channel();
+            pending.insert(
+                format!("dummy-{n}"),
+                PendingDelete {
+                    agent: "lab/main".into(),
+                    generation: 0,
+                    answer,
+                },
+            );
+        }
+    }
+    let error = hub
+        .delete_conversation(
+            &store,
+            "alice",
+            &ConversationId::new("c-delete").unwrap(),
+            "test-device",
+        )
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::AgentUnavailable);
+    // No runtime was sent anything, so the fresh reservation is released and
+    // the conversation is usable again, as the plugin-error path leaves it.
+    assert!(!store.deletion_started("c-delete").unwrap());
+    assert!(
+        store
+            .add("m1", "c-delete", &From::Agent, "still usable", "reply")
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        _requests.try_recv().is_err(),
+        "no runtime was sent a Delete"
+    );
+}
+
+#[test]
 fn removed_agent_finishes_deletion_but_kept_native_data_requires_its_channel() {
     use crate::model::sandbox::{BackendKind, SandboxRecord, SandboxState};
     use crate::state::StateStore;
@@ -438,6 +485,7 @@ fn kept_message(conversation: &str) -> Vec<u8> {
     encode_line(&Envelope::new(
         MessageId::new("out-1").unwrap(),
         FromPlugin::MessageOut {
+            spoken: false,
             suggested_replies: Vec::new(),
             conversation: ConversationId::new(conversation).unwrap(),
             text: "kept".into(),
@@ -445,6 +493,7 @@ fn kept_message(conversation: &str) -> Vec<u8> {
             reply_to: None,
             attachments: vec![],
             task_event: None,
+            routine: None,
         },
     ))
 }

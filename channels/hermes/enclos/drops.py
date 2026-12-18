@@ -75,7 +75,8 @@ def sync_folder(path: str) -> None:
 
 
 def put(path: str, record: dict[str, Any], limit: int, *,
-        submission: str | None = None, reserve: Callable[[], None] | None = None) -> None:
+        submission: str | None = None, reserve: Callable[[], None] | None = None,
+        durable: bool = False) -> None:
     """Keeps `record` in the folder `path`: written whole under a temporary
     name, then renamed. Raises `Full` when the folder holds `limit` files,
     ValueError when the record is larger than `MAX_BYTES`."""
@@ -92,21 +93,22 @@ def put(path: str, record: dict[str, Any], limit: int, *,
         if any(os.path.lexists(os.path.join(path, name + suffix))
                for suffix in (".json", SUBMISSION_SUFFIX, ".status")):
             raise OSError("the local queue ID is already in use")
-        if submission is not None:
+        durable = durable or submission is not None
+        if durable:
             # The folder may have been created by this admission.
             sync_folder(os.path.dirname(path) or ".")
         try:
-            write(target, record, durable=submission is not None)
+            write(target, record, durable=durable)
         except OSError:
-            if submission is not None:
+            if durable:
                 _remove(target)
             raise
 
 
-def write(path: str, record: dict[str, Any], *, durable: bool = True) -> None:
+def write(path: str, record: dict[str, Any], *, durable: bool = True, max_bytes: int = MAX_BYTES) -> None:
     """Atomically replace a bounded record, syncing durable replacements."""
     data = json.dumps(record, ensure_ascii=False).encode("utf-8")
-    if len(data) > MAX_BYTES:
+    if len(data) > max_bytes:
         raise ValueError("too long to keep")
     parent = os.path.dirname(path)
     fd, temp = tempfile.mkstemp(dir=parent, prefix=".drop-")
@@ -128,11 +130,11 @@ class Deferred(Exception):
     """Keep this record for another pass and continue with independent records."""
 
 
-def read(path: str) -> dict[str, Any]:
+def read(path: str, *, max_bytes: int = MAX_BYTES) -> dict[str, Any]:
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as f:
-        raw = f.read(MAX_BYTES + 1)
-    if len(raw) > MAX_BYTES:
+        raw = f.read(max_bytes + 1)
+    if len(raw) > max_bytes:
         raise ValueError("too long")
     record = json.loads(raw)
     if not isinstance(record, dict):

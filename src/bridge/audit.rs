@@ -198,6 +198,7 @@ mod tests {
             "usage.series",
             "usage.cost",
             "message.begin",
+            "voice.conversations",
             "artefacts",
             "audit",
             "held_task_decisions",
@@ -209,7 +210,7 @@ mod tests {
         ] {
             assert!(host.iter().any(|c| c == capability), "{host:?}");
         }
-        assert_eq!(host.len(), 17, "{host:?}");
+        assert_eq!(host.len(), 18, "{host:?}");
         // Every word the bridge announces is a named host capability.
         for capability in &host {
             assert!(
@@ -230,6 +231,7 @@ mod tests {
                 "usage.series",
                 "usage.cost",
                 "message.begin",
+                "voice.conversations",
                 "artefacts"
             ]
         );
@@ -281,6 +283,7 @@ mod tests {
                 "usage.series",
                 "usage.cost",
                 "message.begin",
+                "voice.conversations",
                 "artefacts"
             ]
         );
