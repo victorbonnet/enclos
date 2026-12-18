@@ -493,14 +493,16 @@ impl RuntimeAdapter for Hermes {
         // cost, in its own `state.db` (`hermes_state.py`); its own Python,
         // which its installer puts in `~/.hermes/tools/python-<version>/`
         // (seen with the install of 2026-11), reads them read-only inside
-        // the sandbox, else the sandbox's `python3`. Isolated (`-I`), so no
+        // the sandbox, else the sandbox's `python3`. The highest version
+        // wins, compared numerically rather than lexicographically, which
+        // would pick 3.9 over 3.12. Isolated (`-I`), so no
         // file the agent planted in its site folders or here runs; and its
         // output goes nowhere, so nothing it prints reaches the host's
         // terminal or JSON unescaped: what it has to say is in the report.
         let mut words: Vec<OsString> = vec![
             "/bin/sh".into(),
             "-c".into(),
-            "python=python3; for candidate in \"$HOME\"/.hermes/tools/python-*/bin/python3; do if [ -x \"$candidate\" ]; then python=\"$candidate\"; fi; done; script=\"$1\"; shift; exec \"$python\" -I -c \"$script\" \"$@\" </dev/null >/dev/null 2>&1".into(),
+            "python=python3; best=$(for c in \"$HOME\"/.hermes/tools/python-*/bin/python3; do [ -x \"$c\" ] || continue; printf '%s\\n' \"$c\"; done | awk -F/ '{v=$(NF-2); sub(/^python-/,\"\",v); split(v,a,\".\"); printf \"%010d.%010d.%010d %s\\n\", a[1], a[2], a[3], $0}' | sort | tail -n 1); [ -n \"$best\" ] && python=${best#* }; script=\"$1\"; shift; exec \"$python\" -I -c \"$script\" \"$@\" </dev/null >/dev/null 2>&1".into(),
             "enclos-hermes-usage".into(),
             include_str!("hermes/usage.py").into(),
             report.as_os_str().to_owned(),
@@ -849,9 +851,12 @@ impl RuntimeAdapter for Hermes {
     }
 }
 
+/// The runtime's own data transfer, which handles the agent's credentials
+/// (`auth.json`, `.env`): run with its Python isolated (`-I`), as `usage`
+/// is, so no file the agent planted in its site folders or here runs.
 fn transfer(operation: &str, name: &AgentName, path: &Path, context: &str) -> SandboxCommand {
     SandboxCommand::new(vec!["/bin/sh".into(), "-c".into(),
-        "python=\"$HOME/.hermes/hermes-agent/.hermes/bin/python\"; if [ ! -x \"$python\" ]; then python=python3; fi; exec \"$python\" -c \"$1\" \"$2\" \"$3\" \"$4\" \"$5\"".into(),
+        "python=\"$HOME/.hermes/hermes-agent/.hermes/bin/python\"; if [ ! -x \"$python\" ]; then python=python3; fi; exec \"$python\" -I -c \"$1\" \"$2\" \"$3\" \"$4\" \"$5\"".into(),
         "enclos-hermes-transfer".into(), include_str!("hermes/transfer.py").into(), operation.into(), name.as_str().into(), path.as_os_str().to_owned(), context.into()])
 }
 
@@ -876,6 +881,62 @@ mod tests {
             .unwrap();
         assert!(output.status.success());
         assert_eq!(output.stdout, b"harmless fixture");
+    }
+
+    /// The usage script runs as the sandbox would run it: against a home
+    /// holding several of the installer's Pythons, it picks the highest
+    /// version numerically (3.12 over 3.9, which the lexicographic last
+    /// match would pick), and with none it falls back to `python3`.
+    #[test]
+    fn usage_picks_the_highest_python_numerically_and_falls_back_to_python3() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let result = dir.path().join("result");
+        let fake = |path: &Path, version: &str| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(
+                path,
+                format!("#!/bin/sh\necho {version} > \"$PYSELECT_RESULT\"\n"),
+            )
+            .unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        for v in ["3.9", "3.12", "3.10"] {
+            fake(
+                &home.join(format!(".hermes/tools/python-{v}/bin/python3")),
+                v,
+            );
+        }
+        let bin = dir.path().join("bin");
+        fake(&bin.join("python3"), "fallback");
+        let command = Hermes
+            .usage(
+                &[RuntimeAgentName::new("main").unwrap()],
+                0,
+                Path::new("report"),
+            )
+            .unwrap();
+        let script = command.words[2].to_string_lossy().into_owned();
+        let run = |home: &Path| {
+            let _ = std::fs::remove_file(&result);
+            std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(&script)
+                .arg("enclos-hermes-usage")
+                .arg("dummy")
+                .env("HOME", home)
+                .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                .env("PYSELECT_RESULT", &result)
+                .output()
+                .unwrap()
+        };
+        run(&home);
+        assert_eq!(std::fs::read_to_string(&result).unwrap(), "3.12\n");
+        let empty = dir.path().join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        run(&empty);
+        assert_eq!(std::fs::read_to_string(&result).unwrap(), "fallback\n");
     }
     use crate::policy::file::{FsLayer, PolicyFile};
 

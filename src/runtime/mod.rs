@@ -737,21 +737,23 @@ impl RuntimeRequirement {
 /// A name a runtime gives one of its agents, as the runtime writes it.
 /// Wider than [`AgentName`] (Hermes allows `_` and a leading digit), but
 /// still one printable ASCII word of at most 64 bytes, so it is safe in a
-/// message. Adapters apply their runtime's own rule first; this one is the
-/// trait's promise to whoever prints the name.
+/// message. No `.`: adapters build dot-delimited config keys from the name
+/// (OpenClaw's `channels.enclos.accounts.<agent>.enabled`), where a dot
+/// reads as a path separator and lands the key in the wrong subtree.
+/// Adapters apply their runtime's own rule first; this one is the trait's
+/// promise to whoever prints the name.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RuntimeAgentName(String);
 
 impl RuntimeAgentName {
-    /// `[a-z0-9][a-z0-9_.-]{0,63}`; `None` otherwise.
+    /// `[a-z0-9][a-z0-9_-]{0,63}`; `None` otherwise.
     pub fn new(name: &str) -> Option<RuntimeAgentName> {
         let mut chars = name.chars();
         let ok = chars
             .next()
             .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
-            && chars.all(|c| {
-                c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '.' | '-')
-            })
+            && chars
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '-'))
             && name.len() <= 64;
         ok.then(|| RuntimeAgentName(name.to_owned()))
     }
@@ -993,7 +995,7 @@ mod tests {
 
     #[test]
     fn a_runtime_agent_name_is_one_printable_word_and_wider_than_an_agent_name() {
-        for good in ["main", "my_bot", "0day", "a.b-c_d", &"x".repeat(64)] {
+        for good in ["main", "my_bot", "0day", "a-b_c_d", &"x".repeat(64)] {
             assert_eq!(RuntimeAgentName::new(good).unwrap().as_str(), good);
         }
         for bad in [
@@ -1003,6 +1005,10 @@ mod tests {
             "_x",
             "a b",
             "a/b",
+            // No `.`: it reads as a path separator in the dot-delimited
+            // config keys adapters build from the name.
+            "a.b",
+            "a.b-c_d",
             "a\u{1b}[0m",
             "é",
             &"x".repeat(65),
