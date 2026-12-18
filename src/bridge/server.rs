@@ -3145,7 +3145,7 @@ fn refusal_news(
 #[allow(clippy::too_many_arguments)]
 pub fn serve(
     transport: Transport,
-    port: u16,
+    listener: TcpListener,
     store_path: std::path::PathBuf,
     layout: crate::layout::Layout,
     bridge_private: Vec<u8>,
@@ -3155,7 +3155,7 @@ pub fn serve(
     pausing: Arc<dyn Pausing>,
     push: Push,
 ) -> std::io::Result<()> {
-    let listener = TcpListener::bind(("127.0.0.1", port))?;
+    let port = listener.local_addr()?.port();
     if let Ok(store) = Store::open(&store_path)
         && let Ok(None) = store.host_person()
     {

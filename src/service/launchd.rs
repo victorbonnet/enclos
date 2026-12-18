@@ -181,7 +181,9 @@ fn escape(text: &str) -> String {
 
 /// The job file: started at load and at login, restarted if it crashes
 /// (not when it exits cleanly), with its output in the unit's log, and
-/// given the unit's stop timeout before launchd kills it.
+/// given the unit's stop timeout before launchd kills it. launchd ends what
+/// is left of the job's process group with it, never a process in a group of
+/// its own, which is how the bridge starts the commands that outlive it.
 pub fn plist(unit: &ServiceUnit) -> String {
     let mut args = vec![unit.program.display().to_string()];
     args.extend(unit.args.iter().map(|a| a.to_string_lossy().into_owned()));
@@ -204,7 +206,7 @@ pub fn plist(unit: &ServiceUnit) -> String {
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- Written by enclos; `enclos sandbox stop` removes it. -->
+<!-- Written by enclos; `{removed_by}` removes it. -->
 <plist version="1.0">
 <dict>
   <key>Label</key><string>{label}</string>
@@ -225,6 +227,7 @@ pub fn plist(unit: &ServiceUnit) -> String {
 </plist>
 "#,
         label = escape(unit.label.as_str()),
+        removed_by = unit.owner.removed_by(),
         exit_timeout = unit.stop_timeout.as_secs(),
     )
 }
@@ -404,6 +407,7 @@ mod tests {
             log: "/Users/alice/.enclos/sandboxes/home/logs/proxy.log".into(),
             env: vec![("ENCLOS_HOME".into(), "/Users/alice/.enclos".into())],
             stop_timeout: Duration::from_secs(95),
+            owner: super::super::Owner::Sandbox,
         };
         let text = plist(&unit);
         assert!(text.contains("<key>Label</key><string>enclos.12345678.home.proxy</string>"));

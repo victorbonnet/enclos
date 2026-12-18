@@ -932,6 +932,9 @@ CREATE TABLE IF NOT EXISTS agent_activity (agent TEXT PRIMARY KEY, body TEXT NOT
 /// The `settings` row naming the host's person (ADR 0044).
 const HOST_PERSON: &str = "host_person";
 
+/// The `settings` row of the host's name, as last read from the transport.
+const HOST_NAME: &str = "host_name";
+
 /// Columns added after the first version of the database, which an older
 /// `app.db` gets when it is opened.
 const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
@@ -3249,6 +3252,26 @@ impl Store {
                 |row| row.get(0),
             )
             .optional()
+    }
+
+    /// The host's name as the bridge last read it from its transport.
+    pub fn host_name(&self) -> rusqlite::Result<Option<String>> {
+        self.db
+            .query_row(
+                "SELECT value FROM settings WHERE name = ?1",
+                params![HOST_NAME],
+                |row| row.get(0),
+            )
+            .optional()
+    }
+
+    pub fn keep_host_name(&self, name: &str) -> rusqlite::Result<()> {
+        self.db.execute(
+            "INSERT INTO settings (name, value) VALUES (?1, ?2)
+             ON CONFLICT(name) DO UPDATE SET value = excluded.value",
+            params![HOST_NAME, name],
+        )?;
+        Ok(())
     }
 
     /// Names `person` the host's person when nobody is yet: the first

@@ -50,6 +50,14 @@ pub fn end_when_free() -> io::Result<()> {
     Ok(())
 }
 
+/// Whether `signal` came while a [`Held`] lived, in a process that asked for
+/// [`end_when_free`]: it ends once the last of them goes.
+pub(crate) fn came(signal: i32) -> bool {
+    let due = ENDS.get().into_iter().flat_map(|ends| &ends.due);
+    due.filter(|(number, _)| *number == signal)
+        .any(|(_, came)| came.load(Ordering::SeqCst))
+}
+
 /// While one lives, this process is not ended by the signals its holder
 /// catches. When the last goes, one that came meanwhile ends a process that
 /// asked for [`end_when_free`], and nothing happens in any other.

@@ -3712,6 +3712,56 @@ fn service_account_key(at: &Path) {
     std::fs::write(at, json.to_string()).unwrap();
 }
 
+/// A bridge whose database cannot be opened serves nobody: it fails at once,
+/// saying why, without saying it listens or is ready, so `app start` does
+/// not take it for started, and the service manager starts it again.
+#[test]
+fn app_serve_whose_database_cannot_be_opened_fails_before_it_is_ready() {
+    let home = Home::new();
+    home.init(1);
+    let layout = enclos::layout::Layout::at(&home.root);
+    // A folder where the database's file goes: no database opens there.
+    std::fs::create_dir_all(layout.app_store()).unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut serve = home
+        .command(&["app", "serve", "--port", &port.to_string()])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // One that serves anyway would never end on its own.
+    let start = std::time::Instant::now();
+    while serve.try_wait().unwrap().is_none() && start.elapsed() < Duration::from_secs(20) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if serve.try_wait().unwrap().is_none() {
+        let _ = serve.kill();
+        let _ = serve.wait();
+        panic!("`app serve` went on without its database");
+    }
+    let out = Run(serve.wait_with_output().unwrap());
+    assert_eq!(out.code(), 1, "{}", out.stderr());
+    assert!(
+        out.stderr().contains("cannot open its database"),
+        "{}",
+        out.stderr()
+    );
+    assert!(
+        out.stderr()
+            .contains(&layout.app_store().display().to_string()),
+        "{}",
+        out.stderr()
+    );
+    let said =
+        std::fs::read_to_string(layout.run_dir().join("app-bridge.serving")).unwrap_or_default();
+    assert!(!said.contains("ready"), "{said}");
+    assert!(!said.contains("listening"), "{said}");
+}
+
 #[test]
 fn app_push_key_keeps_a_copy_for_the_user_alone_audited_and_push_off_removes_it() {
     use std::os::unix::fs::PermissionsExt;
@@ -3719,12 +3769,11 @@ fn app_push_key_keeps_a_copy_for_the_user_alone_audited_and_push_off_removes_it(
     home.init(1);
     let kept = home.root.join("app-push-key.json");
     let out = home.run(&["app", "status"]);
+    let text = out.ok().stdout();
+    assert!(text.starts_with("Bridge: "), "{text}");
     assert!(
-        out.ok()
-            .stdout()
-            .starts_with("Push: off. Give the bridge a key"),
-        "{}",
-        out.stdout()
+        text.contains("\nPush: off. Give the bridge a key"),
+        "{text}"
     );
 
     // Not a key: refused before anything is written or audited.
@@ -3769,7 +3818,7 @@ fn app_push_key_keeps_a_copy_for_the_user_alone_audited_and_push_off_removes_it(
     assert!(
         out.ok()
             .stdout()
-            .starts_with("Push: on, through FCM for project enclos-test."),
+            .contains("\nPush: on, through FCM for project enclos-test."),
         "{}",
         out.stdout()
     );
@@ -3802,7 +3851,7 @@ fn app_push_key_keeps_a_copy_for_the_user_alone_audited_and_push_off_removes_it(
     std::fs::write(&kept, "{}").unwrap();
     let out = home.run(&["app", "status"]);
     assert!(
-        out.ok().stdout().starts_with("Push: off: "),
+        out.ok().stdout().contains("\nPush: off: "),
         "{}",
         out.stdout()
     );

@@ -99,6 +99,7 @@ impl FakeServices {
             log: "/dev/null".into(),
             env: Vec::new(),
             stop_timeout: std::time::Duration::ZERO,
+            owner: super::Owner::Sandbox,
         });
     }
 

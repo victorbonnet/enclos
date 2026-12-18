@@ -253,7 +253,7 @@ fn print_days(out: &mut impl Write, view: &DaysView) -> std::io::Result<()> {
     if !view.bridge {
         return writeln!(
             out,
-            "No usage by day: the bridge keeps it from the app's channel (`enclos app serve`), and it has not run on this host."
+            "No usage by day: the bridge keeps it from the app's channel (`enclos app start`), and it has not run on this host."
         );
     }
     let since = jiff::Timestamp::from_second(view.since.as_second() + i64::from(view.offset))

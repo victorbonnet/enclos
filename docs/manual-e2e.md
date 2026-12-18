@@ -444,6 +444,7 @@ launchctl list | grep "enclos\.<8 hex>\."
 ls ~/Library/LaunchAgents | grep "enclos\.<8 hex>\."
 security find-generic-password -s enclos.<8 hex> -a lab/telegram
 security find-generic-password -s enclos.<8 hex> -a lab/main-telegram
+enclos app stop   # removes the bridge's service, if `app start` was run
 rm -rf "$ENCLOS_HOME" ~/enclos-e2e-work; unset ENCLOS_HOME
 ```
 
@@ -620,6 +621,7 @@ Then remove what it made, the same way as §15:
 enclos sandbox stop lab lab2
 enclos --yes sandbox rm lab
 enclos --yes sandbox rm lab2
+enclos app stop   # removes the bridge's service, if `app start` was run
 rm -rf "$ENCLOS_HOME"; unset ENCLOS_HOME
 ```
 

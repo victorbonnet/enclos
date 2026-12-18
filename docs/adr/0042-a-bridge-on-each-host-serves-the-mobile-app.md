@@ -18,7 +18,7 @@ Decision:
 - **Only paired devices.** A device pairs once per host by scanning a QR code that `enclos app pair` prints, and the user confirms it at the terminal. Its key stays in the phone's hardware. Every connection is a Noise handshake with the keys from pairing, and the bridge also checks with Tailscale that the caller is the device's own person and node. Pairing, unpairing and sharing are audit entries; connections and refusals go in the bridge's own log, as connections go in the network log.
 - **Push without the content.** The bridge sends notifications through FCM, from the host, with the preview encrypted for the device; the phone fetches the message over the tailnet.
 
-Not built yet: the bridge as a service of the host's service manager. It runs in the foreground, `enclos app serve`, until Ctrl-C, and the user puts it on the tailnet with `tailscale serve` (design §4).
+`enclos app start` installs the service and `enclos app stop` removes it; `enclos app serve` runs the bridge in the foreground. The user puts it on the tailnet with `tailscale serve` (design §4).
 
 [0064](0064-the-hosts-person-can-provision-sandboxes-from-a-paired-phone.md) also amends the read-only sandbox boundary for creation and runtime installation by the host's person. Proposed [0079](0079-a-paused-host-is-a-recorded-state-and-the-hosts-person-may-set-it.md) amends it again for pausing and resuming the host's work, all of it or named sandboxes.
 

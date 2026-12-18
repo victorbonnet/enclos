@@ -14,7 +14,7 @@ Today a person stops every sandbox and the bridge, runs the installer, runs `enc
 
 **The whole host stops at once.** The person is shown the version they have, the new one, what changed, and what will be interrupted on every sandbox, and confirms once. The update then does not wait for running work. What changed is the release's notes, or the titles of the commits between two Dev builds, shown as text from outside.
 
-**The bridge is a service first**, as 0042 decided: `enclos app start` installs it and `enclos app stop` removes it, with `enclos app serve` kept for the foreground. A bridge in the foreground cannot be started again for its user, so a host that runs one shows updates and offers the app none, and `enclos update` refuses until it is stopped.
+**The bridge is a service first**, as 0042 decided: `enclos app start` installs it and `enclos app stop` removes it, with `enclos app serve` kept for the foreground (built). A bridge in the foreground cannot be started again for its user, so a host that runs one shows updates and offers the app none, and `enclos update` refuses until it is stopped.
 
 **Only a build of enclos's own workflow is installed.** The host checks the archive's SHA-256 and its GitHub build provenance, with no GitHub account or other program: signed for this repository, by the release workflow on a version tag for Release, or by the Dev workflow on `main` for Dev. A build that cannot be checked is refused, with nothing stopped. So is one whose build number is not higher than the host's.
 

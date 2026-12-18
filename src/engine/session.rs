@@ -298,6 +298,9 @@ impl Engine {
         ) -> Result<()>,
         spawned: &mut bool,
     ) -> Result<(SessionEnd, bool)> {
+        // First, so dropped last: a signal that would end the bridge waits
+        // from before the program starts until the session's end is recorded.
+        let _held = Held::new();
         let (command, reads) = command.into_parts();
         let summary = |started: &Started<KeepWaiting>| format!("session {}", started.session.id);
         let me = std::process::id();
@@ -1378,6 +1381,13 @@ impl KeepWaiting {
             })?;
             handled.push((signal, flag, id));
         }
+        // One that came while the program was being started, before these
+        // handlers: the session hears it all the same.
+        for ((number, _), (_, flag, _)) in caught.iter().zip(&handled) {
+            if crate::signals::came(*number) {
+                flag.store(true, Ordering::Relaxed);
+            }
+        }
         Ok(KeepWaiting {
             caught: handled,
             _held: held,
@@ -1385,7 +1395,7 @@ impl KeepWaiting {
     }
 
     /// The signals this process received since the last call.
-    fn received(&self) -> Vec<Signal> {
+    pub(super) fn received(&self) -> Vec<Signal> {
         self.caught
             .iter()
             .filter(|(_, flag, _)| flag.swap(false, Ordering::Relaxed))

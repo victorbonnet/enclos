@@ -317,6 +317,12 @@ impl Layout {
         self.data.join("app-approvals.key")
     }
 
+    /// What the bridge says when it runs as a service: names of people,
+    /// devices and conversations among it, so for the host alone.
+    pub fn app_bridge_log(&self) -> PathBuf {
+        self.data.join("app-bridge.log")
+    }
+
     /// The service-account key the bridge pushes through FCM with (ADR
     /// 0065), which `enclos app push key` gives it: no sandbox may
     /// read it, or an agent could send to every device of the app.
@@ -433,6 +439,8 @@ impl Layout {
             // The key the bridge pushes with: a sandbox that read it could
             // wake every device of the app's Firebase project (ADR 0065).
             self.app_push_key(),
+            // What the bridge says, which names people and conversations.
+            self.app_bridge_log(),
             // Which `policy test` runs are under way and their run tags
             // (ADR 0059): every sandbox's, which no sandbox may read.
             self.probe_sources(),
@@ -645,6 +653,7 @@ mod tests {
                 layout.app_bridge_key(),
                 layout.app_approval_key(),
                 layout.app_push_key(),
+                layout.app_bridge_log(),
                 layout.probe_sources(),
             ]
         );
@@ -665,6 +674,7 @@ mod tests {
                 layout.app_bridge_key(),
                 layout.app_approval_key(),
                 layout.app_push_key(),
+                layout.app_bridge_log(),
                 layout.probe_sources(),
             ] {
                 assert!(file.starts_with(layout.data()));

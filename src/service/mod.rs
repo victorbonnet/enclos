@@ -55,6 +55,29 @@ impl fmt::Display for ServiceLabel {
     }
 }
 
+/// What a service belongs to, which says what removes it and what its stop
+/// ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Owner {
+    /// A sandbox's: `enclos sandbox stop` removes it, and whatever it
+    /// started that is still there once it ended is killed.
+    Sandbox,
+    /// The install's, the bridge (ADR 0042): `enclos app stop` removes it.
+    /// A command it started, such as a runtime update asked from a device,
+    /// goes on to its own end, as under a bridge in a terminal.
+    Install,
+}
+
+impl Owner {
+    /// The command that removes the unit, for the file's first line.
+    fn removed_by(self) -> &'static str {
+        match self {
+            Owner::Sandbox => "enclos sandbox stop",
+            Owner::Install => "enclos app stop",
+        }
+    }
+}
+
 /// One service, as enclos defines it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServiceUnit {
@@ -68,6 +91,7 @@ pub struct ServiceUnit {
     /// How long the manager waits, after telling the program to end, before
     /// it kills it: the program may be stopping what it runs.
     pub stop_timeout: Duration,
+    pub owner: Owner,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

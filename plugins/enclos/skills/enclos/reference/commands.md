@@ -339,7 +339,7 @@ enclos agent rm [OPTIONS] <AGENT>
 
 ### `enclos app`
 
-The enclos mobile app's side of this host: serve the bridge, pair, list devices, unpair, status, log, push, or chat with an agent through its app channel
+The enclos mobile app's side of this host: start or stop the bridge as a service, serve it in this terminal, pair, list devices, unpair, status, log, push, or chat with an agent through its app channel
 
 #### `enclos app chat`
 
@@ -352,9 +352,28 @@ enclos app chat [OPTIONS] <TARGET>
 - `<TARGET>`: The agent: `home` for the sandbox's built-in agent, or `home/main`.
 - `--conversation <CONVERSATION>`: The conversation to go on with; a new one when left out.
 
+#### `enclos app start`
+
+Run the bridge in the background, as a service: now, at each login, and again if it fails. One that runs as a service already is replaced, with the port and transport given here
+
+```text
+enclos app start [OPTIONS]
+```
+
+- `--port <PORT>`: The loopback port to listen on. Default: `47100`.
+- `--transport <TRANSPORT>`: How devices reach the bridge, and who it says each caller is; `tailscale`, through `tailscale serve`, is the only one for now. Default: `tailscale`.
+
+#### `enclos app stop`
+
+Stop the bridge that runs as a service, and remove the service. A bridge in a terminal is left alone
+
+```text
+enclos app stop [OPTIONS]
+```
+
 #### `enclos app serve`
 
-Run the bridge in this terminal: it serves paired devices on the host's loopback, for its transport to put on your network
+Run the bridge in this terminal, until Ctrl-C: it serves paired devices on the host's loopback, for its transport to put on your network. `app start` runs it in the background instead
 
 ```text
 enclos app serve [OPTIONS]
@@ -404,7 +423,7 @@ enclos app host [OPTIONS] [PERSON]
 
 #### `enclos app status`
 
-Who can reach the agents, from which devices, and when each was last seen
+Whether the bridge runs as a service, who can reach the agents, from which devices, and when each was last seen
 
 ```text
 enclos app status [OPTIONS]
