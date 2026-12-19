@@ -48,6 +48,8 @@ for _track, _name, _commit, _number, _target in fx.POSITIVES:
         exe = fx.positive_executable(t, c, num, tg)
         self.assertEqual(len(exe), len(fx.PAYLOAD) + 99)
         self.assertParsed(sm.inspect_executable(exe), n, c, num, tg, len(fx.PAYLOAD))
+        # For these simple members, tarfile.PAX_FORMAT emits plain ustar bytes
+        # (no extended headers); pax extended/global headers are refusal cases.
         for fmt in (tarfile.GNU_FORMAT, tarfile.USTAR_FORMAT, tarfile.PAX_FORMAT):
             with self.subTest(tar_format=fmt):
                 self.assertParsed(sm.inspect_archive(fx.archive(exe, fmt)), n, c, num, tg, len(fx.PAYLOAD))
@@ -79,7 +81,7 @@ MARK_CASES = {
     # suffix: the mark must end the file, and is never searched for
     "newline_after_mark": (fx.VALID + b"\n", "mark.bytes_after_end_magic"),
     "nul_after_mark": (fx.VALID + b"\0", "mark.bytes_after_end_magic"),
-    "mark_followed_by_payload": (fx.mark() + fx.PAYLOAD, "mark.bytes_after_end_magic"),
+    "mark_followed_by_payload": (fx.VALID + fx.PAYLOAD, "mark.bytes_after_end_magic"),
     # track
     "track_lowercase_d": (fx.executable(track=b"d"), "mark.track_invalid"),
     "track_X": (fx.executable(track=b"X"), "mark.track_invalid"),
@@ -196,6 +198,10 @@ ARCHIVE_CASES = {
     "ustar_prefix_alias": (fx.gz(fx.edit_first_header(fx.tar([fx.member(data=V)], tarfile.USTAR_FORMAT), 345, b".")), None, "archive.unsafe_member_name"),
     "gnu_metadata_not_interpreted_as_name_prefix": (fx.gz(fx.edit_first_header(TAR, 345, b".")), None, "archive.header_unsupported"),
     # member types
+    # Isolated type-only controls from the valid archive (only type byte changed, checksum recomputed).
+    "symlink_type_only": (fx.gz(fx.edit_first_header(TAR, 156, tarfile.SYMTYPE)), None, "archive.member_not_regular"),
+    "hard_link_type_only": (fx.gz(fx.edit_first_header(TAR, 156, tarfile.LNKTYPE)), None, "archive.member_not_regular"),
+    # Realistic link entries with link names retained separately.
     "symlink": (fx.gz(fx.tar([fx.member(kind=tarfile.SYMTYPE, linkname="target")])), None, "archive.member_not_regular"),
     "hard_link": (fx.gz(fx.tar([fx.member(kind=tarfile.LNKTYPE, linkname="target")])), None, "archive.member_not_regular"),
     # A directory named exactly `enclos` (tarfile itself would add a slash).
@@ -246,6 +252,31 @@ class Bounds(Checks):
         self.assertParsed(sm.inspect_archive(GZ), "dev", fx.DEV_COMMIT, 452, T.decode(), len(fx.PAYLOAD))
         ustar = fx.tar([fx.member(data=V)], tarfile.USTAR_FORMAT)
         self.assertParsed(sm.inspect_archive(fx.gz(ustar)), "dev", fx.DEV_COMMIT, 452, T.decode(), len(fx.PAYLOAD))
+
+    def test_removing_suffix_from_suffix_controls_parses(self):
+        for case, suffix in (
+            ("newline_after_mark", b"\n"),
+            ("nul_after_mark", b"\0"),
+            ("mark_followed_by_payload", fx.PAYLOAD),
+        ):
+            with self.subTest(case=case):
+                exe, reason = MARK_CASES[case]
+                self.assertEqual(reason, "mark.bytes_after_end_magic")
+                self.assertTrue(exe.endswith(suffix))
+                stripped = exe[: -len(suffix)]
+                self.assertParsed(sm.inspect_executable(stripped), "dev", fx.DEV_COMMIT, 452, T.decode(), len(fx.PAYLOAD))
+                self.assertParsed(sm.inspect_archive(fx.archive(stripped)), "dev", fx.DEV_COMMIT, 452, T.decode(), len(fx.PAYLOAD))
+
+    def test_restoring_type_on_type_only_link_controls_parses(self):
+        for case, kind in (
+            ("symlink_type_only", tarfile.SYMTYPE),
+            ("hard_link_type_only", tarfile.LNKTYPE),
+        ):
+            with self.subTest(case=case):
+                mutated = fx.edit_first_header(TAR, 156, kind)
+                self.assertEqual(ARCHIVE_CASES[case][0], fx.gz(mutated))
+                restored = fx.edit_first_header(mutated, 156, tarfile.REGTYPE)
+                self.assertParsed(sm.inspect_archive(fx.gz(restored)), "dev", fx.DEV_COMMIT, 452, T.decode(), len(fx.PAYLOAD))
 
 
 # --- coverage, determinism, and what the prototype touches -------------------

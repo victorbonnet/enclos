@@ -68,7 +68,7 @@ python3 -I prototype/static-mark-proof/synthetic_fixture.py
 
 ## Cases
 
-**Positive.** Dev and release marks for all three targets, with build numbers 1, 452 and 4294967295 on both tracks. Each is checked as a bare executable and inside GNU, POSIX ustar and pax archives. The test asserts every parsed field and the payload length. Every limit set exactly to the size of a valid archive also parses.
+**Positive.** Dev and release marks for all three targets, with build numbers 1, 452 and 4294967295 on both tracks. Each is checked as a bare executable and inside archives written with `tarfile.GNU_FORMAT`, `tarfile.USTAR_FORMAT` and `tarfile.PAX_FORMAT`. For these simple members, `tarfile.PAX_FORMAT` writes plain ustar bytes (identical to `USTAR_FORMAT`) rather than extended headers, so this is not positive coverage of pax extended headers; pax extended and global headers are refusal cases (`archive.header_unsupported`). The test asserts every parsed field and the payload length. Every limit set exactly to the size of a valid archive also parses.
 
 **Malformed marks.** Each case breaks one thing. Each is read both as a bare executable and inside an otherwise valid archive, and must give the same reason both ways.
 
@@ -81,7 +81,7 @@ python3 -I prototype/static-mark-proof/synthetic_fixture.py
 | `mark.schema_unknown` | `ENCLMK02`; `ENDLMK02` |
 | `mark.start_magic_duplicate` | start magic in payload; whole mark twice; valid mark inside payload plus trailer |
 | `mark.end_magic_duplicate` | end magic in payload |
-| `mark.bytes_after_end_magic` | newline or NUL after the mark; a mark followed by payload |
+| `mark.bytes_after_end_magic` | newline or NUL after the mark; a valid marked executable followed by payload |
 | `mark.wrong_length` | commit 39 or 41 bytes; build number 9 or 11 bytes; target field 31 or 33 bytes |
 | `mark.track_invalid` | `d`, `X`, NUL |
 | `mark.commit_invalid` | uppercase; non-hex; abbreviated, NUL- or space-padded |
@@ -105,7 +105,7 @@ python3 -I prototype/static-mark-proof/synthetic_fixture.py
 | `archive.duplicate_member` | `enclos` twice |
 | `archive.unexpected_member` | extra member after or before; `enclos2`; `bin/enclos` |
 | `archive.unsafe_member_name` | `../enclos`, `/enclos`, `./enclos`, `enclos/`, nonzero bytes after a NUL in a name, `a/../enclos`, `..\\enclos`, ustar prefix `.` |
-| `archive.member_not_regular` | symlink, hard link, directory, FIFO, character or block device, contiguous type, regular member with a link name |
+| `archive.member_not_regular` | symlink and hard link (both type-only edits of the valid archive and realistic link-name entries), directory, FIFO, character or block device, contiguous type, regular member with a link name |
 | `archive.header_unsupported` | pax extended or global header; GNU long-name header or nonzero GNU extension fields; header with no ustar magic; base-256 size; non-octal size; size/checksum octal field without required NUL/space terminator |
 | `archive.header_checksum` | header byte changed, checksum not |
 | `archive.compressed_too_large`, `archive.uncompressed_too_large`, `archive.executable_too_large` | each limit set one byte below the valid archive; a 4 MiB run of zeros against a 64 KiB inflate limit |
