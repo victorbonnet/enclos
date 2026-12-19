@@ -110,12 +110,12 @@ python3 -I prototype/static-mark-proof/synthetic_fixture.py
 | `archive.header_checksum` | header byte changed, checksum not |
 | `archive.compressed_too_large`, `archive.uncompressed_too_large`, `archive.executable_too_large` | each limit set one byte below the valid archive; a 4 MiB run of zeros against a 64 KiB inflate limit |
 
-A test checks that every reason code in `static_mark.py` is asserted by at least one case, and that no two cases share the same bytes.
+A test checks that every reason code in `static_mark.py` is asserted by at least one case, that malformed mark inputs are distinct, and that archive `(bytes, limits)` pairs are distinct. The three ordinary size-limit checks deliberately reuse the same valid archive bytes with different limit settings.
 
 ## Fixture limits
 
 - The default limits are prototype values with no decision behind them: 64 MiB compressed, 256 MiB inflated, 192 MiB executable. The tests use their own small limits.
-- The parser accepts only plain ustar and GNU headers. It refuses pax and GNU extended headers as unsupported. `scripts/package-release.sh` runs the host's `tar`, which is GNU tar on Linux and bsdtar on macOS. Whether the archives that script makes on either system would be accepted has not been tested: a macOS archive carrying a pax header would be refused.
+- The parser accepts plain ustar plus GNU headers only when the GNU extension area is zero. It refuses pax and GNU extended headers. `scripts/package-release.sh` runs the host's `tar`, which is GNU tar on Linux and bsdtar on macOS. Whether the archives that script makes on either system would be accepted has not been tested; GNU metadata fields and macOS pax headers may be refused.
 - Header fields other than name, prefix, type, link name, size, magic and checksum are not interpreted.
 - Inflating is bounded, but the whole archive is held in memory, and memory use is not measured.
 

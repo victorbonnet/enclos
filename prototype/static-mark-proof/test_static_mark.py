@@ -186,6 +186,7 @@ ARCHIVE_CASES = {
     "name_inner_parent": (fx.gz(fx.tar([fx.member("a/../enclos", V)])), None, "archive.unsafe_member_name"),
     "name_backslash": (fx.gz(fx.tar([fx.member("..\\enclos", V)])), None, "archive.unsafe_member_name"),
     "ustar_prefix_alias": (fx.gz(fx.edit_first_header(fx.tar([fx.member(data=V)], tarfile.USTAR_FORMAT), 345, b".")), None, "archive.unsafe_member_name"),
+    "gnu_metadata_not_interpreted_as_name_prefix": (fx.gz(fx.edit_first_header(TAR, 345, b".")), None, "archive.header_unsupported"),
     # member types
     "symlink": (fx.gz(fx.tar([fx.member(kind=tarfile.SYMTYPE, linkname="target")])), None, "archive.member_not_regular"),
     "hard_link": (fx.gz(fx.tar([fx.member(kind=tarfile.LNKTYPE, linkname="target")])), None, "archive.member_not_regular"),

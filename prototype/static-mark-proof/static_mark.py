@@ -275,6 +275,8 @@ def _check_header(header: bytes) -> None:
     # unsupported rather than half-interpreted.
     if kind in (b"x", b"g", b"L", b"K"):
         raise Refusal("archive.header_unsupported", f"extended header type {kind!r}")
+    if header[257:265] == TAR_MAGICS[1] and header[345:500].strip(b"\0"):
+        raise Refusal("archive.header_unsupported", "GNU extension fields are not interpreted")
 
 
 def _member_name(header: bytes) -> bytes:
