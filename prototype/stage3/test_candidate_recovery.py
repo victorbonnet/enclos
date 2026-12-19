@@ -290,6 +290,11 @@ class SyntheticControlAdmission(Base):
     def test_delete_of_absent_file_refused(self):
         self.assert_refused_untouched("invalid_change", {"cfg/absent": None})
 
+    def test_preexisting_target_tmp_refused(self):
+        target = self.root.path / cr.DATA_DIR / "cfg/settings.txt"
+        cr._tmp_for(target).write_bytes(b"unrelated")
+        self.assert_refused_untouched("unsafe_tmp")
+
     def test_missing_parent_refused(self):
         self.assert_refused_untouched("unsafe_target", {"nodir/x": b"x"})
 
@@ -319,6 +324,28 @@ class SyntheticControlAdmission(Base):
 
 class SyntheticControlForward(Base):
     """[synthetic control] quiesce-and-confirm, snapshot, change, restore."""
+
+    def test_retained_manager_quiesces_persisted_running_service(self):
+        for fresh in (True, False):
+            with self.subTest(fresh=fresh):
+                self.setUp()
+                label = self.root.labels[0]
+                self.manager.stop(label)
+                retained = cr.SyntheticManager(self.root)
+                self.manager.start(label)
+                self.assert_inventory()
+                manager = cr.SyntheticManager(self.root) if fresh else retained
+                seen = []
+
+                def hook(boundary):
+                    if boundary == "snapshot.copied:0":
+                        seen.append(cr.SyntheticManager(self.root).states()[label])
+
+                self.coordinator(hook, manager).run({"cfg/settings.txt": b"changed"})
+                self.assertEqual(seen, [S])
+                self.assertEqual(self.mutating_calls(manager), [("stop", label), ("start", label)])
+                self.assert_inventory()
+                self.assert_clean()
 
     def test_success_restores_exact_prior_inventory(self):
         seen = {}
@@ -456,6 +483,59 @@ class SyntheticControlRecovery(Base):
     def interrupt_forward(self, boundary, change=CHANGE):
         with self.assertRaises(cr.SimulatedInterruption):
             self.coordinator(cr.InterruptAt(boundary)).run(change)
+
+    def test_retained_manager_restores_interrupted_service(self):
+        for fresh in (True, False):
+            with self.subTest(fresh=fresh):
+                self.setUp()
+                retained = cr.SyntheticManager(self.root)
+                self.interrupt_forward("quiesce.stopped:0")
+                label = self.root.labels[0]
+                self.assert_inventory({**self.prior, label: S})
+                manager = cr.SyntheticManager(self.root) if fresh else retained
+                self.assertEqual(self.coordinator(manager=manager).recover(), "rolled_back")
+                self.assert_inventory()
+                self.assertEqual(self.mutating_calls(manager), [("start", label)])
+                self.assertEqual(data_files(self.root), ORIGINAL)
+                self.assert_clean()
+
+    def test_services_restored_before_rollback_refused(self):
+        self.interrupt_forward("mutate.done")
+        journal = self.load_journal()
+        journal["services_restored"] = True
+        self.journal_path().write_text(json.dumps(journal))
+        before = tree(self.root.path)
+        with self.assertRaises(cr.RecoveryRefused) as ctx:
+            self.restart().recover()
+        self.assertEqual(ctx.exception.code, "journal_invalid")
+        self.assertEqual(self.manager.calls, [])
+        self.assertEqual(tree(self.root.path), before)
+
+    def test_unknown_target_tmp_preserved_before_recovery_actions(self):
+        self.interrupt_forward("mutate.done")
+        self.manager.start(self.root.labels[0])
+        target = self.root.path / cr.DATA_DIR / "cfg/settings.txt"
+        cr._tmp_for(target).write_bytes(b"unrelated")
+        before = tree(self.root.path)
+        with self.assertRaises(cr.RecoveryRefused) as ctx:
+            self.restart().recover()
+        self.assertEqual(ctx.exception.code, "unsafe_tmp")
+        self.assertEqual(self.mutating_calls(), [])
+        self.assertEqual(tree(self.root.path), before)
+
+    def test_unknown_journal_tmp_preserved(self):
+        for interrupted in (False, True):
+            with self.subTest(interrupted=interrupted):
+                self.setUp()
+                if interrupted:
+                    self.interrupt_forward("mutate.done")
+                cr._tmp_for(self.journal_path()).write_bytes(b"unrelated")
+                before = tree(self.root.path)
+                with self.assertRaises(cr.RecoveryRefused) as ctx:
+                    self.restart().recover()
+                self.assertEqual(ctx.exception.code, "unsafe_tmp")
+                self.assertEqual(self.mutating_calls(), [])
+                self.assertEqual(tree(self.root.path), before)
 
     def test_nothing_to_do_without_journal(self):
         self.assertEqual(self.coordinator().recover(), "nothing_to_do")

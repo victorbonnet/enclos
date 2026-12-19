@@ -145,8 +145,9 @@ def sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _tmp_for(path: Path) -> Path:
-    return path.parent / f".{path.name}{TMP_SUFFIX}"
+def _tmp_for(path: Path, run_id: str = "") -> Path:
+    suffix = f".{run_id}" if run_id else ""
+    return path.parent / f".{path.name}{suffix}{TMP_SUFFIX}"
 
 
 def _fsync_dir(directory: Path) -> None:
@@ -183,17 +184,18 @@ def _unlink_verified(path: Path, code: str) -> bool:
 
 
 def _durable_write(path: Path, data: bytes, mode: int, hook: Hook = no_hook,
-                   boundary: Optional[str] = None) -> None:
+                   boundary: Optional[str] = None, run_id: str = "") -> None:
     """Temp file, fsync, atomic replace, fsync parent directory.
 
-    A stale temp file is removed only if it is a private regular file. If
-    `boundary` is set, `<boundary>.tmp_synced` is hooked before the replace.
+    Only recovery can discard interrupted writes.
     """
-    tmp = _tmp_for(path)
-    _unlink_verified(tmp, "unsafe_tmp")
+    tmp = _tmp_for(path, run_id)
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
     flags |= getattr(os, "O_CLOEXEC", 0)
-    fd = os.open(tmp, flags, 0o600)
+    try:
+        fd = os.open(tmp, flags, 0o600)
+    except FileExistsError as exc:
+        raise Refused("unsafe_tmp", str(tmp)) from exc
     try:
         view = memoryview(data)
         while view:
@@ -419,10 +421,7 @@ class SyntheticManager:
         self.calls: List[Tuple[str, str]] = []
         self._inject: Dict[Tuple[str, str], List[str]] = {}
         self._path = root.path / MANAGER_DIR / MANAGER_STATE
-        saved = _read_json(self._path, "fixture_unverified")
-        if not isinstance(saved, dict) or set(saved.get("states", {})) != set(root.labels):
-            raise Refused("fixture_unverified", "synthetic manager state does not match")
-        self._states: Dict[str, str] = dict(saved["states"])
+        self.states()  # Validate the initial inventory without caching it.
 
     @classmethod
     def create(cls, root: FixtureRoot, initial: Sequence[str]) -> "SyntheticManager":
@@ -437,7 +436,11 @@ class SyntheticManager:
         return self.DESCRIPTION
 
     def states(self) -> Dict[str, str]:
-        return dict(self._states)
+        saved = _read_json(self._path, "fixture_unverified")
+        states = saved.get("states") if isinstance(saved, dict) else None
+        if not isinstance(states, dict) or set(states) != set(self.root.labels):
+            raise Refused("fixture_unverified", "synthetic manager state does not match")
+        return states
 
     def inject(self, op: str, label: str, effect: str, times: int = 1) -> None:
         if effect not in ("unknown", "error", "raise", "lie"):
@@ -445,8 +448,9 @@ class SyntheticManager:
         self._inject.setdefault((op, label), []).extend([effect] * times)
 
     def set_raw_state(self, label: str, raw: str) -> None:
-        self._states[label] = raw
-        self._save()
+        states = self.states()
+        states[label] = raw
+        self._save(states)
 
     def query(self, label: str) -> ManagerReply:
         return self._do("query", label)
@@ -465,7 +469,9 @@ class SyntheticManager:
 
     def _do(self, op: str, label: str) -> ManagerReply:
         self.calls.append((op, label))
-        if label not in self._states:
+        # Coordinator calls already hold the fixture lock across the entire turn.
+        states = self.states()
+        if label not in states:
             return ManagerReply(Outcome.ERROR, detail="label not registered for this fixture")
         pending = self._inject.get((op, label))
         effect = pending.pop(0) if pending else None
@@ -476,18 +482,18 @@ class SyntheticManager:
         if effect == "raise":
             raise RuntimeError(f"injected adapter exception: {op}")
         if op == "query":
-            return ManagerReply(Outcome.OK, state=self._states[label])
+            return ManagerReply(Outcome.OK, state=states[label])
         if effect == "lie":
             return ManagerReply(Outcome.OK, detail="injected: no state change")
-        nxt = self._TRANSITIONS[op].get(self._states[label])
+        nxt = self._TRANSITIONS[op].get(states[label])
         if nxt is None:
-            return ManagerReply(Outcome.ERROR, detail=f"{op} not valid from {self._states[label]}")
-        self._states[label] = nxt
-        self._save()
+            return ManagerReply(Outcome.ERROR, detail=f"{op} not valid from {states[label]}")
+        states[label] = nxt
+        self._save(states)
         return ManagerReply(Outcome.OK)
 
-    def _save(self) -> None:
-        _durable_write(self._path, _to_json({"synthetic": True, "states": self._states}), 0o600)
+    def _save(self, states: Dict[str, str]) -> None:
+        _durable_write(self._path, _to_json({"synthetic": True, "states": states}), 0o600)
 
 
 # --------------------------------------------------------------------------
@@ -668,6 +674,9 @@ class Coordinator:
         if j["data_restored"] and (phase_i < PHASES.index("mutating")
                                    or j["phase"] == "committed"):
             bad("data_restored inconsistent with phase")
+        if (j["phase"] in ("mutating", "mutated") and j["services_restored"]
+                and not j["data_restored"]):
+            bad("services restored before rollback")
 
     # ---- manager calls ------------------------------------------------------
 
@@ -755,6 +764,7 @@ class Coordinator:
             raise Refused("stray_run_artifacts", "run directory has entries without a journal")
         if not isinstance(change, dict) or not 1 <= len(change) <= MAX_FILES:
             raise Refused("invalid_change", f"1..{MAX_FILES} entries required")
+        run_id = secrets.token_hex(16)
         entries, payload = [], []
         for rel in sorted(change, key=lambda r: str(r)):
             _validate_relpath(rel)
@@ -762,6 +772,9 @@ class Coordinator:
             if data is not None and (not isinstance(data, bytes) or len(data) > MAX_FILE_BYTES):
                 raise Refused("invalid_change", f"{rel}: bytes up to {MAX_FILE_BYTES} or None")
             current = _target_state(self.root, rel)
+            target = self._data_path(rel)
+            if os.path.lexists(_tmp_for(target)) or os.path.lexists(_tmp_for(target, run_id)):
+                raise Refused("unsafe_tmp", rel)
             if data is None and current is None:
                 raise Refused("invalid_change", f"{rel}: nothing to delete")
             entries.append({"path": rel, "new_sha256": None if data is None else sha256(data)})
@@ -773,7 +786,7 @@ class Coordinator:
             prior[label] = self._query(label, bootstrap, "prior_state").value
         journal = {
             "version": JOURNAL_VERSION, "kind": JOURNAL_KIND,
-            "fixture_id": self.root.fixture_id, "run_id": secrets.token_hex(16),
+            "fixture_id": self.root.fixture_id, "run_id": run_id,
             "labels": labels, "prior": prior, "change": entries, "snapshot": [],
             "phase": "admitted", "data_restored": False, "services_restored": False,
         }
@@ -829,7 +842,8 @@ class Coordinator:
             if data is None:
                 _unlink_verified(target, "unsafe_target")
             else:
-                _durable_write(target, data, NEW_FILE_MODE, self.hook, f"mutate.write:{i}")
+                _durable_write(target, data, NEW_FILE_MODE, self.hook, f"mutate.write:{i}",
+                               journal["run_id"])
             self.hook(f"mutate.written:{i}")
         self._set_phase(journal, "mutated")
         self.hook("mutate.done")
@@ -858,27 +872,36 @@ class Coordinator:
 
     def _recover(self) -> str:
         journal = self._load_journal()
+        jtmp = _tmp_for(self._journal_path)
         if journal is None:
-            jtmp = _tmp_for(self._journal_path)
             entries = set(os.listdir(self.root.path / JOURNAL_DIR))
             if entries - {jtmp.name}:
                 raise Refused("journal_invalid", "unexpected entries in the journal directory")
-            _unlink_verified(jtmp, "unsafe_tmp")
             if os.listdir(self.root.path / RUNS_DIR):
                 raise Refused("stray_run_artifacts", "run directory has entries without a journal")
+            if os.path.lexists(jtmp):
+                self._check_journal_tmp(jtmp, journal)
+                _unlink_verified(jtmp, "unsafe_tmp")
             return "nothing_to_do"
 
+        pending = self._pending_data_tmps(journal)
+        has_jtmp = os.path.lexists(jtmp)
+        if has_jtmp:
+            self._check_journal_tmp(jtmp, journal)
         # Fail closed: every label must report a supported state before any action.
         for label in journal["labels"]:
             self._query(label, journal)
 
+        if has_jtmp:
+            _unlink_verified(jtmp, "unsafe_tmp")
         phase_i = PHASES.index(journal["phase"])
         committed = journal["phase"] == "committed"
         if not journal["services_restored"]:
             if (phase_i >= PHASES.index("mutating") and not committed
                     and not journal["data_restored"]):
-                self._remove_stale_data_tmps(journal)
                 self._quiesce(journal, "recovery")
+                for tmp in pending:
+                    _unlink_verified(tmp, "unsafe_tmp")
                 self._restore_data(journal)
                 journal["data_restored"] = True
                 self._write_journal(journal, "data_restored")
@@ -887,11 +910,54 @@ class Coordinator:
         self._cleanup(journal)
         return "committed" if committed else "rolled_back"
 
-    def _remove_stale_data_tmps(self, journal: dict) -> None:
-        for entry in journal["change"]:
-            target = self._data_path(entry["path"])
-            if os.path.isdir(target.parent) and not os.path.islink(target.parent):
-                _unlink_verified(_tmp_for(target), "unsafe_tmp")
+    def _check_journal_tmp(self, path: Path, journal: Optional[dict]) -> None:
+        """A synced but unpublished record must describe admission or the next step."""
+        _verified_regular(path, "unsafe_tmp")
+        tmp = _read_json(path, "unsafe_tmp")
+        self._validate_journal(tmp)
+        if journal is None:
+            if (tmp["phase"] == "admitted" and not tmp["snapshot"]
+                    and not tmp["services_restored"] and tmp["labels"] == list(self.root.labels)):
+                return
+        elif not journal["services_restored"]:
+            phase = journal["phase"]
+            rollback = phase in ("mutating", "mutated") and not journal["data_restored"]
+            flag = "data_restored" if rollback else "services_restored"
+            if tmp == {**journal, flag: True}:
+                return
+            if phase != "committed" and not journal["data_restored"]:
+                next_phase = PHASES[PHASES.index(phase) + 1]
+                expected = {**journal, "phase": next_phase}
+                if next_phase in ("snapshotting", "snapshotted"):
+                    expected["snapshot"] = tmp["snapshot"]
+                if tmp == expected:
+                    return
+        raise Refused("unsafe_tmp", str(path))
+
+    def _pending_data_tmps(self, journal: dict) -> List[Path]:
+        """Check all names before any action. Only synced run writes are replayable."""
+        pending = []
+        for i, entry in enumerate(journal["change"]):
+            rel = entry["path"]
+            target = self._data_path(rel)
+            _target_state(self.root, rel, "unexpected_content")
+            if os.path.lexists(_tmp_for(target)):
+                raise Refused("unsafe_tmp", rel)
+            tmp = _tmp_for(target, journal["run_id"])
+            if not os.path.lexists(tmp):
+                continue
+            if journal["phase"] not in ("mutating", "mutated") or journal["data_restored"]:
+                raise Refused("unsafe_tmp", rel)
+            snap = journal["snapshot"][i]
+            expected = [(snap["sha256"], snap["mode"])]
+            if journal["phase"] == "mutating":
+                expected.append((entry["new_sha256"], NEW_FILE_MODE))
+            st = _verified_regular(tmp, "unsafe_tmp")
+            digest = sha256(_read_bounded(tmp, "unsafe_tmp", MAX_FILE_BYTES))
+            if (digest, stat.S_IMODE(st.st_mode)) not in expected:
+                raise Refused("unsafe_tmp", rel)
+            pending.append(tmp)
+        return pending
 
     def _restore_data(self, journal: dict) -> None:
         """Plan every file first; refuse before any write on a mismatch."""
@@ -925,7 +991,8 @@ class Coordinator:
             if action == "remove":
                 _unlink_verified(target, "unexpected_content")
             else:
-                _durable_write(target, data, mode, self.hook, f"recovery.restore:{i}")
+                _durable_write(target, data, mode, self.hook, f"recovery.restore:{i}",
+                               journal["run_id"])
             self.hook(f"recovery.restored:{i}")
 
     # ---- cleanup ------------------------------------------------------------

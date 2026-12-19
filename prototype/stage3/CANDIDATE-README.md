@@ -35,11 +35,17 @@ and never calls launchd or systemd. Standard library only (Python 3.9+,
   `error`. An adapter exception counts as `error`. The supported states are
   `running`, `stopped` and `unloaded`; any other state refuses with
   `unsupported_state`. The coordinator confirms every action with a query.
+  Each synthetic query and transition reads the persisted inventory, even
+  when the adapter was constructed before another coordinator ran. The
+  fixture lock spans each coordinator run or recovery. Direct adapter calls
+  outside the coordinator do not take that lock and must be serialized by
+  the test.
 - **Admission** refuses before any write or service action when the journal
   directory is not empty (`unfinished_run`), when a run directory has no
   journal (`stray_run_artifacts`), on an invalid or oversized change
   (`invalid_change`), on an unsafe target (a symlink, a hard link, a missing
-  or symlinked parent: `unsafe_target`), when a prior state is `unknown`,
+  or symlinked parent: `unsafe_target`), on a conflicting temporary file
+  beside a target (`unsafe_tmp`), when a prior state is `unknown`,
   `error` or unsupported, or when another coordinator holds the lock
   (`locked`).
 - **Run.** The coordinator journals its intent: a random run id, the prior
@@ -55,6 +61,11 @@ and never calls launchd or systemd. Standard library only (Python 3.9+,
   is left alone, the journaled new content is restored from a hash-checked
   snapshot, and anything else refuses (`unexpected_content`). A
   `data_restored` flag stops a later replay from reverting the files again.
+  Recovery refuses a mutating or mutated journal that claims services were
+  restored before data. Target writes use exclusive temporary names with
+  the run ID. Recovery checks the phase, hash and mode before discarding
+  interrupted target writes after quiescence. It preserves ambiguous entries,
+  including older temporary names without a run ID.
   Recovery then restores the prior inventory and cleans up.
 - **Cleanup** removes only the snapshot names the journal planned, and their
   temp files. It verifies every one first (a private regular file, its hash
@@ -90,8 +101,9 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s prototype/stage3 \
   activating or masked) refuse. They are never mapped.
 - A forward failure does not roll back on its own: it leaves the journal for
   an explicit `recover()`.
-- A stale journal temp file from an interrupted admission blocks admission
-  until `recover()` removes it.
+- An interrupted journal write blocks admission. Recovery discards the
+  temporary record only if it matches an initial admission or a valid next
+  step for the published journal.
 - If cleanup refuses, services and data are already restored, but the
   journal and the run directory stay until a person removes the unexpected
   entry.
