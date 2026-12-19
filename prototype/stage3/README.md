@@ -41,20 +41,23 @@ Home `b` must never change.
    `stopping_services` phase is recorded before the first stop callback so
    recovery restores services even if the process ends inside a stop.
 3. **Recovery**, in two separate steps:
-   - *File restoration.* Only if the journal reached `mutating`. Each target
-     is compared with its original and new hashes: original → left alone;
-     new → restored from a hash-checked backup (or removed, for a file the
-     update added); anything else → `RecoveryRefused("unexpected_content")`
-     and nothing is overwritten. Then a **files-restored record**
-     (`state/stage3/files-restored.json`, carrying the journal id) is written
-     durably. While it exists for that journal id, later recoveries skip file
-     restoration entirely, so files that services changed after the restore
-     are not reverted. A record with another journal id is ignored.
+   - *File restoration.* Only if the journal reached `mutating`: first
+     quiesce (stop) all journaled services so none remain running while
+     files are restored, then preflight-validate every target and needed
+     backup before writing or unlinking anything. Each target is compared
+     with its original and new hashes: original → left alone; new →
+     restored from a hash-checked backup (or removed, for a file the update
+     added); anything else → `RecoveryRefused("unexpected_content")` before
+     any restore write, leaving all target files unchanged. Then a
+     **files-restored record** (`state/stage3/files-restored.json`,
+     carrying the journal id) is written durably. While it exists for that
+     journal id, later recoveries skip file restoration entirely, so files
+     that services changed after the restore are not reverted. A record
+     with another journal id is ignored.
    - *Service-manager restoration.* Only if the journal reached
-     `stopping_services`: stop then start each service, so one already
-     started on the new files runs on the restored ones. The phase moves to
-     `rolled_back`, then backups, the record and finally the journal are
-     removed. The journal's absence means "done".
+     `stopping_services`: start each journaled service on the restored
+     files. The phase moves to `rolled_back`, then backups, the record and
+     finally the journal are removed. The journal's absence means "done".
 
    (The brief calls the record a "files-restored marker". `GLOSSARY.md`
    already defines **Marker** as a session-membership file, so the prototype
@@ -80,9 +83,10 @@ replaced), `apply.replaced:<file>`.
 
 Apply success: `apply.started:<service>`, `apply.committed`, `apply.cleaned`.
 
-Recovery: `recovery.restore:<file>.tmp_synced`, `recovery.restored:<file>`,
-`recovery.files_restored_record_written`, `recovery.service_restored:<service>`,
-`recovery.rolled_back`, `recovery.cleaned`.
+Recovery: `recovery.stopped:<service>`, `recovery.restore:<file>.tmp_synced`,
+`recovery.restored:<file>`, `recovery.files_restored_record_written`,
+`recovery.service_restored:<service>`, `recovery.rolled_back`,
+`recovery.cleaned`.
 
 `python3 stage3_recovery.py boundaries --root DIR` prints the exact list for
 the demo plan; a test checks that list against an actual run.
@@ -130,11 +134,16 @@ exit 2 with the refusal code and no fake service call recorded.
   write, inside the stop callbacks) followed by recovery in a new `Updater`,
   and repeated recovery as a no-op with no service calls.
 - An interrupted recovery (`recovery.restored:bin/runtime`,
-  `recovery.service_restored:proxy`) followed by a completed recovery.
+  `recovery.service_restored:proxy`), including interruption after
+  `apply.started:runtime` followed by mid-restore interruption, asserting
+  services are stopped while restore is underway and running once recovery
+  completes.
 - The files-restored record: written with the durable sequence, names the
   journal, makes a later recovery skip file restoration (no writes in the
   home, a post-restore change kept); without it, recovery refuses rather
-  than overwrite; a record for another journal is ignored.
+  than overwrite (and all-target preflight validation leaves the home
+  snapshot unchanged when a later target has unexpected content); a record
+  for another journal is ignored.
 - A sweep that interrupts at every apply boundary and every recovery
   boundary, restarts, recovers, and checks home `a` (rolled back, or updated
   if interrupted after commit), running fake services, no leftover state.
@@ -152,7 +161,7 @@ exit 2 with the refusal code and no fake service call recorded.
 - **The service manager is fake.** `FakeServiceManager` records calls and a
   running set. Real systemd `--user` or launchd behavior (ordering, failure
   modes, timeouts, unit state, restart policies) is untested. Recovery
-  restarts every journaled service again if interrupted during service
+  starts every journaled service again if interrupted during service
   restoration; this is assumed idempotent, which the fake is and a real
   manager may not be.
 - **Ownership is a fixture model.** A JSON ownership record, the uid and

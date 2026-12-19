@@ -14,8 +14,8 @@ What it models
   not prove power-loss durability; see README.md.
 * An update of one sandbox home in phases recorded in a journal, with backups
   taken before any mutation.
-* Recovery that keeps file restoration and service-manager restoration apart:
-  files first, then a persistent files-restored record, then services.
+* Recovery that quiesces journaled services before restoring files, writes a
+  persistent files-restored record, then starts services after restore.
 * A conservative preflight that refuses before any service-stop callback when
   a target file is shared with another home or its ownership is unknown.
 * A simulation-only interruption hook called at named boundaries.
@@ -478,7 +478,7 @@ class Updater:
             common += [f"apply.replace:{r}.tmp_synced", f"apply.replaced:{r}"]
         success = [f"apply.started:{s}" for s in plan.services]
         success += ["apply.committed", "apply.cleaned"]
-        recovery = []
+        recovery = [f"recovery.stopped:{s}" for s in plan.services]
         for r in rels:
             if r in existed:
                 recovery.append(f"recovery.restore:{r}.tmp_synced")
@@ -585,6 +585,44 @@ class Updater:
         for name in (JOURNAL, FILES_RESTORED):
             self.fs.unlink(tmp_path_for(self.state / name))
 
+    def _quiesce_services(self, journal: dict) -> None:
+        for service in journal["services"]:
+            self.manager.stop(service)
+            self.hook(f"recovery.stopped:{service}")
+
+    def _plan_file_restore(self, journal: dict, home: Path) -> List[tuple]:
+        """Validate every target and backup before any restore write or unlink."""
+        actions = []
+        for e in journal["files"]:
+            rel = e["rel"]
+            target = home / rel
+            cur = file_state(target)
+            known = {e["orig_sha256"], e["new_sha256"]}
+            if e["existed"]:
+                if cur is None or cur["sha256"] not in known:
+                    raise RecoveryRefused("unexpected_content", f"{rel} matches neither "
+                                          "the original nor the new content")
+                if cur["sha256"] != e["orig_sha256"] or cur["mode"] != e["orig_mode"]:
+                    backup = self.state / BACKUP_DIR / e["backup"]
+                    try:
+                        data = backup.read_bytes()
+                    except FileNotFoundError:
+                        raise RecoveryRefused("backup_missing", rel) from None
+                    if sha256(data) != e["orig_sha256"]:
+                        raise RecoveryRefused("backup_mismatch", rel)
+                    actions.append(("write", rel, target, data, e["orig_mode"]))
+                else:
+                    actions.append(("noop", rel, target, None, None))
+            else:
+                if cur is not None:
+                    if cur["sha256"] != e["new_sha256"]:
+                        raise RecoveryRefused("unexpected_content", f"{rel} was not "
+                                              "written by this update")
+                    actions.append(("unlink", rel, target, None, None))
+                else:
+                    actions.append(("noop", rel, target, None, None))
+        return actions
+
     def _restore_files(self, journal: dict) -> None:
         record = self.load_files_restored()
         if record is not None and record.get("journal_id") == journal["id"]:
@@ -594,33 +632,16 @@ class Updater:
             return
         home = self.home_dir(journal["home"])
         if _phase_at_least(journal["phase"], "mutating"):
-            for e in journal["files"]:
-                rel = e["rel"]
-                target = home / rel
-                cur = file_state(target)
-                known = {e["orig_sha256"], e["new_sha256"]}
-                if e["existed"]:
-                    if cur is None or cur["sha256"] not in known:
-                        raise RecoveryRefused("unexpected_content", f"{rel} matches neither "
-                                              "the original nor the new content")
-                    if cur["sha256"] != e["orig_sha256"] or cur["mode"] != e["orig_mode"]:
-                        backup = self.state / BACKUP_DIR / e["backup"]
-                        try:
-                            data = backup.read_bytes()
-                        except FileNotFoundError:
-                            raise RecoveryRefused("backup_missing", rel) from None
-                        if sha256(data) != e["orig_sha256"]:
-                            raise RecoveryRefused("backup_mismatch", rel)
-                        self.fs.write(target, data, e["orig_mode"],
-                                      boundary=f"recovery.restore:{rel}")
-                        self.restore_writes += 1
-                else:
-                    if cur is not None:
-                        if cur["sha256"] != e["new_sha256"]:
-                            raise RecoveryRefused("unexpected_content", f"{rel} was not "
-                                                  "written by this update")
-                        self.fs.unlink(target)
-                        self.restore_writes += 1
+            self._quiesce_services(journal)
+            actions = self._plan_file_restore(journal, home)
+            for kind, rel, target, data, mode in actions:
+                if kind == "write":
+                    self.fs.write(target, data, mode,
+                                  boundary=f"recovery.restore:{rel}")
+                    self.restore_writes += 1
+                elif kind == "unlink":
+                    self.fs.unlink(target)
+                    self.restore_writes += 1
                 self.hook(f"recovery.restored:{rel}")
         record = {
             "journal_id": journal["id"],
@@ -634,10 +655,9 @@ class Updater:
         if not _phase_at_least(journal["phase"], "stopping_services"):
             return  # no service was stopped
         for service in journal["services"]:
-            # Stop then start, so a service that apply had already started on
-            # the new files runs on the restored ones. Idempotent in the fake;
-            # real service manager behavior is untested.
-            self.manager.stop(service)
+            # Services were quiesced before file restoration (if mutating), so
+            # start them on the restored files. Idempotent in the fake; real
+            # service manager behavior is untested.
             self.manager.start(service)
             self.hook(f"recovery.service_restored:{service}")
 

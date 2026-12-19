@@ -320,6 +320,32 @@ class InterruptedRecoveryTest(Base):
         self.assert_no_state_left()
         self.assert_home_b_unchanged(second, third)
 
+    def test_interrupt_after_service_start_then_mid_restore_quiesces_services(self):
+        first = self.updater()
+        self.interrupt(lambda h: hooked(first, h).apply(self.plan),
+                       "apply.started:runtime")
+        self.assertEqual(self.manager.running, set(self.plan.services))
+        self.assertEqual(first.load_journal()["phase"], "mutating")
+
+        second = self.updater()
+        self.interrupt(lambda h: hooked(second, h).recover(),
+                       "recovery.restored:bin/runtime")
+        # Binary restored, config still new: services must not be running.
+        self.assertEqual((self.home_a / "bin/runtime").read_bytes(),
+                         self.a_before["bin/runtime"])
+        self.assertEqual((self.home_a / "config/runtime.json").read_bytes(),
+                         self.plan.files["config/runtime.json"])
+        self.assertIsNone(second.load_files_restored())
+        self.assertEqual(self.manager.running, set(),
+                         "services remained running while file restore was underway")
+
+        third = self.updater()
+        self.assertEqual(third.recover().outcome, "rolled_back")
+        self.assert_rolled_back()
+        self.assert_services_running()
+        self.assert_no_state_left()
+        self.assert_home_b_unchanged(first, second, third)
+
     def test_recovery_interrupted_during_service_restore(self):
         self.interrupt(lambda h: self.updater(h, verify=lambda _h: False).apply(self.plan),
                        "recovery.service_restored:proxy")
@@ -401,6 +427,23 @@ class FilesRestoredRecordTest(Base):
             self.updater().recover()
         self.assertEqual(ctx.exception.code, "unexpected_content")
         self.assertEqual((self.home_a / "config/runtime.json").read_bytes(), later)
+
+    def test_unexpected_content_in_later_target_leaves_snapshot_unchanged(self):
+        self.interrupt(lambda h: self.updater(h).apply(self.plan),
+                       "apply.replaced:config/runtime.json")
+        unexpected = b'{"build": 99, "unexpected": true}\n'
+        (self.home_a / "config/runtime.json").write_bytes(unexpected)
+        before_a = tree_snapshot(self.home_a)
+
+        u = self.updater()
+        with self.assertRaises(s3.RecoveryRefused) as ctx:
+            u.recover()
+        self.assertEqual(ctx.exception.code, "unexpected_content")
+        self.assertEqual(u.restore_writes, 0)
+        self.assertEqual(tree_snapshot(self.home_a), before_a)
+        self.assertIsNone(u.load_files_restored())
+        self.assertIsNotNone(u.load_journal())
+        self.assert_home_b_unchanged(u)
 
     def test_record_for_another_journal_is_ignored(self):
         self.interrupt(lambda h: self.updater(h).apply(self.plan),
