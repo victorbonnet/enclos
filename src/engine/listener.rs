@@ -473,7 +473,14 @@ impl Engine {
         name: &SandboxName,
         say: &mut dyn FnMut(String),
     ) -> Result<Option<ServiceWait>> {
-        self.start_listener_service_in(by, name, say, ServiceTimes::REAL)
+        self.start_listener_service_in(
+            by,
+            name,
+            say,
+            ServiceTimes::REAL,
+            #[cfg(test)]
+            None,
+        )
     }
 
     pub(super) fn start_listener_service_in(
@@ -482,6 +489,8 @@ impl Engine {
         name: &SandboxName,
         say: &mut dyn FnMut(String),
         times: ServiceTimes,
+        // Tests can advance the clock by one poll instead of sleeping.
+        #[cfg(test)] mut simulated: Option<&mut Duration>,
     ) -> Result<Option<ServiceWait>> {
         let _turn = self.connect_turn(name, say)?;
         let record = self.record(name)?;
@@ -560,11 +569,18 @@ impl Engine {
                 Err(_) => false,
             };
             let waited = begun.elapsed();
+            #[cfg(test)]
+            let waited = simulated.as_deref().copied().unwrap_or(waited);
             if waited >= times.start || (waited >= times.gone && !open) {
                 break Some(match restarted {
                     true => format!("{why}; it exited and was started again while enclos waited"),
                     false => why,
                 });
+            }
+            #[cfg(test)]
+            if let Some(elapsed) = simulated.as_deref_mut() {
+                *elapsed += times.poll;
+                continue;
             }
             std::thread::sleep(times.poll);
         };

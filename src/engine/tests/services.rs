@@ -84,9 +84,23 @@ pub(super) fn hermes_with_services() -> (TempDir, Engine, Rc<FakeServices>, Sand
 }
 
 fn wait_for_gateway(engine: &Engine, name: &SandboxName) -> (ServiceWait, Vec<String>) {
+    wait_for_gateway_in(engine, name, None)
+}
+
+fn wait_for_gateway_in(
+    engine: &Engine,
+    name: &SandboxName,
+    simulated: Option<&mut Duration>,
+) -> (ServiceWait, Vec<String>) {
     let mut said = Vec::new();
     let waited = engine
-        .start_listener_service_in(&alice(), name, &mut |what| said.push(what), QUICK)
+        .start_listener_service_in(
+            &alice(),
+            name,
+            &mut |what| said.push(what),
+            QUICK,
+            simulated,
+        )
         .unwrap()
         .expect("a gateway to wait for");
     (waited, said)
@@ -120,7 +134,10 @@ fn connect_starts_the_services_when_none_are_installed() {
         "{plan:?}"
     );
 
-    let (waited, said) = wait_for_gateway(&engine, &name);
+    let mut elapsed = Duration::ZERO;
+    let (waited, said) = wait_for_gateway_in(&engine, &name, Some(&mut elapsed));
+    assert_eq!(elapsed, QUICK.gone);
+    assert!(elapsed < QUICK.start);
     assert!(waited.started, "{waited:?}");
     assert_eq!(waited.late.as_deref(), Some("the gateway is not running"));
     assert!(
@@ -385,7 +402,7 @@ fn connect_starts_nothing_for_a_runtime_whose_files_are_gone() {
     // Recorded, but `.hermes/hermes-agent` is not in the home: its
     // gateway could not run, so nothing is started or waited for.
     let (_dir, engine, fake, name) = sandbox_with_services(Some(RuntimeKind::Hermes));
-    let got = engine.start_listener_service_in(&alice(), &name, &mut |_| {}, QUICK);
+    let got = engine.start_listener_service_in(&alice(), &name, &mut |_| {}, QUICK, None);
     assert_eq!(got.unwrap(), None);
     assert!(fake.started.borrow().is_empty());
     assert!(
