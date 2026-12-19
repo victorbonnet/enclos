@@ -495,33 +495,45 @@ fn seatbelt_refuses_the_fixture_update_folder_that_the_host_reads_and_writes() {
     std::fs::create_dir(&allowed).unwrap();
     let rules = f.root.join("deny-update.sb");
     std::fs::write(&rules, f.seatbelt_rules()).unwrap();
+    let denied = f.root.join("denied");
+    std::fs::create_dir(&denied).unwrap();
     let script = r#"echo RAN
-( /bin/cat "$1/journal" >/dev/null ); echo "read=$?"
-( /bin/ls "$1" >/dev/null ); echo "list=$?"
-( echo x >"$1/planted" ); echo "write=$?"
-( echo x >"$2/out" ); echo "elsewhere=$?""#;
+(/bin/cat "$1/journal" >/dev/null 2>"$3/read.err"); echo "read=$?"
+(/bin/ls "$1" >/dev/null 2>"$3/list.err"); echo "list=$?"
+(echo x >"$1/planted") 2>"$3/write.err"; echo "write=$?"
+(echo x >"$2/out"); echo "elsewhere=$?""#;
     let out = Command::new(sandbox_exec)
         .arg("-f")
         .arg(&rules)
         .args(["/bin/sh", "-c", script, "sh"])
         .arg(&update)
         .arg(&allowed)
+        .arg(&denied)
         .stdin(Stdio::null())
         .output()
         .unwrap();
     let said_here = said("sandbox-exec with the fixture's rules", &out);
     report(&said_here);
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stdout.starts_with("RAN\n"), "{said_here}");
-    for refused in ["read", "list", "write"] {
+    for (name, operation) in [
+        ("read.err", "read"),
+        ("list.err", "list"),
+        ("write.err", "write"),
+    ] {
+        let error = std::fs::read_to_string(denied.join(name)).unwrap_or_default();
         assert!(
-            stdout.contains(&format!("{refused}=")) && !stdout.contains(&format!("{refused}=0")),
-            "{refused}: {said_here}"
+            stdout
+                .lines()
+                .any(|line| line.starts_with(&format!("{operation}=")) && !line.ends_with("=0")),
+            "{operation} was not refused: {said_here}"
+        );
+        assert!(
+            error.contains("Operation not permitted"),
+            "{operation}: {error:?}; {said_here}"
         );
     }
     assert!(stdout.contains("elsewhere=0"), "{said_here}");
-    assert!(stderr.contains("Operation not permitted"), "{said_here}");
     // What the host sees after: nothing written, nothing changed.
     assert!(!update.join("planted").exists());
     assert_eq!(
