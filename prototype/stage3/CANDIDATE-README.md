@@ -100,6 +100,17 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s prototype/stage3 \
 - Only file content and permission bits are restored; ownership, xattrs and
   ACLs are not. Missing parent directories refuse rather than being created.
 - Checked on Linux only.
+- No launchd fixture adapter was built, and the hosted macOS path was not run;
+  native manager evidence is absent. No actual process interruption was attempted:
+  the restart sweep raises an in-process `BaseException` at simulated boundaries.
+- Not covered: the last write immediately before quiescence; an autonomous restart
+  or stop timeout; injected filesystem write/rename/fsync failures; concurrent
+  target changes; an independently controlled second installation; or live
+  process/child teardown. Synthetic error and unconfirmed-stop responses are
+  covered, but they are not native manager refusal or liveness evidence.
+- The inventory is limited to running, stopped and unloaded. Process identity,
+  health, paused intent, service definition/install state and dependency order
+  are not represented. There is no separate platform adapter contract exercise.
 
 ## Runtimes
 
