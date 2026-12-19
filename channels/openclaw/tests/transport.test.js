@@ -78,6 +78,47 @@ test('approval results and errors ignore unknown ids and settle only a matched w
   assert.equal(channel.approvalWaiters.size, 0);
 });
 
+test('ignored approval results and refusals send no error frame while matched replies settle', async t => {
+  const account = accountFixture(t);
+  // No onControl: an unsupported control is answered synchronously, in order, by
+  // one error frame naming it. The bridge socket is one ordered stream, so that
+  // answer arriving proves every earlier frame was processed and any reply to
+  // them was already written before it.
+  const channel = new ChannelTransport(account, {});
+  await channel.start(); t.after(() => channel.close());
+  const owner = await bridge(account.socket); t.after(() => owner.close()); await owner.hello();
+  const barrier = async () => {
+    const probe = message('turn.abort', { conversation: account.home, of: 'barrier' });
+    owner.send(probe);
+    assert.equal((await owner.next('error', probe.id)).code, 'unsupported');
+    assert.deepEqual(owner.pending.filter(frame => frame.type === 'error'), [], 'ignored replies sent no error frame');
+    assert.deepEqual(owner.pending, [], 'ignored replies sent no frame at all');
+  };
+  const approved = message('approval.request', { conversation: account.home, reply: true });
+  const refused = message('approval.request', { conversation: account.home, reply: true });
+  const approvedResult = channel.requestApproval(approved, 60_000);
+  const refusedResult = channel.requestApproval(refused, 60_000);
+  assert.equal((await owner.next('approval.request')).id, approved.id);
+  assert.equal((await owner.next('approval.request')).id, refused.id);
+  assert.deepEqual(owner.pending, []);
+
+  owner.send(message('approval.result', { of: 'unknown-id', status: 'pending' }));
+  owner.send(message('approval.result', { of: '__proto__', status: 'rejected', reason: 'Ignored' }));
+  owner.send(message('error', { of: 'unknown-id', code: 'not_allowed', message: 'Ignored' }));
+  owner.send(message('error', { of: '__proto__', code: 'not_allowed', message: 'Ignored' }));
+  owner.send(message('error', { code: 'not_allowed', message: 'Missing id' }));
+  await barrier();
+  assert.equal(channel.approvalWaiters.size, 2, 'unknown ids settled no waiter');
+
+  const matched = message('approval.result', { of: approved.id, status: 'pending' });
+  owner.send(matched);
+  owner.send(message('error', { of: refused.id, code: 'not_allowed', message: 'Invalid access target' }));
+  await barrier();
+  assert.deepEqual(await approvedResult, matched);
+  assert.deepEqual(await refusedResult, { status: 'rejected', reason: 'Invalid access target' });
+  assert.equal(channel.approvalWaiters.size, 0);
+});
+
 for (const [name, reply, outcome] of [
   ['an approval result', message('approval.result', { of: 'request-id', status: 'pending' }), reply => reply],
   ['a not_allowed error', message('error', { of: 'request-id', code: 'not_allowed', message: 'Refused' }), () => ({ status: 'rejected', reason: 'Refused' })],
