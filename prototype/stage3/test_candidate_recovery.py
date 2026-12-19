@@ -508,11 +508,11 @@ class SyntheticControlRecovery(Base):
         for rel, data in ORIGINAL.items():
             cr.write_fixture_data(self.root, rel, data)
         self.prior = dict(zip(self.root.labels, self.initial))
-        first, omitted = self.root.labels
+        omitted, listed = self.root.labels
         self.interrupt_forward("quiesce.stopped:0")
         journal = self.load_journal()
-        journal["labels"] = [first]
-        journal["prior"] = {first: R}
+        journal["labels"] = [listed]
+        journal["prior"] = {listed: R}
         self.journal_path().write_text(json.dumps(journal))
         before = tree(self.root.path)
         with self.assertRaises(cr.RecoveryRefused) as ctx:
