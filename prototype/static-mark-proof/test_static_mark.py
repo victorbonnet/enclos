@@ -140,7 +140,15 @@ L = sm.Limits
 
 
 def _gnu_long_name():
-    return fx.gz(fx.tar([fx.member(name="enclos-" + "x" * 120, data=V)]))
+    # GNU format emits an L header + long-name data before its regular member.
+    # Keep that following member otherwise valid so removing the extension
+    # leaves a valid archive containing exactly `enclos`.
+    raw = bytearray(fx.tar([fx.member(name="enclos-" + "x" * 120, data=V)], tarfile.GNU_FORMAT))
+    regular_header = 2 * 512
+    raw[regular_header : regular_header + 100] = b"enclos" + bytes(94)
+    checksum = sum(raw[regular_header : regular_header + 512]) - sum(raw[regular_header + 148 : regular_header + 156]) + 8 * 32
+    raw[regular_header + 148 : regular_header + 156] = f"{checksum:06o}\0 ".encode("ascii")
+    return fx.gz(bytes(raw))
 
 
 def _corrupt_crc():
@@ -205,7 +213,7 @@ ARCHIVE_CASES = {
     "size_base_256": (fx.gz(fx.edit_first_header(TAR, 124, b"\x80" + bytes(7) + len(V).to_bytes(4, "big"))), None, "archive.header_unsupported"),
     "size_not_octal": (fx.gz(fx.edit_first_header(TAR, 124, b"0000000009\0\0")), None, "archive.header_unsupported"),
     "size_octal_without_terminator": (fx.gz(fx.edit_first_header(TAR, 124, b"000000006303")), None, "archive.header_unsupported"),
-    "checksum_octal_without_terminator": (fx.gz(fx.edit_first_header(TAR, 148, b"00007155", fix_checksum=False)), None, "archive.header_unsupported"),
+    "checksum_octal_without_terminator": (fx.gz(fx.edit_first_header(TAR, 148, b"00007115", fix_checksum=False)), None, "archive.header_unsupported"),
     "header_checksum_wrong": (fx.gz(fx.edit_first_header(TAR, 136, b"1", fix_checksum=False)), None, "archive.header_checksum"),
     # bounds: the defect is only the limit
     "compressed_over_limit": (GZ, L(max_compressed=len(GZ) - 1), "archive.compressed_too_large"),
