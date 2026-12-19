@@ -421,6 +421,8 @@ pub struct UpdatePreflight {
     pub policy_missing: Vec<String>,
     /// The latest release kept for this runtime (`Releases::kept()`), if any.
     pub release: Option<LatestRelease>,
+    /// Environment variable selecting the installer target, if granted.
+    pub version_override: Option<&'static str>,
     /// Running work reported by the bridge's activity store.
     pub running_work: RunningWork,
 }
@@ -1198,12 +1200,20 @@ impl Engine {
         self.check_start_limits(name)?;
         let runtime = adapter(kind);
         let policy_missing = self.unreachable_destinations(name, runtime.as_ref())?;
-        let release = match Releases::kept().of(self, runtime.as_ref(), now()) {
+        let release = match Releases::kept().for_policy(
+            self,
+            runtime.as_ref(),
+            now(),
+            Some(&active.snapshot.policy),
+        ) {
             Fact::Known(r) => Some(r),
             _ => None,
         };
         let running_work = self.running_work(name);
         let preflight = UpdatePreflight {
+            version_override: runtime
+                .version_override()
+                .filter(|key| active.snapshot.policy.secrets.contains_key(*key)),
             kind,
             policy_missing,
             release,
@@ -1676,7 +1686,12 @@ impl Engine {
             _ => None,
         };
         let policy_missing = self.unreachable_destinations(name, runtime)?;
-        let release = match Releases::kept().of(self, runtime, now()) {
+        let release = match Releases::kept().for_policy(
+            self,
+            runtime,
+            now(),
+            Some(&active.snapshot.policy),
+        ) {
             Fact::Known(r) => Some(r),
             _ => None,
         };

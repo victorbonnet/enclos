@@ -611,6 +611,9 @@ fn update(
                 allow_cmds.join(", ")
             ));
         }
+        if let Some(key) = pre.version_override {
+            warned.push_str(&format!("The sandbox selects the {shown} version through {key}. The updater will respect that setting.\n"));
+        }
         if let Some(rel) = &pre.release
             && !rel.checked
         {
@@ -758,9 +761,7 @@ fn update(
             _ => println!("{shown} updater finished in sandbox {sandbox}. {services_sentence}"),
         }
     } else if let Some(Ok(after)) = &end.after {
-        println!(
-            "{shown} is already at {after} in sandbox {sandbox}: its own update found no newer release. {services_sentence}"
-        );
+        println!("{shown} remains at {after} in sandbox {sandbox}. {services_sentence}");
     } else {
         println!("{shown} updater finished in sandbox {sandbox}. {services_sentence}");
         if let Some(Err(why)) = &end.after {

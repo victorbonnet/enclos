@@ -19,7 +19,7 @@ use super::{
 };
 use crate::model::agent::AgentName;
 use crate::model::channel::{Channel, ChannelUser};
-use crate::model::runtime::RuntimeKind;
+use crate::model::runtime::{RuntimeKind, RuntimeVersion};
 use crate::model::sandbox::BackendKind;
 use crate::model::secret::{is_variable_name, reserved_variable};
 
@@ -75,6 +75,36 @@ const ENABLE_APP: &str = "set -eu\nagent=$1\n\"$HOME/bin/openclaw\" agents bind 
 /// Names the sender the app channel gives the host's person's signed
 /// messages one of OpenClaw's owners, keeping the others (ADR 0077).
 const OWNER: &str = include_str!("openclaw/owner");
+
+fn launcher_node(script: &str) -> Option<&str> {
+    let mut commands = script.lines().filter_map(|line| line.strip_prefix("exec "));
+    let command = commands.next()?;
+    if commands.next().is_some() {
+        return None;
+    }
+    let command = command.strip_suffix(r#" "$@""#)?;
+    let (binary, entry) = if let Some(quoted) = command.strip_prefix('"') {
+        quoted.strip_suffix('"')?.split_once(r#"" ""#)?
+    } else {
+        command.split_once(' ')?
+    };
+    let prefix = binary.strip_suffix("/tools/node/bin/node")?;
+    if !prefix.ends_with("/.local/share/openclaw") {
+        return None;
+    }
+    let (version, tail) = entry
+        .strip_prefix(prefix)?
+        .strip_prefix("/tools/node-v")?
+        .split_once("/lib/node_modules/openclaw/")?;
+    if !matches!(tail, "dist/entry.js" | "openclaw.mjs") {
+        return None;
+    }
+    let mut parts = version.split('.');
+    (version.len() <= 32
+        && parts.clone().count() == 3
+        && parts.all(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit())))
+    .then_some(version)
+}
 
 fn at(path: &str) -> HomePath {
     HomePath::new(path).expect("a literal home-relative path")
@@ -976,6 +1006,34 @@ impl RuntimeAdapter for OpenClaw {
             // the installer chose, so OpenClaw is asked (`version_command`).
             ..RuntimeFacts::default()
         }
+    }
+    fn unrecorded_version(&self, home: &Path) -> Result<Option<RuntimeVersion>, Unreadable> {
+        // Old Node trees survive upgrades. Use only the package selected by
+        // the installer launcher. Never run it or open a path taken verbatim.
+        let Some(script) = read_text(home, &at(".local/share/openclaw/bin/openclaw"), 8192)? else {
+            return Ok(None);
+        };
+        let Some(node) = launcher_node(&script) else {
+            return Ok(None);
+        };
+        let file = at(&format!(
+            ".local/share/openclaw/tools/node-v{node}/lib/node_modules/openclaw/package.json"
+        ));
+        let Some(text) = read_text(home, &file, 256 * 1024)? else {
+            return Ok(None);
+        };
+        #[derive(serde::Deserialize)]
+        struct Package {
+            name: String,
+            version: String,
+        }
+        Ok(serde_json::from_str::<Package>(&text)
+            .ok()
+            .filter(|p| p.name == "openclaw")
+            .and_then(|p| RuntimeVersion::new(&p.version)))
+    }
+    fn version_override(&self) -> Option<&'static str> {
+        Some("OPENCLAW_VERSION")
     }
     fn release_source(&self) -> Option<&'static str> {
         Some(LATEST_RELEASE)
