@@ -305,7 +305,10 @@ def _cstring(field: bytes) -> bytes:
 
 def _octal(field: bytes, what: str) -> int:
     # Octal digits, then NUL or space terminators only. GNU base-256 numbers
-    # (high bit set) are unsupported.
+    # (high bit set) are unsupported. Require an actual terminator so a
+    # full-width digit string cannot be accepted as a canonical tar number.
+    if not field or field[-1:] not in (b"\0", b" "):
+        raise Refusal("archive.header_unsupported", f"{what} is unterminated")
     digits = field.rstrip(b"\0 ").lstrip(b" ")
     if not digits or not all(0x30 <= b <= 0x37 for b in digits):
         raise Refusal("archive.header_unsupported", f"{what} is not octal")

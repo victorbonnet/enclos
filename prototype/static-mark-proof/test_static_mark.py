@@ -204,6 +204,8 @@ ARCHIVE_CASES = {
     "v7_header_no_magic": (fx.gz(fx.edit_first_header(TAR, 257, bytes(8))), None, "archive.header_unsupported"),
     "size_base_256": (fx.gz(fx.edit_first_header(TAR, 124, b"\x80" + bytes(7) + len(V).to_bytes(4, "big"))), None, "archive.header_unsupported"),
     "size_not_octal": (fx.gz(fx.edit_first_header(TAR, 124, b"0000000009\0\0")), None, "archive.header_unsupported"),
+    "size_octal_without_terminator": (fx.gz(fx.edit_first_header(TAR, 124, b"000000006303")), None, "archive.header_unsupported"),
+    "checksum_octal_without_terminator": (fx.gz(fx.edit_first_header(TAR, 148, b"00007155", fix_checksum=False)), None, "archive.header_unsupported"),
     "header_checksum_wrong": (fx.gz(fx.edit_first_header(TAR, 136, b"1", fix_checksum=False)), None, "archive.header_checksum"),
     # bounds: the defect is only the limit
     "compressed_over_limit": (GZ, L(max_compressed=len(GZ) - 1), "archive.compressed_too_large"),
@@ -294,9 +296,8 @@ class Reach(unittest.TestCase):
         self.assertFalse(called & {"open", "exec", "eval", "compile", "__import__", "getattr"})
 
 
-# SHA-256 of fixture v1, to be recorded from a first run (the harness that
-# wrote this could not run Python). "positives" holds, per fx.POSITIVES entry,
-# (track, build_number, target, executable_sha256) as manifest() prints them.
+# SHA-256 values emitted by fixture v1's manifest. "positives" holds, per
+# fx.POSITIVES entry, (track, build_number, target, executable_sha256).
 PINNED = {
     "payload": "966ffdec46bff13ca925a03fc7e0d6ed150664de6b8d259d03350a51411807b1",
     "valid_executable": "14995c984c1cb1957f781a1e07d2fba3b4ed4f3dfd69a1c153f72e1fc6fb8b7c",

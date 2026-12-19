@@ -55,7 +55,7 @@ To print the fixture's SHA-256 values (it writes nothing):
 python3 -I prototype/static-mark-proof/synthetic_fixture.py
 ```
 
-`test_fixture_matches_recorded_hashes` is skipped until those values are copied into `PINNED` in `test_static_mark.py`. The tar and executable bytes are pinned. The gzip bytes are not, because deflate output depends on the zlib version.
+`PINNED` in `test_static_mark.py` contains the SHA-256 values emitted by the fixture manifest; `test_fixture_matches_recorded_hashes` asserts them on every run. The tar and executable bytes are pinned. The gzip bytes are not, because deflate output depends on the zlib version.
 
 ## Files
 
@@ -106,7 +106,7 @@ python3 -I prototype/static-mark-proof/synthetic_fixture.py
 | `archive.unexpected_member` | extra member after or before; `enclos2`; `bin/enclos` |
 | `archive.unsafe_member_name` | `../enclos`, `/enclos`, `./enclos`, `enclos/`, nonzero bytes after a NUL in a name, `a/../enclos`, `..\\enclos`, ustar prefix `.` |
 | `archive.member_not_regular` | symlink, hard link, directory, FIFO, character or block device, contiguous type, regular member with a link name |
-| `archive.header_unsupported` | pax extended or global header; GNU long-name header; header with no ustar magic; base-256 size; non-octal size |
+| `archive.header_unsupported` | pax extended or global header; GNU long-name header or nonzero GNU extension fields; header with no ustar magic; base-256 size; non-octal size; size/checksum octal field without required NUL/space terminator |
 | `archive.header_checksum` | header byte changed, checksum not |
 | `archive.compressed_too_large`, `archive.uncompressed_too_large`, `archive.executable_too_large` | each limit set one byte below the valid archive; a 4 MiB run of zeros against a 64 KiB inflate limit |
 
