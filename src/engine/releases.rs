@@ -107,6 +107,28 @@ impl Releases {
         self.notes.borrow().clone()
     }
 
+    /// Apply the sandbox override before consulting the per-runtime cache.
+    /// The grant's value is secret, so we cannot compare it with a release.
+    pub(super) fn for_policy(
+        &self,
+        engine: &Engine,
+        runtime: &dyn RuntimeAdapter,
+        now: Timestamp,
+        policy: Option<&crate::model::policy::Policy>,
+    ) -> Fact<LatestRelease> {
+        if let Some(key) = runtime.version_override() {
+            let Some(policy) = policy else {
+                return Fact::CannotTell("active policy unavailable".into());
+            };
+            if policy.secrets.contains_key(key) {
+                return Fact::CannotTell(format!(
+                    "the sandbox selects its update target through {key}"
+                ));
+            }
+        }
+        self.of(engine, runtime, now)
+    }
+
     pub(super) fn of(
         &self,
         engine: &Engine,

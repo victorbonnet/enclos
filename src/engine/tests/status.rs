@@ -1186,3 +1186,129 @@ fn status_shows_the_version_an_openclaw_sandbox_reported_and_none_of_another_run
     set(Some(RuntimeKind::Hermes));
     assert_eq!(version(), "absent");
 }
+
+fn openclaw_versions_fixture() -> (TempDir, Engine, SandboxName) {
+    let (dir, engine, name) = with_runtime();
+    engine
+        .write(
+            &alice(),
+            "test",
+            None,
+            |_| String::new(),
+            |lock| {
+                let mut record = engine.state.get(&name)?.unwrap();
+                record.runtime = Some(RuntimeKind::OpenClaw);
+                engine.state.put(lock, &record)?;
+                Ok(())
+            },
+        )
+        .unwrap();
+    let at = crate::model::now().as_second();
+    std::fs::write(
+        engine.layout.runtime_releases(),
+        format!(r#"{{"openclaw":{{"at":{at},"version":"2026.12.16"}}}}"#),
+    )
+    .unwrap();
+    (dir, engine, name)
+}
+
+#[test]
+fn openclaw_versions_before_tracking_follow_the_launcher_without_running_it() {
+    let (_dir, engine, name) = openclaw_versions_fixture();
+    let prefix = engine.sandbox_home(&name).join(".local/share/openclaw");
+    let bin = prefix.join("bin/openclaw");
+    std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+    let package = |node: &str| prefix.join(format!("tools/node-v{node}/lib/node_modules/openclaw"));
+    for (node, version) in [("24.22.1", "2026.11.5"), ("24.24.0", "2026.12.16")] {
+        std::fs::create_dir_all(package(node)).unwrap();
+        std::fs::write(
+            package(node).join("package.json"),
+            format!(r#"{{"name":"openclaw","version":"{version}"}}"#),
+        )
+        .unwrap();
+    }
+    let entry = package("24.22.1").join("dist/entry.js");
+    std::fs::write(
+        &bin,
+        format!(
+            "#!/usr/bin/env bash\nset -euo pipefail\nexec {}/tools/node/bin/node {} \"$@\"\n",
+            prefix.display(),
+            entry.display()
+        ),
+    )
+    .unwrap();
+    let versions = || engine.runtime_versions(&name, RuntimeKind::OpenClaw, &Releases::kept());
+    assert_eq!(versions().version, Fact::Known("2026.11.5".into()));
+    assert_eq!(versions().outdated, Fact::Known(true));
+    assert_eq!(engine.state.runtime_version(&name).unwrap(), None);
+    let file = package("24.22.1").join("package.json");
+    std::fs::remove_file(&file).unwrap();
+    std::os::unix::fs::symlink(package("24.24.0").join("package.json"), &file).unwrap();
+    assert!(versions().version.known().is_none());
+    std::fs::write(
+        &bin,
+        format!(
+            r#"exec "{}/tools/node/bin/node" "{}/openclaw.mjs" "$@""#,
+            prefix.display(),
+            package("24.24.0").display()
+        ),
+    )
+    .unwrap();
+    assert_eq!(versions().outdated, Fact::Known(false));
+    std::fs::write(bin, "unknown launcher").unwrap();
+    assert!(versions().version.known().is_none());
+}
+
+#[test]
+fn openclaw_versions_do_not_offer_npm_latest_when_policy_selects_the_version() {
+    let (_dir, engine, name) = openclaw_versions_fixture();
+    let engine = engine.with_secrets(Box::new(std::rc::Rc::new(
+        crate::secrets::InMemory::default(),
+    )));
+    let pin = crate::model::secret::SecretValue::new("2026.11.5".into()).unwrap();
+    engine
+        .secret_set(
+            &alice(),
+            &"home/runtime-version".parse().unwrap(),
+            Some(&pin),
+            Confirm::Yes,
+        )
+        .unwrap();
+    engine
+        .write(
+            &alice(),
+            "test",
+            None,
+            |_| String::new(),
+            |lock| {
+                engine.state.put_runtime_version(
+                    lock,
+                    &name,
+                    RuntimeKind::OpenClaw,
+                    &crate::model::runtime::RuntimeVersion::new("2026.11.5").unwrap(),
+                    crate::model::now(),
+                )?;
+                Ok(())
+            },
+        )
+        .unwrap();
+    let versions = || engine.runtime_versions(&name, RuntimeKind::OpenClaw, &Releases::kept());
+    assert_eq!(versions().outdated, Fact::Known(true));
+    let before = engine.layout.read_policy(name.as_str()).unwrap();
+    let after = format!(
+        "{before}\n[secrets]\nenv = {{ OPENCLAW_VERSION = \"secret:home/runtime-version\" }}\n"
+    );
+    engine
+        .policy_edit(&alice(), &name, &before, &after, Confirm::Yes)
+        .unwrap();
+    assert_eq!(versions().version, Fact::Known("2026.11.5".into()));
+    assert!(versions().latest.known().is_none());
+    assert_ne!(versions().outdated, Fact::Known(true));
+    let preflight = engine.update_preflight(&name).unwrap();
+    assert!(preflight.release.is_none());
+    assert_eq!(preflight.version_override, Some("OPENCLAW_VERSION"));
+    engine
+        .policy_edit(&alice(), &name, &after, &before, Confirm::Yes)
+        .unwrap();
+    assert_eq!(versions().outdated, Fact::Known(true));
+}

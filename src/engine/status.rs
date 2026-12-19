@@ -123,7 +123,8 @@ impl Engine {
         let name = record.name.clone();
         let dir = self.layout.sandbox_dir(name.as_str());
         let home = self.layout.sandbox_home(name.as_str());
-        let active = self.state.active_policy(&name)?.map(|(v, _)| v.version);
+        let policy = self.state.active_policy(&name)?;
+        let active = policy.as_ref().map(|(v, _)| v.version);
         let compiled = self.active_compiled(&record);
         let open = self.state.sessions(&name, true)?;
         let look = self.look_open(&name, &open)?;
@@ -199,7 +200,13 @@ impl Engine {
             runtime: match (record.runtime, runtime) {
                 (Some(kind), Some(rt)) => {
                     let facts = rt.runtime_facts();
-                    let versions = self.versions_of(&name, rt, releases, now);
+                    let versions = self.versions_of(
+                        &name,
+                        rt,
+                        releases,
+                        now,
+                        policy.as_ref().map(|(_, s)| &s.policy),
+                    );
                     Some(RuntimeStatus {
                         kind,
                         name: kind.display_name(),
@@ -360,7 +367,17 @@ impl Engine {
         kind: RuntimeKind,
         releases: &Releases,
     ) -> RuntimeVersions {
-        self.versions_of(name, adapter(kind).as_ref(), releases, now())
+        let runtime = adapter(kind);
+        let policy = runtime
+            .version_override()
+            .and_then(|_| self.state.active_policy(name).ok().flatten());
+        self.versions_of(
+            name,
+            runtime.as_ref(),
+            releases,
+            now(),
+            policy.as_ref().map(|(_, s)| &s.policy),
+        )
     }
 
     /// The version `rt` reports for sandbox `name`, read the same way
@@ -384,9 +401,10 @@ impl Engine {
         rt: &dyn RuntimeAdapter,
         releases: &Releases,
         now: Timestamp,
+        policy: Option<&crate::model::policy::Policy>,
     ) -> RuntimeVersions {
         let version = self.current_version(name, rt);
-        let latest = releases.of(self, rt, now);
+        let latest = releases.for_policy(self, rt, now, policy);
         RuntimeVersions {
             outdated: outdated(&version, &latest),
             version,
@@ -395,8 +413,8 @@ impl Engine {
     }
 
     /// The version the sandbox's runtime last reported, for a runtime whose
-    /// home holds none enclos reads: absent until it reported one, after
-    /// an install.
+    /// home has no fixed version file. Older installs may have no record,
+    /// so let the adapter identify their active package without executing it.
     fn reported_version(&self, name: &SandboxName, runtime: &dyn RuntimeAdapter) -> Fact<String> {
         if runtime.version_command(Path::new("")).is_none() {
             return Fact::NotProvided;
@@ -405,7 +423,14 @@ impl Engine {
             Ok(Some((kind, version))) if kind == runtime.kind() => {
                 Fact::Known(version.as_str().to_owned())
             }
-            Ok(_) => Fact::Absent,
+            Ok(None) => {
+                match runtime.unrecorded_version(&self.layout.sandbox_home(name.as_str())) {
+                    Ok(Some(v)) => Fact::Known(v.as_str().to_owned()),
+                    Ok(None) => Fact::Absent,
+                    Err(why) => Fact::CannotTell(why.to_string()),
+                }
+            }
+            Ok(Some(_)) => Fact::Absent,
             Err(e) => Fact::CannotTell(e.to_string()),
         }
     }

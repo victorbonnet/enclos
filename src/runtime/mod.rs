@@ -674,6 +674,19 @@ pub trait RuntimeAdapter {
 
     // What `status` says of the runtime's releases (ADR 0074, proposed).
 
+    /// Read-only fallback for installations that predate version recording.
+    fn unrecorded_version(
+        &self,
+        _home: &Path,
+    ) -> Result<Option<crate::model::runtime::RuntimeVersion>, Unreadable> {
+        Ok(None)
+    }
+
+    /// The installer takes its target from this variable when granted.
+    fn version_override(&self) -> Option<&'static str> {
+        None
+    }
+
     /// The HTTPS address that names the release the runtime's installer
     /// installs by default, which enclos looks up on the host.
     fn release_source(&self) -> Option<&'static str> {

@@ -278,6 +278,15 @@ impl Host {
                 why: error.to_string(),
             })?;
         let shown = preview.preflight();
+        if let Some(key) = shown.version_override {
+            let why = format!(
+                "Sandbox {name} selects its runtime version through {key}. Update it on the host."
+            );
+            return Err(NoPreview {
+                said: why.clone(),
+                why,
+            });
+        }
         let versions = released(engine.runtime_versions(name, shown.kind, &Releases::kept()));
         Ok(PreviewedUpdate {
             digest: preview.digest(),
