@@ -791,9 +791,10 @@ fn stopped_with_pending() -> (
     (dir, engine, name, work, sleeping, late)
 }
 
-/// A session started while `policy apply` waits for the lock, after it
-/// looked for sessions to stop, runs under the policy in force: the change
-/// waits, and the error says so.
+/// Simulate a late session without lock contention. The sleeping process
+/// already exists when `policy apply` scans for sessions to stop. Once it
+/// holds the lock, the `StartsWhenApplyLocks` audit hook inserts the prepared
+/// session record before the final check, which keeps the change pending.
 #[test]
 fn a_session_started_during_the_restart_keeps_the_change_pending() {
     let (_dir, mut engine, name, _work, _sleeping, late) = stopped_with_pending();
