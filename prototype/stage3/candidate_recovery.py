@@ -614,7 +614,7 @@ class Coordinator:
         if not isinstance(j["run_id"], str) or not RUN_ID_RE.fullmatch(j["run_id"]):
             bad("run id")
         labels = j["labels"]
-        if (not isinstance(labels, list) or not 1 <= len(labels) <= MAX_SERVICES
+        if (not isinstance(labels, list) or labels != list(self.root.labels)
                 or len(set(labels)) != len(labels)
                 or not all(isinstance(lb, str) and lb in self.root.labels for lb in labels)):
             bad("labels")

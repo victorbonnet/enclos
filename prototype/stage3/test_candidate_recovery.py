@@ -499,6 +499,44 @@ class SyntheticControlRecovery(Base):
                 self.assertEqual(data_files(self.root), ORIGINAL)
                 self.assert_clean()
 
+    def test_omitted_service_inventory_refuses_and_preserves_evidence(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = cr.FixtureRoot.create(Path(tmp.name), 2)
+        self.initial = (R, R)
+        self.manager = cr.SyntheticManager.create(self.root, self.initial)
+        for rel, data in ORIGINAL.items():
+            cr.write_fixture_data(self.root, rel, data)
+        self.prior = dict(zip(self.root.labels, self.initial))
+        first, omitted = self.root.labels
+        self.interrupt_forward("quiesce.stopped:0")
+        journal = self.load_journal()
+        journal["labels"] = [first]
+        journal["prior"] = {first: R}
+        self.journal_path().write_text(json.dumps(journal))
+        before = tree(self.root.path)
+        with self.assertRaises(cr.RecoveryRefused) as ctx:
+            self.restart().recover()
+        self.assertEqual(ctx.exception.code, "journal_invalid")
+        self.assertEqual(self.manager.calls, [])
+        self.assertEqual(cr.SyntheticManager(self.root).states()[omitted], S)
+        self.assertEqual(tree(self.root.path), before)
+
+    def test_intact_service_inventory_recovers_all_services(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = cr.FixtureRoot.create(Path(tmp.name), 2)
+        self.initial = (R, R)
+        self.manager = cr.SyntheticManager.create(self.root, self.initial)
+        for rel, data in ORIGINAL.items():
+            cr.write_fixture_data(self.root, rel, data)
+        self.prior = dict(zip(self.root.labels, self.initial))
+        self.interrupt_forward("quiesce.stopped:0")
+        self.assertEqual(self.restart().recover(), "rolled_back")
+        self.assertEqual(data_files(self.root), ORIGINAL)
+        self.assert_inventory()
+        self.assert_clean()
+
     def test_services_restored_before_rollback_refused(self):
         self.interrupt_forward("mutate.done")
         journal = self.load_journal()
