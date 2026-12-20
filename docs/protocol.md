@@ -982,12 +982,19 @@ A task (`tasks`) is work an agent does outside a conversation's answer, which it
 | `id` | The runtime's id for it, unique in the sandbox (agents of one sandbox can share a board) |
 | `title` | What it is, one line |
 | `assignee` | The agent doing it: on the plugin leg its name in its runtime, which must be the plugin's own agent; on the device leg `sandbox/agent` |
+| `parent_id`? | The id of the containing task in this sandbox, when the runtime explicitly groups work |
 | `asked_by`? | The agent that asked for it, as the runtime claims it: its name in the runtime on the plugin leg, `sandbox/agent` on the device leg |
 | `conversation`? | Where it was asked for, when the runtime knows |
 | `state` | `queued`, `running`, `blocked`, `done`, `failed` or `cancelled`; the last three have ended |
 | `since` | When it entered its current state, in seconds since the Unix epoch |
 | `summary`? | A short result, once it has ended |
 | `comments`? | How many comments it has, from a runtime that keeps them: a change tells a device that shows the task's [detail](#task-details) to ask for it again |
+
+**Team work.** On either leg, `parent_id` describes containment only. It follows the task id bounds and grants no access. Never infer it from a dependency, a requester or a conversation. A device resolves it only among visible tasks on the same host and sandbox. Missing, invalid, self-referential and cyclic links leave work visible at the top level. Older bridges and clients may omit or ignore the field. No additional requests are needed to build the overview.
+
+Hermes reads `from_decompose_of` on the task creation event. Its dependency links stay in task details. OpenClaw currently provides conversation activity only. A device can show that separately without deriving durable tasks or progress from it. Any channel that later supplies explicit task containment can use the same field.
+
+**Task availability.** The `tasks` capability says an agent can report tasks. A completed device sync covers what the bridge retained. Neither confirms that each agent successfully read its source or that every task was retained. A disconnected device may show last-known rows. A connected device with no visible rows can only say it has no tasks to show. Clients must not infer that the team is idle or a board is unavailable from a missing row. An explicit per-source completeness signal would be needed to distinguish these cases.
 
 **Only the assignee's own plugin reports a task.** The plugin's connection proves which agent it is, so a task whose `assignee` is another agent is refused: agents sharing one board do not report a task several times, and no plugin posts another agent's work. **Every field is untrusted text from the sandbox**, cleaned by the bridge itself: `title`, `summary` and `asked_by` on one line (line breaks made spaces) without hidden characters (`enclos_protocol::visible`), the title cut to 120 characters, the summary to 500; `asked_by` is dropped when, written `sandbox/agent`, it would break the id rule or hold another `/`; the `id` follows the routine id rule. A task whose title is blank once cleaned, or whose id the bridge does not take, is refused (`bad_message`), and in a `tasks` list the others are kept. A `state` outside the six fails the whole message, as any field a receiver cannot read does: it is answered `bad_message` and not acknowledged, and for a `tasks` list nothing is replaced. Its `conversation` is kept only when it is a conversation of the same sandbox (one of its agents' or one of its groups) owned by the host's person; otherwise the task is kept without it. `since` is kept no later than the bridge's clock.
 
