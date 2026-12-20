@@ -37,6 +37,11 @@ class Checkout(unittest.TestCase):
     """A clone of a `main` with three commits, as a workflow checks out."""
 
     def setUp(self):
+        self.git_env = {
+            **os.environ,
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_SYSTEM": os.devnull,
+        }
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp)
         self.origin = self.tmp / "origin"
@@ -51,7 +56,7 @@ class Checkout(unittest.TestCase):
             ["git", "-c", "user.name=t", "-c", "user.email=t@example.com"]
             + ["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false", *args],
             cwd=where,
-            env={**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull},
+            env=self.git_env,
             capture_output=True,
             text=True,
             check=True,
@@ -68,7 +73,7 @@ class Checkout(unittest.TestCase):
         return subprocess.run(
             ["bash", str(SCRIPT), *args],
             cwd=self.clone,
-            env={**os.environ, "GITHUB_REF": ref},
+            env={**self.git_env, "GITHUB_REF": ref},
             capture_output=True,
             text=True,
             check=False,
@@ -77,13 +82,7 @@ class Checkout(unittest.TestCase):
 
 class BuildMarkTests(Checkout):
     def test_the_number_is_how_many_commits_lead_to_the_build(self):
-        result = self.mark("dev")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(
-            result.stdout,
-            "ENCLOS_BUILD_TRACK=dev\nENCLOS_BUILD_NUMBER=3\n"
-            f"ENCLOS_BUILD_COMMIT={self.git(self.clone, 'rev-parse', 'HEAD')}\n",
-        )
+        self.assert_mark("dev", 3, self.git(self.clone, "rev-parse", "HEAD"))
 
     def test_a_shallow_checkout_is_refused(self):
         self.fetch("--depth=1")
@@ -98,6 +97,68 @@ class BuildMarkTests(Checkout):
         result = self.mark("dev")
         self.assertEqual(result.returncode, 1)
         self.assertIn("not on main", result.stderr)
+
+    def make_side_branch(self):
+        self.git(self.origin, "tag", "v0.1.0")
+        self.git(self.origin, "switch", "-q", "-c", "side", "main~2")
+        self.commit("side one")
+        self.commit("side two")
+        (self.origin / "feature").write_text("side change\n", encoding="utf-8")
+        self.git(self.origin, "add", "feature")
+        self.commit("side candidate")
+        self.git(self.origin, "switch", "-q", "main")
+
+    def assert_mark(self, track, number, commit, ref=""):
+        result = self.mark(track, ref=ref)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, "")
+        self.assertEqual(
+            result.stdout,
+            f"ENCLOS_BUILD_TRACK={track}\nENCLOS_BUILD_NUMBER={number}\n"
+            f"ENCLOS_BUILD_COMMIT={commit}\n",
+        )
+
+    def assert_side_refused(self):
+        side = self.git(self.clone, "rev-parse", "origin/side")
+        self.git(self.clone, "switch", "-q", "--detach", side)
+        result = self.mark("dev")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(
+            result.stderr,
+            f"{SCRIPT}: {side} is not on main, so its build number says nothing\n",
+        )
+        self.assertEqual(result.stdout, "")
+
+    def test_currently_accepts_a_merged_side_build_missing_the_earlier_main_build(self):
+        self.make_side_branch()
+        earlier = self.git(self.origin, "rev-parse", "main")
+        self.assert_mark("dev", 3, earlier)
+        self.git(self.origin, "merge", "--no-ff", "-m", "merge side", "side")
+        self.git(self.origin, "tag", "v0.2.0", "side")
+        self.fetch()
+        self.git(self.clone, "switch", "-q", "--detach", "v0.2.0")
+        side = self.git(self.clone, "rev-parse", "HEAD")
+        self.assertEqual(self.git(self.clone, "rev-parse", "origin/main^1"), earlier)
+        self.assertEqual(self.git(self.clone, "rev-parse", "origin/main^2"), side)
+        self.assertNotEqual(self.git(self.clone, "merge-base", earlier, side), earlier)
+
+        # This records a gap in today's script, not a desired safeguard.
+        # Build 4 lacks build 3 despite its higher number.
+        self.assert_mark("release", 4, side, ref="refs/tags/v0.2.0")
+        self.assert_mark("dev", 4, side)
+
+    def test_squash_accepts_the_main_build_and_refuses_the_side_commit(self):
+        self.make_side_branch()
+        self.git(self.origin, "merge", "--squash", "side")
+        self.commit("squash side")
+        self.fetch()
+        self.assert_mark("dev", 4, self.git(self.clone, "rev-parse", "origin/main"))
+        self.assert_side_refused()
+
+    def test_an_unmerged_side_commit_is_refused(self):
+        self.make_side_branch()
+        self.fetch()
+        self.assert_side_refused()
 
     def test_a_releases_number_is_higher_than_every_other_releases(self):
         self.git(self.origin, "tag", "v0.1.0", "HEAD~1")
