@@ -57,14 +57,18 @@ async def main(folder: Path) -> dict:
     async def nothing(*_):
         return False, None
 
-    class Runner(GatewayBusySessionMixin):
+    class Runner(GatewayBusySessionMixin, Transcription):
         _BUSY_QUEUE_MAX_PENDING, _BusySteerOutcome = 32, GatewayRunner._BusySteerOutcome
         _run_agent_drain_pending = GatewayTurnMixin._run_agent_drain_pending
         _run_still_current_fn = GatewayTurnPrepareMixin._run_still_current_fn
-        _pending_event_audio_paths = Transcription._pending_event_audio_paths
-        _busy_interrupt_text = staticmethod(Transcription._busy_interrupt_text)
         _hm_busy_slash_or_photo = GatewayInboundMixin._hm_busy_slash_or_photo
-        _is_user_authorized_for_source = _admit_bot_message_for_source = _admit_bot_chain = lambda *_: True
+        # Admit the fixture's person on both the legacy and prepared busy paths.
+        _is_user_authorized_for_source = lambda *args, **kwargs: True
+
+        async def _authorize_source_prepared(self, *args, **kwargs):
+            return True
+
+        _admit_bot_message_for_source = _admit_bot_chain = lambda *_: True
         _mute_drops = lambda *_: False
         _effective_busy_input_mode = _effective_busy_text_mode = lambda *_: "interrupt"  # Hermes's default
         _hm_busy_plugin_command = nothing
@@ -147,8 +151,10 @@ async def main(folder: Path) -> dict:
     await deliver(ANSWERS[0])
     await deliver(ANSWERS[1])
     steps = {"answered": step()}
+    # Only the ordinary input's interrupt should release the first turn.
+    # Calling next_turn here would also release it if admission failed.
     await deliver("Actually, plan only Monday")
-    await next_turn(2)
+    await until(lambda: len(runner.turns) == 2 and runner.running.is_set())
     steps["redirected"] = step()
     await next_turn(3)
     await next_turn(4)
