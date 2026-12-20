@@ -166,6 +166,17 @@ impl Engine {
         })
     }
 
+    /// Rejects port 0 for the bridge service: a background service needs a
+    /// fixed port of its own rather than an ephemeral one.
+    pub fn validate_bridge_port(port: u16) -> Result<()> {
+        if port == 0 {
+            return Err(failed(
+                "the bridge needs a port of its own: give --port a number from 1 to 65535".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Installs the bridge as a service listening on `port` through
     /// `transport`, replacing the one installed, and waits until it
     /// listens. Refused with nothing changed when something else has the
@@ -184,11 +195,7 @@ impl Engine {
         transport: &str,
         wait: Duration,
     ) -> Result<BridgeStarted> {
-        if port == 0 {
-            return Err(failed(
-                "the bridge needs a port of its own: give --port a number from 1 to 65535".into(),
-            ));
-        }
+        Self::validate_bridge_port(port)?;
         self.services.available()?;
         let label = self.bridge_label()?;
         let asked = Listens {
