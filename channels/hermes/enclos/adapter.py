@@ -176,6 +176,7 @@ class EnclosAdapter(BasePlatformAdapter):
         self._routine_tasks: set[asyncio.Task] = set()
         self._conversation_home = conversations.capture_home()
         self._routines = routines.Manager(self._path)
+        routines.observe_deliveries()
         self._routines.dispatch = self._dispatch_routine
         self._routines.runtime = self._routine_runtime
         self._model = model.Manager(self._agent)

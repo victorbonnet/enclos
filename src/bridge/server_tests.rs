@@ -5726,12 +5726,13 @@ fn a_message_in_pieces_is_pushed_once_with_its_last_seq_and_not_again() {
 }
 
 #[test]
-fn only_plain_routine_reports_get_the_push_hint() {
+fn only_successful_plain_routine_reports_get_the_push_hint() {
     let (dir, home, _inbox, _media) = folders();
     let (hub, queue) = queued_hub(dir.path(), &[]);
     let mut report = ConversationMessage {
         kind: "notify".into(),
         routine: Some(enclos_protocol::routine::RoutineRef {
+            success: Some(true),
             id: "job1".into(),
             name: Some("Private name".into()),
         }),
@@ -5743,7 +5744,7 @@ fn only_plain_routine_reports_get_the_push_hint() {
     assert_eq!(
         preview,
         serde_json::json!({
-            "kind": "routine_result", "agent": "lab/main", "conversation": "c-1", "text": "Report"
+            "kind": "routine_success", "agent": "lab/main", "conversation": "c-1", "text": "Report"
         })
     );
     assert!(ConversationPush::for_agent(&report, &From::Agent, true) == ConversationPush::Message);
@@ -5757,6 +5758,13 @@ fn only_plain_routine_reports_get_the_push_hint() {
     report.kind = "reply".into();
     assert!(ConversationPush::for_agent(&report, &From::Agent, false) == ConversationPush::Message);
     report.kind = "notify".into();
+    for (id, success) in [("failed", Some(false)), ("unknown", None)] {
+        report.routine.as_mut().unwrap().success = success;
+        agent_stores(&hub, &home, id, report.clone()).unwrap();
+        let preview: serde_json::Value =
+            serde_json::from_slice(&queue.try_recv().unwrap().preview).unwrap();
+        assert!(preview.get("kind").is_none());
+    }
     report.routine = None;
     agent_stores(&hub, &home, "m-2", report).unwrap();
     let ordinary: serde_json::Value =

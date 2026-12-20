@@ -484,19 +484,18 @@ impl Drop for Waiting {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ConversationPush {
     Message,
-    RoutineResult,
+    RoutineSuccess,
     LegacyDecision,
 }
 
 impl ConversationPush {
-    // The plugin identifies the source, never the importance or outcome.
+    // Failure and unknown outcomes follow ordinary notification rules.
     fn for_agent(message: &ConversationMessage, from: &From, has_files: bool) -> Self {
         if matches!(from, From::Agent)
             && message.kind == "notify"
-            && message
-                .routine
-                .as_ref()
-                .is_some_and(|r| enclos_protocol::routine::valid_id(&r.id))
+            && message.routine.as_ref().is_some_and(|r| {
+                r.success == Some(true) && enclos_protocol::routine::valid_id(&r.id)
+            })
             && !has_files
             && message.attachments.is_empty()
             && message.suggested_replies.is_empty()
@@ -506,7 +505,7 @@ impl ConversationPush {
             && !message.spoken
             && message.voice.is_none()
         {
-            Self::RoutineResult
+            Self::RoutineSuccess
         } else {
             Self::Message
         }
@@ -1148,8 +1147,8 @@ impl Hub {
             "conversation": conversation,
             "text": super::store::preview_text(text),
         });
-        if kind == ConversationPush::RoutineResult {
-            preview["kind"] = "routine_result".into();
+        if kind == ConversationPush::RoutineSuccess {
+            preview["kind"] = "routine_success".into();
         }
         let preview = preview.to_string().into_bytes();
         let devices = match store.devices() {
