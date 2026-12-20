@@ -3630,6 +3630,9 @@ mod refusal_collection {
 
     #[test]
     fn explicit_network_same_host_non_address_refusals_keep_the_already_allowed_answer() {
+        // These synthetic refusals exercise the query's handling of non-address
+        // reasons. The proxy logs ResolveFailed and ConnectFailed as Allowed
+        // once policy accepts the destination.
         let non_address = [
             Reason::NotAllowed,
             Reason::ResolveFailed,
