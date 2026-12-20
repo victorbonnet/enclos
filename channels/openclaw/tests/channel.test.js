@@ -874,3 +874,51 @@ test('enclos_request_access covers every shared policy-answer case with truthful
 
   assert.deepEqual(handled, expectedIds);
 });
+
+test('OpenClaw matches isolated cron deliveries to the exact finished run and agent', async t => {
+  const account = accountFixture(t), cfg = configured(account), channel = createChannel();
+  const hooks = new Map();
+  channel.registerFull({ on(name, callback) { hooks.set(name, callback); } });
+  channel.setRuntime(nativeHarness(cfg).api);
+  await start(t, channel, cfg, account);
+  const transport = channel.running.get('main').transport;
+  const key = run => 'agent:main:cron:daily:run:' + run;
+  const send = (sessionKey, other = {}) => channel.plugin.outbound.sendText({
+    cfg, accountId: 'main', to: 'home', text: 'Same text', sessionKey, ...other,
+  });
+  const finish = (run, extra = {}) => hooks.get('cron_changed')({
+    action: 'finished', agentId: 'main', jobId: 'daily', sessionKey: key(run),
+    status: 'ok', completionStatus: 'succeeded', delivered: true, deliveryStatus: 'delivered', ...extra,
+  });
+  const one = await send(key('one')), two = await send(key('two'));
+  const saved = readFileSync(transport.file, 'utf8');
+  assert.equal(saved.includes(key('one')), false);
+  assert.equal(JSON.parse(saved).outbox.length, 2);
+  // A bridge connecting between send and completion must not see a premature report.
+  const owner = await bridge(account.socket); t.after(() => owner.close()); await owner.hello();
+  finish('one', { agentId: 'other' });
+  finish('one', { jobId: 'other' });
+  finish('one', { job: { id: 'daily', agentId: 'other' } });
+  finish('one', { action: 'started' });
+  assert.equal(transport.pendingRuns.size, 2);
+  for (const [session, extra] of [['agent:main:cron:daily'], ['agent:other:cron:daily:run:one'], [key('one'), { replyToId: 'reply' }]]) {
+    const sent = await send(session, extra);
+    const plain = await owner.next('message.out');
+    assert.equal(plain.id, sent.messageId);
+    assert.equal(plain.routine, undefined);
+  }
+  finish('two', { status: 'error', completionStatus: 'failed' });
+  finish('one');
+  finish('two');
+  for (const [sent, success] of [[two, false], [one, true]]) {
+    const report = await owner.next('message.out');
+    assert.equal(report.id, sent.messageId);
+    assert.deepEqual(report.routine, { id: 'daily', success });
+  }
+  assert.equal(JSON.parse(readFileSync(transport.file, 'utf8')).outbox[0].routine.success, true);
+  for (const fields of [{ completionStatus: 'unknown' }, { deliveryError: 'failed' }, { delivered: false }, { status: 'skipped' }]) {
+    await send(key('ambiguous'));
+    finish('ambiguous', fields);
+    assert.deepEqual((await owner.next('message.out')).routine, { id: 'daily' });
+  }
+});

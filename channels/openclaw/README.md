@@ -161,6 +161,14 @@ creation, so all writes are refused before scheduler access. See the
 Read-only inventory/details are M5's agreed scope; mutation parity is tracked
 in [enclos#226](https://github.com/victorbonnet/enclos/issues/226).
 
+For [scheduled text reports](../../docs/protocol.md#a-routines-result), the
+channel matches the outbound source session `agent:<agent>:cron:<job>:run:<session>`
+to a finished `cron_changed` event. OpenClaw emits this after the send returns,
+so the durable outbox accepts the message immediately. Only its bridge write
+waits for the outcome, for up to three seconds. A timeout or restart preserves
+normal alerts. Runtime versions and routes without a unique matching run also
+keep normal alerts. The channel does not synthesize missing failure notices.
+
 Typed `turn.abort` targets the original incoming message id. Each ingress owns
 the public native run abort signal; a queued target, a repeated stop, and a stale
 stop never select another run by its session. Account stop also aborts its owned

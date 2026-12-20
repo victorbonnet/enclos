@@ -355,3 +355,29 @@ test('imported routes preserve native peers while binding remapped conversations
   imported.state.routes['destination-conversation'].origin.conversation = 'forged-source'; imported.save();
   assert.throws(() => new ChannelTransport(account, { onMessage: async () => {} }), /invalid enclos channel conversation route/);
 });
+
+test('a missing cron event, restart or failed outcome write preserves normal delivery', async t => {
+  const account = accountFixture(t), channel = new ChannelTransport(account, {});
+  const run = { sessionKey: 'agent:main:cron:daily:run:one', id: 'daily' };
+  const writes = [];
+  channel.write = value => writes.push(value);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const id = channel.send(account.home, 'report', { run });
+  assert.equal(writes.length, 0);
+  t.mock.timers.tick(3001);
+  channel.finishRun(run.sessionKey, true);
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0].id, id);
+  assert.deepEqual(writes[0].routine, { id: 'daily' });
+  channel.send(account.home, 'second', { run });
+  channel.save = () => { throw new Error('full'); };
+  channel.finishRun(run.sessionKey, true);
+  assert.deepEqual(writes[1].routine, { id: 'daily' });
+  const restarted = new ChannelTransport(account, {});
+  restarted.send(account.home, 'third', { run });
+  await restarted.close();
+  t.mock.timers.tick(3001);
+  const replay = new ChannelTransport(account, {});
+  assert.equal(replay.pendingRuns.size, 0);
+  assert.deepEqual(replay.state.outbox.map(item => item.routine), Array(3).fill({ id: 'daily' }));
+});

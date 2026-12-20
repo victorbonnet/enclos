@@ -189,3 +189,33 @@ export class RoutineInventory {
     write(response); // Live correlated response; never persisted for replay.
   }
 }
+
+// An isolated cron run has its own source session. A bare job session (or
+// the destination chat) can be shared by multiple runs and cannot identify one.
+export function cronRun(sessionKey, agentId) {
+  if (typeof sessionKey !== 'string' || sessionKey.length > 360) return;
+  const match = /^agent:([^:]+):cron:([a-zA-Z0-9._-]{1,128}):run:([a-zA-Z0-9._-]{1,128})$/u.exec(sessionKey);
+  if (match && match[1] === agentId) return { sessionKey, id: match[2] };
+}
+
+export function registerCronResults(api, running) {
+  if (typeof api.on !== 'function') return false;
+  api.on('cron_changed', event => {
+    if (event?.action !== 'finished') return;
+    const run = cronRun(event.sessionKey, event.agentId);
+    if (!run || run.id !== event.jobId ||
+        (event.job?.id != null && event.job.id !== run.id) ||
+        (event.job?.agentId != null && event.job.agentId !== event.agentId)) return;
+    // The notification may have been delivered successfully for a failed run.
+    // Never use delivery alone, the summary text or job.state.lastRunStatus.
+    const failed = event.status === 'error' || event.completionStatus === 'failed';
+    const succeeded = event.status === 'ok' && event.completionStatus === 'succeeded' &&
+      !event.error && !event.deliveryError && !event.deliverySuppressionReason && event.delivered === true && event.deliveryStatus === 'delivered';
+    for (const { account, transport } of running.values()) {
+      if (account.agentId === event.agentId) {
+        transport.finishRun(run.sessionKey, failed ? false : succeeded ? true : undefined);
+      }
+    }
+  });
+  return true;
+}
