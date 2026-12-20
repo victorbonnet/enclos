@@ -181,6 +181,26 @@ fn app_start_is_refused_while_something_else_has_the_port() {
     assert!(w.start(0).is_err());
 }
 
+/// Port 0 is rejected directly by the engine before querying or mutating
+/// the service manager.
+#[test]
+fn app_start_rejects_port_zero_before_service_actions() {
+    let w = World::new(false);
+    *w.fake.refuse_available.borrow_mut() = true;
+    let error = w.engine.start_bridge(&alice(), 0, "tailscale").unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("give --port a number from 1 to 65535"),
+        "{error}"
+    );
+    assert!(w.fake.started.borrow().is_empty());
+    assert!(w.fake.stopped.borrow().is_empty());
+    assert!(!w.engine.bridge_log().exists());
+    assert!(Engine::validate_bridge_port(0).is_err());
+    assert!(Engine::validate_bridge_port(1).is_ok());
+}
+
 /// One that never listens, or that the manager refuses, is not left to fail
 /// at each login.
 #[test]
