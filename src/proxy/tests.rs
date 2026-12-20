@@ -760,6 +760,9 @@ fn a_plain_http_target_with_a_user_gets_a_400_and_no_log_row() {
     assert!(proxy.log.0.lock().unwrap().is_empty());
 }
 
+// These tests check events the proxy actually emits. Lookup and connection
+// failures keep the Allowed verdict, unlike the synthetic denials used to
+// exercise the bridge's refusal query.
 fn an_allowed_name_that_does_not_resolve_failed_and_was_not_refused() {
     let proxy = start_with(
         &["gone.example.com".to_owned()],
@@ -777,6 +780,29 @@ fn an_allowed_name_that_does_not_resolve_failed_and_was_not_refused() {
     assert_eq!(
         (events[0].verdict, events[0].reason),
         (Verdict::Allowed, Some(Reason::ResolveFailed))
+    );
+}
+
+fn an_allowed_name_on_a_closed_port_failed_and_was_not_refused() {
+    let listener = tcp_listener(Ipv4Addr::LOCALHOST);
+    let port = listener.local_addr().unwrap().port();
+    let proxy = start(
+        &[format!("closed.example.com:{port}")],
+        LOCAL,
+        loopback_is_global,
+    );
+    let conn = proxy.addr.connect();
+    drop(listener);
+    let (_conn, reply) = exchange(
+        conn,
+        &format!("CONNECT closed.example.com:{port} HTTP/1.1\r\n\r\n"),
+    );
+    assert!(reply.starts_with("HTTP/1.1 502"), "{reply}");
+    assert!(!reply.contains("policy allow"), "{reply}");
+    let events = proxy.log.wait_for(1);
+    assert_eq!(
+        (events[0].verdict, events[0].reason),
+        (Verdict::Allowed, Some(Reason::ConnectFailed))
     );
 }
 
@@ -1753,6 +1779,7 @@ on_both_listeners!(
     a_plain_http_target_is_logged_without_its_query_or_fragment,
     a_plain_http_target_with_a_user_gets_a_400_and_no_log_row,
     an_allowed_name_that_does_not_resolve_failed_and_was_not_refused,
+    an_allowed_name_on_a_closed_port_failed_and_was_not_refused,
     connections_over_the_limit_are_turned_away,
     an_idle_tunnel_is_closed_and_frees_its_place,
     a_tunnel_that_keeps_moving_bytes_one_way_stays_open,
