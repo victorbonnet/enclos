@@ -132,7 +132,7 @@ export class ChannelTransport {
     }
   }
 
-  save() {
+  save(onReplaced) {
     const bytes = Buffer.from(JSON.stringify(this.state));
     if (bytes.length > MAX_STATE_BYTES) throw new Error('channel state is full; no delivery was accepted');
     const temporary = path.join(this.account.stateDir, `.${randomUUID()}.tmp`);
@@ -140,6 +140,11 @@ export class ChannelTransport {
     try { fs.writeFileSync(fd, bytes); fs.fsyncSync(fd); }
     finally { fs.closeSync(fd); }
     fs.renameSync(temporary, this.file);
+    onReplaced?.();
+    this.syncStateDirectory();
+  }
+
+  syncStateDirectory() {
     const folder = fs.openSync(this.account.stateDir, fs.constants.O_RDONLY);
     try { fs.fsyncSync(folder); } finally { fs.closeSync(folder); }
   }
@@ -243,8 +248,16 @@ export class ChannelTransport {
     this.pendingRuns.delete(outgoing.id);
     if (typeof success === 'boolean') {
       outgoing.routine.success = success;
-      try { encode(outgoing); this.save(); }
-      catch { delete outgoing.routine.success; } // The original report is already durable.
+      let replaced = false;
+      try {
+        encode(outgoing);
+        this.save(() => { replaced = true; });
+      } catch {
+        // Before rename the original report is still on disk. After rename
+        // readers already see the confirmed outcome, even if directory sync
+        // failed. Keep the live message consistent with a process restart.
+        if (!replaced) delete outgoing.routine.success;
+      }
     }
     this.write(outgoing);
   }

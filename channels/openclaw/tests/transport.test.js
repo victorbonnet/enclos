@@ -381,3 +381,28 @@ test('a missing cron event, restart or failed outcome write preserves normal del
   assert.equal(replay.pendingRuns.size, 0);
   assert.deepEqual(replay.state.outbox.map(item => item.routine), Array(3).fill({ id: 'daily' }));
 });
+
+test('directory sync failure after rename keeps live and replayed cron outcomes identical', async t => {
+  for (const success of [true, false]) {
+    const account = accountFixture(t);
+    const channel = new ChannelTransport(account, {});
+    const run = { sessionKey: 'agent:main:cron:daily:run:one', id: 'daily' };
+    const id = channel.send(account.home, 'report', { run });
+    const writes = [];
+    channel.write = value => writes.push(structuredClone(value));
+    let syncAttempted = false;
+    channel.syncStateDirectory = () => {
+      syncAttempted = true;
+      throw new Error('directory sync failed after rename');
+    };
+    channel.finishRun(run.sessionKey, success);
+    assert.ok(syncAttempted);
+    assert.equal(writes.length, 1);
+    assert.equal(writes[0].id, id);
+    assert.deepEqual(writes[0].routine, { id: 'daily', success });
+    await channel.close();
+    const restarted = new ChannelTransport(account, {});
+    assert.deepEqual(restarted.state.outbox, writes);
+    await restarted.close();
+  }
+});
