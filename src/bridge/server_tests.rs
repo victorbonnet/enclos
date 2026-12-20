@@ -5726,6 +5726,45 @@ fn a_message_in_pieces_is_pushed_once_with_its_last_seq_and_not_again() {
 }
 
 #[test]
+fn only_plain_routine_reports_get_the_push_hint() {
+    let (dir, home, _inbox, _media) = folders();
+    let (hub, queue) = queued_hub(dir.path(), &[]);
+    let mut report = ConversationMessage {
+        kind: "notify".into(),
+        routine: Some(enclos_protocol::routine::RoutineRef {
+            id: "job1".into(),
+            name: Some("Private name".into()),
+        }),
+        ..agent_says("Report")
+    };
+    agent_stores(&hub, &home, "m-1", report.clone()).unwrap();
+    let preview: serde_json::Value =
+        serde_json::from_slice(&queue.try_recv().unwrap().preview).unwrap();
+    assert_eq!(
+        preview,
+        serde_json::json!({
+            "kind": "routine_result", "agent": "lab/main", "conversation": "c-1", "text": "Report"
+        })
+    );
+    assert!(ConversationPush::for_agent(&report, &From::Agent, true) == ConversationPush::Message);
+    assert!(
+        ConversationPush::for_agent(&report, &From::Member("main".into()), false)
+            == ConversationPush::Message
+    );
+    report.suggested_replies.push("Review".into());
+    assert!(ConversationPush::for_agent(&report, &From::Agent, false) == ConversationPush::Message);
+    report.suggested_replies.clear();
+    report.kind = "reply".into();
+    assert!(ConversationPush::for_agent(&report, &From::Agent, false) == ConversationPush::Message);
+    report.kind = "notify".into();
+    report.routine = None;
+    agent_stores(&hub, &home, "m-2", report).unwrap();
+    let ordinary: serde_json::Value =
+        serde_json::from_slice(&queue.try_recv().unwrap().preview).unwrap();
+    assert!(ordinary.get("kind").is_none());
+}
+
+#[test]
 fn a_runtime_status_line_is_not_pushed() {
     let (dir, home, _inbox, _media) = folders();
     let (hub, queue) = queued_hub(dir.path(), &[]);

@@ -520,7 +520,11 @@ impl Hub {
                             &format!("Needs you: {}", change.card.info.title),
                         ),
                     ),
-                    change.card.decision_owner.is_some(),
+                    if change.card.decision_owner.is_some() {
+                        ConversationPush::LegacyDecision
+                    } else {
+                        ConversationPush::Message
+                    },
                 );
                 if change.quiet_fallback
                     && let Some(source) = source

@@ -481,6 +481,38 @@ impl Drop for Waiting {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConversationPush {
+    Message,
+    RoutineResult,
+    LegacyDecision,
+}
+
+impl ConversationPush {
+    // The plugin identifies the source, never the importance or outcome.
+    fn for_agent(message: &ConversationMessage, from: &From, has_files: bool) -> Self {
+        if matches!(from, From::Agent)
+            && message.kind == "notify"
+            && message
+                .routine
+                .as_ref()
+                .is_some_and(|r| enclos_protocol::routine::valid_id(&r.id))
+            && !has_files
+            && message.attachments.is_empty()
+            && message.suggested_replies.is_empty()
+            && message.question.is_none()
+            && message.held_task.is_none()
+            && message.task_event.is_none()
+            && !message.spoken
+            && message.voice.is_none()
+        {
+            Self::RoutineResult
+        } else {
+            Self::Message
+        }
+    }
+}
+
 impl Hub {
     /// The engine over this install, opened for one request. What has the
     /// hub asks here, the one place to change how it is built; a thread or
@@ -1079,7 +1111,14 @@ impl Hub {
         seq: i64,
         text: &str,
     ) {
-        self.push_conversation_if_away(store, person, agent, conversation, (seq, text), false);
+        self.push_conversation_if_away(
+            store,
+            person,
+            agent,
+            conversation,
+            (seq, text),
+            ConversationPush::Message,
+        );
     }
 
     fn push_conversation_if_away(
@@ -1089,7 +1128,7 @@ impl Hub {
         agent: &str,
         conversation: &str,
         message: (i64, &str),
-        legacy_decisions_only: bool,
+        kind: ConversationPush,
     ) {
         let (seq, text) = message;
         let Some((pusher, _)) = &self.push else {
@@ -1104,13 +1143,15 @@ impl Hub {
         {
             return;
         }
-        let preview = serde_json::json!({
+        let mut preview = serde_json::json!({
             "agent": agent,
             "conversation": conversation,
             "text": super::store::preview_text(text),
-        })
-        .to_string()
-        .into_bytes();
+        });
+        if kind == ConversationPush::RoutineResult {
+            preview["kind"] = "routine_result".into();
+        }
+        let preview = preview.to_string().into_bytes();
         let devices = match store.devices() {
             Ok(devices) => devices,
             Err(e) => {
@@ -1122,7 +1163,8 @@ impl Hub {
             if device.person != person {
                 continue;
             }
-            if legacy_decisions_only && !store.quiet_decisions(&device.id).is_ok_and(|quiet| !quiet)
+            if kind == ConversationPush::LegacyDecision
+                && !store.quiet_decisions(&device.id).is_ok_and(|quiet| !quiet)
             {
                 continue;
             }
@@ -2453,7 +2495,14 @@ impl Hub {
                 // Nor is a summary news: the person said and heard it all
                 && !whole.voice.as_ref().is_some_and(|voice| voice.summary)
             {
-                self.push_if_away(store, &owner, &whole.agent, conversation, last, &whole.text);
+                self.push_conversation_if_away(
+                    store,
+                    &owner,
+                    &whole.agent,
+                    conversation,
+                    (last, &whole.text),
+                    ConversationPush::for_agent(&whole, from, !files.is_empty()),
+                );
             }
             for ((_, text), seq) in pieces.into_iter().zip(seqs) {
                 self.deliver(
