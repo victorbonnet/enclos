@@ -110,6 +110,7 @@ impl Hub {
                     push_key: device.push_key.clone(),
                     seq,
                     preview: decision_preview(&card.info),
+                    routine_success: false,
                     decision_is_current: Some(Box::new(check)),
                 });
             }
@@ -158,6 +159,7 @@ impl Hub {
                 push_key: device.push_key.clone(),
                 seq,
                 preview,
+                routine_success: false,
                 decision_is_current: Some(Box::new(check)),
             });
         }

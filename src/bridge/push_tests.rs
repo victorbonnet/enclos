@@ -16,6 +16,7 @@ fn message_coalescing_preserves_independent_decision_reminders() {
         push_key: vec![],
         seq,
         preview: vec![],
+        routine_success: false,
         decision_is_current: if decision {
             Some(Box::new(|| true))
         } else {
@@ -247,6 +248,7 @@ fn fcm_answers_are_sorted_into_sent_gone_and_failed() {
 
 fn job(device: &str, seq: i64) -> Job {
     Job {
+        routine_success: false,
         decision_is_current: None,
         device: device.to_owned(),
         person: "alice@example.com".to_owned(),
@@ -343,6 +345,7 @@ fn batched_chat_preserves_each_decisions_pre_transport_check() {
         let decision = |seq, current| {
             let checks = Arc::clone(&checks);
             Job {
+                routine_success: false,
                 decision_is_current: Some(Box::new(move || {
                     checks.lock().unwrap().push(seq);
                     current
@@ -775,4 +778,25 @@ fn fcm_tls_config_explicitly_selects_rustls_ring_provider() {
         "expected ring secure random, got {:?}",
         provider.secure_random
     );
+}
+
+#[test]
+fn suppressible_success_never_displaces_an_ordinary_alert() {
+    for reversed in [false, true] {
+        let mut success = job("phone", 30);
+        success.routine_success = true;
+        success.preview = br#"{"conversation":"other","kind":"routine_success"}"#.to_vec();
+        let mut jobs = [job("phone", 10), job("phone", 20), success];
+        if reversed {
+            jobs.reverse();
+        }
+        let kept = batch(jobs);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].seq, 20);
+    }
+    let successes = [10, 30, 20].map(|seq| Job {
+        routine_success: true,
+        ..job("phone", seq)
+    });
+    assert_eq!(batch(successes)[0].seq, 30);
 }
