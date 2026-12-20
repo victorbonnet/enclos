@@ -40,7 +40,18 @@ fn serves(layout: &crate::layout::Layout, pid: u32, port: u16, stage: &str) -> S
     std::fs::create_dir_all(layout.run_dir()).unwrap();
     std::fs::write(&path, said.to_string()).unwrap();
     let file = std::fs::File::open(&path).unwrap();
-    file.try_lock().unwrap();
+    // A concurrent test can fork with a copy of the previous serving
+    // descriptor until exec. Allow the same bounded wait as serve_alone.
+    let start = std::time::Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => break,
+            Err(std::fs::TryLockError::WouldBlock) if start.elapsed() < Duration::from_secs(2) => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => panic!("fake bridge cannot acquire serving lock: {error}"),
+        }
+    }
     (listener, file)
 }
 
