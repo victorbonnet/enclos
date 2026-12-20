@@ -1,0 +1,22 @@
+{
+  "repository": "victorbonnet/enclos",
+  "issuer": "https://token.actions.githubusercontent.com",
+  "predicate": "https://slsa.dev/provenance/v1",
+  "target": "x86_64-unknown-linux-musl",
+  "cases": {
+    "dev-454": {
+      "track": "dev",
+      "workflow": "victorbonnet/enclos/.github/workflows/dev.yml",
+      "ref": "refs/heads/main",
+      "commit": "7205f7ce42ca93f72cb8f3e75f2ce62c694df11a",
+      "sha256": "b51f7e8d807f5678cef166b97bf3aa9af9e2dd1fc4ac177b34d9fdd63177ef69"
+    },
+    "v0.6.0": {
+      "track": "release",
+      "workflow": "victorbonnet/enclos/.github/workflows/release.yml",
+      "ref": "refs/tags/v0.6.0",
+      "commit": "6f28d29a88e8ecf37e8c8d54182be89c2ebefc77",
+      "sha256": "f82dd1311d04aaeba8f230149d7bcb7584ff56f7f713a8312e6786cb8d69cd96"
+    }
+  }
+}
