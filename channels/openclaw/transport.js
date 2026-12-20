@@ -66,6 +66,7 @@ export class ChannelTransport {
     this.voice = voice;
     this.passedParts = undefined;
     this.inflight = new Map();
+    this.pendingRuns = new Map();
     this.approvalWaiters = new Map();
     this.peer = null;
     this.server = null;
@@ -131,7 +132,7 @@ export class ChannelTransport {
     }
   }
 
-  save() {
+  save(onReplaced) {
     const bytes = Buffer.from(JSON.stringify(this.state));
     if (bytes.length > MAX_STATE_BYTES) throw new Error('channel state is full; no delivery was accepted');
     const temporary = path.join(this.account.stateDir, `.${randomUUID()}.tmp`);
@@ -139,6 +140,11 @@ export class ChannelTransport {
     try { fs.writeFileSync(fd, bytes); fs.fsyncSync(fd); }
     finally { fs.closeSync(fd); }
     fs.renameSync(temporary, this.file);
+    onReplaced?.();
+    this.syncStateDirectory();
+  }
+
+  syncStateDirectory() {
     const folder = fs.openSync(this.account.stateDir, fs.constants.O_RDONLY);
     try { fs.fsyncSync(folder); } finally { fs.closeSync(folder); }
   }
@@ -198,24 +204,62 @@ export class ChannelTransport {
     return this.saveRoute(conversation, { kind: 'home', person: null, peer: this.homePeer(conversation) });
   }
 
-  send(conversation, text, { replyTo, kind, attachments, spoken } = {}) {
+  send(conversation, text, { replyTo, kind, attachments, spoken, run } = {}) {
     if (this.closed) throw new Error('channel account is stopped');
     checkedId(conversation, 'conversation');
     if (typeof text !== 'string') throw new Error('outbound text must be text');
     if (replyTo != null) checkedId(replyTo, 'reply_to');
     const outgoing = message('message.out', { conversation, text,
       kind: kind ?? (replyTo ? 'reply' : 'notify'), ...(replyTo ? { reply_to: replyTo } : {}), ...(attachments?.length ? { attachments } : {}), ...(spoken ? { spoken: true } : {}) });
+    if (run && outgoing.kind === 'notify' && !attachments?.length && !spoken && !replyTo) {
+      outgoing.routine = { id: run.id };
+      return this.enqueue(outgoing, run.sessionKey);
+    }
     return this.enqueue(outgoing);
   }
 
-  enqueue(outgoing) {
+  enqueue(outgoing, runKey) {
     if (this.closed) throw new Error('channel account is stopped');
     if (this.state.outbox.length >= MAX_OUTBOX) throw new Error('too many messages waiting for the bridge');
     encode(outgoing); // Reject before persistence.
     this.state.outbox.push(outgoing);
     try { this.save(); } catch (error) { this.state.outbox.pop(); throw error; }
-    this.write(outgoing);
+    // OpenClaw waits for sendText to return before publishing the outcome.
+    // Persist first, then defer only the socket write. Restart replays the
+    // unclassified report immediately. Never persist the native session key.
+    if (runKey) {
+      const timer = setTimeout(() => this.releaseReport(outgoing), 3000);
+      timer.unref();
+      this.pendingRuns.set(outgoing.id, { runKey, timer, outgoing });
+    } else this.write(outgoing);
     return outgoing.id;
+  }
+
+  finishRun(runKey, success) {
+    for (const pending of this.pendingRuns.values()) {
+      if (pending.runKey === runKey) this.releaseReport(pending.outgoing, success);
+    }
+  }
+
+  releaseReport(outgoing, success) {
+    const pending = this.pendingRuns.get(outgoing.id);
+    if (!pending) return;
+    clearTimeout(pending.timer);
+    this.pendingRuns.delete(outgoing.id);
+    if (typeof success === 'boolean') {
+      outgoing.routine.success = success;
+      let replaced = false;
+      try {
+        encode(outgoing);
+        this.save(() => { replaced = true; });
+      } catch {
+        // Before rename the original report is still on disk. After rename
+        // readers already see the confirmed outcome, even if directory sync
+        // failed. Keep the live message consistent with a process restart.
+        if (!replaced) delete outgoing.routine.success;
+      }
+    }
+    this.write(outgoing);
   }
 
   async requestApproval(request, timeoutMs = APPROVAL_RESULT_TIMEOUT_MS) {
@@ -308,7 +352,9 @@ export class ChannelTransport {
             this.bridgeHello = bridgeHello;
             const capabilities = typeof this.capabilities === 'function' ? this.capabilities(bridgeHello) : this.capabilities;
             this.write(message('hello', { runtime: 'openclaw', agent: this.account.agentId, capabilities }), peer);
-            for (const pending of this.state.outbox) this.write(pending, peer);
+            for (const pending of this.state.outbox) {
+              if (!this.pendingRuns.has(pending.id)) this.write(pending, peer);
+            }
             Promise.resolve(this.onHello?.(bridgeHello, this)).catch(() => {});
           } else {
             if (peer.tokenDigest !== digest(readToken(this.account.tokenFile))) { peer.destroy(); return; }
@@ -342,6 +388,7 @@ export class ChannelTransport {
       return;
     }
     if (incoming.type === 'ack') {
+      if (this.pendingRuns.has(incoming.of)) return;
       const index = this.state.outbox.findIndex(p => p.id === incoming.of);
       if (index >= 0) {
         const [removed] = this.state.outbox.splice(index, 1);
@@ -462,6 +509,8 @@ export class ChannelTransport {
 
   async close() {
     this.closed = true;
+    for (const { timer } of this.pendingRuns.values()) clearTimeout(timer);
+    this.pendingRuns.clear();
     this.peer?.destroy();
     this.voice?.clips.drop();
     this.onStop();

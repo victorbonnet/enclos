@@ -5,7 +5,7 @@ import path from 'node:path';
 import { ChannelTransport, readToken } from './transport.js';
 import { checkedId, message, ProtocolError } from './protocol.js';
 import { commandCatalog, registerFeatures } from './features.js';
-import { RoutineInventory } from './routines.js';
+import { RoutineInventory, cronRun, registerCronResults } from './routines.js';
 import { ModelSettings } from './model.js';
 import { mediaFolder, withStagedMedia } from './media.js';
 import { createNativeTitles } from './native-titles.js';
@@ -63,6 +63,7 @@ export function createChannel(sdk = {}) {
   const outboundCaller = new AsyncLocalStorage();
   const sessionRoutes = new Map();
   const routines = new RoutineInventory();
+  let cronResults = false;
   const models = new ModelSettings({ catalogue: sdk.models, runtime: () => runtime });
   let hooks = { tools: false, policy: false, context: false }, usage = false;
   const hasMedia = typeof sdk.loadMedia === 'function' && typeof sdk.mediaRoots === 'function';
@@ -123,6 +124,7 @@ export function createChannel(sdk = {}) {
     hooks = registerFeatures(api, { findTurn, assertTurn, running });
     usage = registerUsage(api, { appTurn, appSession, assertTurn, running });
     routines.register(api);
+    cronResults = registerCronResults(api, running);
   }
 
   async function startAccount(ctx) {
@@ -411,7 +413,8 @@ export function createChannel(sdk = {}) {
     ctx.signal?.throwIfAborted();
     assertCurrent(ctx.cfg, account, active.transport);
     const to = target(ctx.to, { ...account, home: active.transport.home });
-    const id = active.transport.send(to, ctx.text, { ...(ctx.replyToId ? { replyTo: ctx.replyToId } : {}) });
+    const run = cronResults && !ctx.replyToId ? cronRun(ctx.sessionKey, account.agentId) : undefined;
+    const id = active.transport.send(to, ctx.text, { replyTo: ctx.replyToId ?? undefined, run });
     return { channel: 'enclos', to, messageId: id };
   }
 
