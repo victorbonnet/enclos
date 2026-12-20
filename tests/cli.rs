@@ -2569,7 +2569,8 @@ fn start_and_stop_take_several_sandboxes() {
 }
 
 /// A reader that leaves before `enclos` prints, as `| head -0` does, ends
-/// it by SIGPIPE, as any Unix tool, not by a panic.
+/// it by SIGPIPE, as any Unix tool, not by a panic. A reader that stays
+/// gets the whole listing.
 #[cfg(target_os = "macos")]
 #[test]
 fn a_reader_that_left_ends_a_listing_quietly() {
@@ -2581,14 +2582,42 @@ fn a_reader_that_left_ends_a_listing_quietly() {
         home.run(&["sandbox", "create", name, "--template", "assistant"])
             .ok();
     }
-    let mut child = home
+    // The control: the same pipe with its reader kept open, so the listing
+    // completes and the reader gets what a person reads. The listing is far
+    // smaller than a pipe's buffer, so it is read once enclos has exited;
+    // the temporary `Command` holding the writer is gone by then.
+    let (mut reader, writer) = std::io::pipe().unwrap();
+    let out = home
         .command(&["sandbox", "list"])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
+        .stdout(writer)
+        .output()
         .unwrap();
-    drop(child.stdout.take());
-    let out = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("panicked"), "{stderr}");
+    assert_eq!(out.status.code(), Some(0), "{:?} {stderr}", out.status);
+    let mut listed = String::new();
+    std::io::Read::read_to_string(&mut reader, &mut listed).unwrap();
+    drop(reader);
+    assert_eq!(listed, home.run(&["sandbox", "list"]).ok().stdout());
+    let lines: Vec<&str> = listed.lines().collect();
+    assert_eq!(lines.len(), 3, "{listed}");
+    assert!(lines[0].starts_with("NAME "), "{listed}");
+    for name in ["home", "lab"] {
+        assert!(
+            lines[1..]
+                .iter()
+                .any(|l| l.starts_with(&format!("{name} ")) && l.contains(" assistant ")),
+            "{listed}"
+        );
+    }
+    // The reader is gone before enclos starts, so no write can come first.
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let out = home
+        .command(&["sandbox", "list"])
+        .stdout(writer)
+        .output()
+        .unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!stderr.contains("panicked"), "{stderr}");
     assert_eq!(out.status.signal(), Some(13), "{:?} {stderr}", out.status);
