@@ -5242,6 +5242,7 @@ fn reported(
         id: id.into(),
         title: format!("Task {id}"),
         assignee: assignee.into(),
+        parent_id: None,
         asked_by: None,
         conversation: None,
         state,

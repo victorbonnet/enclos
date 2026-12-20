@@ -8280,6 +8280,7 @@ printf '%s\n' '{"sandbox":"lab","runtime":"hermes","installed":true,"login":"enc
                     id: "t1".into(),
                     title: "Fix the login page".into(),
                     assignee: "lab/main".into(),
+                    parent_id: None,
                     asked_by: None,
                     conversation: None,
                     state: enclos_protocol::task::TaskState::Running,

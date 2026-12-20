@@ -321,6 +321,7 @@ mod tests {
             id: id.into(),
             title: format!("task {id}"),
             assignee: agent.into(),
+            parent_id: None,
             asked_by: None,
             conversation: None,
             state,
@@ -337,7 +338,8 @@ mod tests {
     #[test]
     fn a_task_is_kept_and_an_unchanged_one_changes_nothing() {
         let (_d, s) = store();
-        let t = task("t1", "lab/eng", TaskState::Running, 10);
+        let mut t = task("t1", "lab/eng", TaskState::Running, 10);
+        t.parent_id = Some("root".into());
         assert_eq!(ids(&s.put_task("lab", &t, 100).unwrap().stored), ["t1"]);
         assert_eq!(s.put_task("lab", &t, 101).unwrap(), TaskChanges::default());
         let (kept, _) = s.tasks(102).unwrap();
