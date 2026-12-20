@@ -784,15 +784,23 @@ fn an_allowed_name_that_does_not_resolve_failed_and_was_not_refused() {
 }
 
 fn an_allowed_name_on_a_closed_port_failed_and_was_not_refused() {
-    let listener = tcp_listener(Ipv4Addr::LOCALHOST);
-    let port = listener.local_addr().unwrap().port();
+    use rustix::net::{AddressFamily, SocketAddrV4, SocketType, bind, getsockname, socket};
+
+    // Keep the port bound without listening so the connect is refused and
+    // no other process can take the port before the proxy tries it.
+    let (_socket, port) = crate::test_ports::clear_of_proxies(|| {
+        let held = socket(AddressFamily::INET, SocketType::STREAM, None).unwrap();
+        rustix::io::fcntl_setfd(&held, rustix::io::FdFlags::CLOEXEC).unwrap();
+        bind(&held, &SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = SocketAddrV4::try_from(getsockname(&held).unwrap()).unwrap();
+        ((held, addr.port()), addr.port())
+    });
     let proxy = start(
         &[format!("closed.example.com:{port}")],
         LOCAL,
         loopback_is_global,
     );
     let conn = proxy.addr.connect();
-    drop(listener);
     let (_conn, reply) = exchange(
         conn,
         &format!("CONNECT closed.example.com:{port} HTTP/1.1\r\n\r\n"),
