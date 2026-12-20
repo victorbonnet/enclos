@@ -2222,7 +2222,8 @@ mod tests {
                 let response = response.strip_prefix(CONTINUE).unwrap_or(&response);
                 assert_final(response, "HTTP/1.1 200 OK\r\n", "ok");
                 browser.shutdown(std::net::Shutdown::Write).unwrap();
-                runtime.shutdown(std::net::Shutdown::Write).unwrap();
+                // The proxy closes upstream after the complete response.
+                // A second shutdown can race with EOF on macOS.
                 let mut more = Vec::new();
                 runtime.read_to_end(&mut more).unwrap();
                 assert!(more.is_empty(), "{framing}: {more:?}");
