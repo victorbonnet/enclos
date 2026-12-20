@@ -8,6 +8,7 @@ import asyncio
 import contextlib
 import copy
 import importlib
+import inspect
 import json
 import os
 import sys
@@ -378,7 +379,7 @@ class NativeHermesRoutines(unittest.TestCase):
             self.assertIs(routines.routine_ref(job["id"])["success"], not kwargs["for_failure"])
             raise StopBeforeDelivery
 
-        with patch.dict(original.__globals__, {"_resolve_delivery_targets": check}):
+        with patch.dict(inspect.unwrap(original).__globals__, {"_resolve_delivery_targets": check}):
             for failure in (True, False):
                 with self.assertRaises(StopBeforeDelivery):
                     scheduler._deliver_result({"id": "test"}, "report", for_failure=failure)
