@@ -1177,6 +1177,7 @@ impl Hub {
                 push_key: device.push_key,
                 seq,
                 preview: preview.clone(),
+                routine_success: kind == ConversationPush::RoutineSuccess,
                 decision_is_current: None,
             });
         }
@@ -2403,7 +2404,7 @@ impl Hub {
         &self,
         store: &Store,
         id: &MessageId,
-        whole: ConversationMessage,
+        mut whole: ConversationMessage,
         attachments: &[OutAttachment],
         home: &Path,
         from: &From,
@@ -2418,6 +2419,16 @@ impl Hub {
                 pieces.len() - 1
             );
             pieces.truncate(1);
+        }
+        // Files live on the first piece and choices on the last. Do not
+        // allow a device to fold the other pieces as plain successes.
+        if pieces.len() > 1
+            && ConversationPush::for_agent(&whole, from, !attachments.is_empty())
+                != ConversationPush::RoutineSuccess
+            && let Some(routine) = &mut whole.routine
+            && routine.success == Some(true)
+        {
+            routine.success = None;
         }
         let conversation = whole.conversation.as_str();
         // Sent again (its `ack` lost, or the bridge stopped before it): its

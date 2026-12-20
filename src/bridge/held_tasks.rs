@@ -2416,6 +2416,7 @@ mod tests {
                     push_key: phone.push_key.clone(),
                     seq: 0,
                     preview: DECISION_PREVIEW.to_vec(),
+                    routine_success: false,
                     decision_is_current: Some(Box::new(move || {
                         done.send(()).unwrap();
                         false

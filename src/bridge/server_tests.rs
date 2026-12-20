@@ -7027,3 +7027,50 @@ mod pause {
         );
     }
 }
+
+#[test]
+fn multipart_reports_with_files_or_choices_stay_visible_live_and_at_sync() {
+    for file in [true, false] {
+        let (dir, home, inbox, _media) = folders();
+        let (hub, received) = hub_with(dir.path(), &["alice@example.com"]);
+        let store = hub.store().unwrap();
+        store
+            .conversation("c-1", "lab", "main", "alice@example.com")
+            .unwrap();
+        let mut report = ConversationMessage {
+            kind: "notify".into(),
+            routine: Some(enclos_protocol::routine::RoutineRef {
+                id: "job".into(),
+                name: None,
+                success: Some(true),
+            }),
+            ..agent_says(&"word ".repeat(30000))
+        };
+        let mut files = vec![];
+        if file {
+            std::fs::write(inbox.join("report.png"), b"x").unwrap();
+            files.push(out("report.png"));
+        } else {
+            report.suggested_replies.push("Review".into());
+        }
+        hub.store_agent_text(
+            &store,
+            &MessageId::new("long").unwrap(),
+            report,
+            &files,
+            &home,
+            &From::Agent,
+        )
+        .unwrap()
+        .unwrap();
+        let saved = store.since("alice@example.com", 0).unwrap();
+        assert!(saved.len() > 1);
+        for piece in saved {
+            let ToDevice::Message(live) = received[0].try_recv().unwrap() else {
+                panic!()
+            };
+            assert_eq!(piece.routine, live.routine);
+            assert_eq!(live.routine.unwrap().success, None);
+        }
+    }
+}

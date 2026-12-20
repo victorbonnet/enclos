@@ -567,6 +567,8 @@ pub struct Job {
     pub push_key: Vec<u8>,
     pub seq: i64,
     pub preview: Vec<u8>,
+    /// A phone can suppress this preview. It must not displace a normal alert.
+    pub routine_success: bool,
     /// Optional final check for a quiet decision alert.
     pub decision_is_current: Option<Box<dyn Fn() -> bool + Send>>,
 }
@@ -638,7 +640,7 @@ fn batch(jobs: impl IntoIterator<Item = Job>) -> Vec<Job> {
             continue;
         }
         match newest.get(&job.device) {
-            Some(kept) if kept.seq >= job.seq => {}
+            Some(kept) if (!kept.routine_success, kept.seq) >= (!job.routine_success, job.seq) => {}
             _ => {
                 newest.insert(job.device.clone(), job);
             }
