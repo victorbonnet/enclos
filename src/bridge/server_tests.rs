@@ -3629,6 +3629,72 @@ mod refusal_collection {
     }
 
     #[test]
+    fn explicit_network_same_host_non_address_refusals_keep_the_already_allowed_answer() {
+        let non_address = [
+            Reason::NotAllowed,
+            Reason::ResolveFailed,
+            Reason::ConnectFailed,
+            Reason::NameMismatch,
+        ];
+        let address = [Reason::PrivateAddress, Reason::BlockedAddress];
+        for (i, reason) in non_address.into_iter().enumerate() {
+            let (_dir, engine, name, hub, store, device) = fixture();
+            allow(&engine, &name, "*.example.com:8443");
+            let (tx, rx) = channel();
+            hub.devices
+                .lock()
+                .unwrap()
+                .insert(device.id, (device.person, tx, 0));
+            let agent = format!("{name}/main");
+            let access = network("api.example.com:8443");
+
+            // The same host and port, written as the proxy may log it.
+            refusal(&hub, &name, "API.Example.com.", 8443, reason, 100);
+            let told = hub
+                .request_access(&store, &agent, None, access.clone(), "Fetch")
+                .expect_err("a refusal that is not about addresses keeps the shortcut");
+            assert!(
+                told.contains("already lets the sandbox connect"),
+                "{reason:?}: {told}"
+            );
+            assert!(
+                told.contains("no approval request was sent"),
+                "{reason:?}: {told}"
+            );
+            assert!(store.approvals().unwrap().is_empty(), "{reason:?}");
+            assert!(
+                store
+                    .approval_history_since(name.as_str(), i64::MIN)
+                    .unwrap()
+                    .is_empty(),
+                "{reason:?}"
+            );
+            assert_eq!(
+                rx.try_recv().unwrap_err(),
+                std::sync::mpsc::TryRecvError::Empty,
+                "{reason:?}"
+            );
+
+            // Paired control: an address refusal for that host still makes
+            // the request visible, next to the non-address one.
+            let by_address = address[i % address.len()];
+            refusal(&hub, &name, "api.example.com", 8443, by_address, 101);
+            hub.request_access(&store, &agent, None, access.clone(), "Fetch")
+                .unwrap();
+            let requests = store.approvals().unwrap();
+            assert_eq!(requests.len(), 1, "{reason:?} then {by_address:?}");
+            let stored = &requests[0];
+            assert_eq!(stored.access, access);
+            assert_eq!(stored.state, "pending");
+            assert!(matches!(
+                rx.try_recv().unwrap(),
+                ToDevice::Approval(a) if a.request == stored.request
+                    && a.access == access && a.state == "pending"
+            ));
+        }
+    }
+
+    #[test]
     fn explicit_network_address_refusals_keep_other_ports_on_the_same_host_visible() {
         let (_dir, engine, name, hub, store, device) = fixture();
         allow(&engine, &name, "*.example.com:443");
