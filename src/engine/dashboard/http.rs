@@ -2264,7 +2264,9 @@ mod tests {
                 };
                 assert_final(response, "HTTP/1.1 200 OK\r\n", "ok");
                 browser.shutdown(std::net::Shutdown::Write).unwrap();
-                runtime.shutdown(std::net::Shutdown::Write).unwrap();
+                // `close_exchange` already shuts down `upstream`, so reading
+                // `runtime` observes EOF without a redundant `runtime.shutdown`
+                // that can race into `ENOTCONN` on macOS.
                 let mut more = Vec::new();
                 runtime.read_to_end(&mut more).unwrap();
                 assert!(more.is_empty(), "{framing}: {more:?}");
