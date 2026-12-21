@@ -130,6 +130,26 @@ class ValidationTest(unittest.TestCase):
                 with self.assertRaises(contract.SnapshotError):
                     contract.compare({"alpha": state}, {})  # type: ignore[dict-item]
 
+    # A value whose repr or str raises must still give SnapshotError. An
+    # integer past the int-to-string digit limit is one such value. These
+    # tests avoid subTest so a failure report never formats the value either.
+
+    def test_ordinary_integer_label_is_rejected(self) -> None:
+        with self.assertRaises(contract.SnapshotError):
+            contract.validate({1: "active"})
+
+    def test_huge_integer_label_is_rejected(self) -> None:
+        with self.assertRaises(contract.SnapshotError):
+            contract.validate({10**5000: "active"})
+
+    def test_ordinary_integer_state_is_rejected(self) -> None:
+        with self.assertRaises(contract.SnapshotError):
+            contract.validate({"alpha": 1})
+
+    def test_huge_integer_state_is_rejected(self) -> None:
+        with self.assertRaises(contract.SnapshotError):
+            contract.validate({"alpha": 10**5000})
+
 
 if __name__ == "__main__":
     unittest.main()

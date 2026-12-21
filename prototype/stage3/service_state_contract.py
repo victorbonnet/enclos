@@ -42,12 +42,14 @@ def validate(snapshot: object) -> dict[str, str]:
     """Return a plain copy of ``snapshot`` or raise ``SnapshotError``."""
     if not isinstance(snapshot, Mapping):
         raise SnapshotError("snapshot must be a mapping")
+    # Error messages never format a rejected value: its repr or str may raise
+    # (an integer past the int-to-string digit limit does) or be unbounded.
     copy: dict[str, str] = {}
     for label, state in snapshot.items():
         if not isinstance(label, str) or not label:
-            raise SnapshotError(f"label must be a non-empty string: {label!r}")
+            raise SnapshotError("label must be a non-empty string")
         if not isinstance(state, str) or state not in STATES:
-            raise SnapshotError(f"unknown state for {label!r}: {state!r}")
+            raise SnapshotError("unknown state")
         copy[label] = state
     return copy
 
