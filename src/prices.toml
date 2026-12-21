@@ -521,6 +521,14 @@ source = "litellm@526c065f4a526ef895efe6b35a29e7f5e416d1af"
 
 [[models]]
 model_provider = "gemini"
+id = "gemini-4-helium-eap"
+input = 1.5
+output = 7.5
+cache_read = 0.075
+source = "litellm@985e8504153499d75cd1471405c24eb947c64166"
+
+[[models]]
+model_provider = "gemini"
 id = "gemini-4-hydrogen"
 input = 1.5
 output = 7.5
@@ -579,6 +587,14 @@ id = "gemini-gemma-2-9b-it"
 input = 0.35
 output = 1.05
 source = "litellm@6c5aec07b49da18435ec19ba0879552f1951cc8a"
+
+[[models]]
+model_provider = "gemini"
+id = "gemini-helium"
+input = 1.5
+output = 7.5
+cache_read = 0.075
+source = "litellm@985e8504153499d75cd1471405c24eb947c64166"
 
 [[models]]
 model_provider = "gemini"
@@ -693,6 +709,13 @@ id = "lyria-3.5-pro-preview"
 input = 0.0
 output = 0.0
 source = "litellm@6c5aec07b49da18435ec19ba0879552f1951cc8a"
+
+[[models]]
+model_provider = "gemini"
+id = "lyria-4"
+input = 0.0
+output = 0.0
+source = "litellm@985e8504153499d75cd1471405c24eb947c64166"
 
 [[models]]
 model_provider = "gemini"
@@ -874,6 +897,38 @@ input = 0.15
 output = 0.15
 cache_read = 0.015
 source = "litellm@6c5aec07b49da18435ec19ba0879552f1951cc8a"
+
+[[models]]
+model_provider = "mistral"
+id = "mistral-5-0-flash"
+input = 0.21
+output = 0.6
+cache_read = 0.025
+source = "litellm@985e8504153499d75cd1471405c24eb947c64166"
+
+[[models]]
+model_provider = "mistral"
+id = "mistral-5-0-nano"
+input = 0.105
+output = 0.3
+cache_read = 0.0125
+source = "litellm@985e8504153499d75cd1471405c24eb947c64166"
+
+[[models]]
+model_provider = "mistral"
+id = "mistral-5-flash"
+input = 0.21
+output = 0.6
+cache_read = 0.025
+source = "litellm@985e8504153499d75cd1471405c24eb947c64166"
+
+[[models]]
+model_provider = "mistral"
+id = "mistral-5-nano"
+input = 0.105
+output = 0.3
+cache_read = 0.0125
+source = "litellm@985e8504153499d75cd1471405c24eb947c64166"
 
 [[models]]
 model_provider = "mistral"
@@ -1875,6 +1930,15 @@ source = "litellm@6c5aec07b49da18435ec19ba0879552f1951cc8a"
 
 [[models]]
 model_provider = "openai"
+id = "gpt-6-luna-healthcare"
+input = 0.1
+output = 0.5
+cache_read = 0.01
+cache_write = 0.125
+source = "litellm@985e8504153499d75cd1471405c24eb947c64166"
+
+[[models]]
+model_provider = "openai"
 id = "gpt-6-rosalind"
 input = 10.0
 output = 50.0
@@ -1916,6 +1980,15 @@ output = 5.0
 cache_read = 0.05
 cache_write = 1.25
 source = "litellm@6c5aec07b49da18435ec19ba0879552f1951cc8a"
+
+[[models]]
+model_provider = "openai"
+id = "gpt-6.1-terra-healthcare"
+input = 1.0
+output = 5.0
+cache_read = 0.05
+cache_write = 1.25
+source = "litellm@985e8504153499d75cd1471405c24eb947c64166"
 
 [[models]]
 model_provider = "openai"
@@ -1961,6 +2034,24 @@ output = 10.0
 cache_read = 0.1
 cache_write = 2.5
 source = "litellm@526c065f4a526ef895efe6b35a29e7f5e416d1af"
+
+[[models]]
+model_provider = "openai"
+id = "gpt-6.3-astra"
+input = 8.0
+output = 40.0
+cache_read = 0.4
+cache_write = 10.0
+source = "litellm@985e8504153499d75cd1471405c24eb947c64166"
+
+[[models]]
+model_provider = "openai"
+id = "gpt-6.3-astra-healthcare"
+input = 8.0
+output = 40.0
+cache_read = 0.4
+cache_write = 10.0
+source = "litellm@985e8504153499d75cd1471405c24eb947c64166"
 
 [[models]]
 model_provider = "openai"
