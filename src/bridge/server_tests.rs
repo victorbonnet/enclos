@@ -3084,7 +3084,7 @@ fn approval_requests_are_capped_per_sandbox_for_agents_and_proxies_alike() {
             &store,
             "lab/main",
             None,
-            network(&format!("a{i}.example.com")),
+            network(&format!("a.example{i}.com")),
             "",
         )
         .unwrap();
@@ -3118,7 +3118,7 @@ fn an_agents_request_for_a_scope_already_open_upgrades_it_even_at_the_cap() {
             &store,
             "lab",
             None,
-            network(&format!("a{i}.example.com")),
+            network(&format!("a.example{i}.com")),
             "",
         )
         .unwrap();
@@ -3220,6 +3220,100 @@ fn approval_an_agent_asking_again_for_a_decided_scope_is_told_so() {
     // A proxy refusal of it stays quiet: nobody waits for its answer.
     hub.request_access(&store, "lab", None, access, "").unwrap();
     assert_eq!(store.approvals().unwrap().len(), 1);
+}
+
+fn deny(store: &Store, access: &enclos_protocol::approval::Access) -> String {
+    let mut a = store
+        .approvals()
+        .unwrap()
+        .into_iter()
+        .find(|a| a.access == *access && a.state == "pending")
+        .unwrap();
+    assert!(store.claim_approval(&a.request).unwrap());
+    a.state = "denied".into();
+    store.put_approval(&a).unwrap();
+    a.request
+}
+
+#[test]
+fn approval_a_denial_outlasts_policy_changes_until_it_expires_or_the_person_grants_it() {
+    let (_dir, engine, name, hub, store, _device) = sandbox_approval_hub();
+    let agent = format!("{name}/main");
+    let access = network("api.example.com:8443");
+    let ask = |who: &str| hub.request_access(&store, who, None, access.clone(), "Fetch");
+    ask(&agent).unwrap();
+    let request = deny(&store, &access);
+    allow(&engine, &name, "other.example.net");
+    let told = ask(&agent).unwrap_err();
+    assert!(told.contains("already denied"), "{told}");
+    ask(name.as_str()).unwrap();
+    assert_eq!(store.approvals().unwrap().len(), 1);
+    // The same access on another port is another question.
+    hub.request_access(&store, &agent, None, network("api.example.com:9443"), "")
+        .unwrap();
+    // Once it expired it may be asked again, under the same policy too,
+    // and denied again; each denial stays on record.
+    for denials in 1..=2 {
+        let last = store
+            .approvals()
+            .unwrap()
+            .into_iter()
+            .find(|a| a.access == access)
+            .unwrap()
+            .request;
+        store
+            .age_approval(&last, approvals::DENIAL_MS + 1000)
+            .unwrap();
+        ask(&agent).unwrap();
+        deny(&store, &access);
+        assert!(ask(&agent).unwrap_err().contains("already denied"));
+        let all = store.approvals().unwrap();
+        assert_eq!(
+            all.iter().filter(|a| a.access == access).count(),
+            denials + 1
+        );
+    }
+    assert_eq!(store.approval(&request).unwrap().unwrap().state, "denied");
+    // The person's own grant answers it at once.
+    allow(&engine, &name, "api.example.com:8443");
+    let told = ask(&agent).unwrap_err();
+    assert!(!told.contains("denied"), "{told}");
+}
+
+#[test]
+fn approval_near_identical_requests_are_bounded_and_denied_ones_count_for_a_day() {
+    let (_dir, hub, store) = approval_hub();
+    let ask = |target: &str| hub.request_access(&store, "lab/main", None, network(target), "");
+    for i in 0..approvals::MAX_ALIKE {
+        ask(&format!("a{i}.example.com")).unwrap();
+    }
+    let told = ask("more.example.com").unwrap_err();
+    assert!(told.contains("close to this one (example.com)"), "{told}");
+    // A proxy refusal waits for a later collection, without an error.
+    hub.request_access(&store, "lab", None, network("more.example.com"), "")
+        .unwrap();
+    assert_eq!(store.approvals().unwrap().len(), approvals::MAX_ALIKE);
+    // Another site, and another sandbox, have their own room.
+    ask("api.example.net").unwrap();
+    hub.request_access(&store, "other/main", None, network("a.example.com"), "")
+        .unwrap();
+    // Denying one does not make room for the next at once.
+    let denied = deny(&store, &network("a0.example.com"));
+    assert!(ask("more.example.com").is_err());
+    store.age_approval(&denied, 25 * 60 * 60 * 1000).unwrap();
+    ask("more.example.com").unwrap();
+    // Paths of one folder, and addresses of one network, are alike too.
+    for i in 0..=approvals::MAX_ALIKE {
+        let path = enclos_protocol::approval::Access {
+            kind: enclos_protocol::approval::AccessKind::Write,
+            target: format!("/srv/data/{i}"),
+            private: false,
+        };
+        let asked = hub.request_access(&store, "lab/main", None, path, "");
+        assert_eq!(asked.is_ok(), i < approvals::MAX_ALIKE, "{asked:?}");
+        let asked = ask(&format!("203.0.114.{i}"));
+        assert_eq!(asked.is_ok(), i < approvals::MAX_ALIKE, "{asked:?}");
+    }
 }
 
 #[test]
@@ -3905,7 +3999,7 @@ mod refusal_collection {
     }
 
     #[test]
-    fn old_https_refusals_stay_resolved_across_policy_changes_but_later_attempts_can_ask() {
+    fn old_https_refusals_stay_resolved_and_later_attempts_ask_again_only_after_a_close() {
         for close in [false, true] {
             let (_dir, engine, name, hub, store, device) = fixture();
             refusal_at(
@@ -3965,6 +4059,10 @@ mod refusal_collection {
             );
             hub.collect_refusals(&store).unwrap();
             let requests = store.approvals().unwrap();
+            if !close {
+                assert_eq!(requests.len(), 1, "a denial outlasts the policy");
+                continue;
+            }
             assert_eq!(requests.len(), 2);
             let pending = requests.iter().find(|a| a.state == "pending").unwrap();
             assert_eq!(pending.access, network("example.com"));

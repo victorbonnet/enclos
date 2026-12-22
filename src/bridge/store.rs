@@ -1417,6 +1417,41 @@ impl Store {
             })
             .collect()
     }
+    /// `sandbox`'s requests the person denied at `from_ms` or later, whatever
+    /// its policy was then, beyond the inbox's history window. One denied
+    /// before completions were recorded counts from its creation.
+    pub fn denials_since(
+        &self,
+        sandbox: &str,
+        from_ms: i64,
+    ) -> rusqlite::Result<Vec<ApprovalHistory>> {
+        let mut q = self.db.prepare(
+            "WITH denials AS (
+                SELECT a.body,
+                    MAX(COALESCE(c.through_ms, 0),
+                        CAST(json_extract(a.body, '$.time') AS INTEGER)*1000) AS through_ms
+                FROM approvals a LEFT JOIN approval_cutoffs c ON c.request=a.id
+                WHERE a.state='denied' AND json_extract(a.body, '$.sandbox')=?1
+            )
+            SELECT body, through_ms FROM denials WHERE through_ms>=?2",
+        )?;
+        let rows = q
+            .query_map(params![sandbox, from_ms], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.into_iter()
+            .map(|(body, through_ms)| {
+                let mut approval: enclos_protocol::approval::Approval = serde_json::from_str(&body)
+                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+                approval.state = "denied".into();
+                Ok(ApprovalHistory {
+                    approval,
+                    through_ms,
+                })
+            })
+            .collect()
+    }
     /// Since when, in seconds, proxy refusals become policy requests: the
     /// first time this bridge collected them, so the network log's history
     /// from before the bridge never floods the inbox.
@@ -3645,6 +3680,19 @@ impl Store {
         self.db.execute(
             "INSERT INTO approval_marks (name, at) VALUES ('refusals', ?1) ON CONFLICT(name) DO UPDATE SET at=excluded.at",
             [at],
+        )?;
+        Ok(())
+    }
+
+    /// Moves when `request` was decided, and made, back by `by_ms`.
+    pub fn age_approval(&self, request: &str, by_ms: i64) -> rusqlite::Result<()> {
+        self.db.execute(
+            "UPDATE approval_cutoffs SET through_ms=through_ms-?2 WHERE request=?1",
+            params![request, by_ms],
+        )?;
+        self.db.execute(
+            "UPDATE approvals SET body=json_set(body,'$.time',json_extract(body,'$.time')-?2/1000) WHERE id=?1",
+            params![request, by_ms],
         )?;
         Ok(())
     }
