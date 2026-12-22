@@ -64,7 +64,7 @@
 <span class="command">enclos --yes agent add lab/main</span>
 <span class="command">enclos --yes agent add lab/scout</span>
 <span class="command">enclos agent list lab</span></code></pre></div>
-      <p>The Hermes gateway serves only the agents that existed when it started, so in a started sandbox <code>agent add</code> restarts it once the agent exists. That ends a chat in progress, so it asks you to confirm first with <code>--yes</code>. In a stopped sandbox, nothing restarts and nothing is asked.</p>
+      <p>The Hermes gateway serves only the agents that existed when it started, so in a started sandbox <code>agent add</code> restarts it once the agent exists. That ends a chat in progress, so it asks you to confirm first with <code>--yes</code>. While an agent of the sandbox works, it waits up to 30 minutes for it; <code>--restart-now</code> does not. In a stopped sandbox, nothing restarts and nothing is asked.</p>
       <p>Agents in a sandbox share its runtime, policy, proxy and login, and can read each other’s files. Use separate sandboxes for agents that need different access.</p>
 
       <h2>Check the sandbox</h2>

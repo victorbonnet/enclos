@@ -138,7 +138,7 @@ impl Engine {
         }
         if confirm == Confirm::Ask {
             self.plan_restart(name)?
-                .confirm(&format!("exporting {name}/{agent}"))?;
+                .confirm(&format!("exporting {name}/{agent}"), None)?;
         }
         let paused = self.pause_runtime(by, name, "agent export")?;
         let result = (|| {
@@ -499,8 +499,13 @@ impl Engine {
         .to_string();
         let paused = if !metadata_only {
             if confirm == Confirm::Ask {
-                self.plan_restart(name)?
-                    .confirm(&format!("importing {name}/{agent}"))?;
+                self.plan_restart(name)?.confirm(
+                    &format!("importing {name}/{agent}"),
+                    self.work_on_restart(name).as_deref(),
+                )?;
+            }
+            if !self.plan_restart(name)?.is_empty() {
+                self.wait_for_work(name, self.work_deadline())?;
             }
             Some(self.pause_runtime(by, name, "agent import")?)
         } else {

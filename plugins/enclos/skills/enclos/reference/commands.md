@@ -291,6 +291,7 @@ enclos agent add [OPTIONS] <AGENT>
 
 - `<AGENT>`
 - `--from <ARCHIVE>`: An export the runtime's own command made on the host (for Hermes, `hermes profile export`); the runtime imports it inside the sandbox.
+- `--restart-now`: Restart the sandbox's runtime at once, cutting the tasks its agents run, instead of waiting for them up to 30 minutes.
 
 #### `enclos agent export`
 
@@ -315,6 +316,7 @@ enclos agent import [OPTIONS] --from <FILE> <AGENT>
 - `--from <FILE>`
 - `--metadata-only`: Restore only the name and image of an existing agent.
 - `--accept-plugin <PACKAGE@VERSION>`: Authorize this exact npm package and its declared capabilities during import.
+- `--restart-now`: Restart the sandbox's runtime at once, cutting the tasks its agents run, instead of waiting for them up to 30 minutes.
 
 #### `enclos agent list`
 

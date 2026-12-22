@@ -159,6 +159,8 @@ pub struct Engine {
     /// The fields this command accepts running not enforced where the host
     /// does not enforce them (`--accept-unenforced`, ADR 0038).
     accepting: Vec<crate::model::unenforced::UnenforcedField>,
+    /// What a command that restarts a runtime does with its running work.
+    on_work: idle::OnWork,
     /// For a test, a barrier `runtime update` calls at each of its steps
     /// ([`runtime::UpdateAt`]), where the test runs another command of the
     /// same sandbox in between, on this thread.
@@ -317,6 +319,7 @@ impl Engine {
             downloader: Box::new(Curl),
             scopes: None,
             accepting: Vec::new(),
+            on_work: idle::OnWork::default(),
             secrets: Box::new(crate::secrets::Unavailable {
                 why: "this engine has no secret store".to_owned(),
             }),

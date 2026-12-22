@@ -27,6 +27,16 @@ impl AgentArgs {
     pub fn runs_no_program(&self) -> bool {
         matches!(self.verb, AgentVerb::List { .. })
     }
+
+    /// Whether `--restart-now` was given.
+    pub fn restart_now(&self) -> bool {
+        match &self.verb {
+            AgentVerb::Add { restart, .. } | AgentVerb::Import { restart, .. } => {
+                restart.restart_now
+            }
+            _ => false,
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -39,6 +49,8 @@ enum AgentVerb {
         /// An export the runtime's own command made on the host (for Hermes, `hermes profile export`); the runtime imports it inside the sandbox.
         #[arg(long, value_name = "ARCHIVE")]
         from: Option<PathBuf>,
+        #[command(flatten)]
+        restart: RestartArgs,
     },
     /// Export complete agent data, credentials, presentation and app history to a private file.
     Export {
@@ -61,6 +73,8 @@ enum AgentVerb {
             conflicts_with = "metadata_only"
         )]
         approved_plugins: Vec<String>,
+        #[command(flatten)]
+        restart: RestartArgs,
     },
     /// List a sandbox's agents, and report the ones made inside it that
     /// enclos does not track.
@@ -72,6 +86,14 @@ enum AgentVerb {
         #[arg(long)]
         keep_data: bool,
     },
+}
+
+#[derive(Args)]
+struct RestartArgs {
+    /// Restart the sandbox's runtime at once, cutting the tasks its agents
+    /// run, instead of waiting for them up to 30 minutes.
+    #[arg(long)]
+    restart_now: bool,
 }
 
 /// An agent of a sandbox, as the agent commands name it: `lab/main`.
@@ -115,6 +137,7 @@ pub fn run(engine: &Engine, by: &Actor, confirm: Confirm, args: AgentArgs) -> Re
             from,
             metadata_only,
             approved_plugins,
+            restart: _,
         } => {
             match engine.import_agent_export_with_options(
                 by,
@@ -178,7 +201,7 @@ pub fn run(engine: &Engine, by: &Actor, confirm: Confirm, args: AgentArgs) -> Re
                 }
             }
         }
-        AgentVerb::Add { agent, from } => {
+        AgentVerb::Add { agent, from, .. } => {
             let AgentTarget { sandbox, agent } = agent;
             let planned = match &from {
                 Some(archive) => engine.import_agent(by, &sandbox, agent, archive, confirm)?,

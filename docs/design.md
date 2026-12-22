@@ -827,7 +827,7 @@ enclos dashboard <name>                       The runtime's protected dashboard,
 enclos exec <name> -- <cmd...>
 enclos logs <name> [-f]
 
-enclos agent add <name>/<agent> [--model ...]   also adopts an agent made inside the sandbox; restarts its services once the agent exists
+enclos agent add <name>/<agent> [--model ...]   also adopts an agent made inside the sandbox; restarts its services once the agent exists, waiting up to 30 minutes for running work (--restart-now does not; ADR 0097, proposed)
 enclos agent add <name>/<agent> --from <archive>   imports an export the runtime's own command made on the host
 enclos agent export <name>/<agent> --to <file>   saves runtime data, display name and image
 enclos agent import <name>/<agent> --from <file> imports an Enclos export (same runtime, fresh agent)

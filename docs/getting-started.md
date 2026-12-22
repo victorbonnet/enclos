@@ -98,7 +98,7 @@ enclos agent list lab        # lab/default  built in, then lab/main and lab/scou
 
 enclos lists `default` but neither adds nor removes it: it exists as long as Hermes is installed in the sandbox.
 
-The Hermes gateway serves only the agents that existed when it started, so while the sandbox's services run, `enclos agent add` stops the gateway once Hermes has made the agent and starts it again; that ends a chat in progress, so it asks you to confirm first (`--yes`), and `--dry-run` lists the stop and the start. If the gateway cannot start again, the agent stays added and `enclos sandbox start lab` starts it. In a stopped sandbox, nothing restarts and nothing is asked.
+The Hermes gateway serves only the agents that existed when it started, so while the sandbox's services run, `enclos agent add` stops the gateway once Hermes has made the agent and starts it again; that ends a chat in progress, so it asks you to confirm first (`--yes`), and `--dry-run` lists the stop and the start. If the app's bridge says an agent of the sandbox is working, `enclos agent add` waits up to 30 minutes for it to finish, with `--yes` too, then gives up with nothing changed and names the task; `--restart-now` restarts at once and cuts the task. If the gateway cannot start again, the agent stays added and `enclos sandbox start lab` starts it. In a stopped sandbox, nothing restarts and nothing is asked.
 
 An agent added before the setup picked a provider has none of its own (Hermes's `auto`), and Hermes then says it is not connected to any AI provider: `enclos agent add` says so when it adds one, and `enclos status` while it lasts. Give it one with `enclos connect lab -- hermes -p main model`; it uses the sandbox's login.
 

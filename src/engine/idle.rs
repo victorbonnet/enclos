@@ -1,6 +1,7 @@
 //! What a runtime is working on, looked at before enclos restarts it on its
 //! own or for a routine change, so that a running task is not cut (ADR 0097).
 
+use std::io::Write;
 use std::time::{Duration, Instant};
 
 use enclos_protocol::task::{Activity, Doing};
@@ -8,6 +9,7 @@ use enclos_protocol::task::{Activity, Doing};
 use super::Engine;
 use super::session::spoken;
 use super::status::bridge_activity;
+use crate::error::{Error, Result};
 use crate::model::sandbox::SandboxName;
 
 /// How long a settings restart waits for running work to end.
@@ -15,6 +17,9 @@ pub(super) const SETTINGS_WAIT: Duration = Duration::from_secs(2 * 60 * 60);
 /// How long it waits while enclos cannot tell what runs: longer than a
 /// bridge takes to start again.
 pub(super) const UNKNOWN_WAIT: Duration = Duration::from_secs(10 * 60);
+/// How long `agent add` and `agent import` wait.
+const COMMAND_WAIT: Duration = Duration::from_secs(30 * 60);
+const LOOK_EVERY: Duration = Duration::from_secs(2);
 
 /// What a sandbox's runtime is doing, as far as enclos can tell.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,6 +90,20 @@ impl Work {
     }
 }
 
+/// What a command that restarts a runtime does with its running work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum OnWork {
+    WaitUpTo(Duration),
+    /// `--restart-now`.
+    Cut,
+}
+
+impl Default for OnWork {
+    fn default() -> Self {
+        OnWork::WaitUpTo(COMMAND_WAIT)
+    }
+}
+
 /// How long a settings restart has been held back, from the first look that
 /// held it.
 #[derive(Debug, Default)]
@@ -152,6 +171,20 @@ pub(super) fn waited(time: Duration) -> String {
 }
 
 impl Engine {
+    /// The same engine, whose `agent add` and `agent import` restart the
+    /// runtime at once, cutting its running work (`--restart-now`).
+    pub fn restarting_now(mut self, now: bool) -> Engine {
+        if now {
+            self.on_work = OnWork::Cut;
+        }
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_for_work_up_to(&mut self, limit: Duration) {
+        self.on_work = OnWork::WaitUpTo(limit);
+    }
+
     /// The agents of `name` that are doing something, as the bridge says.
     pub(super) fn at_work(
         &self,
@@ -218,6 +251,69 @@ impl Engine {
                 })
                 .collect(),
         )
+    }
+
+    /// What a command that restarts `name`'s runtime would do with its
+    /// running work, for the question it asks first; `None` when it sees
+    /// none.
+    pub(super) fn work_on_restart(&self, name: &SandboxName) -> Option<String> {
+        let work = self.work_now(name);
+        if work.lets_restart() {
+            return None;
+        }
+        Some(match self.on_work {
+            OnWork::Cut => format!("and cuts its {}", work.told()),
+            OnWork::WaitUpTo(limit) => format!(
+                "after waiting up to {} for its {} (--restart-now does not wait)",
+                waited(limit),
+                work.told()
+            ),
+        })
+    }
+
+    /// When a command that starts to wait now gives up.
+    pub(super) fn work_deadline(&self) -> Instant {
+        match self.on_work {
+            OnWork::WaitUpTo(limit) => Instant::now() + limit,
+            OnWork::Cut => Instant::now(),
+        }
+    }
+
+    /// Waits until `name`'s runtime can be restarted without cutting work
+    /// enclos sees, saying so once on stderr; fails at `deadline`. Returns at
+    /// once with `--restart-now`.
+    pub(super) fn wait_for_work(&self, name: &SandboxName, deadline: Instant) -> Result<()> {
+        if self.on_work == OnWork::Cut {
+            return Ok(());
+        }
+        let mut said = None;
+        loop {
+            let work = self.work_now(name);
+            if work.lets_restart() {
+                return Ok(());
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(Error::Session {
+                    what: format!(
+                        "sandbox {name} still has {}, which restarting its runtime would cut",
+                        work.told()
+                    ),
+                });
+            }
+            if said.as_ref() != Some(&work) {
+                // Never fails the command, as `eprintln!` would on a closed
+                // stderr.
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "enclos: waiting up to {} for sandbox {name}: it has {}. --restart-now restarts its runtime without waiting.",
+                    waited(left),
+                    work.told()
+                );
+                said = Some(work);
+            }
+            std::thread::sleep(LOOK_EVERY.min(left));
+        }
     }
 }
 
