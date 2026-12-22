@@ -386,3 +386,29 @@ pub enum StateError {
     #[error(transparent)]
     Shared(Arc<StateError>),
 }
+
+impl StateError {
+    /// Why a write failed, in words fit for a sandbox to read: no path of
+    /// the host, and nothing SQLite says.
+    pub fn why_not_written(&self) -> &'static str {
+        use rusqlite::ErrorCode;
+        match self {
+            StateError::Shared(error) => error.why_not_written(),
+            StateError::Sqlite { source, .. } => match source.sqlite_error_code() {
+                Some(ErrorCode::DiskFull) => "the host's disk is full",
+                Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => {
+                    "enclos's database stayed busy"
+                }
+                Some(ErrorCode::ReadOnly) => "enclos's database cannot be written",
+                _ => "writing to enclos's database failed",
+            },
+            StateError::Io { source, .. } if source.kind() == std::io::ErrorKind::StorageFull => {
+                "the host's disk is full"
+            }
+            StateError::NewerSchema { .. } => {
+                "enclos was upgraded and this proxy is still the earlier one"
+            }
+            _ => "writing to enclos's database failed",
+        }
+    }
+}

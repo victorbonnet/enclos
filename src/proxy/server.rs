@@ -1,9 +1,9 @@
 //! Serving connections: one thread per client connection, two while a
 //! connection relays bytes, and one for each name lookup. Every connection the
 //! proxy decides on gets one network log record, written at the decision.
-//! If that write fails, the proxy says so on its standard error and goes on
-//! as if it had succeeded: an allowed connection is served without a record
-//! (ADR 0027 proposes refusing it instead).
+//! If that write fails, once it waited its turn for as long as the log's
+//! store lets it, the proxy refuses the connection with `503`, whatever it
+//! decided, and says so on its standard error (ADR 0027).
 
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream};
@@ -20,6 +20,7 @@ use super::tunnel::{NameCheck, relay};
 use crate::model::net::{NetEvent, Reason, Verdict, destination};
 use crate::model::now;
 use crate::net::budget::Slot;
+use crate::state::StateError;
 
 /// How long a client has to send its whole request head.
 const HEAD_TIMEOUT: Duration = Duration::from_secs(30);
@@ -124,12 +125,24 @@ impl Proxy {
                 event.duration_ms = started.elapsed().as_millis() as u64;
                 // Logged before the answer, so whoever is refused already finds
                 // the refusal in `enclos net denied`.
-                self.record(&event, probe_tag.as_deref());
-                let _ = refuse(&mut client, &event, reason);
+                let answer = match self.record(&event, probe_tag.as_deref()) {
+                    Ok(_) => refusal(&event, reason),
+                    Err(e) => unrecorded(&event, &e),
+                };
+                let _ = client.write_all(answer.as_bytes());
             }
             Ok((upstream, request, early)) => {
-                // Logged as it opens, so a long tunnel shows while it lasts.
-                let row = self.record(&event, probe_tag.as_deref());
+                // Logged as it opens, so a long tunnel shows while it lasts,
+                // and before any of the client's bytes goes upstream: what
+                // cannot be logged is not served.
+                let row = match self.record(&event, probe_tag.as_deref()) {
+                    Ok(row) => row,
+                    Err(e) => {
+                        drop(upstream);
+                        let _ = client.write_all(unrecorded(&event, &e).as_bytes());
+                        return;
+                    }
+                };
                 forward(
                     &client,
                     &upstream,
@@ -160,25 +173,23 @@ impl Proxy {
         }
     }
 
-    /// Records `event`; returns its row, unless there was nothing to record.
-    fn record(&self, event: &NetEvent, probe_tag: Option<&str>) -> Option<i64> {
+    /// Records `event`; returns its row, or none when there was nothing to
+    /// record. An error once the store gave up on the write: the connection
+    /// is then refused.
+    fn record(&self, event: &NetEvent, probe_tag: Option<&str>) -> Result<Option<i64>, StateError> {
         // A request that never said where it was going is not worth a row.
         if event.host.is_empty() {
-            return None;
+            return Ok(None);
         }
         self.log
             .record_probe(event, probe_tag)
+            .map(Some)
             .inspect_err(|e| {
                 eprintln!(
-                    "enclos proxy: could not log a connection to {}: {e}; {} it without a record",
+                    "enclos proxy: could not log a connection to {}, so it is refused: {e}",
                     destination(&event.host, event.port),
-                    match event.verdict {
-                        Verdict::Allowed => "serving",
-                        Verdict::Denied => "refusing",
-                    }
                 )
             })
-            .ok()
     }
 
     /// Reads the request and decides on it. When allowed, returns the
@@ -544,7 +555,23 @@ fn forward(
     }
 }
 
-fn refuse(client: &mut Stream, event: &NetEvent, reason: Reason) -> io::Result<()> {
+/// The answer to a connection whose record could not be written, whatever
+/// the proxy decided on it. A `503`, not a `403`: it says nothing of the
+/// policy, and trying again later can work.
+fn unrecorded(event: &NetEvent, error: &StateError) -> String {
+    response(
+        "503 Service Unavailable",
+        &format!(
+            "enclos: the proxy could not record this connection to {} in the network log ({}), so it refused it: nothing leaves this sandbox without a record. This is not the policy's answer; try again later. From the host, `enclos logs {}` says more.\n",
+            destination(&event.host, event.port),
+            error.why_not_written(),
+            event.sandbox,
+        ),
+    )
+}
+
+/// The answer to a connection the proxy refused, or could not make.
+fn refusal(event: &NetEvent, reason: Reason) -> String {
     let dest = destination(&event.host, event.port);
     let (status, body) = match (event.verdict, reason) {
         (Verdict::Allowed, _) => (
@@ -571,7 +598,7 @@ fn refuse(client: &mut Stream, event: &NetEvent, reason: Reason) -> io::Result<(
             ),
         ),
     };
-    client.write_all(response(status, &body).as_bytes())
+    response(status, &body)
 }
 
 /// A whole plain-text HTTP response, after which the proxy closes.
