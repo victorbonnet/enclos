@@ -52,6 +52,8 @@ mod held_tasks;
 mod incoming;
 #[path = "models.rs"]
 mod models;
+#[path = "needs_you.rs"]
+mod needs_you;
 #[path = "open_items.rs"]
 mod open_items;
 #[path = "policy.rs"]
@@ -387,7 +389,9 @@ struct Hub {
     generations: AtomicU64,
     /// Connected devices: who they speak for, where to send, and which
     /// connection that is (a phone that reconnects has two for a while).
-    devices: Mutex<HashMap<String, Route>>,
+    devices: Arc<Mutex<HashMap<String, Route>>>,
+    /// One pass over what the person is pinged for at a time.
+    alerting: Mutex<()>,
     /// Authenticated `(noise_key, device_key, generation)` for each connected
     /// device, kept in lockstep with `devices` under the `devices` lock.
     device_keys: Mutex<HashMap<String, DeviceKeys>>,
@@ -973,7 +977,8 @@ impl Hub {
             groups: Mutex::new(HashMap::new()),
             stops: Mutex::new(HashSet::new()),
             generations: AtomicU64::new(0),
-            devices: Mutex::new(HashMap::new()),
+            devices: Arc::new(Mutex::new(HashMap::new())),
+            alerting: Mutex::new(()),
             device_keys: Mutex::new(HashMap::new()),
             presentation_revisions: Mutex::new(HashMap::new()),
             waiting: AtomicUsize::new(0),
@@ -1070,7 +1075,7 @@ impl Hub {
     /// device of `person` that gave a push token, when none of their
     /// devices is connected (`docs/protocol.md`, Notifications): a
     /// connected one has the message already.
-    pub(super) fn push_if_away(
+    fn push_if_away(
         &self,
         store: &Store,
         person: &str,
@@ -1079,19 +1084,6 @@ impl Hub {
         seq: i64,
         text: &str,
     ) {
-        self.push_conversation_if_away(store, person, agent, conversation, (seq, text), false);
-    }
-
-    fn push_conversation_if_away(
-        &self,
-        store: &Store,
-        person: &str,
-        agent: &str,
-        conversation: &str,
-        message: (i64, &str),
-        legacy_decisions_only: bool,
-    ) {
-        let (seq, text) = message;
         let Some((pusher, _)) = &self.push else {
             return;
         };
@@ -1105,6 +1097,7 @@ impl Hub {
             return;
         }
         let preview = serde_json::json!({
+            "kind": "message",
             "agent": agent,
             "conversation": conversation,
             "text": super::store::preview_text(text),
@@ -1120,10 +1113,6 @@ impl Hub {
         };
         for device in devices {
             if device.person != person {
-                continue;
-            }
-            if legacy_decisions_only && !store.quiet_decisions(&device.id).is_ok_and(|quiet| !quiet)
-            {
                 continue;
             }
             let Some(token) = device.push_token else {
@@ -3216,6 +3205,32 @@ fn serve_on(listener: TcpListener, hub: Arc<Hub>, retry: Duration) {
     // before any plugin connection copies more.
     if let Ok(store) = hub.store() {
         sweep_incoming(&store, &hub.media());
+    }
+    // Before an agent's channel or a phone can change what is open.
+    if let Ok(store) = hub.store()
+        && let Err(e) = hub.resume_alerts(&store)
+    {
+        eprintln!("enclos app: the pings under way cannot be read: {e}");
+    }
+    {
+        let hub = Arc::clone(&hub);
+        std::thread::spawn(move || {
+            std::thread::sleep(needs_you::SETTLE);
+            loop {
+                // As the agents' reading below: said, and the next one tried.
+                let pass = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if let Ok(store) = hub.store() {
+                        hub.alert_everyone(&store);
+                    }
+                }));
+                if pass.is_err() {
+                    eprintln!(
+                        "enclos app: looking for what to ping about failed; it is tried again"
+                    );
+                }
+                std::thread::sleep(needs_you::EVERY);
+            }
+        });
     }
     // Which channels answer already: a runtime restarting before the first
     // message is still a restart, and a channel that never answered in this

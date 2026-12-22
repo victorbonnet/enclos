@@ -3280,13 +3280,13 @@ fn approval_a_refusal_counts_once_and_a_denial_is_not_asked_again() {
     }
 }
 
-mod refusal_collection {
+pub(super) mod refusal_collection {
     use super::*;
     use crate::model::net::{NetEvent, Reason, Verdict};
     use crate::model::sandbox::SandboxName;
     use crate::state::NetLogStore;
 
-    fn fixture() -> (
+    pub(in crate::bridge::server) fn fixture() -> (
         tempfile::TempDir,
         crate::engine::Engine,
         SandboxName,
@@ -3339,7 +3339,14 @@ mod refusal_collection {
         (dir, engine, name, hub, store, device)
     }
 
-    fn refusal(hub: &Hub, name: &SandboxName, host: &str, port: u16, reason: Reason, at: i64) {
+    pub(in crate::bridge::server) fn refusal(
+        hub: &Hub,
+        name: &SandboxName,
+        host: &str,
+        port: u16,
+        reason: Reason,
+        at: i64,
+    ) {
         refusal_at(
             hub,
             name,

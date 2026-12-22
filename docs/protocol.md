@@ -477,15 +477,31 @@ The bridge sends through FCM's HTTP v1 API with a service-account key its host's
 
 A device gives its FCM token at pairing (`pair.request`'s `push`), and with `push.token` at each connection and whenever it changes. The bridge keeps only a token of kind `fcm`, of at most 4,096 letters, digits and `-_:.`, given either way; it logs any other as `push token refused`. The same token given again keeps why the last push to it failed; a new one clears it.
 
-When an agent's message is stored for a conversation whose owner has no device connected, or a question or a runtime approval is asked there while it waits for them, the bridge sends a push to each of the owner's devices that gave a token. A runtime's `status` line is not pushed, nor its [task event](#task-events): each waits, quiet, for the next sync. A device counts as connected until its session ends, so a device that goes to the background closes its connection, or nothing is pushed to it for up to the bridge's silence limit (75 s). A device unpaired, or that gave another token, while its push waited gets none. It is a high-priority data message, with no notification part of Google's, whose data are, all strings as FCM requires:
+When an agent's message is stored for a conversation whose owner has no device connected, the bridge sends a push to each of the owner's devices that gave a token. It does the same for what [needs the person](#needs-you-pushes). A runtime's `status` line is not pushed, nor its [task event](#task-events): each waits, quiet, for the next sync. A device counts as connected until its session ends, so a device that goes to the background closes its connection, or no message is pushed to it for up to the bridge's silence limit (75 s). A device unpaired, or that gave another token, while its push waited gets none. It is a high-priority data message, with no notification part of Google's, whose data are, all strings as FCM requires:
 
 ```json
 {"v":"1","host":"<host name>","seq":"1234","preview":"<base64url: nonce ‖ ciphertext>"}
 ```
 
-`host` is the name `enclos app serve` reads from its transport's address as it starts, as `enclos app pair` names the host in its links when given no `--url`; when the address cannot be read, the name last read, and `host` when none was, which `app serve` says. A device need not know the name: it opens a preview under the push's own `host`. `seq` is the message's (the last piece's, for a message stored in several). Message pushes waiting together go once per conversation for each device, the newest. A push for something that needs the person (a question, a runtime approval, a held task's decision) is never dropped for another.
+`host` is the name `enclos app serve` reads from its transport's address as it starts, as `enclos app pair` names the host in its links when given no `--url`; when the address cannot be read, the name last read, and `host` when none was, which `app serve` says. A device need not know the name: it opens a preview under the push's own `host`. `seq` is the message's (the last piece's, for a message stored in several). Message pushes waiting together go once per conversation for each device, the newest. A [needs-you push](#needs-you-pushes) is never dropped for another.
 
-`preview` is XChaCha20-Poly1305 under the device's `push_key`, over `{"agent":"lab/main","conversation":…,"text":"<at most 120 characters>"}`, padded to 2,048 bytes (the byte `0x80`, then zeros) so its length does not tell the text's. The text is the message on one line, without hidden characters and with its markdown marks, which the app takes out. Its associated data are `v`, `host` and `seq`, so a preview opens only with the ones it was sealed with: one kept by the push service cannot come back under another `seq`. Google sees the host's name, a number and ciphertext of one size. The Android app (enclos-app; not yet tried on a phone, design §14) opens it with the `push_key` of each host it paired with, under the push's own `host`; it shows no notification for a preview that opens under none, and drops a `seq` it has already shown. It shows the notification, and fetches the message with `sync` over the tailnet when it can.
+`preview` is XChaCha20-Poly1305 under the device's `push_key`, over `{"kind":"message","agent":"lab/main","conversation":…,"text":"<at most 120 characters>"}`, padded to 2,048 bytes (the byte `0x80`, then zeros) so its length does not tell the text's. `kind` says what the push is about: `message`, or one of the [needs-you kinds](#needs-you-pushes). Older bridges send none, and a device treats an unknown one as absent. The text is the message on one line, without hidden characters and with its markdown marks, which the app takes out. Its associated data are `v`, `host` and `seq`, so a preview opens only with the ones it was sealed with: one kept by the push service cannot come back under another `seq`. Google sees the host's name, a number and ciphertext of one size. The Android app (enclos-app; not yet tried on a phone, design §14) opens it with the `push_key` of each host it paired with, under the push's own `host`; it shows no notification for a preview that opens under none, and drops a `seq` it has already shown. It shows the notification, and fetches the message with `sync` over the tailnet when it can.
+
+#### Needs-you pushes
+
+Proposed in [ADR 0096](adr/0096-the-bridge-pings-the-person-for-each-open-item.md). The bridge keeps, for each [open item](#open-items) of a person, how many times they were told of it and when to push next. It pushes only while none of their devices is connected, and an item shown to a connected device counts as told.
+
+| What | First push | Preview |
+| --- | --- | --- |
+| Question, runtime approval | at once, one each | `kind` `question` or `runtime_approval`, `agent`, `conversation`, `text` `Needs you: <the question>`; `seq` is its message's |
+| Held task whose agent asks the person | at once, one each | `kind` `held_task`, `agent`, `conversation`, `text` `Needs you: <the task's title>`; `seq` is its notice's. A device with `held_task_decisions` gets the generic `held_decision_reminder` instead ([Negotiated decision snapshots](#negotiated-decision-snapshots)) |
+| Policy requests | one for all of a sandbox's, at most every 10 minutes: at once for an agent's own request, a minute after the first for its proxy's refusals | `kind` `policy_request`, `agent` (the sandbox's name), `conversation` (`needs-you:<sandbox>`), `text` `Needs you: a policy request is waiting`, or how many. It names no destination |
+| An alert of the host itself (no bridge raises one yet) | at once | `kind` `needs_you`, `agent` `enclos`, `conversation` `host:<key>`, `text` `Needs you: <what is wrong>` |
+| A reminder | 30 minutes after the first, 2 hours after that, then daily; one for every item due about then | `kind` `needs_you`, `agent` `enclos`, `conversation` `needs_you`, `text` how many still wait. A device with `held_task_decisions` gets the generic `held_decision_reminder` instead |
+
+The `text` of a needs-you preview begins with `Needs you:` (after the files warning, when a held task has one), for apps that do not read `kind`. Such an app drops a preview without `agent` and `conversation`, so both are always sent. The `conversation` of the last three rows is none of the device's: it keeps their `seq`, the time in seconds, apart from every conversation's, and an app opens "Needs you" or its first screen for it.
+
+Resolving or dismissing an item ends its pushes. A team's hold, one of unknown owner or from a source without a current report, an expired question and a policy request that cannot be approved now are not pushed. No reminder comes within 15 minutes of a connection. These records survive a restart; a push under way when the bridge stopped is made again. A bridge that keeps them for the first time sends one push for everything that already waited.
 
 A needs-you push that fails in passing (Google unreachable, 429 or 5xx) is tried again after 1, 2, 4, 8 and 15 minutes, about 30 in all, while its item is still open and none of the person's devices has connected. Other pushes do not wait for it. One FCM refuses, and an ordinary message, is not tried again.
 
@@ -782,7 +798,8 @@ current observation, the last-known projection is stale.
 
 - `decision_owner` is `person`, `team` or `unknown`. Missing or unrecognized
   values are unknown. A team wait stays out of Needs you. Unknown stays in
-  Needs you without a reminder.
+  Needs you without a reminder. The bridge's own reminders of a person's hold
+  ([Needs-you pushes](#needs-you-pushes)) need none of the capabilities below.
 - If separately negotiated, `hold_episodes` permits `episode` with a
   stable opaque `id` and trusted `started_at` in Unix seconds. Omission
   means unknown. The source must retain its identity across revisions and

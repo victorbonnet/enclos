@@ -171,7 +171,7 @@ struct ReminderCandidate {
 
 const REMINDER_GRACE: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 const MAX_REMINDER_DEVICES: usize = 16;
-const DECISION_PREVIEW: &[u8] =
+pub(super) const DECISION_PREVIEW: &[u8] =
     br#"{"kind":"held_decision_reminder","text":"A decision is waiting. Open enclos to refresh."}"#;
 
 fn decision_preview(card: &HeldTaskInfo) -> Vec<u8> {
@@ -183,6 +183,21 @@ fn decision_preview(card: &HeldTaskInfo) -> Vec<u8> {
     } else {
         DECISION_PREVIEW.to_vec()
     }
+}
+
+/// What a push for `card` says: the generic decision to a device that takes
+/// `quiet` decisions, its title in its conversation to any other.
+pub(super) fn ask_preview(card: &StoredHeldTask, quiet: bool) -> Vec<u8> {
+    let card = &card.info;
+    if quiet {
+        return decision_preview(card);
+    }
+    needs_you::conversation_preview(
+        enclos_protocol::open_items::OpenItemKind::HeldTask.as_str(),
+        &card.agent,
+        card.conversation.as_str(),
+        &held_attachments::notification(card, &format!("Needs you: {}", card.title)),
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -499,34 +514,24 @@ impl Hub {
         }
         drop(order);
         for change in visible_changes {
-            let owner = change.card.owner.clone();
-            if let Some(message) = &change.message
-                && message.kind == "notify"
-                && change.card.info.state == HeldTaskState::Held
-                && change
+            if change.card.info.state != HeldTaskState::Held
+                || change
                     .card
                     .decision_owner
-                    .is_none_or(|owner| owner == enclos_protocol::held_task::DecisionOwner::Person)
+                    .is_some_and(|owner| owner != enclos_protocol::held_task::DecisionOwner::Person)
             {
-                self.push_conversation_if_away(
-                    store,
-                    &owner,
-                    &change.card.info.agent,
-                    change.card.info.conversation.as_str(),
-                    (
-                        message.seq,
-                        &held_attachments::notification(
-                            &change.card.info,
-                            &format!("Needs you: {}", change.card.info.title),
-                        ),
-                    ),
-                    change.card.decision_owner.is_some(),
-                );
-                if change.quiet_fallback
-                    && let Some(source) = source
-                {
-                    self.push_held_fallback(store, &paired, &change.card, message.seq, source);
-                }
+                continue;
+            }
+            let Some(message) = change.message.as_ref().filter(|m| m.kind == "notify") else {
+                self.held_told(store, &change.card, false);
+                continue;
+            };
+            let sending = self.alert_held(store, &paired, &change.card, message.seq);
+            if change.quiet_fallback
+                && let Some(source) = source
+                && let Some(sending) = sending
+            {
+                self.push_held_fallback(store, &paired, &change.card, message.seq, source, sending);
             }
         }
         for owner in owners {
@@ -4333,7 +4338,7 @@ mod tests {
         let mut pushed = Vec::new();
         for job in jobs.try_iter() {
             assert_eq!(job.device, legacy.id);
-            assert!(job.decision_is_current.is_none());
+            assert!(job.decision_is_current.as_ref().unwrap()());
             pushed.push(job.seq);
         }
         pushed.sort_unstable();
