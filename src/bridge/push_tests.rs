@@ -595,6 +595,19 @@ fn given_to(
     steps: Vec<(usize, Job)>,
     answers: Vec<Outcome>,
 ) -> Vec<(String, Payload)> {
+    given_to_until(devices, steps, answers, || true)
+}
+
+/// [`given_to`], which also waits, up to 10 s, until `done` before it waits
+/// as long as [`given_to`] does: for a step the worker takes after the last
+/// payload, such as a retry it asks about and does not send, which no fixed
+/// wait is sure to outlast.
+fn given_to_until(
+    devices: &[Device],
+    steps: Vec<(usize, Job)>,
+    answers: Vec<Outcome>,
+    done: impl Fn() -> bool,
+) -> Vec<(String, Payload)> {
     let folder = tempfile::tempdir().unwrap();
     let path = folder.path().join("app.db");
     let store = Store::open(&path).unwrap();
@@ -620,6 +633,7 @@ fn given_to(
         assert!(eventually(|| given.lock().unwrap().len() >= after));
         sender.send(job).unwrap();
     }
+    assert!(eventually(&done), "the worker did not finish within 10 s");
     std::thread::sleep(Duration::from_millis(600));
     drop(sender);
     worker.join().unwrap();
@@ -803,7 +817,10 @@ fn decision_retry_pushes() -> (i64, Vec<(String, Payload)>) {
             ..device(id)
         })
         .collect();
-    let pushes = given_to(&devices, steps, answers)
+    // The settled question's retry pushes nothing: wait until it is asked
+    // about, however late, as a worker that stops first never asks.
+    let retried = || asked.load(Ordering::Relaxed) >= 2;
+    let pushes = given_to_until(&devices, steps, answers, retried)
         .into_iter()
         .map(|(token, payload)| (token.trim_start_matches("token-").to_owned(), payload))
         .collect();
