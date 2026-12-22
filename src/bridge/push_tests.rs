@@ -540,15 +540,18 @@ impl App {
 }
 
 /// A push service that answers from a list, then `Sent`, and keeps each
-/// payload it was given.
+/// payload it was given, with the token it went to.
 struct Recorder {
     answers: Vec<Outcome>,
-    given: Arc<Mutex<Vec<Payload>>>,
+    given: Arc<Mutex<Vec<(String, Payload)>>>,
 }
 
 impl PushService for Recorder {
-    fn send(&mut self, _token: &str, payload: &Payload) -> Option<Outcome> {
-        self.given.lock().unwrap().push(payload.clone());
+    fn send(&mut self, token: &str, payload: &Payload) -> Option<Outcome> {
+        self.given
+            .lock()
+            .unwrap()
+            .push((token.to_owned(), payload.clone()));
         Some(if self.answers.is_empty() {
             Outcome::Sent
         } else {
@@ -580,11 +583,24 @@ fn message(seq: i64) -> Job {
 /// Runs a worker that answers `answers` and retries after 200 ms, handing
 /// it each of `steps` once `after` payloads were given; what it was given.
 fn given(steps: Vec<(usize, Job)>, answers: Vec<Outcome>) -> Vec<Payload> {
+    given_to(&[device("d-1"), device("d-2")], steps, answers)
+        .into_iter()
+        .map(|(_, payload)| payload)
+        .collect()
+}
+
+/// [`given`], with `devices` paired: each payload, and the token it went to.
+fn given_to(
+    devices: &[Device],
+    steps: Vec<(usize, Job)>,
+    answers: Vec<Outcome>,
+) -> Vec<(String, Payload)> {
     let folder = tempfile::tempdir().unwrap();
     let path = folder.path().join("app.db");
     let store = Store::open(&path).unwrap();
-    store.add_device(&device("d-1")).unwrap();
-    store.add_device(&device("d-2")).unwrap();
+    for device in devices {
+        store.add_device(device).unwrap();
+    }
     let given = Arc::new(Mutex::new(Vec::new()));
     let service = Box::new(Recorder {
         answers,
@@ -689,6 +705,258 @@ fn a_decision_retry_still_checks_it_is_current_and_paired() {
         ..question(12, || true)
     };
     assert!(self::given(vec![(0, gone)], Vec::new()).is_empty());
+}
+
+/// The fixture of a decision's retry, which the app's tests read too: what
+/// this worker hands the push service, in order, in one synthetic scenario,
+/// as FCM's data and each preview's plaintext. Made by
+/// [`write_the_decision_retry_fixture`]; [`the_decision_retry_fixture_is_what_the_bridge_pushes`]
+/// keeps it so.
+const DECISION_RETRY_FIXTURE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/crates/enclos-protocol/tests/fixtures/push/decision_retry.json"
+);
+
+/// The fixture's devices, and the byte each one's synthetic 32-byte push key
+/// repeats. The app is paired as `d-1`.
+const FIXTURE_KEYS: [(&str, u8); 2] = [("d-1", 7), ("d-2", 9)];
+
+fn fixture_key(device: &str) -> Vec<u8> {
+    let (_, byte) = FIXTURE_KEYS.iter().find(|(id, _)| *id == device).unwrap();
+    vec![*byte; 32]
+}
+
+/// Each push of the scenario: what it is, what the push service answers, and
+/// what the app paired as `d-1` is to do with it when it receives the
+/// delivered ones in this order (`undelivered`: FCM took none of it). The
+/// last column is the contract the app's own test holds its client to: it is
+/// not worked out here.
+const RETRY_STEPS: [(&str, &str, &str); 6] = [
+    ("a question's push fails in passing", "503", "undelivered"),
+    (
+        "a newer message of its conversation goes through",
+        "200",
+        "shown",
+    ),
+    ("the question is tried again", "200", "shown"),
+    ("the same message is pushed once more", "200", "dropped"),
+    ("a question pushed to another device", "200", "unopened"),
+    (
+        "a second question's push fails in passing",
+        "503",
+        "undelivered",
+    ),
+];
+
+/// What the scenario pushes nothing for, checked by its pushes' count (and,
+/// for the settled question, that its retry was asked about).
+const NOT_PUSHED: [&str; 2] = [
+    "the second question again: it was settled before its retry",
+    "a question for a device no longer paired",
+];
+
+/// Runs the scenario through the worker: when it started, and each payload
+/// handed to the push service with the device it went to.
+fn decision_retry_pushes() -> (i64, Vec<(String, Payload)>) {
+    let started = crate::bridge::store::now();
+    let to = |device: &str, job: Job| Job {
+        device: device.to_owned(),
+        token: format!("token-{device}"),
+        push_key: fixture_key(device),
+        ..job
+    };
+    // Current at its first attempt, settled by its retry.
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let until_settled = {
+        let asked = Arc::clone(&asked);
+        move || asked.fetch_add(1, Ordering::Relaxed) == 0
+    };
+    let steps = vec![
+        (0, to("d-1", question(10, || true))),
+        (1, to("d-1", message(11))),
+        (3, to("d-1", message(11))),
+        (
+            4,
+            Job {
+                preview: preview("question", "c-2", "Needs you: merge it?"),
+                ..to("d-2", asking(12, || true))
+            },
+        ),
+        (5, to("d-1", question(13, until_settled))),
+        (
+            6,
+            Job {
+                device: "d-9".to_owned(),
+                token: "token-d-9".to_owned(),
+                ..question(14, || true)
+            },
+        ),
+    ];
+    let answers = RETRY_STEPS
+        .iter()
+        .map(|(_, fcm, _)| if *fcm == "503" { busy() } else { Outcome::Sent })
+        .collect();
+    let devices: Vec<Device> = FIXTURE_KEYS
+        .iter()
+        .map(|(id, _)| Device {
+            push_key: fixture_key(id),
+            ..device(id)
+        })
+        .collect();
+    let pushes = given_to(&devices, steps, answers)
+        .into_iter()
+        .map(|(token, payload)| (token.trim_start_matches("token-").to_owned(), payload))
+        .collect();
+    // Its retry was tried and refused as settled, not never made.
+    assert_eq!(
+        asked.load(Ordering::Relaxed),
+        2,
+        "the second question is asked about before each attempt"
+    );
+    (started, pushes)
+}
+
+fn opened(device: &str, host: &str, seq: i64, preview: &str) -> String {
+    let sealed = URL_SAFE_NO_PAD.decode(preview).unwrap();
+    let plain = open(&fixture_key(device), &PushFields { host, seq }, &sealed).unwrap();
+    String::from_utf8(plain).unwrap()
+}
+
+/// The fixture's own account of its fields, kept as it is written.
+const FIXTURE_ABOUT: &str = "Synthetic: no real key, token or person. What the bridge's push \
+    worker handed the push service, in order, in src/bridge/push_tests.rs's decision retry \
+    scenario. `data` is FCM's data as the app receives it; `opened`, the preview's plaintext, \
+    which `data.preview` seals for `device` under its push key (32 bytes of \
+    `push_keys[device]`), bound to `data.host` and `data.seq`. `app` is what the app paired as \
+    `app` does with each push it receives in this order: `shown`, `dropped` (already shown), \
+    `unopened` (no paired host's key opens it), or `undelivered` (FCM answered 503 and took \
+    none of it). The first `undelivered` push is also what a bridge without the retry fix \
+    tried again unchanged, which the app drops after the newer message of its conversation; \
+    the second is retried by no bridge, as its question was settled first. `made_at` is when \
+    the scenario started: a push under `needs_you` has a `seq` no earlier.";
+
+#[test]
+#[ignore = "writes the decision retry fixture: run it on purpose, then commit the file"]
+fn write_the_decision_retry_fixture() {
+    let (made_at, pushes) = decision_retry_pushes();
+    assert_eq!(pushes.len(), RETRY_STEPS.len(), "{pushes:?}");
+    let pushes: Vec<serde_json::Value> = pushes
+        .iter()
+        .zip(RETRY_STEPS)
+        .map(|((device, payload), (step, fcm, app))| {
+            serde_json::json!({
+                "step": step,
+                "device": device,
+                "fcm": fcm,
+                "app": app,
+                "data": payload.request(&format!("token-{device}"))["message"]["data"],
+                "opened": opened(device, &payload.host, payload.seq, &payload.preview),
+            })
+        })
+        .collect();
+    let fixture = serde_json::json!({
+        "about": FIXTURE_ABOUT,
+        "host": "mac",
+        "made_at": made_at,
+        "push_keys": FIXTURE_KEYS.iter().map(|(id, byte)| (id.to_string(), *byte)).collect::<std::collections::BTreeMap<_, _>>(),
+        "app": "d-1",
+        "pushes": pushes,
+        "not_pushed": NOT_PUSHED,
+    });
+    let path = Path::new(DECISION_RETRY_FIXTURE);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, serde_json::to_string_pretty(&fixture).unwrap() + "\n").unwrap();
+}
+
+#[test]
+fn the_decision_retry_fixture_is_what_the_bridge_pushes() {
+    let text = std::fs::read_to_string(DECISION_RETRY_FIXTURE)
+        .expect("the decision retry fixture is committed");
+    let fixture: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        fixture.as_object().unwrap().keys().collect::<Vec<_>>(),
+        [
+            "about",
+            "app",
+            "host",
+            "made_at",
+            "not_pushed",
+            "push_keys",
+            "pushes"
+        ]
+    );
+    assert_eq!(fixture["about"], FIXTURE_ABOUT);
+    assert_eq!(fixture["host"], "mac");
+    assert_eq!(fixture["app"], "d-1");
+    assert_eq!(
+        fixture["push_keys"].as_object().unwrap().len(),
+        FIXTURE_KEYS.len()
+    );
+    for (id, byte) in FIXTURE_KEYS {
+        assert_eq!(fixture["push_keys"][id], byte, "{id}");
+    }
+    assert_eq!(fixture["not_pushed"], serde_json::json!(NOT_PUSHED));
+    let made_at = fixture["made_at"].as_i64().unwrap();
+    let committed = fixture["pushes"].as_array().unwrap();
+
+    let (started, pushes) = decision_retry_pushes();
+    assert_eq!(pushes.len(), committed.len(), "{pushes:?}");
+    assert_eq!(pushes.len(), RETRY_STEPS.len());
+    let in_topic = |opened: &str| {
+        serde_json::from_str::<serde_json::Value>(opened).unwrap()["conversation"] == NEEDS_YOU
+    };
+    for (at, (((device, payload), push), (step, fcm, app))) in
+        pushes.iter().zip(committed).zip(RETRY_STEPS).enumerate()
+    {
+        let said = format!("push {at}, {step}");
+        assert_eq!(
+            push.as_object().unwrap().keys().collect::<Vec<_>>(),
+            ["app", "data", "device", "fcm", "opened", "step"],
+            "{said}"
+        );
+        assert_eq!(push["step"], step, "{said}");
+        assert_eq!(push["fcm"], fcm, "{said}");
+        assert_eq!(push["app"], app, "{said}");
+        assert_eq!(push["device"], device.as_str(), "{said}");
+        let data = &push["data"];
+        assert_eq!(
+            data.as_object().unwrap().keys().collect::<Vec<_>>(),
+            ["host", "preview", "seq", "v"],
+            "{said}"
+        );
+        assert_eq!(data["v"], enclos_protocol::VERSION.to_string(), "{said}");
+        assert_eq!(data["host"], payload.host.as_str(), "{said}");
+        let seq: i64 = data["seq"].as_str().unwrap().parse().unwrap();
+        // The committed preview opens for its device, host and seq alone.
+        let text = push["opened"].as_str().unwrap();
+        let preview = data["preview"].as_str().unwrap();
+        assert_eq!(opened(device, "mac", seq, preview), text, "{said}");
+        let sealed = URL_SAFE_NO_PAD.decode(preview).unwrap();
+        let other = FIXTURE_KEYS.iter().find(|(id, _)| id != device).unwrap().0;
+        for (key, host, seq) in [
+            (fixture_key(other), "mac", seq),
+            (fixture_key(device), "mini", seq),
+            (fixture_key(device), "mac", seq + 1),
+        ] {
+            assert!(
+                open(&key, &PushFields { host, seq }, &sealed).is_err(),
+                "{said}"
+            );
+        }
+        // The bridge seals the same preview, under the same `seq` but for
+        // one numbered by the time.
+        assert_eq!(
+            opened(device, &payload.host, payload.seq, &payload.preview),
+            text,
+            "{said}"
+        );
+        if in_topic(text) {
+            assert!(seq >= made_at, "{said}: {seq}");
+            assert!(payload.seq >= started, "{said}: {}", payload.seq);
+        } else {
+            assert_eq!(seq, payload.seq, "{said}");
+        }
+    }
 }
 
 #[test]
