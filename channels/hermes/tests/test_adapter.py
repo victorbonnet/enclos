@@ -147,6 +147,34 @@ class AdapterTest(unittest.IsolatedAsyncioTestCase):
         answer = json.loads(await asyncio.wait_for(reader.readline(), 5))
         self.assertEqual(answer["type"], "hello")
 
+    async def test_a_ping_is_answered_while_a_message_is_still_being_handed_over(self):
+        given, release = asyncio.Event(), asyncio.Event()
+
+        async def slow(message, paths=()):
+            given.set()
+            await release.wait()
+
+        self.adapter._on_message = slow
+        self.addCleanup(release.set)
+        reader, writer = await self.bridge()
+        writer.write(line("hello", token=TOKEN, capabilities=["ping"]))
+        answer = json.loads(await asyncio.wait_for(reader.readline(), 5))
+        self.assertIn("ping", answer["capabilities"])
+        writer.write(line("message.in", conversation="c", person="p", text="hi"))
+        await asyncio.wait_for(given.wait(), 5)
+        ping = line("ping")
+        writer.write(ping)
+        async with asyncio.timeout(5):
+            while (said := json.loads(await reader.readline()))["type"] != "pong":
+                pass
+        self.assertEqual(said["of"], json.loads(ping)["id"])
+
+    async def test_a_bridge_that_sends_no_ping_is_not_told_of_it(self):
+        reader, writer = await self.bridge()
+        writer.write(line("hello", token=TOKEN))
+        answer = json.loads(await asyncio.wait_for(reader.readline(), 5))
+        self.assertNotIn("ping", answer["capabilities"])
+
     async def test_saved_policy_refusals_reach_only_the_originating_agents_next_turn(self):
         other_path = os.path.join(self.dir, "app", "designer.sock")
         other = EnclosAdapter(PlatformConfig({"socket": other_path, "token": TOKEN}))

@@ -269,12 +269,14 @@ struct PluginOut {
 }
 
 /// The capabilities the bridge knows of: one it does not (`notify`, from
-/// an older plugin) is not shown to devices as `unknown`.
+/// an older plugin) is not shown to devices as `unknown`, nor is one that
+/// is between the bridge and the plugin alone.
 fn known(capabilities: Vec<Capability>) -> Vec<Capability> {
     let files = capabilities.contains(&Capability::IncomingFiles);
     capabilities
         .into_iter()
-        .filter(|c| *c != Capability::Unknown && (*c != Capability::IncomingImages || files))
+        .filter(|c| !matches!(c, Capability::Unknown | Capability::Ping))
+        .filter(|c| *c != Capability::IncomingImages || files)
         .collect()
 }
 

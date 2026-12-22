@@ -8,6 +8,8 @@ the message did not arrive, instead of waiting for an answer.
 """
 
 import asyncio
+import collections
+import contextlib
 import re
 
 from . import protocol
@@ -59,3 +61,76 @@ async def read_line(reader: asyncio.StreamReader) -> bytes:
             consumed = again.consumed
     found = _ID.search(head)
     raise TooLong(found.group(1).decode("utf-8", "replace") if found else None)
+
+
+# What `Ahead` keeps of lines not acted on yet before it reads no further.
+AHEAD_BYTES = 2 * LIMIT
+
+
+class Ahead:
+    """The bridge's lines, in their order, with each `ping` among them given to
+    `answer` at once: also while one before it is acted on, which may take as
+    long as Hermes does (`meanwhile`). The bridge learns that this loop runs,
+    however busy the agent is."""
+
+    def __init__(self, reader: asyncio.StreamReader, answer):
+        self._reader = reader
+        self._answer = answer
+        self._answering = False
+        self._kept: collections.deque[bytes] = collections.deque()
+
+    async def next(self) -> bytes:
+        """As `read_line`, for the next line that is no `ping`."""
+        if self._kept:
+            return self._kept.popleft()
+        while True:
+            line = await read_line(self._reader)
+            if (of := ping_id(line)) is None:
+                return line
+            await self._answer(of)
+
+    @contextlib.asynccontextmanager
+    async def meanwhile(self):
+        """Reads on for as long as the block runs, answering each `ping` and
+        keeping the other lines for `next`."""
+        reading = asyncio.create_task(self._read_on())
+        try:
+            yield
+        finally:
+            # Waiting for a line, it has taken nothing of it from the reader.
+            if not self._answering:
+                reading.cancel()
+            await asyncio.wait([reading])
+            if not reading.cancelled() and (error := reading.exception()):
+                raise error
+
+    async def _read_on(self) -> None:
+        while sum(map(len, self._kept)) < AHEAD_BYTES:
+            try:
+                line = await self._reader.readuntil(b"\n")
+            except asyncio.IncompleteReadError as e:
+                if e.partial:
+                    self._kept.append(e.partial)
+                return
+            except (asyncio.LimitOverrunError, OSError):
+                return  # the reader says it again to `next`
+            if (of := ping_id(line)) is None:
+                self._kept.append(line)
+                continue
+            self._answering = True
+            try:
+                await self._answer(of)
+            finally:
+                self._answering = False
+
+
+def ping_id(line: bytes) -> str | None:
+    """The id of a `ping`; None for any other line, which is not parsed here
+    unless it is short and may be one."""
+    if len(line) > _HEAD or b'"ping"' not in line:
+        return None
+    try:
+        message = protocol.decode_from_bridge(line)
+    except protocol.DecodeError:
+        return None
+    return message["id"] if message["type"] == "ping" else None

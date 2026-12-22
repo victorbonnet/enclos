@@ -64,5 +64,62 @@ class ReadLineTest(unittest.TestCase):
         self.assertEqual(read_all([b"a\n", b"b"], 64), [b"a\n", b"b"])
 
 
+class AheadTest(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.reader = asyncio.StreamReader(limit=lines.LIMIT)
+        self.answered = []
+
+        async def answer(of):
+            self.answered.append(of)
+
+        self.ahead = lines.Ahead(self.reader, answer)
+
+    async def test_pings_are_answered_while_a_line_is_acted_on_and_the_rest_keeps_its_order(self):
+        self.reader.feed_data(b'{"v":1,"id":"a","type":"ack","of":"x"}\n')
+        self.assertIn(b'"id":"a"', await self.ahead.next())
+        async with self.ahead.meanwhile():
+            self.reader.feed_data(b'{"v":1,"id":"p1","type":"ping"}\n{"v":1,"id":"b","type":"ack","of":"ping"}\n'
+                                  b'{"v":1,"id":"p2","type":"ping"}\n{"v":1,"id":"c"')
+            await asyncio.sleep(0.05)
+            self.assertEqual(self.answered, ["p1", "p2"])
+        self.reader.feed_data(b',"type":"ack","of":"y"}\n{"v":1,"id":"p3","type":"ping"}\n')
+        self.reader.feed_eof()
+        self.assertIn(b'"id":"b"', await self.ahead.next())
+        self.assertIn(b'"id":"c","type":"ack"', await self.ahead.next())
+        self.assertEqual(await self.ahead.next(), b"")
+        self.assertEqual(self.answered, ["p1", "p2", "p3"])
+
+    async def test_what_ends_the_reading_comes_after_what_was_read(self):
+        async with self.ahead.meanwhile():
+            self.reader.feed_data(b"one\n")
+            await asyncio.sleep(0)
+            self.reader.set_exception(ConnectionResetError())
+            await asyncio.sleep(0.05)
+        self.assertEqual(await self.ahead.next(), b"one\n")
+        with self.assertRaises(ConnectionResetError):
+            await self.ahead.next()
+
+    async def test_a_line_too_long_met_while_reading_on_is_still_refused(self):
+        async with self.ahead.meanwhile():
+            self.reader.feed_data(b'{"v":1,"id":"long","type":"ack"' + b" " * lines.LIMIT + b"}\nnext\n")
+            await asyncio.sleep(0.05)
+        with self.assertRaises(lines.TooLong) as refused:
+            await self.ahead.next()
+        self.assertEqual(refused.exception.message_id, "long")
+        self.assertEqual(await self.ahead.next(), b"next\n")
+
+    async def test_it_reads_no_further_than_its_bound_until_lines_are_taken(self):
+        big = b"x" * (lines.AHEAD_BYTES // 4) + b"\n"
+        async with self.ahead.meanwhile():
+            for _ in range(8):
+                self.reader.feed_data(big)
+            self.reader.feed_eof()
+            await asyncio.sleep(0.05)
+        self.assertEqual(len(self.ahead._kept), 4)
+        for _ in range(8):
+            self.assertEqual(await self.ahead.next(), big)
+        self.assertEqual(await self.ahead.next(), b"")
+
+
 if __name__ == "__main__":
     unittest.main()
