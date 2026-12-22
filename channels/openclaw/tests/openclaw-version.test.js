@@ -8,15 +8,15 @@ import { expectedOpenClawVersion, assertOpenClawVersion, openClawTestPackage } f
 
 test('shipped build metadata names the tested release', () => {
   const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-  assert.equal(TESTED_OPENCLAW, '2026.12.13');
+  assert.equal(TESTED_OPENCLAW, '2026.12.17');
   assert.equal(manifest.openclaw.build.openclawVersion, TESTED_OPENCLAW);
   assert.equal(manifest.openclaw.build.pluginSdkVersion, TESTED_OPENCLAW);
 });
 
 test('default target accepts the exact tested release', () => {
-  assert.equal(TESTED_OPENCLAW, '2026.12.13');
-  assert.equal(expectedOpenClawVersion({}), '2026.12.13');
-  assertOpenClawVersion('2026.12.13', expectedOpenClawVersion({}));
+  assert.equal(TESTED_OPENCLAW, '2026.12.17');
+  assert.equal(expectedOpenClawVersion({}), '2026.12.17');
+  assertOpenClawVersion('2026.12.17', expectedOpenClawVersion({}));
 });
 test('default target rejects a different installed release', () => {
   assert.throws(() => assertOpenClawVersion('2026.12.6', expectedOpenClawVersion({})), assert.AssertionError);
