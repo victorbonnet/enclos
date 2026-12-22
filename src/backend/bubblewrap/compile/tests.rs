@@ -485,6 +485,33 @@ fn a_deny_entry_inside_a_workspace_under_the_sandboxs_own_tmpfs_is_masked() {
     assert_eq!(c.bubblewrap.grant_masks.in_workspace, ["/tmp/proj/.env"]);
 }
 
+/// The default list names the login inside a build tool's folder, never the
+/// folder, so granting the folder for its cache works and still hides it.
+#[test]
+fn a_build_tools_folder_can_be_granted_and_its_login_stays_masked() {
+    let name: TemplateName = "minimal".parse().unwrap();
+    let mut p = resolve(&initial_overrides("home", &name), None)
+        .unwrap()
+        .policy;
+    let folders = ["~/.gradle", "~/.m2", "~/.config/composer"];
+    p.fs.write.extend(folders.map(str::to_owned));
+    let c = compiled(&p);
+    assert_eq!(
+        c.bubblewrap.grant_masks.in_workspace,
+        [
+            ".config/composer/auth.json",
+            ".gradle/gradle.properties",
+            ".m2/settings-security.xml",
+            ".m2/settings.xml",
+        ]
+        .map(|e| format!("{USER}/{e}"))
+    );
+    for folder in [".gradle", ".m2", ".config/composer"] {
+        let folder = format!("{USER}/{folder}");
+        assert!(c.landlock.write.contains(&folder), "{folder}");
+    }
+}
+
 /// `~/.cargo` granted: the login the host trusts must not be writable,
 /// whether or not it exists yet, and nothing here looks.
 #[test]

@@ -71,7 +71,8 @@ fn access_approval_write_paths_use_the_same_validation_as_the_policy_editor() {
     let home = dir.path();
     std::fs::create_dir_all(home.join("project/.git/hooks")).unwrap();
     let state = e.mobile_policy(&name).unwrap();
-    // Not `LaunchAgents`, which the deny list hides, so the editor refuses it.
+    // Not `LaunchAgents` nor VS Code's settings, which the deny list hides, so
+    // the editor refuses them.
     let mut library = home.join("Library/Developer");
     if cfg!(target_os = "macos") {
         // Not there yet, so it keeps the agent's case; macOS's usual file
@@ -85,7 +86,7 @@ fn access_approval_write_paths_use_the_same_validation_as_the_policy_editor() {
         home.join(".config/git"),
         home.join(".local/bin"),
         home.join(".vscode/extensions"),
-        home.join("Library/Application Support/Code/User"),
+        home.join("Library/Application Support/Sublime Text/Packages/User"),
         library,
         home.join("bin"),
         home.join("go/bin"),
