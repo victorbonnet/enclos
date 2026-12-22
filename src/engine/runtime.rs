@@ -23,7 +23,7 @@ use super::service::{
     not_all_put_back,
 };
 use super::session::{END_WAIT, SessionEnd, UpdateLog, spoken};
-use super::status::{Fact, bridge_activity};
+use super::status::Fact;
 use super::usage::{Removed, read_report};
 use crate::error::{Error, Result};
 use crate::ids::new_id;
@@ -2828,17 +2828,10 @@ impl Engine {
 
     /// Running work reported by the bridge's activity store for sandbox `name`.
     fn running_work(&self, name: &SandboxName) -> RunningWork {
-        let (activity, unreadable) = bridge_activity(&self.layout.app_store());
-        if let Some(why) = unreadable {
-            return RunningWork::Unknown(why);
-        }
-        let prefix = format!("{name}/");
-        let mut agents: Vec<String> = activity
-            .into_iter()
-            .filter(|(k, a)| k.starts_with(&prefix) && !a.kinds().is_empty())
-            .map(|(k, _)| k)
-            .collect();
-        agents.sort();
+        let agents: Vec<String> = match self.at_work(name) {
+            Ok(agents) => agents.into_iter().map(|(agent, _)| agent).collect(),
+            Err(why) => return RunningWork::Unknown(why),
+        };
         RunningWork::Count {
             count: agents.len(),
             agents,

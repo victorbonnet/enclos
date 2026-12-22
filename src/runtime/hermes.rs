@@ -685,6 +685,34 @@ impl RuntimeAdapter for Hermes {
         facts::without_nested(&rest, "agent", READ_FOR_EACH_CONVERSATION).unwrap_or(rest)
     }
 
+    fn settings_may_narrow(&self, file: &HomePath, before: &str, after: &str) -> bool {
+        // `.env` holds tokens and who may talk to a bot
+        // (`TELEGRAM_ALLOWED_USERS`): any line of it taken out or changed
+        // may revoke one, and a line only added does not.
+        if file.as_path().file_name() != Some(std::ffi::OsStr::new(".env")) {
+            return false;
+        }
+        let lines = |text: &'_ str| -> Vec<String> {
+            text.lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                .map(str::to_owned)
+                .collect()
+        };
+        let (before, after) = (lines(before), lines(after));
+        // The last of two lines for one name wins, so one added for a name
+        // that was there changes it.
+        let name = |line: &str| {
+            let line = line.strip_prefix("export ").unwrap_or(line);
+            line.split('=').next().unwrap_or("").trim().to_owned()
+        };
+        let names: Vec<String> = before.iter().map(|l| name(l)).collect();
+        before.iter().any(|line| !after.contains(line))
+            || after
+                .iter()
+                .any(|line| !before.contains(line) && names.contains(&name(line)))
+    }
+
     fn reads_agent_secrets(&self, text: &str, secrets_file: &Path) -> bool {
         // `secrets.command` as `agent_secrets_source` sets it, read line by
         // line: a clone or an import keeps the command and turns it off

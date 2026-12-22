@@ -180,6 +180,31 @@ impl Store {
         }
         Ok(out)
     }
+
+    /// The titles of `sandbox`'s tasks that have not ended, by id, read as
+    /// [`Store::read_activity`] reads: to name running work to the person.
+    pub(crate) fn read_task_titles(
+        path: &Path,
+        sandbox: &str,
+    ) -> rusqlite::Result<HashMap<String, String>> {
+        let db = rusqlite::Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        let mut query =
+            db.prepare("SELECT id, body FROM tasks WHERE sandbox = ?1 AND ended IS NULL")?;
+        let rows = query.query_map([sandbox], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let (id, body) = row?;
+            if let Ok(task) = serde_json::from_str::<Task>(&body) {
+                out.insert(id, task.title);
+            }
+        }
+        Ok(out)
+    }
 }
 
 /// The file a running bridge holds a shared lock on, beside its database

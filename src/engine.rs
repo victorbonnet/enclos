@@ -16,6 +16,7 @@ mod dashboard;
 mod doctor;
 mod history;
 mod holder;
+mod idle;
 mod import;
 mod launch;
 mod listener;
@@ -62,6 +63,7 @@ pub use doctor::{
     NextSession, RanFile, Running, SandboxCheck, Sandboxes, Written,
 };
 pub use history::{PolicyDiff, PolicyHistory, Side};
+pub use idle::{AtWork, Work};
 pub use import::{Archive, LeftCopy};
 pub use listener::ServiceWait;
 pub use pause::{

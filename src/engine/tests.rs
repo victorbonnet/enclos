@@ -384,6 +384,7 @@ mod doctor;
 mod exec;
 mod history;
 mod holder;
+mod idle;
 /// The runtime's own service, whose port the sandbox's sessions reach (ADR
 /// 0028). The stand-in gateways are `perl`.
 mod listener;

@@ -2407,6 +2407,7 @@ fn a_restart_is_not_sent_while_a_session_is_recorded_under_the_lock() {
             crate::engine::restart::ProgramAt::Root,
             crate::runtime::Signal::Usr1,
             &env,
+            None,
         )
         .unwrap();
     assert_eq!(asked, None);
@@ -2424,6 +2425,7 @@ fn a_restart_is_not_sent_while_a_session_is_recorded_under_the_lock() {
                 crate::engine::restart::ProgramAt::Root,
                 crate::runtime::Signal::Usr1,
                 &env,
+                None,
             )
             .unwrap()
     });
@@ -2485,6 +2487,7 @@ fn an_exec_session_does_not_hold_back_a_settings_restart() {
                 crate::engine::restart::ProgramAt::Root,
                 crate::runtime::Signal::Usr1,
                 &env,
+                None,
             )
             .unwrap()
     });
@@ -2560,6 +2563,49 @@ fn a_settings_restart_waits_until_no_one_is_connected() {
     assert!(returned > left, "restarted while someone was connected");
     assert_eq!(end.exit, 75, "{end:?}");
     assert!(end.restarting, "{end:?}");
+}
+
+/// A task running in the gateway holds a settings restart back until it
+/// ends (ADR 0097), and the audit log says both.
+#[test]
+fn a_settings_restart_waits_until_the_running_task_ends() {
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let lab = Lab::new();
+    assert!(done(lab.install(RESTARTS, Confirm::Yes).unwrap()).installed);
+    let work = super::idle::AtWork::on(&lab.engine, "home/engineer", "t_1");
+    let home = lab.home.clone();
+    let edit = std::thread::spawn(move || {
+        let start = std::time::Instant::now();
+        while !home.join("gateway-up").exists() {
+            assert!(start.elapsed() < Duration::from_secs(30), "no gateway");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        std::fs::write(home.join(".hermes/config.yaml"), "terminal:\n  a: b\n").unwrap();
+        std::thread::sleep(Duration::from_secs(12));
+        work.ends();
+        (work, std::time::Instant::now())
+    });
+    let ended = std::sync::atomic::AtomicBool::new(false);
+    let end = lab
+        .engine
+        .launch_until(&alice(), &lab.name, "gateway", &ended)
+        .unwrap();
+    let returned = std::time::Instant::now();
+    let (_work, finished) = edit.join().unwrap();
+    assert!(returned > finished, "restarted while the task ran");
+    assert_eq!(end.exit, 75, "{end:?}");
+    assert!(
+        lab.summary("service restart wait")
+            .contains("waits for running work: home/engineer (task t_1)"),
+        "{}",
+        lab.audit()
+    );
+    assert!(
+        lab.summary("service restart")
+            .contains("sent USR1, after waiting"),
+        "{}",
+        lab.audit()
+    );
 }
 
 /// A runtime whose gateway records whether it was launched in enclos's
