@@ -47,6 +47,7 @@ mod status;
 #[cfg(test)]
 pub(crate) mod tests;
 mod unenforced;
+mod upgrade;
 mod usage;
 
 pub use crate::runtime::settings::{Held, SettingsFinding};
@@ -98,6 +99,7 @@ pub use status::{
     Presence, RuntimeStatus, RuntimeVersions, SandboxStatus, ServiceLine, ServiceState, StatusView,
     Suggestion, Unlisted, human_bytes, printable_line,
 };
+pub use upgrade::RunningAtUpgrade;
 #[cfg(test)]
 pub(crate) use usage::parse_usage_fixture;
 pub use usage::{
@@ -231,6 +233,8 @@ pub struct InitReport {
     /// What became of a `config.toml` that was there already, when a
     /// backend is available now: none when it names one.
     pub config_backend: Option<ConfigBackend>,
+    /// What ran, on the earlier enclos, as `state.db` was upgraded under it.
+    pub running: Option<RunningAtUpgrade>,
 }
 
 /// An existing `config.toml` that named no default backend, though one is
@@ -264,6 +268,9 @@ impl InitReport {
                 "upgraded state.db from schema {} to {}",
                 self.migration.from, self.migration.to
             ));
+        }
+        if let Some(running) = &self.running {
+            parts.push(format!("while running: {}", running.lines().join(", ")));
         }
         if parts.is_empty() {
             "already initialized; nothing changed".to_owned()
@@ -365,14 +372,33 @@ impl Engine {
     }
 
     /// Creates the enclos folders, `config.toml`, `state.db` and
-    /// `audit.jsonl`, or upgrades `state.db`. Safe to run again.
+    /// `audit.jsonl`, or upgrades `state.db`. Safe to run again. While
+    /// anything of the earlier enclos runs, the upgrade needs `--yes`.
     pub fn init(&self, by: &Actor, confirm: Confirm) -> Result<Planned<InitReport>> {
         let created = self.layout.missing();
+        let upgrade = self.running_at_upgrade()?;
         if confirm == Confirm::DryRun {
+            let schema = self.state.schema()?;
+            let mut changes = Vec::new();
+            if schema.from > 0 && schema.from < schema.to {
+                changes.push(format!(
+                    "upgrade state.db from schema {} to {}",
+                    schema.from, schema.to
+                ));
+            }
+            if let Some((_, running)) = &upgrade {
+                changes.push(format!(
+                    "need --yes to do so while these run: {}",
+                    running.lines().join(", ")
+                ));
+            }
             return Ok(Planned::DryRun(Plan {
                 create: created,
-                ..Plan::default()
+                changes,
             }));
+        }
+        if let (Some((schema, running)), Confirm::Ask) = (&upgrade, confirm) {
+            return Err(self.upgrade_refused(*schema, running));
         }
         // The top folders hold the lock and the audit log, so they come first.
         self.layout.create_roots()?;
@@ -395,6 +421,7 @@ impl Engine {
                 default_backend,
                 unavailable,
                 config_backend,
+                running: upgrade.map(|(_, running)| running),
             })
         })?;
         Ok(Planned::Done(report))

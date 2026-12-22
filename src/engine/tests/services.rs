@@ -5713,3 +5713,82 @@ fn a_stop_keeps_the_mark_while_an_unreadable_process_may_hold_the_output() {
 }
 
 mod update_preview;
+
+/// An upgrade of `state.db` under the services of an earlier enclos waits
+/// for `--yes`, naming them and how to stop them; nothing is changed first.
+#[test]
+fn init_upgrades_under_running_services_only_when_told_to() {
+    let (_dir, engine, fake, name) = sandbox_with_services(Some(RuntimeKind::Hermes));
+    engine.start_sandbox(&alice(), &name).unwrap();
+    let bridge = engine.bridge_label().unwrap();
+    fake.seed(bridge.as_str());
+    // Nothing to upgrade: nothing to ask, whatever runs.
+    done(engine.init(&alice(), Confirm::Ask).unwrap());
+
+    crate::state::sqlite::make_at_the_schema_before(&engine.layout.state_db());
+    let before = engine.state.schema().unwrap();
+    let audited = engine.audit(None).unwrap().len();
+    let err = engine.init(&alice(), Confirm::Ask).unwrap_err();
+    assert_eq!(err.exit_code(), 3);
+    let said = err.to_string();
+    let [proxy, gateway] =
+        [Unit::Proxy, Unit::Runtime(GATEWAY)].map(|u| engine.label(&name, u).unwrap());
+    assert!(
+        said.contains(&format!("\n  stop {bridge} {gateway} {proxy}\n  enclos init\n  enclos sandbox start home\n  enclos app start\n")),
+        "{said}"
+    );
+    assert_eq!(engine.state.schema().unwrap(), before);
+    assert_eq!(engine.audit(None).unwrap().len(), audited);
+
+    let Planned::DryRun(plan) = engine.init(&alice(), Confirm::DryRun).unwrap() else {
+        panic!("a dry run only plans");
+    };
+    assert!(plan.changes[0].starts_with("upgrade state.db from schema"));
+    assert!(plan.changes[1].contains(proxy.as_str()), "{plan:?}");
+    assert_eq!(engine.state.schema().unwrap(), before);
+
+    let report = done(engine.init(&alice(), Confirm::Yes).unwrap());
+    assert!(report.migration.changed());
+    let running = report.running.unwrap();
+    assert_eq!(running.services, [bridge, gateway, proxy]);
+    assert_eq!(
+        running.afterwards("restart"),
+        ["enclos sandbox restart home", "enclos app start"]
+    );
+}
+
+#[test]
+fn init_upgrades_without_asking_once_the_services_are_stopped() {
+    let (_dir, engine, fake, name) = sandbox_with_services(None);
+    engine.start_sandbox(&alice(), &name).unwrap();
+    // As the command it gives leaves them: installed, and not running.
+    let labels = engine.installed_labels(&name).unwrap();
+    fake.unloaded.borrow_mut().extend(labels);
+    crate::state::sqlite::make_at_the_schema_before(&engine.layout.state_db());
+    let report = done(engine.init(&alice(), Confirm::Ask).unwrap());
+    assert!(report.migration.changed() && report.running.is_none());
+
+    // It cannot be told what runs: said, and asked.
+    crate::state::sqlite::make_at_the_schema_before(&engine.layout.state_db());
+    *fake.refuse_installed.borrow_mut() = true;
+    let err = engine.init(&alice(), Confirm::Ask).unwrap_err();
+    assert!(
+        err.to_string().contains("cannot tell what services run"),
+        "{err}"
+    );
+}
+
+/// A proxy no service runs, as an open session's, counts too.
+#[test]
+fn init_sees_the_proxy_of_an_open_session() {
+    let (_dir, engine, _, name) = sandbox_with_services(None);
+    let socket = engine.layout.proxy_socket(name.as_str());
+    std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    let _proxy = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    crate::state::sqlite::make_at_the_schema_before(&engine.layout.state_db());
+    let err = engine.init(&alice(), Confirm::Ask).unwrap_err();
+    assert!(
+        err.to_string().contains("the proxy of sandbox home"),
+        "{err}"
+    );
+}

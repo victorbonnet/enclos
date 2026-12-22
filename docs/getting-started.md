@@ -238,6 +238,17 @@ enclos refuses a variable the policy does not grant the agent, and a value that 
 
 The [0.6.0 release notes](release-notes/0.6.0.md#known-gaps) list the known gaps and link to the limitations from earlier releases.
 
+## Upgrading
+
+A later enclos may use a newer schema for `state.db`, which `enclos init` upgrades to. An earlier enclos cannot use the database after that, so follow a release's own upgrade notes first, then this order:
+
+1. `enclos sandbox stop <names>`, and `enclos app stop` if the bridge runs. Close open sessions.
+2. Install the new enclos.
+3. `enclos init`
+4. `enclos sandbox start <names>`, and `enclos app start` if you stopped the bridge.
+
+If you installed first, `enclos sandbox stop` cannot read the database yet. Run `enclos init`: while anything of the earlier enclos runs, it upgrades nothing, exits 3, names what runs and prints the commands that stop it, for the service manager, and those to run after. `enclos init --yes` upgrades without stopping anything. Each proxy and the bridge then end within seconds and the service manager starts the new enclos in their place, so connections open longer than 30 seconds more are cut; agents go on, on the earlier enclos, whose record of their sessions stops there, until you run `enclos sandbox restart <names>`. That works when the new enclos is at the same path as the old one: installed elsewhere, sandboxes have no network until that restart.
+
 ## If you used an earlier build
 
 For 0.5.0, use the [0.6.0 upgrade steps](release-notes/0.6.0.md#upgrading). The notes below apply to earlier installations.

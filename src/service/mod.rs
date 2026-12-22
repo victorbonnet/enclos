@@ -208,11 +208,20 @@ pub trait ServiceManager {
     /// The command a user runs to remove `var` from this manager's own
     /// environment.
     fn unset_env_command(&self, var: &str) -> String;
+    /// The command a user runs to stop `labels`, in that order, leaving them
+    /// installed: for when enclos cannot, as before its database is upgraded.
+    fn stop_command(&self, labels: &[ServiceLabel]) -> String;
     /// What `enclos doctor` shows of how this manager runs services on
     /// this host, such as whether they outlive a logout. Nothing by default.
     fn host_checks(&self) -> Vec<crate::host::HostCheck> {
         Vec::new()
     }
+}
+
+/// `labels`, each followed by `end`, as words of a command line.
+fn words(labels: &[ServiceLabel], end: &str) -> String {
+    let words: Vec<String> = labels.iter().map(|l| format!("{l}{end}")).collect();
+    words.join(" ")
 }
 
 /// This host's service manager: launchd on macOS, systemd on Linux. Other
@@ -272,6 +281,10 @@ impl ServiceManager for Unsupported {
 
     fn unset_env_command(&self, var: &str) -> String {
         format!("unset {var} where the service runs")
+    }
+
+    fn stop_command(&self, labels: &[ServiceLabel]) -> String {
+        format!("stop {}", words(labels, ""))
     }
 }
 

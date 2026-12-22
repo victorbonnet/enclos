@@ -474,6 +474,21 @@ impl Engine {
         self.layout.run_dir().join("app-bridge.json")
     }
 
+    /// The bridge that runs for this install, if one does, in words.
+    pub(super) fn bridge_running(&self) -> Result<Option<String>> {
+        Ok(self.serving_bridge()?.map(|serving| serving.said()))
+    }
+
+    /// The command that starts the installed bridge as it was started.
+    pub(super) fn bridge_start_command(&self) -> String {
+        match self.recorded_bridge() {
+            Some(Listens { port, transport }) => {
+                format!("enclos app start --port {port} --transport {transport}")
+            }
+            None => "enclos app start".to_owned(),
+        }
+    }
+
     /// What the installed bridge was started with, when it is known.
     fn recorded_bridge(&self) -> Option<Listens> {
         let record = std::fs::read(self.bridge_record()).ok()?;

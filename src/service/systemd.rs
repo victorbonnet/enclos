@@ -410,6 +410,12 @@ impl ServiceManager for Systemd {
         }
     }
 
+    /// One `stop` for all: systemd stops them at once, and each that waits
+    /// for another waits on its own.
+    fn stop_command(&self, labels: &[ServiceLabel]) -> String {
+        format!("systemctl --user stop {}", super::words(labels, ".service"))
+    }
+
     fn unset_env_command(&self, var: &str) -> String {
         format!("systemctl --user unset-environment {var}")
     }

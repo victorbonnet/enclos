@@ -237,6 +237,23 @@ impl SqliteStateStore {
     }
 }
 
+/// Makes the database at `db` anew, empty, at the schema before this one.
+#[cfg(test)]
+pub(crate) fn make_at_the_schema_before(db: &Path) {
+    for end in ["", "-wal", "-shm"] {
+        let mut file = db.as_os_str().to_owned();
+        file.push(end);
+        let _ = std::fs::remove_file(file);
+    }
+    let conn = Connection::open(db).unwrap();
+    let before = schema::MIGRATIONS.len() - 1;
+    for sql in &schema::MIGRATIONS[..before] {
+        conn.execute_batch(sql).unwrap();
+    }
+    conn.pragma_update(None, "user_version", before as u32)
+        .unwrap();
+}
+
 fn user_version(conn: &Connection) -> rusqlite::Result<u32> {
     conn.pragma_query_value(None, "user_version", |row| row.get(0))
 }

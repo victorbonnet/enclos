@@ -283,6 +283,10 @@ impl ServiceManager for FakeServices {
             .collect())
     }
 
+    fn stop_command(&self, labels: &[ServiceLabel]) -> String {
+        format!("stop {}", super::words(labels, ""))
+    }
+
     fn unset_env_command(&self, var: &str) -> String {
         format!("fake-manager unset {var}")
     }
@@ -320,5 +324,9 @@ impl ServiceManager for std::rc::Rc<FakeServices> {
 
     fn unset_env_command(&self, var: &str) -> String {
         self.as_ref().unset_env_command(var)
+    }
+
+    fn stop_command(&self, labels: &[ServiceLabel]) -> String {
+        self.as_ref().stop_command(labels)
     }
 }
