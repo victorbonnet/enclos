@@ -96,6 +96,17 @@ elif name == "curl":
     else:
         sys.exit(95)
     Path(output).write_bytes(data)
+elif name == "gh":
+    state = value("GH", "signed-out")
+    if args[:2] == ["auth", "token"]:
+        sys.exit(1 if state == "signed-out" else 0)
+    if args[:2] != ["attestation", "verify"]:
+        sys.exit(94)
+    if "--help" in args:
+        sys.exit(1 if state == "old" else 0)
+    if state != "verified":
+        print("Error: no matching attestation", file=sys.stderr)
+        sys.exit(1)
 elif name == "tar":
     mode = args[0] if args else ""
     if "t" in mode and value("LIST_FAIL", "0") == "1":
@@ -142,7 +153,7 @@ class InstallerTests(unittest.TestCase):
         self.bin = self.root / "command stubs"
         self.bin.mkdir()
         self.log = self.root / "commands.jsonl"
-        for command in ("uname", "sysctl", "id", "sw_vers", "systemd-run", "sha256sum", "curl", "tar"):
+        for command in ("uname", "sysctl", "id", "sw_vers", "systemd-run", "sha256sum", "curl", "gh", "tar"):
             stub = self.bin / command
             stub.write_text("#!" + sys.executable + "\n" + textwrap.dedent(STUB), encoding="utf-8")
             stub.chmod(0o755)
@@ -541,6 +552,32 @@ class InstallerTests(unittest.TestCase):
         self.assert_failed(self.run_installer(checksum="0" * 64 + "  " + ASSET + "\n"), "does not match")
         self.assertEqual(self.commands("tar"), [])
         self.assertEqual(self.commands("enclos"), [])
+
+    def test_a_signed_in_gh_must_verify_who_built_the_archive(self):
+        result = self.run_installer(settings={"GH": "verified"})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("release workflow built this archive from v0.2.0", result.stdout)
+        args = self.commands("gh")[-1]["args"]
+        self.assertEqual(args[:2], ["attestation", "verify"])
+        for option, expected in (
+            ("--repo", "victorbonnet/enclos"),
+            ("--signer-workflow", "victorbonnet/enclos/.github/workflows/release.yml"),
+            ("--source-ref", "refs/tags/v0.2.0"),
+        ):
+            self.assertEqual(args[args.index(option) + 1], expected)
+
+    def test_an_archive_gh_cannot_verify_is_never_unpacked(self):
+        self.assert_failed(self.run_installer(settings={"GH": "refused"}), "Could not verify")
+        self.assertEqual(self.commands("tar"), [])
+        self.assertFalse(self.installed_binary().exists())
+
+    def test_without_a_usable_gh_it_says_what_was_not_checked(self):
+        for state in ("signed-out", "old"):
+            with self.subTest(gh=state):
+                result = self.run_installer(settings={"GH": state})
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("Not checked: who built this archive", result.stdout)
+                self.assertNotIn("Verified:", result.stdout)
 
     def test_shasum_binary_marks_and_a_missing_final_newline_are_accepted(self):
         digest = hashlib.sha256(self.release_archive.read_bytes()).hexdigest()
