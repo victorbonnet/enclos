@@ -148,26 +148,57 @@ class AdapterTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(answer["type"], "hello")
 
     async def test_a_ping_is_answered_while_a_message_is_still_being_handed_over(self):
-        given, release = asyncio.Event(), asyncio.Event()
+        from enclos import incoming
+        from test_incoming import message_in, part
 
-        async def slow(message, paths=()):
-            given.set()
-            await release.wait()
+        given, release, received = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        delivered = []
+        data = b"x" * incoming.MAX_FILE_BYTES
+
+        async def slow(message, media=None):
+            delivered.append(message["text"])
+            if message["text"] == "hi":
+                given.set()
+                await release.wait()
+            elif media:
+                for path in media[0]:
+                    self.assertEqual(Path(path).read_bytes(), data)
+                self.assertEqual(len(media[0]), incoming.MAX_FILES)
+            else:
+                received.set()
 
         self.adapter._on_message = slow
-        self.addCleanup(release.set)
         reader, writer = await self.bridge()
+        self.addCleanup(writer.close)
         writer.write(line("hello", token=TOKEN, capabilities=["ping"]))
         answer = json.loads(await asyncio.wait_for(reader.readline(), 5))
         self.assertIn("ping", answer["capabilities"])
         writer.write(line("message.in", conversation="c", person="p", text="hi"))
-        await asyncio.wait_for(given.wait(), 5)
-        ping = line("ping")
-        writer.write(ping)
-        async with asyncio.timeout(5):
-            while (said := json.loads(await reader.readline()))["type"] != "pong":
-                pass
-        self.assertEqual(said["of"], json.loads(ping)["id"])
+        try:
+            await asyncio.wait_for(given.wait(), 5)
+            files = [{"name": f"{n}.txt", "mime": "text/plain", "size": len(data)}
+                     for n in range(incoming.MAX_FILES)]
+            writer.write(protocol.encode_line(message_in(files)))
+            async with asyncio.timeout(30):
+                for n in range(len(files)):
+                    for offset in range(0, len(data), incoming.MAX_PART_BYTES):
+                        chunk = data[offset:offset + incoming.MAX_PART_BYTES]
+                        writer.write(protocol.encode_line(part(n, offset, chunk)))
+                        await writer.drain()
+                writer.write(line("ping", id="p1"))
+                writer.write(line("message.in", conversation="other", person="p", text="after"))
+                writer.write(line("ping", id="p2"))
+                pongs = []
+                while len(pongs) < 2:
+                    said = json.loads(await reader.readline())
+                    if said["type"] == "pong":
+                        pongs.append(said["of"])
+                self.assertEqual(pongs, ["p1", "p2"])
+                self.assertEqual(delivered, ["hi"])
+        finally:
+            release.set()
+        await asyncio.wait_for(received.wait(), 15)
+        self.assertEqual(delivered, ["hi", "look", "after"])
 
     async def test_a_bridge_that_sends_no_ping_is_not_told_of_it(self):
         reader, writer = await self.bridge()

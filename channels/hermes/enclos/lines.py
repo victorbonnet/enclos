@@ -12,7 +12,7 @@ import collections
 import contextlib
 import re
 
-from . import protocol
+from . import incoming, protocol
 
 # What the plugin's socket reads of one line: the protocol's most, and its
 # line break.
@@ -63,8 +63,24 @@ async def read_line(reader: asyncio.StreamReader) -> bytes:
     raise TooLong(found.group(1).decode("utf-8", "replace") if found else None)
 
 
-# What `Ahead` keeps of lines not acted on yet before it reads no further.
+# Ordinary lines kept by `Ahead`; the last read can cross this threshold.
 AHEAD_BYTES = 2 * LIMIT
+
+# send_with_files fills each part except the last of each file. Reserve
+# space for one such transfer beside the ordinary lines. Bound both the
+# number of parts and their wire size (base64 plus the envelope and ids).
+_PARTS_PER_FILE = (incoming.MAX_FILE_BYTES + incoming.MAX_PART_BYTES - 1) // incoming.MAX_PART_BYTES
+_PARTS = incoming.MAX_FILES * _PARTS_PER_FILE
+_PART_LINE = 4 * ((incoming.MAX_PART_BYTES + 2) // 3) + 1024
+
+
+def _is_part(line: bytes) -> bool:
+    if len(line) > _PART_LINE or b'"message.part"' not in line[:_HEAD]:
+        return False
+    try:
+        return protocol.decode_from_bridge(line)["type"] == "message.part"
+    except (protocol.DecodeError, ValueError):
+        return False
 
 
 class Ahead:
@@ -77,12 +93,27 @@ class Ahead:
         self._reader = reader
         self._answer = answer
         self._answering = False
-        self._kept: collections.deque[bytes] = collections.deque()
+        self._kept: collections.deque[tuple[bytes, int]] = collections.deque()
+        self._bytes = self._parts = 0
+
+    def _keep(self, line: bytes) -> None:
+        if self._parts < _PARTS and _is_part(line):
+            self._parts += 1
+            charge = 0
+        else:
+            # Even an empty line takes a queue entry.
+            charge = max(32, len(line))
+            self._bytes += charge
+        self._kept.append((line, charge))
 
     async def next(self) -> bytes:
         """As `read_line`, for the next line that is no `ping`."""
         if self._kept:
-            return self._kept.popleft()
+            line, charge = self._kept.popleft()
+            if not charge:
+                self._parts -= 1
+            self._bytes -= charge
+            return line
         while True:
             line = await read_line(self._reader)
             if (of := ping_id(line)) is None:
@@ -105,17 +136,17 @@ class Ahead:
                 raise error
 
     async def _read_on(self) -> None:
-        while sum(map(len, self._kept)) < AHEAD_BYTES:
+        while self._bytes < AHEAD_BYTES:
             try:
                 line = await self._reader.readuntil(b"\n")
             except asyncio.IncompleteReadError as e:
                 if e.partial:
-                    self._kept.append(e.partial)
+                    self._keep(e.partial)
                 return
             except (asyncio.LimitOverrunError, OSError):
                 return  # the reader says it again to `next`
             if (of := ping_id(line)) is None:
-                self._kept.append(line)
+                self._keep(line)
                 continue
             self._answering = True
             try:

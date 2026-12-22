@@ -11,7 +11,8 @@ import unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, ".."))
 
-from enclos import lines, protocol  # noqa: E402
+from enclos import incoming, lines, protocol  # noqa: E402
+from test_incoming import message_in, part  # noqa: E402
 
 
 def read_all(pieces: list[bytes], limit: int) -> list:
@@ -88,6 +89,61 @@ class AheadTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn(b'"id":"c","type":"ack"', await self.ahead.next())
         self.assertEqual(await self.ahead.next(), b"")
         self.assertEqual(self.answered, ["p1", "p2", "p3"])
+
+    async def test_pings_behind_a_full_message_with_files_and_backpressure_beyond_it(self):
+        def transfer():
+            files = [{"name": f"{n}.txt", "mime": "text/plain", "size": incoming.MAX_FILE_BYTES}
+                     for n in range(incoming.MAX_FILES)]
+            yield protocol.encode_line(message_in(files))
+            for n, file in enumerate(files):
+                for offset in range(0, file["size"], incoming.MAX_PART_BYTES):
+                    size = min(incoming.MAX_PART_BYTES, file["size"] - offset)
+                    frame = part(n, offset, b"x" * size)
+                    frame["id"] = f"part-{n}-{offset}"
+                    yield protocol.encode_line(frame)
+
+        async with self.ahead.meanwhile():
+            for index, frame in enumerate(transfer()):
+                protocol.decode_from_bridge(frame)
+                self.reader.feed_data(frame)
+                if index % 32 == 0:
+                    await asyncio.sleep(0)
+            self.reader.feed_data(b'{"v":1,"id":"p1","type":"ping"}\n')
+            # More parts must eventually apply backpressure, even if each
+            # one is well formed. With EOF the reader never awaits more data.
+            extra = protocol.encode_line(part(0, 0, b"x" * incoming.MAX_PART_BYTES))
+            for _ in range(100):
+                self.reader.feed_data(extra)
+            self.reader.feed_data(b'{"v":1,"id":"p2","type":"ping"}\n')
+            self.reader.feed_eof()
+            await asyncio.sleep(0)
+            self.assertEqual(self.answered, ["p1"])
+            self.assertEqual(self.ahead._parts, incoming.MAX_FILES * len(
+                range(0, incoming.MAX_FILE_BYTES, incoming.MAX_PART_BYTES)))
+            self.assertLess(self.ahead._bytes, lines.AHEAD_BYTES + len(extra))
+
+        for index, frame in enumerate(transfer()):
+            self.assertEqual(await self.ahead.next(), frame)
+            if index % 32 == 0:
+                await asyncio.sleep(0)
+        self.assertEqual(self.ahead._parts, 0)
+        for _ in range(100):
+            self.assertEqual(await self.ahead.next(), extra)
+        self.assertEqual(await self.ahead.next(), b"")
+        self.assertEqual(self.answered, ["p1", "p2"])
+        self.assertEqual(self.ahead._bytes, 0)
+
+    async def test_invalid_or_padded_parts_count_as_ordinary_lines(self):
+        bad = protocol.encode_line(dict(part(0, 0, b"x"), data="!"))
+        padded = protocol.encode_line(dict(part(0, 0, b"x"), extra="x" * 62_000))
+        async with self.ahead.meanwhile():
+            self.reader.feed_data(bad + padded)
+            self.reader.feed_eof()
+            await asyncio.sleep(0)
+            self.assertEqual(self.ahead._parts, 0)
+            self.assertEqual(self.ahead._bytes, len(bad) + len(padded))
+        self.assertEqual(await self.ahead.next(), bad)
+        self.assertEqual(await self.ahead.next(), padded)
 
     async def test_what_ends_the_reading_comes_after_what_was_read(self):
         async with self.ahead.meanwhile():
