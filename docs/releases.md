@@ -37,7 +37,7 @@ The tag runs [`release.yml`](../.github/workflows/release.yml). Three of its job
 
 **notes**, once build and try have passed, with read access only: checks out the tagged commit without keeping its token, and picks `docs/release-notes/<version>.md` there with [`scripts/release-notes.sh`](../scripts/release-notes.sh), for the version build checked against the tag. A missing or empty file fails this job, so publish never runs and no release is created.
 
-**publish**, which builds nothing and checks out nothing, once build, try and notes have passed:
+**publish**, which builds nothing and checks out nothing, once build, try and notes have passed, in the `release` environment:
 
 - checks that it received every archive and checksum, and each archive against its checksum;
 - records a signed [build provenance attestation](https://docs.github.com/actions/security-for-github-actions/using-artifact-attestations) for each archive;
@@ -88,7 +88,7 @@ Every commit of `main` that passes CI ships as a Dev build, so whoever can merge
 
 - the `main` ruleset requires a pull request approved by a code owner, dismisses an approval when new commits are pushed, and lets only the owner bypass it, for pull requests alone (GitHub does not let authors approve their own);
 - a tag ruleset lets only the owner create, move or delete `v*` tags;
-- a `release` environment, once the publish job runs in one, requires the owner's approval;
+- the `release` environment, which the publish job runs in, requires the owner's approval;
 - releases are immutable, so a published asset cannot be replaced.
 
 The macOS binary is not signed with an Apple Developer ID or notarized. `curl` does not mark what it downloads for Gatekeeper, so the installed binary runs without a prompt; a browser download would be blocked.
