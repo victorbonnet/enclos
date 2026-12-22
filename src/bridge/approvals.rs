@@ -223,7 +223,10 @@ fn from_the_proxy(a: &Approval) -> bool {
 }
 
 /// Whether `a`, a proxy refusal's request, was refused only in host
-/// diagnostic runs.
+/// diagnostic runs. The log keeps refusals for a time (ADR 0027), so the
+/// one `a` was made from may be gone while a later run's is there: only a
+/// run from before `a` can be what it came from. The oldest go first, so
+/// such a run is not there without what was refused after it.
 pub(super) fn only_probe_events(a: &Approval, (all, ordinary): &Refusals) -> bool {
     if !from_the_proxy(a) {
         return false;
@@ -237,7 +240,9 @@ pub(super) fn only_probe_events(a: &Approval, (all, ordinary): &Refusals) -> boo
             crate::model::net::Reason::NotAllowed | crate::model::net::Reason::PrivateAddress
         ) && Destination::parse(&d.host, d.port).is_ok_and(|destination| destination == target)
     };
-    all.iter().any(matches) && !ordinary.iter().any(matches)
+    all.iter()
+        .any(|d| matches(d) && d.first.as_second() <= a.time)
+        && !ordinary.iter().any(matches)
 }
 
 fn preview(engine: &Engine, a: &mut Approval) {

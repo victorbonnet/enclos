@@ -59,7 +59,18 @@ impl Engine {
         };
         let _open = policy.store.keep_open()?;
         // A connection waits for its row before it is forwarded.
-        let log = NetLogWriter::start(store(Wait::Command));
+        let layout = self.layout.clone();
+        let log = NetLogWriter::start_keeping(
+            store(Wait::Command),
+            name.clone(),
+            Box::new(move || match layout.read_config() {
+                Ok(text) => crate::config::net_log_limits(&text),
+                Err(LayoutError::Io { source, .. }) if source.kind() == ErrorKind::NotFound => {
+                    Ok(crate::config::NetLogLimits::default())
+                }
+                Err(e) => Err(e.to_string()),
+            }),
+        );
         let proxy = Proxy::new(name.clone(), Box::new(policy), Box::new(log));
         // Held until the process ends, as the port is.
         let (_lock, listeners) = match sandbox.backend.reaches_proxy_over_socket() {

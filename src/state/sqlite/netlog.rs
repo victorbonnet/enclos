@@ -39,12 +39,14 @@ pub fn record(conn: &Connection, e: &NetEvent) -> rusqlite::Result<i64> {
 
 /// Fills in what a connection's record learns as it closes: its bytes,
 /// duration and reason, what its first bytes said about the server, and
-/// its verdict, which the server name check may turn to denied.
+/// its verdict, which the server name check may turn to denied. Nothing
+/// when the record was removed meanwhile (`retention`), even if another
+/// connection's has its row now.
 pub fn finish(conn: &Connection, row: i64, e: &NetEvent) -> rusqlite::Result<()> {
     conn.execute(
         "UPDATE net_events SET bytes_up = ?2, bytes_down = ?3, duration_ms = ?4, reason = ?5,
              verdict = ?6, name_seen = ?7, server_name = ?8
-         WHERE id = ?1",
+         WHERE id = ?1 AND sandbox = ?9 AND at = ?10",
         params![
             row,
             e.bytes_up as i64,
@@ -54,6 +56,8 @@ pub fn finish(conn: &Connection, row: i64, e: &NetEvent) -> rusqlite::Result<()>
             verdict_text(e.verdict),
             e.name_seen.as_ref().map(NameSeen::as_str),
             e.name_seen.as_ref().and_then(NameSeen::name),
+            e.sandbox.as_str(),
+            fixed(e.at),
         ],
     )?;
     Ok(())

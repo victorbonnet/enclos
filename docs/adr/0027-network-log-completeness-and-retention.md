@@ -21,7 +21,8 @@ The update of a record when its connection closes (bytes and duration) stays bes
 
 - **Probes.** `enclos policy test` counts a proxy probe as closed only on `403`. A `503` says nothing of the policy, so it is reported as inconclusive rather than open.
 
+- **Retention.** Under fail closed a full disk stops the sandbox's network, so the log must not be what fills it. Each sandbox's records have both an age limit and a cap, the oldest removed first: 30 days and 200,000 records for connections the policy allowed, 90 days and 100,000 for refusals, which are kept longer because they are what a person reviews and what policy requests are made from. The two are counted apart, so a busy agent does not push its refusals out. `config.toml` can set others. The proxy removes records in small batches between its own writes, never compacting the database, whose freed space later records use.
+
 Still to decide:
 
-- **Retention.** Nothing removes records from `net_events` while the sandbox exists, so a busy or looping agent grows `state.db` without limit, and under fail closed a full disk stops its network. Options: a cap on records per sandbox, an age limit (for example 30 days), or both, removing the oldest first, with `enclos status` showing the log's size.
-- **Coalescing.** A loop retrying a refused destination writes one record per try. Repeated denials of the same destination and reason within a short window could update one record's count and last time instead, as `enclos net denied` already groups them.
+- **Coalescing.** A loop retrying a refused destination writes one record per try, and can push older refusals out of the cap. Repeated denials of the same destination and reason within a short window could update one record's count and last time instead, as `enclos net denied` already groups them.
