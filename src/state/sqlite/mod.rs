@@ -74,6 +74,10 @@ impl SqliteStateStore {
         }
     }
 
+    pub fn path(&self) -> &Path {
+        &self.db
+    }
+
     fn sqlite_err(&self) -> impl Fn(rusqlite::Error) -> StateError + '_ {
         |source| StateError::Sqlite {
             path: self.db.clone(),
@@ -346,6 +350,18 @@ impl StateStore for SqliteStateStore {
             Err(TryLockError::WouldBlock) => Ok(None),
             Err(TryLockError::Error(source)) => Err(io_err(&self.lock_file)(source)),
         }
+    }
+
+    fn schema(&self) -> Result<Migration> {
+        let from = match self.db.exists() {
+            true => user_version(&self.connect(OpenFlags::SQLITE_OPEN_READ_WRITE)?)
+                .map_err(self.sqlite_err())?,
+            false => 0,
+        };
+        Ok(Migration {
+            from,
+            to: schema::current(),
+        })
     }
 
     fn migrate(&self, _lock: &StateLock) -> Result<Migration> {

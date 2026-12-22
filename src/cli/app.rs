@@ -439,6 +439,8 @@ fn serve(engine: &Engine, port: u16, transport: Transport) -> Result<u8> {
     // catches signals for good: without this, it would end only by KILL.
     enclos::signals::end_when_free()
         .map_err(|e| failed(format!("the bridge cannot be told to stop: {e}")))?;
+    let outgrown = engine.outgrown("bridge", true);
+    outgrown.check_at_start(|| engine.runs_as_the_bridge_service())?;
     let key = bridge_keypair(&engine.app_key_path())
         .map_err(|e| failed(format!("cannot read or make the bridge's key: {e}")))?;
     let approvals = approval_key(&engine.app_approval_key_path()).map_err(|e| {
@@ -493,24 +495,44 @@ fn serve(engine: &Engine, port: u16, transport: Transport) -> Result<u8> {
             "cannot locate enclos for runtime installation: {e}"
         ))
     })?;
+    let (store_path, layout) = (engine.app_store_path(), engine.app_layout());
+    let push = server::Push {
+        key: engine.app_push_key_path(),
+        host,
+    };
     turn.ready()?;
-    server::serve(
-        transport,
-        listener,
-        engine.app_store_path(),
-        engine.app_layout(),
-        key.private.to_vec(),
-        approvals,
-        watch,
-        Host::new(engine.app_layout(), executable),
-        std::sync::Arc::new(HostPausing::new(engine.app_layout())),
-        server::Push {
-            key: engine.app_push_key_path(),
-            host,
-        },
-    )
-    .map_err(|e| failed(format!("the bridge cannot serve 127.0.0.1:{port}: {e}")))?;
-    Ok(exit::OK)
+    // It ends when it cannot serve, or once a later enclos upgraded the
+    // state database, which this one can no longer read.
+    let (ended, end) = std::sync::mpsc::channel();
+    let stopped = ended.clone();
+    std::thread::spawn(move || {
+        let served = server::serve(
+            transport,
+            listener,
+            store_path,
+            layout.clone(),
+            key.private.to_vec(),
+            approvals,
+            watch,
+            Host::new(layout.clone(), executable),
+            std::sync::Arc::new(HostPausing::new(layout)),
+            push,
+        );
+        let _ = stopped.send(match served {
+            Ok(()) => Ok(exit::OK),
+            Err(e) => Err(failed(format!(
+                "the bridge cannot serve 127.0.0.1:{port}: {e}"
+            ))),
+        });
+    });
+    std::thread::spawn(move || {
+        let newer = outgrown.wait();
+        // A session it runs, such as a model being saved, is recorded first.
+        enclos::signals::wait_until_free(std::time::Duration::from_secs(30));
+        let _ = ended.send(Err(newer.into()));
+    });
+    end.recv()
+        .unwrap_or_else(|_| Err(failed("the bridge stopped serving".into())))
 }
 
 /// The QR code drawn black on bright white when it goes to a terminal: a

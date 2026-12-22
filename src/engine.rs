@@ -23,6 +23,7 @@ mod loopback;
 mod markers;
 mod mobile_policy;
 mod net;
+mod outgrown;
 mod pause;
 pub mod pause_state;
 mod pending;
@@ -64,6 +65,7 @@ pub use doctor::{
 pub use history::{PolicyDiff, PolicyHistory, Side};
 pub use import::{Archive, LeftCopy};
 pub use listener::ServiceWait;
+pub use outgrown::Outgrown;
 pub use pause::{
     PauseOutcome, PauseReport, PauseScope, ResumeOutcome, ResumeReport, SandboxPauseResult,
     SandboxResumeResult,

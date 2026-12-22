@@ -2032,3 +2032,24 @@ fn diagnostic_provenance_keeps_private_probe_blocked_but_out_of_approvals() {
         "a real request to the same address stays visible"
     );
 }
+
+/// A proxy about to end leaves the connections open then their time, and
+/// no longer than they need.
+#[test]
+fn a_proxy_about_to_end_waits_for_its_connections_up_to_a_limit() {
+    let (port, _log, proxy) = start_on_both_loopbacks(|_| {});
+    let client = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+    let start = Instant::now();
+    while proxy.open.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+        assert!(start.elapsed() < PATIENCE);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let most = Duration::from_millis(300);
+    let start = Instant::now();
+    proxy.finish_connections(most);
+    assert!(start.elapsed() >= most);
+    drop(client);
+    let start = Instant::now();
+    proxy.finish_connections(PATIENCE);
+    assert!(start.elapsed() < PATIENCE);
+}

@@ -166,6 +166,13 @@ impl Engine {
         })
     }
 
+    /// Whether this process is the one the service manager runs as the
+    /// bridge, which it starts again when it fails. Not when that cannot be
+    /// told: a bridge in a terminal is started again by its person.
+    pub fn runs_as_the_bridge_service(&self) -> bool {
+        matches!(self.bridge_service(), Ok(BridgeService::Running { pid }) if pid == std::process::id())
+    }
+
     /// Rejects port 0 for the bridge service: a background service needs a
     /// fixed port of its own rather than an ephemeral one.
     pub fn validate_bridge_port(port: u16) -> Result<()> {
