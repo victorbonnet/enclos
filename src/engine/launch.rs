@@ -19,6 +19,13 @@ use crate::model::sandbox::SandboxName;
 use crate::model::session::{SessionId, SessionKind, SessionRecord};
 use crate::runtime::adapter;
 
+/// How often a `launch` waiting for a locked store looks at it again: a
+/// look is one short call that asks nobody anything.
+const UNLOCK_POLL: Duration = match cfg!(test) {
+    true => Duration::from_millis(10),
+    false => Duration::from_secs(30),
+};
+
 /// What `launch` did before starting `service`, for its audit entry: the
 /// sessions of `service` it stopped and ended, if any.
 fn replaced_earlier(service: &str, ids: &[SessionId]) -> Option<String> {
@@ -97,7 +104,55 @@ impl Engine {
         }
         let ended = Arc::new(AtomicBool::new(false));
         let _ending = EndOn::new(&ended)?;
-        self.launch_until(by, name, service, &ended)
+        self.launch_once_readable(by, name, service, &ended)
+    }
+
+    /// [`Engine::launch_until`], again each time the secrets the service
+    /// waits for can be read. While their store is locked, this process stays
+    /// and looks, so the service starts with no `sandbox start` once the user
+    /// unlocks it. Only a store that can be looked at without asking anyone
+    /// is waited for: another ends the launch, for the user to start again.
+    pub(super) fn launch_once_readable(
+        &self,
+        by: &Actor,
+        name: &SandboxName,
+        service: &str,
+        ended: &AtomicBool,
+    ) -> Result<SessionEnd> {
+        loop {
+            let error = match self.launch_until(by, name, service, ended) {
+                Err(error)
+                    if matches!(
+                        error.recorded_root(),
+                        Error::SecretsLocked { watched: true, .. }
+                    ) =>
+                {
+                    error
+                }
+                done => return done,
+            };
+            // Said once, however long it waits.
+            crate::notes::say(&error.to_string());
+            loop {
+                let next = Instant::now() + UNLOCK_POLL;
+                while Instant::now() < next {
+                    if ended.load(Ordering::Relaxed) {
+                        return Err(Error::Session {
+                            what: format!(
+                                "told to end before the {service} service of {name} started: its secrets were still locked"
+                            ),
+                        });
+                    }
+                    std::thread::sleep(Duration::from_millis(200).min(UNLOCK_POLL));
+                }
+                // The policy as it is now: one that grants none of the
+                // locked store's secrets any more has nothing to wait for.
+                let (_, snapshot) = self.active_policy(name)?;
+                if self.secrets_barrier(&snapshot.policy)?.is_none() {
+                    break;
+                }
+            }
+        }
     }
 
     /// `launch`, ending once `ended` is set.

@@ -3038,7 +3038,30 @@ fn a_service_and_a_session_get_the_secrets_their_policy_grants() {
         "{:?}",
         record.state
     );
-    store.1.set(false);
+    // Told to end while it waits for the store, it does.
+    let ends = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            std::thread::sleep(Duration::from_millis(300));
+            ends.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        let err = lab
+            .engine
+            .launch_once_readable(&alice(), &lab.name, "gateway", &ends)
+            .unwrap_err();
+        assert!(err.to_string().contains("told to end"), "{err}");
+    });
+    // Unlocked at its third look, the service starts with no `sandbox
+    // start`, and the sandbox is no longer failed.
+    std::fs::remove_file(lab.home.join("gateway-env")).unwrap();
+    store.3.set(Some(3));
+    lab.engine
+        .launch_once_readable(&alice(), &lab.name, "gateway", &ended)
+        .unwrap();
+    let file = std::fs::read_to_string(lab.home.join("gateway-env")).unwrap();
+    assert_eq!(file, "TOKEN=\"tok-123:a'b\\\\c\"\n");
+    let record = lab.engine.state.get(&lab.name).unwrap().unwrap();
+    assert_eq!(record.state, crate::model::sandbox::SandboxState::Running);
     // Gone once the sandbox stops.
     done(
         lab.engine

@@ -39,15 +39,14 @@ pub fn run(engine: &Engine, by: &Actor, args: LaunchArgs) -> Result<u8> {
 }
 
 /// Whether `error` is one only the user can fix, recorded as the sandbox's
-/// failure: not when a cleanup or its record failed around it.
+/// failure: not when a cleanup or its record failed around it. A locked
+/// store enclos can look at without asking never gets here: the engine waits
+/// for it.
 fn waits_for_the_user(error: &Error) -> bool {
-    match error {
-        Error::SecretsLocked { .. } | Error::SecretsFileRefused { .. } => true,
-        Error::WithContext { error, .. } | Error::FailedAfter { error, .. } => {
-            waits_for_the_user(error)
-        }
-        _ => false,
-    }
+    matches!(
+        error.recorded_root(),
+        Error::SecretsLocked { .. } | Error::SecretsFileRefused { .. }
+    )
 }
 
 /// A service asked to restart exits non-zero, so the service manager starts
@@ -291,6 +290,7 @@ mod tests {
             sandbox: "home".into(),
             service: "gateway".into(),
             why: "the login keychain cannot be read without asking".into(),
+            watched: false,
         };
         let refused = Error::SecretsFileRefused {
             sandbox: "home".into(),
@@ -305,6 +305,12 @@ mod tests {
         assert!(!waits_for_the_user(&Error::CleanupFailed {
             error: Box::new(locked()),
             left: "sandbox home not marked failed".into(),
+        }));
+        // Not known to be locked: the service manager tries again.
+        assert!(!waits_for_the_user(&Error::SecretsUnreadable {
+            sandbox: "home".into(),
+            service: "gateway".into(),
+            why: "the bus does not answer".into(),
         }));
         assert!(!waits_for_the_user(&Error::Session {
             what: "anything else".into()
