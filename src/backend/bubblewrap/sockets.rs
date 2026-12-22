@@ -4,21 +4,39 @@
 //! each one.
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::ffi::OsStr;
+use std::io;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+
+use crate::backend::WrapError;
 
 /// The table of this process's network namespace: the host's, for enclos.
 pub const HOST_TABLE: &str = "/proc/net/unix";
 
 /// The files the host's sockets that take clients are bound to, as
-/// [`HOST_TABLE`] lists them now; none where it cannot be read, as on macOS.
-pub fn host_paths() -> Vec<PathBuf> {
-    std::fs::read_to_string(HOST_TABLE)
-        .map(|table| paths_in(&table))
-        .unwrap_or_default()
+/// [`HOST_TABLE`] lists them now. A table that cannot be read refuses the
+/// launch, as a path that cannot be looked at does: its sockets could not be
+/// hidden. A system with no such table, as macOS, runs no bubblewrap: none.
+pub fn host_paths() -> Result<Vec<PathBuf>, WrapError> {
+    match cfg!(target_os = "linux") {
+        true => paths_of(Path::new(HOST_TABLE)),
+        false => Ok(Vec::new()),
+    }
+}
+
+fn paths_of(table: &Path) -> Result<Vec<PathBuf>, WrapError> {
+    let read: io::Result<Vec<u8>> = std::fs::read(table);
+    read.map(|text| paths_in(&text)).map_err(|e| {
+        WrapError(format!(
+            "cannot read {}, so the host's sockets in your home cannot be hidden: {e}",
+            table.display()
+        ))
+    })
 }
 
 /// The files the sockets of `table` that take clients are bound to.
-pub fn paths_in(table: &str) -> Vec<PathBuf> {
+pub fn paths_in(table: &(impl AsRef<[u8]> + ?Sized)) -> Vec<PathBuf> {
     listening(table)
         .into_iter()
         .filter_map(|socket| match socket.address {
@@ -70,17 +88,22 @@ pub struct Socket {
 /// bound, each address once. A line that does not read is left out, as is
 /// a socket bound to no address: what reads the table only looks for
 /// sockets to probe.
-pub fn listening(table: &str) -> Vec<Socket> {
+///
+/// Read as bytes: a socket's path may be no UTF-8, and one such name, which
+/// any program can make, must not hide the others.
+pub fn listening(table: &(impl AsRef<[u8]> + ?Sized)) -> Vec<Socket> {
     let mut found = BTreeSet::new();
-    for line in table.lines().skip(1) {
+    let number = |field: &[u8]| {
+        std::str::from_utf8(field)
+            .ok()
+            .and_then(|digits| u32::from_str_radix(digits, 16).ok())
+    };
+    for line in table.as_ref().split(|b| *b == b'\n').skip(1) {
         let Some((fields, address)) = fields_and_address(line) else {
             continue;
         };
         let [_, _, _, flags, kind, _, _] = fields;
-        let (Ok(flags), Ok(kind)) = (
-            u32::from_str_radix(flags, 16),
-            u32::from_str_radix(kind, 16),
-        ) else {
+        let (Some(flags), Some(kind)) = (number(flags), number(kind)) else {
             continue;
         };
         let takes_clients = match kind {
@@ -91,9 +114,9 @@ pub fn listening(table: &str) -> Vec<Socket> {
         if !takes_clients || address.is_empty() {
             continue;
         }
-        let address = match address.strip_prefix('@') {
-            Some(name) => Address::Abstract(name.to_owned()),
-            None => Address::Path(PathBuf::from(address)),
+        let address = match address.strip_prefix(b"@") {
+            Some(name) => Address::Abstract(String::from_utf8_lossy(name).into_owned()),
+            None => Address::Path(PathBuf::from(OsStr::from_bytes(address))),
         };
         found.insert(Socket { address, kind });
     }
@@ -106,19 +129,22 @@ pub fn listening(table: &str) -> Vec<Socket> {
 
 /// A line's seven fields (`Num RefCount Protocol Flags Type St Inode`) and
 /// what follows them, the address, which may hold spaces.
-fn fields_and_address(line: &str) -> Option<([&str; 7], &str)> {
+fn fields_and_address(line: &[u8]) -> Option<([&[u8]; 7], &[u8])> {
     let mut rest = line;
-    let mut fields = [""; 7];
+    let mut fields = [&b""[..]; 7];
     for field in &mut fields {
-        rest = rest.trim_start();
-        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        rest = rest.trim_ascii_start();
+        let end = rest
+            .iter()
+            .position(u8::is_ascii_whitespace)
+            .unwrap_or(rest.len());
         if end == 0 {
             return None;
         }
         *field = &rest[..end];
         rest = &rest[end..];
     }
-    Some((fields, rest.trim()))
+    Some((fields, rest.trim_ascii()))
 }
 
 /// Whether `socket` takes a connection from this process now: it connects
@@ -207,6 +233,36 @@ mod tests {
         ]
         .concat();
         assert_eq!(listening(&table), [path("/run/b", STREAM)]);
+    }
+
+    #[test]
+    fn a_table_that_cannot_be_read_refuses_the_launch() {
+        let folder = tempfile::tempdir().unwrap();
+        let table = folder.path().join("unix");
+        let told = paths_of(&table).unwrap_err().to_string();
+        assert!(told.contains("cannot be hidden"), "{told}");
+        std::fs::write(&table, HEADER).unwrap();
+        assert_eq!(paths_of(&table).unwrap(), Vec::<PathBuf>::new());
+    }
+
+    /// Any program of the host can bind such a name.
+    #[test]
+    fn a_path_that_is_not_utf_8_hides_no_socket() {
+        let mut table = HEADER.as_bytes().to_vec();
+        table.extend(
+            line("00010000", "0001", "01", 1, "/home/a/")
+                .trim_end()
+                .bytes(),
+        );
+        table.extend(b"\xff.sock\n");
+        table.extend(line("00010000", "0001", "01", 2, "/run/b").bytes());
+        assert_eq!(
+            paths_in(&table),
+            [
+                PathBuf::from(OsStr::from_bytes(b"/home/a/\xff.sock")),
+                PathBuf::from("/run/b")
+            ]
+        );
     }
 
     #[test]
