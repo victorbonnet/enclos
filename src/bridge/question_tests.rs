@@ -124,7 +124,7 @@ fn phone(hub: &Hub, store: &Store, id: &str, person: &str) -> (Device, Receiver<
     hub.devices
         .lock()
         .unwrap()
-        .insert(id.into(), (person.into(), tx, 0));
+        .insert(id.into(), (person.into(), tx.into(), 0));
     (device, rx)
 }
 
@@ -4937,7 +4937,7 @@ fn pending_ordinary_question_visibility_enforces_audience_across_live_publish_pu
     let (guest_tx, guest_rx) = std::sync::mpsc::channel();
     hub.devices.lock().unwrap().insert(
         guest_device.id.clone(),
-        ("guest@example.com".into(), guest_tx, 1),
+        ("guest@example.com".into(), guest_tx.into(), 1),
     );
     hub.open_item_devices
         .lock()
@@ -5226,7 +5226,7 @@ fn pending_ordinary_question_visibility_enforces_audience_across_live_publish_pu
     hub.devices
         .lock()
         .unwrap()
-        .insert(host_device.id.clone(), (OWNER.into(), broken_tx, 99));
+        .insert(host_device.id.clone(), (OWNER.into(), broken_tx.into(), 99));
     let stored_broken = broken_store.question(&broken_q.id).unwrap().unwrap();
     let broken_msg = broken_store.since(OWNER, 0).unwrap().pop();
     assert!(broken_msg.is_some());
@@ -5540,7 +5540,7 @@ fn withheld_pending_question_does_not_replay_later_history_on_each_live_message(
     hub.devices
         .lock()
         .unwrap()
-        .insert(guest_device.id.clone(), (guest.into(), outbox_tx, 1));
+        .insert(guest_device.id.clone(), (guest.into(), outbox_tx.into(), 1));
     let bridge_key = generate_keypair().unwrap();
     let device_key = generate_keypair().unwrap();
     let mut initiator = Initiator::new(&device_key.private, &bridge_key.public).unwrap();

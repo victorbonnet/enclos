@@ -1330,7 +1330,7 @@ mod tests {
         hub.devices
             .lock()
             .unwrap()
-            .insert(phone.id.clone(), (OWNER.into(), tx, 1));
+            .insert(phone.id.clone(), (OWNER.into(), tx.into(), 1));
         (dir, hub, store, phone, rx)
     }
 
@@ -1596,13 +1596,13 @@ mod tests {
         hub.devices
             .lock()
             .unwrap()
-            .insert("guest-device".into(), (GUEST.into(), guest, 1));
+            .insert("guest-device".into(), (GUEST.into(), guest.into(), 1));
         assert!(check());
         let (own, _own_frames) = channel();
         hub.devices
             .lock()
             .unwrap()
-            .insert(phone.id.clone(), (OWNER.into(), own, 1));
+            .insert(phone.id.clone(), (OWNER.into(), own.into(), 1));
         assert!(!check());
         hub.devices.lock().unwrap().remove(&phone.id);
         assert!(check());
@@ -1734,7 +1734,7 @@ mod tests {
                 hub.devices
                     .lock()
                     .unwrap()
-                    .insert(id.clone(), (OWNER.into(), own.clone(), 1));
+                    .insert(id.clone(), (OWNER.into(), own.clone().into(), 1));
             }
         }));
         assert!(!check(), "the person connected before the check finished");
@@ -2346,7 +2346,7 @@ mod tests {
         hub.devices
             .lock()
             .unwrap()
-            .insert(phone.id.clone(), (OWNER.into(), connected, 1));
+            .insert(phone.id.clone(), (OWNER.into(), connected.into(), 1));
         assert!(!current());
         let mut another = task("present");
         another.decision_owner = Some(DecisionOwner::Person);
@@ -4662,10 +4662,10 @@ mod tests {
         store.add_device(&second).unwrap();
         {
             let mut devices = hub.devices.lock().unwrap();
-            devices.insert(guest.id.clone(), (GUEST.into(), guest_tx, 2));
+            devices.insert(guest.id.clone(), (GUEST.into(), guest_tx.into(), 2));
             // Connected, and unpaired since.
-            devices.insert("gone-phone".into(), (OWNER.into(), unpaired_tx, 3));
-            devices.insert(second.id.clone(), (OWNER.into(), second_tx, 4));
+            devices.insert("gone-phone".into(), (OWNER.into(), unpaired_tx.into(), 3));
+            devices.insert(second.id.clone(), (OWNER.into(), second_tx.into(), 4));
         }
         let _plugin = reported(&hub, &rx);
         assert!(matches!(next(&second_rx), ToDevice::HeldTask { .. }));
@@ -4683,7 +4683,7 @@ mod tests {
         hub.devices
             .lock()
             .unwrap()
-            .insert(second.id.clone(), (OWNER.into(), second_tx, 2));
+            .insert(second.id.clone(), (OWNER.into(), second_tx.into(), 2));
         hub.held_task_resume(
             &store,
             &phone,
@@ -5019,7 +5019,7 @@ mod tests {
         hub.devices
             .lock()
             .unwrap()
-            .insert("b-phone".into(), (NEW_OWNER.into(), tx, 9));
+            .insert("b-phone".into(), (NEW_OWNER.into(), tx.into(), 9));
         rx
     }
 
@@ -5614,7 +5614,7 @@ mod tests {
         hub.devices
             .lock()
             .unwrap()
-            .insert(phone.id.clone(), (OWNER.into(), tx, 2));
+            .insert(phone.id.clone(), (OWNER.into(), tx.into(), 2));
         assert!(drain(&back, 300).is_empty(), "nothing on its own");
         hub.held_task_resume(
             &store,

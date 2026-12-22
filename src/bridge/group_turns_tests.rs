@@ -222,7 +222,7 @@ fn a_group_is_two_to_six_known_agents_of_one_sandbox_each_once() {
     hub.devices
         .lock()
         .unwrap()
-        .insert("d-1".into(), (ALICE.into(), alice, 1));
+        .insert("d-1".into(), (ALICE.into(), alice.into(), 1));
     assert_eq!(
         new_group(&hub, &store, ALICE, "g-1", &two, None),
         Ok(Ok(()))

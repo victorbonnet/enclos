@@ -54,6 +54,8 @@ mod incoming;
 mod models;
 #[path = "open_items.rs"]
 mod open_items;
+#[path = "outbox.rs"]
+mod outbox;
 #[path = "policy.rs"]
 mod policy;
 #[path = "questions.rs"]
@@ -104,6 +106,7 @@ use tungstenite::handshake::server::{Request, Response};
 use tungstenite::protocol::WebSocketConfig;
 use tungstenite::{Message, WebSocket};
 
+use self::outbox::Outbox;
 use super::groups::{
     Discussion, Ended, MAX_MEMBERS, MAX_ROUNDS, MIN_MEMBERS, Said, TURN_TIMEOUT, prompt, turn_id,
 };
@@ -458,7 +461,7 @@ struct Hub {
 
 /// Where a connected device's messages go: the person it speaks for, its
 /// session's outbox, and that connection's number.
-type Route = (String, Sender<ToDevice>, u64);
+type Route = (String, Outbox, u64);
 
 /// Authenticated `(noise_key, device_key, generation)` for a connected device.
 type DeviceKeys = (Vec<u8>, Vec<u8>, u64);
@@ -1421,7 +1424,7 @@ impl Hub {
     /// `agents.list` whether the agent is served now or not): an agent's
     /// commands, and their end when it is gone.
     fn deliver_about(&self, agent: &str, message: ToDevice) {
-        let devices: Vec<(String, Sender<ToDevice>)> = self
+        let devices: Vec<(String, Outbox)> = self
             .devices
             .lock()
             .unwrap_or_else(crate::bridge::poisoned)
@@ -4103,7 +4106,13 @@ fn connection(
     let _ = store.device_seen(&device.id);
     let _ = store.log(Some(&device.id), Some(&person), "connected", None);
     hub.ensure_homes(&store);
-    let (sender, outbox) = channel();
+    let connection = link
+        .socket
+        .get_ref()
+        .try_clone()
+        .map_err(|e| format!("cannot keep the device's connection at hand: {e}"))?;
+    let (sender, outbox) = Outbox::of(connection, outbox::CAPACITY);
+    let queue = sender.clone();
     link.scoped_approvals = device_capabilities.contains(&Capability::RuntimeApprovalScopes);
     link.task_events = device_capabilities.contains(&Capability::TaskEvents);
     link.pause_state = device_capabilities.contains(&Capability::Pause);
@@ -4144,6 +4153,10 @@ fn connection(
         Some(this),
         &outbox,
     );
+    let ended = match queue.overfull() {
+        true => Err(outbox::OVERFULL.to_owned()),
+        false => ended,
+    };
     {
         // Only this connection's route: the device may have connected again
         let mut devices = hub.devices.lock().unwrap_or_else(crate::bridge::poisoned);
@@ -8980,6 +8993,59 @@ printf '%s\n' '{"sandbox":"lab","runtime":"hermes","installed":true,"login":"enc
             .socket
             .send(Message::Binary(vec![0; MAX_NOISE_MESSAGE + 1].into()));
         assert_eq!(device.receive(), None);
+    }
+
+    /// A device that stops reading, while the bridge writes for it: its
+    /// connection ends, and what the store holds comes with its next sync.
+    #[test]
+    fn a_device_with_too_much_waiting_is_disconnected_and_syncs_again() {
+        let folder = tempfile::tempdir().unwrap();
+        let bridge = bridge(folder.path());
+        let phone = paired(&bridge, "n-pixel");
+        let (_stuck, first) = connect(&bridge, &phone);
+        assert!(matches!(first, Some(ToDevice::Authenticated { .. })));
+        let route = || bridge.hub.devices.lock().unwrap().contains_key(&phone.id);
+        assert!(eventually(route));
+        let store = Store::open(&bridge.store).unwrap();
+        store.conversation("c-1", "lab", "main", PERSON).unwrap();
+        store
+            .add(
+                "m-1",
+                "c-1",
+                &super::super::store::From::Agent,
+                "kept",
+                "reply",
+            )
+            .unwrap();
+        let large = ToDevice::Error(ErrorBody {
+            of: None,
+            code: ErrorCode::Internal,
+            message: "x".repeat(16 * 1024),
+        });
+        // Past what the sockets hold and the outbox keeps
+        for _ in 0..outbox::CAPACITY * 3 {
+            if !route() {
+                break;
+            }
+            bridge.hub.deliver_device(&phone.id, large.clone());
+        }
+        assert!(eventually(|| !route()));
+        assert!(eventually(|| store.log_lines(20).unwrap().iter().any(
+            |l| { l.event == "disconnected" && l.reason.as_deref() == Some(outbox::OVERFULL) }
+        )));
+        let (mut again, first) = connect(&bridge, &phone);
+        assert!(matches!(first, Some(ToDevice::Authenticated { .. })));
+        again.send(
+            "s-1",
+            FromDevice::Sync {
+                since: 0,
+                open_items: false,
+            },
+        );
+        assert!(
+            std::iter::from_fn(|| again.receive())
+                .any(|body| matches!(body, ToDevice::Message(m) if m.text == "kept"))
+        );
     }
 
     #[test]
