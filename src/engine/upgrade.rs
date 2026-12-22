@@ -99,8 +99,16 @@ impl Engine {
         }
         if running.services.contains(&bridge) {
             running.bridge = Some(self.bridge_start_command());
-        } else if let Ok(Some(said)) = self.bridge_running() {
-            running.others.push(said);
+        } else {
+            match self.bridge_running() {
+                Ok(Some(said)) => running.others.push(said),
+                Ok(None) => {}
+                // Held with nothing readable in it, or not to be opened or
+                // locked: a bridge may run.
+                Err(e) => running.others.push(format!(
+                    "perhaps a bridge: enclos cannot tell whether one runs ({e})"
+                )),
+            }
         }
         for name in self.proxies_answering() {
             if !running.services.contains(&self.label(&name, Unit::Proxy)?) {

@@ -402,7 +402,17 @@ impl Engine {
         }
         // The top folders hold the lock and the audit log, so they come first.
         self.layout.create_roots()?;
-        let report = self.write(by, "init", None, InitReport::summary, |lock| {
+        let lock = self.state.lock()?;
+        // Looked at again under the lock, just before the upgrade: a service
+        // may have started since. Not one snapshot with the upgrade: the
+        // service manager can still start one after this look.
+        if confirm == Confirm::Ask
+            && let Some((schema, running)) = self.running_at_upgrade()?
+        {
+            return Err(self.upgrade_refused(schema, &running));
+        }
+        let summary = |report: &InitReport| Outcome::ok(report.summary());
+        let report = self.write_holding(lock, by, "init", None, summary, |lock| {
             self.layout.create_dirs()?;
             let migration = self.state.migrate(lock)?;
             let (default_backend, unavailable) = self.probe_backends();
