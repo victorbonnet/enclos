@@ -167,8 +167,8 @@ fn next(told: i64, at: i64) -> i64 {
 }
 
 /// The kind of a preview about no single item (`docs/protocol.md`,
-/// Notifications).
-const NEEDS_YOU: &str = "needs_you";
+/// Notifications), and the topic it goes under.
+const NEEDS_YOU: &str = crate::bridge::push::NEEDS_YOU;
 
 /// A preview of `kind`. An app that does not read `kind` shows it as a
 /// message of `conversation` from `agent`, so it always names both.

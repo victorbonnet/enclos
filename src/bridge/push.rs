@@ -608,6 +608,8 @@ pub struct Job {
     /// ordinary message: whether it still does and none of their devices has
     /// connected, asked just before each attempt. Such a push is never
     /// dropped for a newer one, and is tried again after a transient failure.
+    /// It goes under the `needs_you` topic when a newer push of its
+    /// conversation went first ([`readdress`]).
     pub decision_is_current: Option<Box<dyn Fn() -> bool + Send>>,
 }
 
@@ -700,6 +702,56 @@ fn batch(jobs: impl IntoIterator<Item = Job>) -> Vec<Job> {
     kept
 }
 
+/// The topic of needs-you pushes about no single conversation, which no
+/// phone has as a conversation (`docs/protocol.md`, Needs-you pushes).
+pub(super) const NEEDS_YOU: &str = "needs_you";
+
+/// The newest `seq` handed to the push service for each device and
+/// conversation its previews named, whether or not it was confirmed.
+type Pushed = HashMap<(String, String), i64>;
+
+/// Whether a needs-you preview of `kind` names the item's own conversation,
+/// and its `seq` that of a message there (`docs/protocol.md`, Needs-you
+/// pushes).
+fn in_conversation(kind: &str) -> bool {
+    use enclos_protocol::open_items::OpenItemKind;
+    [
+        OpenItemKind::Question,
+        OpenItemKind::RuntimeApproval,
+        OpenItemKind::HeldTask,
+    ]
+    .iter()
+    .any(|item| item.as_str() == kind)
+}
+
+/// An app drops a push whose `seq` is not newer than one it showed in the
+/// same conversation. A needs-you push about an item of a conversation its
+/// device has since been pushed a newer message of (it waited for a retry,
+/// or is made again) would be dropped so: it goes under the `needs_you`
+/// topic instead, numbered by the time, after every push of that topic to
+/// the device. A push with no newer one, or a topic's, is left as it is.
+fn readdress(job: &mut Job, pushed: &Pushed, now: i64) {
+    if job.decision_is_current.is_none() {
+        return;
+    }
+    let Ok(mut preview) = serde_json::from_slice::<serde_json::Value>(&job.preview) else {
+        return;
+    };
+    let (Some(kind), Some(conversation)) =
+        (preview["kind"].as_str(), preview["conversation"].as_str())
+    else {
+        return;
+    };
+    let pushed_after =
+        |conversation: &str| pushed.get(&(job.device.clone(), conversation.to_owned()));
+    if !in_conversation(kind) || pushed_after(conversation).is_none_or(|seq| *seq <= job.seq) {
+        return;
+    }
+    job.seq = pushed_after(NEEDS_YOU).map_or(now, |seq| now.max(seq + 1));
+    preview["conversation"] = NEEDS_YOU.into();
+    job.preview = preview.to_string().into_bytes();
+}
+
 /// A push to try again at `at`, after `failures` transient failures.
 struct Retry {
     at: Instant,
@@ -717,6 +769,7 @@ fn work(
     retry_after: &[Duration],
 ) {
     let mut later: Vec<Retry> = Vec::new();
+    let mut pushed = Pushed::new();
     loop {
         let first = match later.iter().map(|retry| retry.at).min() {
             None => waiting.recv().map(Some).map_err(|_| ()),
@@ -734,10 +787,20 @@ fn work(
         let due = later
             .extract_if(.., |retry| retry.at <= now)
             .map(|retry| (retry.failures, retry.job));
-        for (failures, job) in fresh.chain(due).collect::<Vec<_>>() {
+        for (failures, mut job) in fresh.chain(due).collect::<Vec<_>>() {
+            readdress(&mut job, &pushed, super::store::now());
             let outcome = attempt(&job, service.as_mut(), host, store);
             if let Some(outcome) = &outcome {
                 record(store, &job, outcome);
+            }
+            // One that was not confirmed may have reached the device all the same.
+            if matches!(outcome, Some(Outcome::Sent | Outcome::Unavailable(_)))
+                && let Some(conversation) = job.conversation()
+            {
+                let newest = pushed
+                    .entry((job.device.clone(), conversation))
+                    .or_default();
+                *newest = (*newest).max(job.seq);
             }
             if matches!(outcome, Some(Outcome::Unavailable(_)))
                 && job.decision_is_current.is_some()

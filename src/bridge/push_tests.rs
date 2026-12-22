@@ -490,6 +490,272 @@ fn a_push_no_longer_needed_is_not_tried_again() {
     assert_eq!(tried(vec![asking(1, once)], vec![busy()], 1), [1]);
 }
 
+/// The Android app's handling of a push, as enclos-app has it
+/// (`android/app/src/main/kotlin/io/github/victorbonnet/enclos/Push.kt`:
+/// `Push.preview`, `Push.decide`, `Push.seen`; `PushService.kt`:
+/// `Notifier.received`). It opens the preview under the push's own `host`
+/// and `seq`; shows a `held_decision_reminder` whatever its `seq`; drops a
+/// preview without `agent` or `conversation`; otherwise drops a `seq` not
+/// newer than the last it showed in the preview's conversation, and keeps
+/// each it shows as that conversation's last. A synthetic stand-in, written
+/// from that code: no app build, phone or FCM is involved.
+#[derive(Default)]
+struct App {
+    last_shown: HashMap<String, i64>,
+    /// What it showed: conversation, `seq`, text.
+    shown: Vec<(String, i64, String)>,
+}
+
+impl App {
+    /// Whether it shows `payload`.
+    fn receive(&mut self, payload: &Payload) -> bool {
+        let sealed = URL_SAFE_NO_PAD.decode(&payload.preview).unwrap();
+        let fields = PushFields {
+            host: &payload.host,
+            seq: payload.seq,
+        };
+        let plain = open(&test_push_key(), &fields, &sealed).expect("opens under its own seq");
+        let preview: serde_json::Value = serde_json::from_slice(&plain).unwrap();
+        let text = preview["text"].as_str().unwrap_or_default().to_owned();
+        if preview["kind"] == "held_decision_reminder" {
+            self.shown.push((String::new(), payload.seq, text));
+            return true;
+        }
+        let nonempty = |field: &str| preview[field].as_str().filter(|s| !s.is_empty());
+        let (Some(_), Some(conversation)) = (nonempty("agent"), nonempty("conversation")) else {
+            return false;
+        };
+        if self
+            .last_shown
+            .get(conversation)
+            .is_some_and(|last| payload.seq <= *last)
+        {
+            return false;
+        }
+        self.last_shown.insert(conversation.to_owned(), payload.seq);
+        self.shown
+            .push((conversation.to_owned(), payload.seq, text));
+        true
+    }
+}
+
+/// A push service that answers from a list, then `Sent`, and keeps each
+/// payload it was given.
+struct Recorder {
+    answers: Vec<Outcome>,
+    given: Arc<Mutex<Vec<Payload>>>,
+}
+
+impl PushService for Recorder {
+    fn send(&mut self, _token: &str, payload: &Payload) -> Option<Outcome> {
+        self.given.lock().unwrap().push(payload.clone());
+        Some(if self.answers.is_empty() {
+            Outcome::Sent
+        } else {
+            self.answers.remove(0)
+        })
+    }
+}
+
+fn preview(kind: &str, conversation: &str, text: &str) -> Vec<u8> {
+    serde_json::json!({"kind": kind, "agent": "lab/main", "conversation": conversation, "text": text})
+        .to_string()
+        .into_bytes()
+}
+
+fn question(seq: i64, current: impl Fn() -> bool + Send + 'static) -> Job {
+    Job {
+        preview: preview("question", "c-1", "Needs you: deploy now?"),
+        ..asking(seq, current)
+    }
+}
+
+fn message(seq: i64) -> Job {
+    Job {
+        preview: preview("message", "c-1", "build done"),
+        ..job("d-1", seq)
+    }
+}
+
+/// Runs a worker that answers `answers` and retries after 200 ms, handing
+/// it each of `steps` once `after` payloads were given; what it was given.
+fn given(steps: Vec<(usize, Job)>, answers: Vec<Outcome>) -> Vec<Payload> {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("app.db");
+    let store = Store::open(&path).unwrap();
+    store.add_device(&device("d-1")).unwrap();
+    store.add_device(&device("d-2")).unwrap();
+    let given = Arc::new(Mutex::new(Vec::new()));
+    let service = Box::new(Recorder {
+        answers,
+        given: Arc::clone(&given),
+    });
+    let (sender, receiver) = channel();
+    let worker = std::thread::spawn(move || {
+        work(
+            receiver,
+            service,
+            "mac",
+            &path,
+            &[Duration::from_millis(200); 2],
+        )
+    });
+    for (after, job) in steps {
+        assert!(eventually(|| given.lock().unwrap().len() >= after));
+        sender.send(job).unwrap();
+    }
+    std::thread::sleep(Duration::from_millis(600));
+    drop(sender);
+    worker.join().unwrap();
+    given.lock().unwrap().clone()
+}
+
+#[test]
+fn a_decision_retried_after_a_newer_message_of_its_conversation_is_still_shown() {
+    let started = crate::bridge::store::now();
+    // The question's push fails in passing; a newer message of its
+    // conversation goes through before it is tried again; that message is
+    // then pushed once more.
+    let given = given(
+        vec![
+            (0, question(10, || true)),
+            (1, message(11)),
+            (3, message(11)),
+        ],
+        vec![busy()],
+    );
+    assert_eq!(given.len(), 4, "{given:?}");
+    let (failed, newer, retried, repeated) = (&given[0], &given[1], &given[2], &given[3]);
+    assert_eq!((failed.seq, newer.seq, repeated.seq), (10, 11, 11));
+
+    let mut app = App::default();
+    // FCM delivered nothing of the failed attempt.
+    assert!(app.receive(newer), "the newer ordinary message is shown");
+    // As it was, the retry would have been dropped as already seen.
+    assert!(
+        !App {
+            last_shown: app.last_shown.clone(),
+            shown: Vec::new()
+        }
+        .receive(failed)
+    );
+    assert!(app.receive(retried), "the decision's retry is shown");
+    assert!(!app.receive(repeated), "the repeated message is not");
+    assert_eq!(
+        app.shown,
+        [
+            ("c-1".to_owned(), 11, "build done".to_owned()),
+            (
+                "needs_you".to_owned(),
+                retried.seq,
+                "Needs you: deploy now?".to_owned()
+            ),
+        ]
+    );
+    assert!(retried.seq >= started, "{}", retried.seq);
+    // The message's conversation is left to its messages.
+    assert_eq!(app.last_shown["c-1"], 11);
+}
+
+#[test]
+fn a_decision_retried_with_nothing_newer_keeps_its_conversation_and_is_shown_once() {
+    let given = given(vec![(0, question(10, || true))], vec![busy()]);
+    assert_eq!(
+        given.iter().map(|p| p.seq).collect::<Vec<_>>(),
+        [10, 10],
+        "the same push, tried again"
+    );
+    // Its first attempt was not confirmed, yet reached the phone.
+    let mut app = App::default();
+    assert!(app.receive(&given[0]));
+    assert!(!app.receive(&given[1]));
+    assert_eq!(app.last_shown["c-1"], 10);
+}
+
+#[test]
+fn a_decision_retry_still_checks_it_is_current_and_paired() {
+    // No longer current by its retry: not sent, however readdressed.
+    let asked = std::sync::atomic::AtomicBool::new(false);
+    let once = move || !asked.swap(true, Ordering::Relaxed);
+    let given = given(
+        vec![(0, question(10, once)), (1, message(11))],
+        vec![busy()],
+    );
+    assert_eq!(given.iter().map(|p| p.seq).collect::<Vec<_>>(), [10, 11]);
+    // For a device unpaired meanwhile: nothing.
+    let gone = Job {
+        device: "d-9".to_owned(),
+        token: "token-d-9".to_owned(),
+        ..question(12, || true)
+    };
+    assert!(self::given(vec![(0, gone)], Vec::new()).is_empty());
+}
+
+#[test]
+fn only_a_needs_you_push_about_an_item_of_a_conversation_is_readdressed() {
+    let now = 1_800_000_000;
+    let pushed: Pushed = [
+        (("d-1".to_owned(), "c-1".to_owned()), 11),
+        (("d-2".to_owned(), "c-2".to_owned()), 50),
+    ]
+    .into();
+    let after = |mut job: Job| {
+        readdress(&mut job, &pushed, now);
+        let preview: serde_json::Value = serde_json::from_slice(&job.preview).unwrap();
+        (
+            job.seq,
+            preview["conversation"].as_str().unwrap_or("").to_owned(),
+        )
+    };
+    let moved = (now, "needs_you".to_owned());
+    let kept = |seq| (seq, "c-1".to_owned());
+    for kind in ["question", "runtime_approval", "held_task"] {
+        let job = Job {
+            preview: preview(kind, "c-1", "Needs you: x"),
+            ..asking(10, || true)
+        };
+        assert_eq!(after(job), moved, "{kind}");
+    }
+    // Not newer than itself, or another device's.
+    assert_eq!(after(question(11, || true)), kept(11));
+    assert_eq!(
+        after(Job {
+            device: "d-2".to_owned(),
+            ..question(10, || true)
+        }),
+        kept(10)
+    );
+    // An ordinary message, and a topic's preview, are left as they are.
+    assert_eq!(
+        after(Job {
+            seq: 10,
+            ..message(11)
+        }),
+        kept(10)
+    );
+    for kind in ["needs_you", "policy_request"] {
+        let job = Job {
+            preview: preview(kind, "c-1", "Needs you: x"),
+            ..asking(10, || true)
+        };
+        assert_eq!(after(job), kept(10), "{kind}");
+    }
+    let reminder = Job {
+        preview: br#"{"kind":"held_decision_reminder","text":"A decision is waiting."}"#.to_vec(),
+        ..asking(10, || true)
+    };
+    assert_eq!(after(reminder).0, 10);
+    // Numbered after every push of the topic to the device.
+    let topic: Pushed = [
+        (("d-1".to_owned(), "c-1".to_owned()), 11),
+        (("d-1".to_owned(), "needs_you".to_owned()), now + 5),
+    ]
+    .into();
+    let mut job = question(10, || true);
+    readdress(&mut job, &topic, now);
+    assert_eq!(job.seq, now + 6);
+}
+
 fn device(id: &str) -> Device {
     Device {
         id: id.to_owned(),

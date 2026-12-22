@@ -505,6 +505,8 @@ Resolving or dismissing an item ends its pushes. A team's hold, one of unknown o
 
 A needs-you push that fails in passing (Google unreachable, 429 or 5xx) is tried again after 1, 2, 4, 8 and 15 minutes, about 30 in all, while its item is still open and none of the person's devices has connected. Other pushes do not wait for it. One FCM refuses, and an ordinary message, is not tried again.
 
+An app drops a `seq` not newer than one it showed in the same conversation. So when a question's, a runtime approval's or a held task's push is about to go to a device the running bridge has since sent a newer push of that conversation (a message pushed while it waited to be tried again, say), it goes under `conversation` `needs_you` instead, with the same `kind`, `agent` and `text`, and as `seq` the time in seconds, after any earlier push of that topic to the device. Tried again from there, it keeps that `seq`. A bridge that restarts knows of no earlier push.
+
 The bridge keeps what became of the last push to each device. When FCM no longer knows a token (`UNREGISTERED`), the bridge forgets it until the device gives a new one and logs `push token dropped`. When a push fails, `enclos app status` shows why for that device, until one goes through or the key is replaced or removed; the bridge logs `push failed` when the reason changes, and `push working` once one goes through again. Google's token endpoint refusing the key (400, 401 or 403) reads as a refused key; one that is unavailable (429, 5xx) says so, and nothing of the key.
 
 ## Message types
