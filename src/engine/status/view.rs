@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use serde::{Serialize, Serializer};
 
 use super::{Disk, Suggestion};
+use crate::disk_space::DiskSpace;
 use crate::engine::pause_state::{HostPauseRead, SandboxPauseRead};
 pub use crate::engine::releases::LatestRelease;
 use crate::model::Timestamp;
@@ -26,6 +27,8 @@ pub struct StatusView {
     /// `false`: some sandbox's walk did not see everything, or a sandbox is
     /// unlisted, so `bytes` is a lower bound.
     pub complete: bool,
+    /// What is free on the disk that holds the data folder.
+    pub disk_space: Fact<DiskSpace>,
     /// Days without use after which a sandbox is suggested for removal.
     pub idle_days: i64,
     /// Host-level pause state (or why it could not be read).

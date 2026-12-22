@@ -4050,12 +4050,20 @@ fn status_without_sandboxes_says_how_to_make_one_and_names_an_unknown_sandbox() 
     let home = Home::new();
     home.init(1);
     let out = home.run(&["status"]);
-    assert_eq!(
-        out.ok().stdout(),
-        "No sandboxes yet. Create one with `enclos sandbox create <name> --template minimal|assistant`.\n"
-    );
+    let shown = out.ok().stdout();
     let out = home.run(&["status", "--json"]);
     let json: serde_json::Value = serde_json::from_str(&out.ok().stdout()).unwrap();
+    let space = &json["disk_space"]["known"];
+    assert!(space["free"].is_u64() && space["total"].is_u64(), "{json}");
+    // Said first, on a host whose disk is low.
+    let none = "No sandboxes yet. Create one with `enclos sandbox create <name> --template minimal|assistant`.\n";
+    match space["low"].as_bool().unwrap() {
+        false => assert_eq!(shown, none),
+        true => assert!(
+            shown.starts_with("Low disk space: ") && shown.ends_with(none),
+            "{shown}"
+        ),
+    }
     assert_eq!(json["sandboxes"], serde_json::json!([]));
     assert_eq!(json["unlisted"], serde_json::json!([]));
     assert_eq!(json["suggestions"], serde_json::json!([]));
@@ -4981,6 +4989,10 @@ fn doctor_checks_the_backend_and_each_sandboxs_next_session() {
     );
     let (code, doctor) = home.json(&["doctor"]);
     assert_eq!(code, 0, "{doctor}");
+    assert!(
+        doctor["host"].to_string().contains("disk space"),
+        "{doctor}"
+    );
     let drift = &doctor["records"]["sandboxes"][0]["drift"][0];
     assert_eq!(drift["kind"], "edited", "{doctor}");
     assert!(

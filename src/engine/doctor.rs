@@ -41,7 +41,7 @@ pub struct Doctor {
     /// The host's systemd, where sessions run in scopes: on Linux.
     pub systemd: Option<Systemd>,
     /// What each backend, the service manager and the secret stores need
-    /// from this host, in that order.
+    /// from this host, in that order, then the disk's free space.
     pub host: Vec<HostCheck>,
     pub sandboxes: Sandboxes,
 }
@@ -303,6 +303,7 @@ impl Engine {
         let mut host: Vec<HostCheck> = self.backends.iter().flat_map(|b| b.host_checks()).collect();
         host.extend(self.services.host_checks());
         host.extend(self.secrets.host_checks());
+        host.push(crate::disk_space::check(self.layout.data()));
         Doctor {
             backends,
             systemd: self.scopes.as_ref().map(Scopes::systemd),

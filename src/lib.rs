@@ -14,6 +14,7 @@ pub mod backend;
 pub mod bridge;
 pub mod build;
 pub mod config;
+pub mod disk_space;
 pub mod engine;
 pub mod error;
 pub mod host;

@@ -7,8 +7,7 @@ use enclos::lifecycle::cgroup::{SYSTEMD_NEEDED, Systemd};
 
 use super::hanging;
 
-/// The host's section as text: nothing on a host with nothing to say, as on
-/// macOS.
+/// The host's section as text: nothing on a host with nothing to say.
 pub fn shown(systemd: Option<&Systemd>, checks: &[HostCheck]) -> String {
     if systemd.is_none() && checks.is_empty() {
         return String::new();
