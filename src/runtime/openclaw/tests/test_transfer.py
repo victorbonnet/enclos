@@ -4,6 +4,8 @@ import json
 from pathlib import Path
 import sqlite3
 import os
+import shutil
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -75,6 +77,92 @@ class TransferTests(unittest.TestCase):
                         entry = tarfile.TarInfo(name); entry.type = kind; entry.size = 1 if kind == tarfile.REGTYPE else 0; entry.linkname = '../../escape'
                         out.addfile(entry, io.BytesIO(b'x') if entry.size else None)
                     with self.assertRaises(ValueError): transfer.extract(p, dest)
+
+    def test_archive_bounds_and_startup_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp); archive = root / 'agent.tgz'
+            startup = ['.zshenv', '.zprofile', '.bash_login', '.gitconfig', '.config/fish/config.fish', '.config/git/config', '.ZLOGIN']
+            with tarfile.open(archive, 'w:gz') as out:
+                for name, data in [('manifest.json', b'{}'), ('home/.config/my-app/settings', b'kept')] + [('home/' + rel, b'x') for rel in startup]:
+                    entry = tarfile.TarInfo(name); entry.size = len(data); out.addfile(entry, io.BytesIO(data))
+            dest = root / 'dest'; dest.mkdir()
+            self.assertEqual(transfer.extract(archive, dest), {})
+            self.assertEqual((dest / 'home/.config/my-app/settings').read_text(), 'kept')
+            for rel in startup: self.assertFalse((dest / 'home' / rel).exists(), rel)
+            with mock.patch.object(transfer, 'MAX_ENTRIES', 3):
+                again = root / 'again'; again.mkdir()
+                with self.assertRaisesRegex(ValueError, 'too many files'): transfer.extract(archive, again)
+                data = root / 'data'; data.mkdir()
+                for i in range(4): (data / str(i)).touch()
+                with self.assertRaisesRegex(ValueError, 'too many files'): transfer.write_archive(data, root / 'out.tgz', 1024)
+                self.assertFalse((root / 'out.tgz').exists())
+
+    def test_startup_files_once_refused_on_import_are_dropped(self):
+        # A constructed archive in the openclaw-data-v1 layout with home-level
+        # startup files that import used to refuse. Exporters ordinarily left
+        # them out; this fixture is built for the test, not taken from one.
+        def archive_with(path, names):
+            with tarfile.open(path, 'w:gz') as out:
+                for name, data in [('manifest.json', b'{}')] + [('home/' + rel, b'x') for rel in names]:
+                    entry = tarfile.TarInfo(name); entry.size = len(data); out.addfile(entry, io.BytesIO(data))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp); startup = ['.bashrc', '.bash_profile', '.profile', '.zshrc']
+            archive_with(root / 'legacy.tgz', startup + ['project/notes'])
+            dest = root / 'dest'; dest.mkdir()
+            self.assertEqual(transfer.extract(root / 'legacy.tgz', dest), {})
+            for rel in startup: self.assertFalse((dest / 'home' / rel).exists(), rel)
+            self.assertEqual((dest / 'home/project/notes').read_text(), 'x')
+            # Runtime and control data in the home are still refused
+            for i, rel in enumerate(['.openclaw/openclaw.json', '.cache/x', 'bin/openclaw', '.enclos-app/x']):
+                with self.subTest(rel=rel):
+                    archive_with(root / f'{i}.tgz', [rel]); again = root / f'dest-{i}'; again.mkdir()
+                    with self.assertRaisesRegex(ValueError, 'runtime or control data'): transfer.extract(root / f'{i}.tgz', again)
+
+    def test_import_counts_the_folders_it_makes(self):
+        # Regular-file members alone: 2 files, unpacking to 4 folders as well
+        # (home, home/a, home/a/b, home/a/b/c).
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp); archive = root / 'agent.tgz'
+            with tarfile.open(archive, 'w:gz') as out:
+                for name, data in [('manifest.json', b'{}'), ('home/a/b/c/file', b'x')]:
+                    entry = tarfile.TarInfo(name); entry.size = len(data); out.addfile(entry, io.BytesIO(data))
+            home = root / 'home'; home.mkdir()
+            with mock.patch.object(transfer, 'MAX_ENTRIES', 5), self.assertRaisesRegex(ValueError, 'too many files and folders'):
+                transfer.restore(home, 'new-agent', archive, {})
+            self.assertEqual(list(home.iterdir()), [])
+            dest = root / 'dest'; dest.mkdir()
+            with mock.patch.object(transfer, 'MAX_ENTRIES', 6): transfer.extract(archive, dest)
+            self.assertEqual((dest / 'home/a/b/c/file').read_text(), 'x')
+
+    def test_export_counts_folders_as_import_does(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp); data = root / 'data'; (data / 'home/a/b').mkdir(parents=True)
+            (data / 'manifest.json').write_text('{}'); (data / 'home/a/b/file').write_text('x')
+            # 2 files and 3 folders (home, home/a, home/a/b)
+            with mock.patch.object(transfer, 'MAX_ENTRIES', 4), self.assertRaisesRegex(ValueError, 'too many files and folders'):
+                transfer.write_archive(data, root / 'out.tgz', 1024)
+            self.assertFalse((root / 'out.tgz').exists())
+            with mock.patch.object(transfer, 'MAX_ENTRIES', 5):
+                transfer.write_archive(data, root / 'out.tgz', 1024)
+                dest = root / 'dest'; dest.mkdir(); transfer.extract(root / 'out.tgz', dest)
+            self.assertEqual((dest / 'home/a/b/file').read_text(), 'x')
+
+    def test_archive_export_and_import_run_on_python_3_9(self):
+        # Runs this file's archive, export and import tests, unchanged, on a
+        # Python 3.9 interpreter: ENCLOS_PYTHON39, else python3.9 on the PATH.
+        python = os.environ.get('ENCLOS_PYTHON39') or shutil.which('python3.9')
+        if not python: self.skipTest('no Python 3.9 interpreter (set ENCLOS_PYTHON39 or put python3.9 on the PATH)')
+        version = subprocess.run([python, '-I', '-c', 'import sys; print(*sys.version_info[:2], sep=".")'], capture_output=True, text=True, timeout=60)
+        self.assertEqual(version.stdout.strip(), '3.9', version.stderr)
+        names = ['test_archive_rejects_links_traversal_duplicates_and_runtime_control_files', 'test_archive_bounds_and_startup_files',
+                 'test_startup_files_once_refused_on_import_are_dropped', 'test_import_counts_the_folders_it_makes',
+                 'test_export_counts_folders_as_import_does', 'test_empty_workspace_and_dependency_lockfiles_survive_the_archive',
+                 'test_agent_settings_secret_survives_export_and_rebinds_as_a_reference']
+        command = [python, '-I', '-m', 'unittest', 'discover', '-s', str(Path(__file__).parent), '-p', Path(__file__).name]
+        for name in names: command += ['-k', name]
+        result = subprocess.run(command, capture_output=True, text=True, timeout=300)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f'Ran {len(names)} tests', result.stderr)
 
     def test_snapshot_identity_and_shared_config_never_replace_another_agent(self):
         with tempfile.TemporaryDirectory() as tmp:
