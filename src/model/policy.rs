@@ -71,6 +71,38 @@ impl Resources {
     pub fn is_unset(&self) -> bool {
         *self == Resources::default()
     }
+
+    /// Whether `to` limits nothing more than this does.
+    fn widens(&self, to: &Resources) -> bool {
+        fn raised<T: PartialOrd>(from: Option<T>, to: Option<T>) -> bool {
+            match (from, to) {
+                (_, None) => true,
+                (None, Some(_)) => false,
+                (Some(from), Some(to)) => to >= from,
+            }
+        }
+        use super::limits::{CpuShare, memory};
+        raised(self.open_files, to.open_files)
+            && raised(self.file_size, to.file_size)
+            && raised(self.cpu_seconds, to.cpu_seconds)
+            && (self.memory == to.memory
+                || match (&self.memory, &to.memory) {
+                    (_, None) => true,
+                    (Some(from), Some(to)) => {
+                        matches!((memory(from), memory(to)), (Ok(from), Ok(to)) if to >= from)
+                    }
+                    (None, Some(_)) => false,
+                })
+            && (self.cpu == to.cpu
+                || match (&self.cpu, &to.cpu) {
+                    (_, None) => true,
+                    (Some(from), Some(to)) => matches!(
+                        (from.parse::<CpuShare>(), to.parse::<CpuShare>()),
+                        (Ok(from), Ok(to)) if to >= from
+                    ),
+                    (None, Some(_)) => false,
+                })
+    }
 }
 
 /// A size in bytes, written `1048576` (a number or text), `512K`, `100M`
@@ -449,6 +481,40 @@ impl Policy {
             && self.agent_secrets == other.agent_secrets
             && self.resources == other.resources
     }
+
+    /// Whether going from this policy to `to` takes nothing away of what a
+    /// running session keeps from its start ([`Policy::same_at_launch`]).
+    /// What this cannot tell to be wider is taken for narrower.
+    pub fn widens_at_launch(&self, to: &Policy) -> bool {
+        let secrets = |from: &SecretGrants, to: &SecretGrants| {
+            from.iter().all(|(name, grant)| to.get(name) == Some(grant))
+        };
+        within(&self.fs.write, &to.fs.write)
+            && within(&to.fs.read_deny, &self.fs.read_deny)
+            && within(&to.fs.read_only, &self.fs.read_only)
+            && (to.net.listen || !self.net.listen)
+            && secrets(&self.secrets, &to.secrets)
+            && self.agent_secrets.iter().all(|(agent, grants)| {
+                to.agent_secrets
+                    .get(agent)
+                    .is_some_and(|now| secrets(grants, now))
+            })
+            && self.resources.widens(&to.resources)
+    }
+
+    /// [`Policy::widens_at_launch`], and no network access taken away.
+    pub fn only_widens(&self, to: &Policy) -> bool {
+        self.widens_at_launch(to)
+            && within(&self.net.allow, &to.net.allow)
+            && within(&self.net.private, &to.net.private)
+            && (self.net.mode == to.net.mode || to.net.mode == NetMode::Public)
+            && self.net.public_ports == to.net.public_ports
+            && self.net.log == to.net.log
+    }
+}
+
+fn within(some: &[String], all: &[String]) -> bool {
+    some.iter().all(|entry| all.contains(entry))
 }
 
 /// A sandbox's pending policy: a snapshot saved because the user declined
@@ -578,6 +644,54 @@ mod tests {
             .or_default()
             .insert("T".into(), grant);
         assert!(!old.same_at_launch(&agents));
+    }
+
+    #[test]
+    fn a_policy_only_widens_when_it_takes_nothing_away() {
+        let mut old = Policy::default();
+        old.fs.write = vec!["/a".into()];
+        old.fs.read_deny = vec!["/key".into(), "/other".into()];
+        old.net.allow = vec!["a.example.com".into()];
+        old.resources.memory = Some("2G".into());
+        let grant: crate::model::secret::SecretGrant = "secret:home/xy".parse().unwrap();
+        old.secrets.insert("T".into(), grant.clone());
+        let changed = |f: &dyn Fn(&mut Policy)| {
+            let mut to = old.clone();
+            f(&mut to);
+            to
+        };
+        let wider: [&dyn Fn(&mut Policy); 9] = [
+            &|_| {},
+            &|p| p.fs.write.push("/b".into()),
+            &|p| drop(p.fs.read_deny.pop()),
+            &|p| p.net.listen = true,
+            &|p| p.resources.memory = Some("3072M".into()),
+            &|p| p.resources.memory = None,
+            &|p| p.net.mode = NetMode::Public,
+            &|p| p.net.allow.push("b.example.com".into()),
+            &|p| drop(p.secrets.insert("U".into(), grant.clone())),
+        ];
+        for (i, f) in wider.iter().enumerate() {
+            assert!(old.only_widens(&changed(f)), "{i}");
+        }
+        let narrower: [&dyn Fn(&mut Policy); 10] = [
+            &|p| p.fs.write.clear(),
+            // Mixed: one path for another.
+            &|p| p.fs.write = vec!["/b".into()],
+            &|p| p.fs.read_deny.push("/more".into()),
+            &|p| p.fs.read_only.push("/a/rc".into()),
+            &|p| p.net.allow.clear(),
+            &|p| p.resources.memory = Some("1G".into()),
+            &|p| p.resources.cpu_seconds = Some(60),
+            &|p| p.resources.cpu = Some("1".into()),
+            &|p| p.secrets.clear(),
+            &|p| p.resources.memory = Some("unreadable".into()),
+        ];
+        for (i, f) in narrower.iter().enumerate() {
+            assert!(!old.only_widens(&changed(f)), "{i}");
+        }
+        assert!(!changed(&|p| p.net.listen = true).only_widens(&old));
+        assert!(!changed(&|p| p.net.mode = NetMode::Public).only_widens(&old));
     }
 
     #[test]

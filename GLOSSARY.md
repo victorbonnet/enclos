@@ -85,7 +85,7 @@ The policy snapshot every new session in a sandbox starts under.
 _Avoid_: current policy, live policy
 
 **Pending policy**:
-A policy snapshot saved for a sandbox because the user declined the restart it needs. It applies to nothing until the user applies it.
+A policy snapshot saved for a sandbox because the user declined the restart it needs, or because one approved from the phone waits for running work to end. It applies to nothing until the user applies it or that work ends.
 _Avoid_: draft, staged policy
 
 **Template**:

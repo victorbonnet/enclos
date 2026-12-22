@@ -505,7 +505,7 @@ fn print_show(v: &SandboxView, host_pause: &HostPauseRead) {
     }
     if let Some(p) = &v.pending {
         println!(
-            "  pending policy (snapshot {}), waiting for `enclos policy apply {}`, which restarts the sandbox into it; `enclos policy show {} --pending` shows it",
+            "  pending policy (snapshot {}), not in force; `enclos policy apply {}` restarts the sandbox into it now; `enclos policy show {}` says what it waits for",
             p.snapshot.short(),
             r.name,
             r.name

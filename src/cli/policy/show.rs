@@ -60,6 +60,9 @@ pub(super) fn show_json(view: &PolicyView, pending: bool) -> Result<Value> {
         "policy": policy_json(&snap.policy)?,
         "pending": view.pending.as_ref().map(|(p, pending)| {
             let mut shown = pending_json(p);
+            // When it applies by itself, at the latest; null when it waits
+            // for `policy apply`.
+            shown["applies_by"] = json!(view.waiting.as_ref().map(|w| w.until.to_string()));
             shown["changes"] = json!(enclos::engine::policy_differences(&snap.policy, &pending.policy));
             shown
         }),
@@ -111,17 +114,24 @@ pub(super) fn print_policy(view: &PolicyView, pending: bool) -> Result<()> {
     match &view.pending {
         Some((p, pending)) => {
             println!(
-                "\nPending (snapshot {}, by {}@{} at {}): saved while sessions ran under rules it changes, it waits for `enclos policy apply`:",
+                "\nPending (snapshot {}, by {}@{} at {}): {}:",
                 p.snapshot.short(),
                 p.by.user,
                 p.by.host,
                 p.at.strftime("%Y-%m-%d %H:%M:%S UTC"),
+                match &view.waiting {
+                    Some(waiting) => format!(
+                        "approved from the phone, it applies by itself once the agents' running work ends, at {} at the latest",
+                        waiting.until.strftime("%Y-%m-%d %H:%M UTC")
+                    ),
+                    None => "saved while sessions ran under rules it changes, it waits for `enclos policy apply`".to_owned(),
+                },
             );
             for change in enclos::engine::policy_differences(&snap.policy, &pending.policy) {
                 println!("  {change}");
             }
             println!(
-                "`enclos policy apply {0}` restarts the sandbox into it; `enclos policy discard {0}` drops it. `enclos policy show {0} --pending` shows it in full.",
+                "`enclos policy apply {0}` restarts the sandbox into it now; `enclos policy discard {0}` drops it. `enclos policy show {0} --pending` shows it in full.",
                 view.sandbox
             );
         }

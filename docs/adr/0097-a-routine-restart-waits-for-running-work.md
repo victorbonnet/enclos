@@ -16,7 +16,7 @@ One runtime service serves every agent of a sandbox, so a restart for one agent 
 | --- | --- | --- |
 | idle | the bridge runs and no agent of the sandbox reports activity | goes ahead |
 | busy | an agent answers, runs a routine or works on a task | waits, up to a bound |
-| unknown | the activity cannot be read, or the bridge does not run | waits, never taken for idle |
+| unknown | the activity cannot be read, or the bridge does not run or started less than 30 seconds ago and may not have heard its agents | waits, never taken for idle |
 | not reported | the host has never had a bridge | goes ahead as before; the audit log says enclos could not look |
 
 **Each restart has its bound and its end:**
@@ -33,7 +33,7 @@ A settings change and an approval must take effect in the end: an agent that nev
 
 **A waiting policy change is durable.** It is the sandbox's pending policy, which the state database already keeps, with a mark beside `policy.toml` that names that pending policy, who approved it, and when the wait ends. The mark is written before the pending policy, so a bridge that stops between the two leaves either nothing or a change that waits. The bridge looks every few seconds and applies it through the same restart as `enclos policy apply`, which makes a pending policy active in one transaction, once. A mark whose pending policy was replaced, applied or discarded on the host counts for nothing and is removed. Before it stops anything the bridge writes in the mark that it began and whether services were installed, so one that stopped halfway finishes the restart when it starts again and leaves the services running.
 
-**The person is told.** An approval that waits stays `applying`, with `waiting` set and a `reason` that names the work and the latest time. It becomes `approved` only once the policy is in force. `sandbox.policy` shows the waiting entries marked as such, and stays editable, so that the person can take one back or take other access away meanwhile, which is not held back. On the host, `enclos policy show` says that the change waits and until when, and `enclos policy apply` applies it now. Without `--yes`, `policy apply` now asks first when it would cut running work, naming it.
+**The person is told.** An approval that waits stays `applying`, with `waiting` set and a `reason` that names the work and the latest time. It becomes `approved` only once the policy is in force. `sandbox.policy` shows the waiting entries marked as such, and stays editable, so that the person can take one back or take other access away meanwhile, which is not held back. On the host, `enclos policy show` says that the change waits and until when, and `enclos policy apply` applies it now. Without `--yes`, `policy apply` of a change that only widens access now asks first when it would cut running work, naming it.
 
 ## Runtimes
 
@@ -53,5 +53,4 @@ A settings change and an approval must take effect in the end: an agent that nev
 
 - An approved path can take up to an hour to reach the agent that asked. The agent is not told that it waits; it learns of the grant as it does today.
 - Between the last look and the stop, a task can still start and be cut. The window is the time a stop takes to begin.
-- Just after a bridge starts, before the plugins have connected again, every agent looks idle.
 - `agent rm`, `agent export` and `runtime configure` still restart the service at once, as do `sandbox stop`, `sandbox restart` and `policy apply --yes`.

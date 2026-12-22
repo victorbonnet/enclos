@@ -35,6 +35,9 @@ pub struct PolicyView {
     /// A change saved while sessions ran under rules it changes, waiting
     /// for `policy apply`.
     pub pending: Option<(PendingPolicy, PolicySnapshot)>,
+    /// Set when that change was approved from the phone and applies by
+    /// itself once running work ends (ADR 0097).
+    pub waiting: Option<super::WaitingPolicy>,
     /// The sandbox's `policy.toml`.
     pub file: PathBuf,
     /// The sandbox's backend: what a rule means can depend on it, such as
@@ -106,6 +109,7 @@ impl Engine {
             version,
             snapshot,
             pending: self.state.pending_policy(name)?,
+            waiting: self.waiting_policy(name)?,
             file: self.layout.policy_file(name.as_str()),
             backend: self.recorded_backend(name)?,
         })

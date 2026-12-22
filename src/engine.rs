@@ -48,6 +48,7 @@ mod status;
 pub(crate) mod tests;
 mod unenforced;
 mod usage;
+mod waiting;
 
 pub use crate::runtime::settings::{Held, SettingsFinding};
 pub use agent_rm::{AgentRemoved, FilesKept, Leftover};
@@ -104,6 +105,8 @@ pub use usage::{
     AgentRecords, AgentUsage, ChatUsage, Cost, CostKind, HourUsage, ModelUsage, PricesRead,
     REPORT_FORMAT, SandboxUsage, Tokens, Total, UsageView,
 };
+
+pub use waiting::{AccessStands, WaitEnd, WaitingPolicy, waiting_reason};
 
 #[cfg(test)]
 pub(crate) fn read_usage_fixture(

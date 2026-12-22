@@ -43,7 +43,7 @@ fn grant_work(dir: &TempDir, engine: &Engine) -> (String, String, String) {
 }
 
 /// A session running under a compiled policy, as a `connect` records one.
-fn running(engine: &Engine, name: &SandboxName) -> (Sleeping, SessionId) {
+pub(super) fn running(engine: &Engine, name: &SandboxName) -> (Sleeping, SessionId) {
     let sleeping = Sleeping::new();
     let mut session = session_of(engine, name, sleeping.process());
     session.compiled = Some("/compiled/at-launch.sb".into());
@@ -77,7 +77,7 @@ fn make_pending(engine: &Engine, name: &SandboxName, before: &str, after: &str) 
     pending_of(&applied).expect("pending").clone()
 }
 
-fn writes(engine: &Engine, name: &SandboxName, path: &str) -> bool {
+pub(super) fn writes(engine: &Engine, name: &SandboxName, path: &str) -> bool {
     engine
         .policy(name)
         .unwrap()
@@ -836,7 +836,7 @@ fn a_session_started_before_the_restart_is_stopped_and_the_change_applies() {
 }
 
 /// A sandbox `home` whose services a fake service manager installed.
-fn with_services() -> (TempDir, Engine, Rc<FakeServices>, SandboxName) {
+pub(super) fn with_services() -> (TempDir, Engine, Rc<FakeServices>, SandboxName) {
     let fake = Rc::new(FakeServices::default());
     let (dir, engine) = engine_with(vec![Box::new(FakeBackend::available(
         BackendKind::Seatbelt,

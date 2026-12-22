@@ -4,6 +4,8 @@ status: accepted
 
 # The host's person approves sandbox policy scopes from the phone
 
+Amended by [0097](0097-a-routine-restart-waits-for-running-work.md) (proposed): a change that only widens access restarts the sandbox once running work ends.
+
 Amends [0042](0042-a-bridge-on-each-host-serves-the-mobile-app.md)'s read-only consequence and §2's remote-control non-goal; narrows the future `approve` ability in [0043](0043-sharing-an-agent-is-not-hosting-it.md): it does not authorize widening a sandbox policy for another person.
 
 A refused action should be reviewable from the mobile inbox, and accepting its grant should persist in the sandbox policy and the agents' knowledge. The sandbox remains the permission boundary ([0003](0003-sandbox-is-the-permission-boundary.md)); an approval for one agent therefore affects every agent in it.

@@ -397,6 +397,7 @@ fn approval_sample() -> enclos_protocol::approval::Approval {
         revision: "rev1".into(),
         available: true,
         reason: None,
+        waiting: false,
     }
 }
 #[test]
@@ -7048,5 +7049,191 @@ mod pause {
                 outcome: PauseOutcome::Resumed,
             }])
         );
+    }
+}
+
+mod waiting_approvals {
+    use super::*;
+    use crate::engine::tests::waiting::BusySandbox;
+    use crate::model::audit::Actor;
+    use crate::model::plan::Confirm;
+    use enclos_protocol::approval::{Access, AccessKind};
+
+    struct Asked {
+        dir: tempfile::TempDir,
+        engine: crate::engine::Engine,
+        name: crate::model::sandbox::SandboxName,
+        hub: Arc<Hub>,
+        store: Store,
+        device: Device,
+        busy: BusySandbox,
+    }
+
+    fn hub_in(dir: &tempfile::TempDir) -> Arc<Hub> {
+        let layout = crate::layout::Layout::at(dir.path().join("enclos"));
+        Arc::new(Hub::new(
+            Transport::Tailscale,
+            no_whois(),
+            layout.app_store(),
+            layout,
+            vec![],
+            vec![AgentEndpoint {
+                name: "home/main".into(),
+                runtime: "hermes".into(),
+                socket: dir.path().join("not-connected.sock"),
+                token: "fixture".into(),
+            }],
+            Some("owner@example.com".into()),
+            SILENCE,
+        ))
+    }
+
+    /// A request for a folder, while a task runs.
+    fn asked() -> Asked {
+        let (dir, engine, name) = crate::engine::tests::policy::with_sandbox();
+        let hub = hub_in(&dir);
+        let busy = BusySandbox::new(&engine, &name);
+        let store = hub.store().unwrap();
+        let device = avatar_device("phone", "owner@example.com");
+        store.add_device(&device).unwrap();
+        let work = dir.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        let mut a = approval_sample();
+        a.sandbox = name.to_string();
+        a.access = Access {
+            kind: AccessKind::Write,
+            target: work.display().to_string(),
+            private: false,
+        };
+        let plan = engine.access_plan(&name, &a.access).unwrap();
+        a.revision = plan.revision;
+        store.create_approval(&a).unwrap();
+        Asked {
+            dir,
+            engine,
+            name,
+            hub,
+            store,
+            device,
+            busy,
+        }
+    }
+
+    impl Asked {
+        fn approve(&self) {
+            let a = self.row();
+            self.hub
+                .decide_access(
+                    &self.store,
+                    &self.device,
+                    &self.device.person,
+                    &a.request,
+                    &a.revision,
+                    true,
+                )
+                .unwrap();
+        }
+
+        fn row(&self) -> enclos_protocol::approval::Approval {
+            self.store.approval("r1").unwrap().unwrap()
+        }
+
+        fn waits(&self) {
+            let a = self.row();
+            assert_eq!((a.state.as_str(), a.waiting), ("applying", true), "{a:?}");
+            let reason = a.reason.unwrap();
+            assert!(reason.contains("task t_1"), "{reason}");
+        }
+    }
+
+    #[test]
+    fn the_phone_is_told_an_approval_waits_and_then_that_it_is_in_force() {
+        let asked = asked();
+        asked.approve();
+        asked.waits();
+        assert!(
+            asked
+                .hub
+                .close_access(&asked.store, &asked.device, &asked.device.person, "r1")
+                .unwrap_err()
+                .contains("already approved and waits")
+        );
+        asked.hub.apply_waiting_policies(&asked.store).unwrap();
+        asked.waits();
+        asked.busy.ends();
+        asked.hub.apply_waiting_policies(&asked.store).unwrap();
+        let a = asked.row();
+        assert_eq!(
+            (a.state.as_str(), a.waiting, a.reason),
+            ("approved", false, None)
+        );
+        let versions = asked
+            .engine
+            .policy_history(&asked.name)
+            .unwrap()
+            .versions
+            .len();
+        asked.hub.apply_waiting_policies(&asked.store).unwrap();
+        assert_eq!(
+            asked
+                .engine
+                .policy_history(&asked.name)
+                .unwrap()
+                .versions
+                .len(),
+            versions
+        );
+    }
+
+    #[test]
+    fn a_bridge_that_starts_again_goes_on_waiting_for_an_approval() {
+        let asked = asked();
+        asked.approve();
+        let hub = hub_in(&asked.dir);
+        // The agent connects again and says what it does.
+        let busy = BusySandbox::new(&asked.engine, &asked.name);
+        hub.recover_decisions(&asked.store).unwrap();
+        asked.waits();
+        // Stopped before the row said that it waits.
+        let mut a = asked.row();
+        a.waiting = false;
+        a.reason = None;
+        asked.store.put_approval(&a).unwrap();
+        hub.recover_decisions(&asked.store).unwrap();
+        asked.waits();
+        // Stopped with the policy in force and the row not updated.
+        busy.ends();
+        asked.engine.apply_waiting_policy(&asked.name).unwrap();
+        let hub = hub_in(&asked.dir);
+        hub.recover_decisions(&asked.store).unwrap();
+        hub.apply_waiting_policies(&asked.store).unwrap();
+        assert_eq!(asked.row().state, "approved");
+    }
+
+    #[test]
+    fn an_approval_discarded_on_the_host_is_not_shown_as_waiting_or_approved() {
+        let asked = asked();
+        asked.approve();
+        let by = Actor {
+            user: "alice".into(),
+            host: "mac".into(),
+        };
+        asked
+            .engine
+            .policy_discard(&by, &asked.name, Confirm::Yes)
+            .unwrap();
+        asked.hub.apply_waiting_policies(&asked.store).unwrap();
+        let a = asked.row();
+        assert_eq!((a.state.as_str(), a.waiting), ("failed", false));
+        assert!(a.reason.unwrap().contains("no longer waits"));
+    }
+
+    #[test]
+    fn an_approval_interrupted_before_the_policy_changed_fails_as_before() {
+        let asked = asked();
+        assert!(asked.store.claim_approval("r1").unwrap());
+        asked.hub.recover_decisions(&asked.store).unwrap();
+        let a = asked.row();
+        assert_eq!((a.state.as_str(), a.waiting), ("failed", false));
     }
 }

@@ -17,8 +17,12 @@ pub(super) const SETTINGS_WAIT: Duration = Duration::from_secs(2 * 60 * 60);
 /// How long it waits while enclos cannot tell what runs: longer than a
 /// bridge takes to start again.
 pub(super) const UNKNOWN_WAIT: Duration = Duration::from_secs(10 * 60);
+/// How long a policy change approved from the phone waits.
+pub(super) const POLICY_WAIT: Duration = Duration::from_secs(60 * 60);
 /// How long `agent add` and `agent import` wait.
 const COMMAND_WAIT: Duration = Duration::from_secs(30 * 60);
+/// How long a bridge that starts takes to hear what every agent is doing.
+const BRIDGE_HEARS: Duration = Duration::from_secs(30);
 const LOOK_EVERY: Duration = Duration::from_secs(2);
 
 /// What a sandbox's runtime is doing, as far as enclos can tell.
@@ -220,7 +224,15 @@ impl Engine {
             Err(e) => return Work::Unknown(e.to_string()),
         }
         let agents = match self.at_work(name) {
-            Ok(agents) if agents.is_empty() => return Work::Idle,
+            Ok(agents) if agents.is_empty() => {
+                return match crate::bridge::store::bridge_started_within(&store, BRIDGE_HEARS) {
+                    Ok(false) => Work::Idle,
+                    Ok(true) => Work::Unknown(
+                        "the app bridge, which reports it, has just started".to_owned(),
+                    ),
+                    Err(e) => Work::Unknown(e.to_string()),
+                };
+            }
             Ok(agents) => agents,
             Err(why) => return Work::Unknown(why),
         };

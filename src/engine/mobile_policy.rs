@@ -1,11 +1,15 @@
 //! Bounded, single-field edits of the active policy, reviewed before application.
-use super::pending::{Change, Recorded};
+use super::approvals::WAITS;
+use super::pending::Recorded;
 use super::{Engine, PolicyApplied};
 use crate::error::{Error, Result};
-use crate::model::{audit::Actor, plan::Confirm, sandbox::SandboxName};
+use crate::model::{audit::Actor, policy::Policy, sandbox::SandboxName};
 use crate::policy::{file::PolicyFile, sha256_hex};
 use enclos_protocol::policy::{PolicyChange, PolicyField, PolicyPreview, PolicyState, PolicyValue};
 use toml_edit::{Array, DocumentMut};
+
+/// Where a value comes from that is not in force yet.
+const WAITING: &str = "Approved, waits for running work";
 
 fn refused(message: impl Into<String>) -> Error {
     Error::Session {
@@ -32,11 +36,16 @@ impl Engine {
     pub fn mobile_policy(&self, name: &SandboxName) -> Result<PolicyState> {
         let view = self.policy(name)?;
         let before = self.layout.read_policy(name.as_str())?;
-        let editable = view.pending.is_none()
-            && self
-                .checked_policy(name, &before)
-                .is_ok_and(|resolved| resolved.policy == view.snapshot.policy);
-        let reason = (!editable).then(|| "A policy change is pending or the file has unapplied edits. Apply or discard it on the host first.".into());
+        // A change that waits for running work is shown, and may be edited
+        // further: access is taken away at once meanwhile (ADR 0097).
+        let base = self.phone_base(&view);
+        let editable = base.as_ref().is_some_and(|(base, _)| {
+            self.checked_policy(name, &before)
+                .is_ok_and(|resolved| resolved.policy == base.policy)
+        });
+        let (shown, waiting) = base.unwrap_or_else(|| (view.snapshot.clone(), None));
+        let reason = waiting.map(|w| super::waiting_reason(&self.work_now(name), &w));
+        let reason = reason.filter(|_| editable).or_else(|| (!editable).then(|| "A policy change is pending or the file has unapplied edits. Apply or discard it on the host first.".into()));
         let base = sha256_hex(
             format!(
                 "{}:{}:{:?}",
@@ -48,13 +57,15 @@ impl Engine {
         );
         let layer = PolicyFile::parse("policy.toml", &before).unwrap_or_default();
         let defaults = PolicyFile::parse("built-in defaults", crate::policy::DEFAULTS)?;
-        let p = &view.snapshot.policy;
+        let p = &shown.policy;
+        let active = &view.snapshot.policy;
         let mut fields = Vec::new();
-        for (key, label, values, replace, additions, locked) in [
+        for (key, label, values, active, replace, additions, locked) in [
             (
                 "allow",
                 "Allowed destinations",
                 p.net.allow.clone(),
+                &active.net.allow,
                 layer.network.allow.is_some(),
                 layer.network.allow_add.clone(),
                 Vec::new(),
@@ -63,6 +74,7 @@ impl Engine {
                 "private",
                 "Private network access",
                 p.net.private.clone(),
+                &active.net.private,
                 layer.network.private.is_some(),
                 layer.network.private_add.clone(),
                 Vec::new(),
@@ -71,6 +83,7 @@ impl Engine {
                 "write",
                 "Writable paths",
                 p.fs.write.clone(),
+                &active.fs.write,
                 layer.filesystem.write.is_some(),
                 layer.filesystem.write_add.clone(),
                 Vec::new(),
@@ -79,6 +92,7 @@ impl Engine {
                 "read_deny",
                 "Protected read paths",
                 p.fs.read_deny.clone(),
+                &active.fs.read_deny,
                 layer.filesystem.read_deny.is_some(),
                 layer.filesystem.read_deny_add.clone(),
                 defaults.filesystem.read_deny.unwrap_or_default(),
@@ -95,7 +109,9 @@ impl Engine {
                     .into_iter()
                     .map(|value| PolicyValue {
                         locked: locked.contains(&value),
-                        source: if replace || additions.contains(&value) {
+                        source: if !active.contains(&value) {
+                            WAITING
+                        } else if replace || additions.contains(&value) {
                             "Sandbox policy"
                         } else {
                             "Default / runtime"
@@ -106,59 +122,38 @@ impl Engine {
                     .collect(),
             });
         }
-        for (key, label, value, choices) in [
-            (
-                "mode",
-                "Network mode",
-                p.net.mode.to_string(),
-                vec!["allowlist", "public"],
-            ),
+        let value_in = |p: &Policy, key: &str| {
+            let r = &p.resources;
+            let number = |n: Option<u64>| n.map(|n| n.to_string());
+            match key {
+                "mode" => Some(p.net.mode.to_string()),
+                "listen" => Some(p.net.listen.to_string()),
+                "open_files" => number(r.open_files),
+                "file_size" => r.file_size.map(|n| n.to_string()),
+                "cpu_seconds" => number(r.cpu_seconds),
+                "memory" => r.memory.clone(),
+                _ => r.cpu.clone(),
+            }
+            .unwrap_or_default()
+        };
+        for (key, label, choices) in [
+            ("mode", "Network mode", vec!["allowlist", "public"]),
             (
                 "listen",
                 "Accept incoming connections",
-                p.net.listen.to_string(),
                 vec!["false", "true"],
             ),
-            (
-                "open_files",
-                "Open file limit",
-                p.resources
-                    .open_files
-                    .map(|n| n.to_string())
-                    .unwrap_or_default(),
-                vec![],
-            ),
-            (
-                "file_size",
-                "File size limit",
-                p.resources
-                    .file_size
-                    .map(|n| n.to_string())
-                    .unwrap_or_default(),
-                vec![],
-            ),
-            (
-                "cpu_seconds",
-                "CPU time limit",
-                p.resources
-                    .cpu_seconds
-                    .map(|n| n.to_string())
-                    .unwrap_or_default(),
-                vec![],
-            ),
-            (
-                "memory",
-                "Memory limit",
-                p.resources.memory.clone().unwrap_or_default(),
-                vec![],
-            ),
-            (
-                "cpu",
-                "CPU share",
-                p.resources.cpu.clone().unwrap_or_default(),
-                vec![],
-            ),
+            ("open_files", "Open file limit", vec![]),
+            ("file_size", "File size limit", vec![]),
+            ("cpu_seconds", "CPU time limit", vec![]),
+            ("memory", "Memory limit", vec![]),
+            ("cpu", "CPU share", vec![]),
         ] {
+            let value = value_in(p, key);
+            let source = match value == value_in(active, key) {
+                true => "Active policy",
+                false => WAITING,
+            };
             fields.push(PolicyField {
                 key: key.into(),
                 label: label.into(),
@@ -170,7 +165,7 @@ impl Engine {
                 } else {
                     vec![PolicyValue {
                         value,
-                        source: "Active policy".into(),
+                        source: source.into(),
                         locked: false,
                     }]
                 },
@@ -260,6 +255,9 @@ impl Engine {
         }
         let before = self.layout.read_policy(name.as_str())?;
         let current = self.policy(name)?;
+        let (shown, waiting) = self.phone_base(&current).ok_or_else(|| {
+            refused("A policy change is pending. Apply or discard it on the host first.")
+        })?;
         let current_base = sha256_hex(
             format!(
                 "{}:{}:{:?}",
@@ -269,9 +267,7 @@ impl Engine {
             )
             .as_bytes(),
         );
-        if current_base != base
-            || self.checked_policy(name, &before)?.policy != current.snapshot.policy
-        {
+        if current_base != base || self.checked_policy(name, &before)?.policy != shown.policy {
             return Err(refused(
                 "The policy changed while the edit was being prepared. Refresh and review it again.",
             ));
@@ -351,9 +347,7 @@ impl Engine {
         }
         let after = doc.to_string();
         let snapshot = self.checked_policy(name, &after)?;
-        let current = self.policy(name)?;
-        let mut changes =
-            super::policy::policy_differences(&current.snapshot.policy, &snapshot.policy);
+        let mut changes = super::policy::policy_differences(&shown.policy, &snapshot.policy);
         if changes.is_empty() {
             return Err(refused("This edit changes nothing."));
         }
@@ -362,8 +356,32 @@ impl Engine {
         {
             changes.push("Public mode still allows public websites on ports 80 and 443, even without an explicit destination entry.".into());
         }
-        let restart = !snapshot.policy.same_at_launch(&current.snapshot.policy)
+        let active = &current.snapshot.policy;
+        let widens = active.only_widens(&snapshot.policy);
+        // A network edit beside a change that waits is live at once, and
+        // that change goes on waiting.
+        let restart = !snapshot.policy.same_at_launch(active)
+            && !snapshot.policy.same_at_launch(&shown.policy)
             && !self.sessions_under_rules(name)?.is_empty();
+        // Said to the person, and no part of what they approve.
+        if restart {
+            let work = self.work_now(name);
+            if !work.lets_restart() {
+                changes.push(match widens {
+                    true => format!(
+                        "Waits up to an hour for {}, then the sandbox restarts.",
+                        work.told()
+                    ),
+                    false => format!(
+                        "Takes access away, so the sandbox restarts at once and cuts {}.",
+                        work.told()
+                    ),
+                });
+            }
+            if waiting.is_some() && !widens {
+                changes.push("The change approved before, which waits, applies with it.".into());
+            }
+        }
         let revision = sha256_hex(format!("{base}:{}:{restart}", snapshot.id).as_bytes());
         Ok((
             before,
@@ -409,7 +427,12 @@ impl Engine {
                 edit.before.as_deref().unwrap_or("(none)"),
                 edit.after.as_deref().unwrap_or("(none)")
             )),
-            |_: &Recorded| "applied the reviewed policy edit".into(),
+            |(_, waits): &(Recorded, bool)| {
+                format!(
+                    "applied the reviewed policy edit{}",
+                    if *waits { WAITS } else { "" }
+                )
+            },
             |lock| {
                 let (_, after, preview) = self.mobile_edit(name, base, edit)?;
                 if preview.revision != revision {
@@ -418,10 +441,10 @@ impl Engine {
                     ));
                 }
                 let snapshot = self.checked_policy(name, &after)?;
-                self.propose(lock, by, name, Change::edit(&after, &snapshot))
+                self.propose_from_phone(lock, by, name, &after, &snapshot)
             },
         )?;
-        self.restart_if_asked(by, name, Confirm::Yes, recorded)
+        self.restart_unless_waiting(by, name, recorded)
     }
 }
 

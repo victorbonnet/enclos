@@ -227,6 +227,8 @@ pub fn hold_live(store: &Path) -> Option<std::fs::File> {
         .open(&path)
         .and_then(|file| {
             file.try_lock_shared().map_err(std::io::Error::from)?;
+            // When this bridge started ([`bridge_started_within`]).
+            file.set_modified(std::time::SystemTime::now())?;
             Ok(file)
         });
     match taken {
@@ -254,6 +256,14 @@ pub fn bridge_runs(store: &Path) -> std::io::Result<bool> {
         Err(std::fs::TryLockError::WouldBlock) => Ok(true),
         Err(std::fs::TryLockError::Error(e)) => Err(e),
     }
+}
+
+/// Whether the bridge that runs took its lock less than `time` ago: it
+/// forgot every agent's activity then, and may not have heard them yet.
+pub fn bridge_started_within(store: &Path, time: std::time::Duration) -> std::io::Result<bool> {
+    let started = std::fs::metadata(live_path(store))?.modified()?;
+    // A start in the future is a clock set back since: not recent.
+    Ok(started.elapsed().is_ok_and(|since| since < time))
 }
 
 /// Drops the tasks that ended more than 3 days ago.

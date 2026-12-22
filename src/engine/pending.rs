@@ -503,6 +503,18 @@ impl Engine {
                     ),
                 });
             }
+            // One that takes an access away is not held back by a question.
+            Confirm::Ask if !running.is_empty() => {
+                let work = self.work_now(name);
+                if !work.lets_restart() && view.snapshot.policy.only_widens(&snapshot.policy) {
+                    return Err(Error::NeedsConfirmation {
+                        what: format!(
+                            "restarting sandbox {name} to apply its pending policy, which cuts {},",
+                            work.told()
+                        ),
+                    });
+                }
+            }
             _ => {}
         }
         Ok(Planned::Done(self.restart_into(by, name, pending)?))
