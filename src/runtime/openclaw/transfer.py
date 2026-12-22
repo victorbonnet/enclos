@@ -411,8 +411,8 @@ class LimitedOutput:
 
 
 def write_archive(data, output, limit):
-    entries = sorted(data.rglob('*'))
-    if len(entries) > MAX_ENTRIES: fail('agent data holds too many files')
+    entries = sorted(data.rglob('*'))  # folders as well as files, as extract counts them
+    if len(entries) > MAX_ENTRIES: fail('agent data holds too many files and folders')
     if sum(p.stat().st_size for p in entries if p.is_file()) > limit: fail('unpacked agent data exceeds its limit')
     fd = os.open(output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
@@ -498,20 +498,23 @@ def export(home, agent, output, limit=MAX_BYTES, credential_files=None, settings
 
 
 def extract(source, destination, limit=MAX_BYTES):
-    total = 0; seen = set()
+    # entries: every file and every folder the archive unpacks to, listed or not
+    total = 0; seen = set(); entries = set()
     with tarfile.open(source) as archive:
         for entry in archive:
             p = PurePosixPath(entry.name)
             if not (entry.isfile() or entry.isdir() and entry.size == 0) or not p.parts or p.is_absolute() or str(p) != entry.name or '\\' in entry.name or any(x in {'.', '..'} for x in p.parts) or entry.name in seen:
                 fail('unsafe or duplicate OpenClaw export entry')
             seen.add(entry.name); total += entry.size
+            entries.add(entry.name); entries.update(str(parent) for parent in p.parents[:-1])
             if total > limit or entry.size < 0: fail('unpacked agent data exceeds its limit')
-            if len(seen) > MAX_ENTRIES: fail('agent data holds too many files')
+            if len(entries) > MAX_ENTRIES: fail('agent data holds too many files and folders')
+            # Startup files are dropped, even those HOME_SKIP also names.
+            if p.parts[0] == 'home' and len(p.parts) >= 2 and startup(PurePosixPath(*p.parts[1:])): continue
             if p.parts[0] == 'home' and (len(p.parts) < 2 and not entry.isdir() or home_skip(Path(*p.parts[1:]), HELPERS)): fail('runtime or control data in shared home archive')
             if p.parts[0] == 'agent' and (len(p.parts) < 2 and not entry.isdir() or len(p.parts) >= 2 and p.parts[1] == 'openclaw-agent.sqlite' or p.parts[-1].endswith(('-wal', '-shm', '.sock', '.pid'))): fail('live native state in agent archive')
             if p.parts[0] not in {'manifest.json', 'snapshot', 'agent', 'workspace', 'shared-skills', 'home'}: fail('unknown runtime export entry')
             if entry.name == 'manifest.json' and entry.size > 4 * 1024**2: fail('runtime manifest is too large')
-            if p.parts[0] == 'home' and startup(PurePosixPath(*p.parts[1:])): continue
             target = destination.joinpath(*p.parts); target.parent.mkdir(parents=True, exist_ok=True)
             if entry.isdir():
                 if p.parts[0] == 'manifest.json': fail('runtime manifest is not a regular file')

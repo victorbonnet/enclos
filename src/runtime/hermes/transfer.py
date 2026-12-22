@@ -46,8 +46,10 @@ def startup(rel):
     return any('/'.join(parts[:length]) in STARTUP for length in (1, 2, 3))
 
 
-def files_at(path, home, seen=None):
-    """Materialize internal links; refuse escapes and loops rather than omit data."""
+def files_at(path, home, seen=None, skip=None, prefix=Path()):
+    """Materialize internal links; refuse escapes and loops rather than omit data.
+
+    skip(prefix / name) leaves an entry out before anything beneath it is read."""
     seen = set() if seen is None else seen
     if path.is_symlink():
         real = path.resolve(strict=True)
@@ -59,7 +61,8 @@ def files_at(path, home, seen=None):
         for item in sorted(path.iterdir()):
             if item.name in REBUILDABLE or item.name.endswith(('-wal', '-shm', '.pyc', '.sock', '.pid', '.lock')) or item.name in TRANSIENT:
                 continue
-            for rel, file in files_at(item, home, seen):
+            if skip and skip(prefix / item.name): continue
+            for rel, file in files_at(item, home, seen, skip, prefix / item.name):
                 yield Path(item.name) / rel, file
     elif stat.S_ISREG(mode):
         yield Path(), path
@@ -287,9 +290,8 @@ def _export(home, name, output, max_bytes, snapshots):
     for item in sorted(home.iterdir()):
         if item.name in HOME_SKIP or startup(Path(item.name)) or item == output or item.name.startswith('.enclos-') or item.name.startswith('.enclos-export-'):
             continue
-        for rel, file in files_at(item, home):
+        for rel, file in files_at(item, home, skip=startup, prefix=Path(item.name)):
             key = Path(item.name) / rel
-            if startup(key): continue
             if key.parts[:2] in {('.cargo', 'registry'), ('.cargo', 'git'), ('.cargo', 'bin')} or key.parts[:2] == ('.local', 'lib') or key.parts[:3] == ('.local', 'share', 'uv') or key.parts[:2] == ('bin', 'mktemp'):
                 continue
             if key.parts[:2] == ('.local', 'bin') and len(key.parts) == 3 and key.name in runtime_commands:
@@ -309,7 +311,9 @@ def _export(home, name, output, max_bytes, snapshots):
                 for _, relative in archive_pointers(text, profile):
                     selected['profile/' + relative] = checked_archive(profile, relative)
     meta = json.dumps({'format': FORMAT, 'home': str(home), 'profile': str(profile), 'agent': name}).encode()
-    if len(selected) + 1 > MAX_ENTRIES: raise ValueError('runtime data holds too many files to export')
+    # Count as restore does: the manifest, each file and each folder it unpacks to.
+    folders = {str(parent) for key in selected for parent in PurePosixPath(key).parents[:-1]}
+    if len(selected) + 1 + len(folders) > MAX_ENTRIES: raise ValueError('runtime data holds too many files and folders to export')
     fd = os.open(output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     unpacked = len(meta)
     try:
@@ -336,7 +340,8 @@ def restore(home, name, source, context=None, max_bytes=MAX_BYTES):
         raise ValueError('destination agent already exists or is linked')
     with tempfile.TemporaryDirectory(prefix='.enclos-restore-', dir=home) as tmp:
         stage = Path(tmp)
-        seen = set(); metadata = None; unpacked = 0
+        # entries: every file and every folder the archive unpacks to
+        seen = set(); entries = set(); metadata = None; unpacked = 0
         with tarfile.open(source) as archive:
             for item in archive:
                 path = PurePosixPath(item.name)
@@ -344,8 +349,9 @@ def restore(home, name, source, context=None, max_bytes=MAX_BYTES):
                         or any(x in {'.', '..'} for x in path.parts) or item.name in seen):
                     raise ValueError('unsafe or duplicate runtime export entry')
                 seen.add(item.name); unpacked += item.size
+                entries.add(item.name); entries.update(str(parent) for parent in path.parents[:-1])
                 if item.size < 0 or unpacked > max_bytes: raise ValueError('unpacked agent data exceeds its limit')
-                if len(seen) > MAX_ENTRIES: raise ValueError('agent data holds too many files')
+                if len(entries) > MAX_ENTRIES: raise ValueError('agent data holds too many files and folders')
                 stream = archive.extractfile(item)
                 if item.name == 'manifest.json':
                     if item.size > 65536: raise ValueError('runtime manifest too large')
@@ -355,9 +361,10 @@ def restore(home, name, source, context=None, max_bytes=MAX_BYTES):
                     raise ValueError('unknown runtime export entry')
                 if path.parts[0] in {'profile', 'shared'} and (path.parts[1] in RUNTIME or path.parts[1] in TRANSIENT) and not (path.parts[0] == 'profile' and len(path.parts) == 4 and path.parts[1:3] == ('cache', 'pruned') and PRUNED_NAME.fullmatch(path.name)):
                     raise ValueError('runtime installation or live state in agent data')
+                # Startup files are dropped, even those HOME_SKIP also names.
+                if path.parts[0] == 'home' and startup(PurePosixPath(*path.parts[1:])): continue
                 if path.parts[0] == 'home' and (path.parts[1] in HOME_SKIP or path.parts[1].startswith('.enclos-') or path.parts[1:3] == ('.local', 'lib') or path.parts[1:4] == ('.local', 'share', 'uv') or (path.parts[1:3] == ('.local', 'bin') and path.name in {'hermes', 'hermes-agent', 'hermes-acp', 'uv', 'uvx'}) or path.parts[1:3] == ('bin', 'mktemp')):
                     raise ValueError('runtime installation in shared data')
-                if path.parts[0] == 'home' and startup(PurePosixPath(*path.parts[1:])): continue
                 dest = stage.joinpath(*path.parts); dest.parent.mkdir(parents=True, exist_ok=True)
                 with dest.open('xb') as out: shutil.copyfileobj(stream, out)
                 dest.chmod(0o700 if item.mode & 0o111 else 0o600)

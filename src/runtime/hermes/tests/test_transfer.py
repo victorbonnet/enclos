@@ -566,6 +566,35 @@ class TransferTests(unittest.TestCase):
         transfer.restore(self.dest,'new-agent',older)
         for rel in startup + ['.ZSHENV']: self.assertFalse((self.dest / rel).exists(), rel)
         for rel in kept: self.assertEqual((self.dest / rel).read_text(),'user data')
+    def test_startup_files_once_refused_on_import_are_dropped(self):
+        # A constructed archive in the hermes-data-v1 format with home-level
+        # startup files that import used to refuse. Exporters ordinarily left
+        # them out; this fixture is built for the test, not taken from one.
+        transfer.export(self.source,'main',self.archive)
+        def with_home(path, names):
+            with tarfile.open(self.archive) as archive, tarfile.open(path,'w:gz') as out:
+                for entry in archive: out.addfile(entry, archive.extractfile(entry))
+                for rel in names:
+                    entry = tarfile.TarInfo('home/' + rel); entry.size = 1; out.addfile(entry, io.BytesIO(b'x'))
+        startup = ['.bashrc','.bash_profile','.profile','.zshrc']
+        legacy = self.base / 'legacy.tar.gz'; with_home(legacy, startup + ['project/notes'])
+        transfer.restore(self.dest,'new-agent',legacy)
+        for rel in startup: self.assertFalse((self.dest / rel).exists(), rel)
+        self.assertEqual((self.dest / 'project/notes').read_text(),'x')
+        # Runtime installations and caches in the home are still refused
+        for i, rel in enumerate(['.hermes/config.yaml','.cache/x','.local/bin/hermes','.enclos-app/x']):
+            with self.subTest(rel=rel):
+                refused = self.base / f'refused-{i}.tar.gz'; with_home(refused, [rel])
+                with self.assertRaisesRegex(ValueError,'runtime installation'): transfer.restore(self.dest,f'other-{i}',refused)
+                self.assertFalse((self.dest / f'.hermes/profiles/other-{i}').exists())
+    def test_export_does_not_walk_into_startup_folders(self):
+        # What lies beneath a startup folder, even a dangling link, is never read
+        for rel in ['.config/fish/conf.d','.config/systemd/user','.local/share/systemd/timers','.config/GIT']:
+            (self.source / rel).mkdir(parents=True); (self.source / rel / 'gone').symlink_to(self.base / 'missing')
+        p = self.source / '.config/my-app/settings'; p.parent.mkdir(parents=True); p.write_text('user data')
+        transfer.export(self.source,'main',self.archive)
+        with tarfile.open(self.archive) as archive: names = archive.getnames()
+        self.assertEqual([n for n in names if n.startswith('home/')], ['home/.config/my-app/settings'])
     def test_an_archive_that_unpacks_past_its_bounds_is_refused_without_publication(self):
         (self.profile / 'zeros').write_bytes(bytes(64 * 1024))
         transfer.export(self.source,'main',self.archive)
@@ -579,6 +608,34 @@ class TransferTests(unittest.TestCase):
         with patch.object(transfer,'MAX_ENTRIES',2), self.assertRaisesRegex(ValueError,'too many files'): transfer.export(self.source,'main',again)
         self.assertFalse(again.exists())
         transfer.restore(self.dest,'new-agent',self.archive)
+    def test_import_counts_the_folders_it_makes(self):
+        # Regular-file members alone: 3 files, unpacking to 6 folders as well
+        # (profile, home, home/a, home/a/b, home/a/b/c, home/a/b/c/d).
+        meta = json.dumps({'format': transfer.FORMAT, 'home': str(self.source), 'profile': str(self.profile), 'agent': 'main'}).encode()
+        with tarfile.open(self.archive,'w:gz') as archive:
+            for name, data in [('manifest.json', meta), ('profile/config.yaml', b'model: test\n'), ('home/a/b/c/d/file', b'x')]:
+                entry = tarfile.TarInfo(name); entry.size = len(data); archive.addfile(entry, io.BytesIO(data))
+        with patch.object(transfer,'MAX_ENTRIES',8), self.assertRaisesRegex(ValueError,'too many files and folders'):
+            transfer.restore(self.dest,'new-agent',self.archive)
+        self.assertEqual(sorted(p.name for p in self.dest.iterdir()), ['.hermes'])
+        self.assertFalse((self.dest / '.hermes/profiles/new-agent').exists())
+        with patch.object(transfer,'MAX_ENTRIES',9): transfer.restore(self.dest,'new-agent',self.archive)
+        self.assertEqual((self.dest / 'a/b/c/d/file').read_text(),'x')
+    def test_export_counts_folders_as_import_does(self):
+        p = self.source / 'project/a/b/c/file'; p.parent.mkdir(parents=True); p.write_text('x')
+        transfer.export(self.source,'main',self.archive)
+        unpacked = self.base / 'unpacked'
+        with tarfile.open(self.archive) as archive:
+            members = len(archive.getmembers()); archive.extractall(unpacked, filter='data')
+        total = len(list(unpacked.rglob('*')))
+        self.assertLess(members, total - 1)
+        self.archive.unlink()
+        with patch.object(transfer,'MAX_ENTRIES',total - 1), self.assertRaisesRegex(ValueError,'too many files and folders'):
+            transfer.export(self.source,'main',self.archive)
+        self.assertFalse(self.archive.exists())
+        with patch.object(transfer,'MAX_ENTRIES',total):
+            transfer.export(self.source,'main',self.archive); transfer.restore(self.dest,'new-agent',self.archive)
+        self.assertEqual((self.dest / 'project/a/b/c/file').read_text(),'x')
     def test_an_import_makes_its_folders_for_the_user_alone(self):
         p = self.source / 'project/notes/today'; p.parent.mkdir(parents=True); p.write_text('private')
         transfer.export(self.source,'main',self.archive)
