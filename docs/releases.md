@@ -88,7 +88,7 @@ Every commit of `main` that passes CI ships as a Dev build, so whoever can merge
 
 - the `main` ruleset requires a pull request approved by a code owner, dismisses an approval when new commits are pushed, and lets only the owner bypass it, for pull requests alone (GitHub does not let authors approve their own);
 - a tag ruleset lets only the owner create, move or delete `v*` tags;
-- `release` environment required reviewers must be configured separately in GitHub Settings → Environments; naming the environment in the workflow does not itself configure reviewers;
+- the publish job runs in the `release` environment, whose required reviewers must be configured separately in GitHub Settings → Environments; naming the environment in the workflow does not itself configure reviewers;
 - releases are immutable, so a published asset cannot be replaced.
 
 The macOS binary is not signed with an Apple Developer ID or notarized. `curl` does not mark what it downloads for Gatekeeper, so the installed binary runs without a prompt; a browser download would be blocked.
