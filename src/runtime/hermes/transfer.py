@@ -21,11 +21,29 @@ REBUILDABLE = {'.venv', 'venv', '__pycache__', 'node_modules'}
 RUNTIME = {'hermes-agent', 'tools', 'installs', 'cache', 'profiles', 'backups', 'state-snapshots'}
 TRANSIENT = {'gateway.pid', 'gateway.lock', 'gateway_state.json', 'processes.json', 'spawn-ledger.json', 'gateway-starts.log'}
 HOME_SKIP = {'.profile', '.bashrc', '.bash_profile', '.zshrc', '.hermes', '.cache', '.rustup', '.npm', '.bun', 'tmp'}
+# Files a shell, git or a login runs or takes commands from as it starts, and
+# their folders. They are not agent data: export leaves them out, and import
+# drops them from an older export. In lower case, compared without case.
+STARTUP = {'.profile', '.bashrc', '.bash_profile', '.bash_login', '.bash_logout', '.bash_aliases',
+           '.zshrc', '.zshenv', '.zprofile', '.zlogin', '.zlogout', '.kshrc', '.cshrc', '.tcshrc', '.login', '.logout',
+           '.config/fish', '.config/zsh', '.config/nushell', '.gitconfig', '.config/git', '.inputrc',
+           '.pam_environment', '.xprofile', '.xsession', '.xsessionrc', '.xinitrc',
+           '.config/environment.d', '.config/systemd', '.config/autostart', '.local/share/systemd'}
+# Bounds of what an export unpacks to, held by export and import alike: a small
+# archive can hold a great deal of zeros, or of empty files.
+MAX_BYTES = 32 * 1024**3
+MAX_ENTRIES = 1_000_000
 SHARED = ('auth.json', '.env', 'shared', 'pairing', 'platforms/pairing', 'plugins', 'skills')
 
 
 def valid_name(name):
     return 2 <= len(name) <= 41 and name[0].islower() and name.isascii() and all(c.islower() or c.isdigit() or c == '-' for c in name)
+
+
+def startup(rel):
+    """Whether a path in the home is a startup file, or inside a folder of them."""
+    parts = tuple(part.lower() for part in rel.parts)
+    return any('/'.join(parts[:length]) in STARTUP for length in (1, 2, 3))
 
 
 def files_at(path, home, seen=None):
@@ -60,6 +78,7 @@ def add_file(archive, source, name):
                 with closing(sqlite3.connect(dst)) as out:
                     src.backup(out)
             archive.add(dst, arcname=name, recursive=False)
+            return dst.stat().st_size
     else:
         info = archive.gettarinfo(str(source), arcname=name)
         info.type = tarfile.REGTYPE
@@ -71,6 +90,7 @@ def add_file(archive, source, name):
         after = source.stat()
         if (before.st_ino, before.st_size, before.st_mtime_ns) != (after.st_ino, after.st_size, after.st_mtime_ns):
             raise ValueError('agent data changed while being exported; stop interactive writers and retry')
+        return before.st_size
 
 
 class LimitedOutput:
@@ -239,7 +259,7 @@ def relocate_archives(profile, origin, destination):
                 raise ValueError('unreferenced cache in agent data')
 
 
-def export(home, name, output, max_bytes=32 * 1024 * 1024 * 1024):
+def export(home, name, output, max_bytes=MAX_BYTES):
     with tempfile.TemporaryDirectory() as temporary:
         _export(home, name, output, max_bytes, Path(temporary))
 
@@ -265,10 +285,11 @@ def _export(home, name, output, max_bytes, snapshots):
     if (root / 'profiles').exists():
         runtime_commands.update(p.name for p in (root / 'profiles').iterdir() if p.is_dir())
     for item in sorted(home.iterdir()):
-        if item.name in HOME_SKIP or item == output or item.name.startswith('.enclos-') or item.name.startswith('.enclos-export-'):
+        if item.name in HOME_SKIP or startup(Path(item.name)) or item == output or item.name.startswith('.enclos-') or item.name.startswith('.enclos-export-'):
             continue
         for rel, file in files_at(item, home):
             key = Path(item.name) / rel
+            if startup(key): continue
             if key.parts[:2] in {('.cargo', 'registry'), ('.cargo', 'git'), ('.cargo', 'bin')} or key.parts[:2] == ('.local', 'lib') or key.parts[:3] == ('.local', 'share', 'uv') or key.parts[:2] == ('bin', 'mktemp'):
                 continue
             if key.parts[:2] == ('.local', 'bin') and len(key.parts) == 3 and key.name in runtime_commands:
@@ -288,19 +309,22 @@ def _export(home, name, output, max_bytes, snapshots):
                 for _, relative in archive_pointers(text, profile):
                     selected['profile/' + relative] = checked_archive(profile, relative)
     meta = json.dumps({'format': FORMAT, 'home': str(home), 'profile': str(profile), 'agent': name}).encode()
+    if len(selected) + 1 > MAX_ENTRIES: raise ValueError('runtime data holds too many files to export')
     fd = os.open(output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    unpacked = len(meta)
     try:
         with os.fdopen(fd, 'wb') as raw, tarfile.open(fileobj=LimitedOutput(raw, max_bytes), mode='w:gz') as archive:
             info = tarfile.TarInfo('manifest.json'); info.size = len(meta); info.mode = 0o600
             archive.addfile(info, io.BytesIO(meta))
             for key, file in sorted(selected.items()):
-                add_file(archive, file, key)
+                unpacked += add_file(archive, file, key)
+                if unpacked > max_bytes: raise ValueError('unpacked runtime data exceeds the export size limit')
     except BaseException:
         output.unlink(missing_ok=True)
         raise
 
 
-def restore(home, name, source, context=None):
+def restore(home, name, source, context=None, max_bytes=MAX_BYTES):
     # Built-in data can be exported and restored as a fresh named agent. Never
     # overwrite the destination's existing built-in agent or shared credentials.
     if name == 'default':
@@ -312,14 +336,16 @@ def restore(home, name, source, context=None):
         raise ValueError('destination agent already exists or is linked')
     with tempfile.TemporaryDirectory(prefix='.enclos-restore-', dir=home) as tmp:
         stage = Path(tmp)
-        seen = set(); metadata = None
+        seen = set(); metadata = None; unpacked = 0
         with tarfile.open(source) as archive:
             for item in archive:
                 path = PurePosixPath(item.name)
                 if (not item.isfile() or path.is_absolute() or str(path) != item.name or '\\' in item.name
                         or any(x in {'.', '..'} for x in path.parts) or item.name in seen):
                     raise ValueError('unsafe or duplicate runtime export entry')
-                seen.add(item.name)
+                seen.add(item.name); unpacked += item.size
+                if item.size < 0 or unpacked > max_bytes: raise ValueError('unpacked agent data exceeds its limit')
+                if len(seen) > MAX_ENTRIES: raise ValueError('agent data holds too many files')
                 stream = archive.extractfile(item)
                 if item.name == 'manifest.json':
                     if item.size > 65536: raise ValueError('runtime manifest too large')
@@ -331,6 +357,7 @@ def restore(home, name, source, context=None):
                     raise ValueError('runtime installation or live state in agent data')
                 if path.parts[0] == 'home' and (path.parts[1] in HOME_SKIP or path.parts[1].startswith('.enclos-') or path.parts[1:3] == ('.local', 'lib') or path.parts[1:4] == ('.local', 'share', 'uv') or (path.parts[1:3] == ('.local', 'bin') and path.name in {'hermes', 'hermes-agent', 'hermes-acp', 'uv', 'uvx'}) or path.parts[1:3] == ('bin', 'mktemp')):
                     raise ValueError('runtime installation in shared data')
+                if path.parts[0] == 'home' and startup(PurePosixPath(*path.parts[1:])): continue
                 dest = stage.joinpath(*path.parts); dest.parent.mkdir(parents=True, exist_ok=True)
                 with dest.open('xb') as out: shutil.copyfileobj(stream, out)
                 dest.chmod(0o700 if item.mode & 0o111 else 0o600)
@@ -447,9 +474,10 @@ def restore(home, name, source, context=None):
 if __name__ == '__main__':
     try:
         operation, name, path, context = sys.argv[1:]
+        os.umask(0o077)
         if not valid_name(name): raise ValueError('invalid agent name')
         home = Path.home().resolve()
-        if operation == 'export': export(home, name, Path(path), json.loads(context).get('max_bytes', 32 * 1024 * 1024 * 1024))
+        if operation == 'export': export(home, name, Path(path), json.loads(context).get('max_bytes', MAX_BYTES))
         elif operation == 'import': restore(home, name, Path(path), json.loads(context))
         else: raise ValueError('unknown transfer operation')
     except Exception as error:

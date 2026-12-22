@@ -76,6 +76,25 @@ class TransferTests(unittest.TestCase):
                         out.addfile(entry, io.BytesIO(b'x') if entry.size else None)
                     with self.assertRaises(ValueError): transfer.extract(p, dest)
 
+    def test_archive_bounds_and_startup_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp); archive = root / 'agent.tgz'
+            startup = ['.zshenv', '.zprofile', '.bash_login', '.gitconfig', '.config/fish/config.fish', '.config/git/config', '.ZLOGIN']
+            with tarfile.open(archive, 'w:gz') as out:
+                for name, data in [('manifest.json', b'{}'), ('home/.config/my-app/settings', b'kept')] + [('home/' + rel, b'x') for rel in startup]:
+                    entry = tarfile.TarInfo(name); entry.size = len(data); out.addfile(entry, io.BytesIO(data))
+            dest = root / 'dest'; dest.mkdir()
+            self.assertEqual(transfer.extract(archive, dest), {})
+            self.assertEqual((dest / 'home/.config/my-app/settings').read_text(), 'kept')
+            for rel in startup: self.assertFalse((dest / 'home' / rel).exists(), rel)
+            with mock.patch.object(transfer, 'MAX_ENTRIES', 3):
+                again = root / 'again'; again.mkdir()
+                with self.assertRaisesRegex(ValueError, 'too many files'): transfer.extract(archive, again)
+                data = root / 'data'; data.mkdir()
+                for i in range(4): (data / str(i)).touch()
+                with self.assertRaisesRegex(ValueError, 'too many files'): transfer.write_archive(data, root / 'out.tgz', 1024)
+                self.assertFalse((root / 'out.tgz').exists())
+
     def test_snapshot_identity_and_shared_config_never_replace_another_agent(self):
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp); (p / 'manifest.json').write_text(json.dumps({'database': {'role': 'agent', 'agentId': 'main'}}))

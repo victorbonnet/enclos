@@ -6,6 +6,8 @@ import os
 from pathlib import Path
 import shutil
 import sqlite3
+import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -546,6 +548,47 @@ class TransferTests(unittest.TestCase):
         for rel in ['bin/my-tool','.local/bin/my-command','.local/share/my-app/state','.cargo/credentials.toml','project/.git/HEAD']:
             self.assertEqual((self.dest / rel).read_text(),'user data')
         self.assertFalse((self.dest / '.local/bin/hermes').exists())
+    def test_startup_files_are_left_out_and_dropped_from_an_older_export(self):
+        startup = ['.zshenv','.zprofile','.zlogin','.bash_login','.gitconfig','.config/fish/config.fish','.config/git/config','.config/systemd/user/a.service']
+        kept = ['.config/my-app/settings','project/.gitconfig']
+        for rel in startup + kept:
+            p = self.source / rel; p.parent.mkdir(parents=True,exist_ok=True); p.write_text('user data')
+        # One managed elsewhere is no reason to refuse the export
+        (self.source / '.zshrc.d').mkdir(); (self.source / '.bash_logout').symlink_to('/etc/profile')
+        transfer.export(self.source,'main',self.archive)
+        with tarfile.open(self.archive) as archive: names = archive.getnames()
+        self.assertEqual([n for n in names if n.startswith('home/')], ['home/' + rel for rel in kept])
+        older = self.base / 'older.tar.gz'
+        with tarfile.open(self.archive) as archive, tarfile.open(older,'w:gz') as out:
+            for entry in archive: out.addfile(entry, archive.extractfile(entry))
+            for rel in startup + ['.ZSHENV']:
+                entry = tarfile.TarInfo('home/' + rel); entry.size = 1; out.addfile(entry, io.BytesIO(b'x'))
+        transfer.restore(self.dest,'new-agent',older)
+        for rel in startup + ['.ZSHENV']: self.assertFalse((self.dest / rel).exists(), rel)
+        for rel in kept: self.assertEqual((self.dest / rel).read_text(),'user data')
+    def test_an_archive_that_unpacks_past_its_bounds_is_refused_without_publication(self):
+        (self.profile / 'zeros').write_bytes(bytes(64 * 1024))
+        transfer.export(self.source,'main',self.archive)
+        self.assertLess(self.archive.stat().st_size, 4096)
+        with self.assertRaisesRegex(ValueError,'exceeds its limit'): transfer.restore(self.dest,'new-agent',self.archive,max_bytes=4096)
+        with patch.object(transfer,'MAX_ENTRIES',2), self.assertRaisesRegex(ValueError,'too many files'): transfer.restore(self.dest,'new-agent',self.archive)
+        self.assertFalse((self.dest / '.hermes/profiles/new-agent').exists())
+        # Export refuses what import would
+        again = self.base / 'again.tar.gz'
+        with self.assertRaisesRegex(ValueError,'export size limit'): transfer.export(self.source,'main',again,max_bytes=4096)
+        with patch.object(transfer,'MAX_ENTRIES',2), self.assertRaisesRegex(ValueError,'too many files'): transfer.export(self.source,'main',again)
+        self.assertFalse(again.exists())
+        transfer.restore(self.dest,'new-agent',self.archive)
+    def test_an_import_makes_its_folders_for_the_user_alone(self):
+        p = self.source / 'project/notes/today'; p.parent.mkdir(parents=True); p.write_text('private')
+        transfer.export(self.source,'main',self.archive)
+        old = os.umask(0o022)
+        try:
+            done = subprocess.run([sys.executable,'-I',transfer.__file__,'import','new-agent',str(self.archive),'{}'],env={**os.environ,'HOME':str(self.dest)},capture_output=True,text=True)
+        finally: os.umask(old)
+        self.assertEqual((done.returncode,done.stderr),(0,''))
+        for rel in ['project/notes','.hermes/profiles/new-agent','.local/bin']:
+            self.assertEqual((self.dest / rel).stat().st_mode & 0o077,0,rel)
     def test_foreign_executable_bytes_are_retained_outside_executable_paths(self):
         p = self.profile / 'bin/tool'; p.parent.mkdir(); header=bytearray(20); header[:4]=b'\x7fELF'; header[5]=1; header[18:20]=(65535).to_bytes(2,'little'); p.write_bytes(header)
         transfer.export(self.source,'main',self.archive); transfer.restore(self.dest,'new-agent',self.archive)
