@@ -1,10 +1,10 @@
 ---
-status: accepted
+status: proposed
 ---
 
 # A connection the network log cannot record is refused
 
-The network log is where the user sees where a sandbox's data went, and in `public` mode it is the only record of it ([0025](0025-public-web-by-default-for-assistants.md)). The proxy writes each connection's record to `state.db` when it decides on it. Until this decision was built, a write that failed (a full disk, a database it cannot write) was said in its service log and the connection served anyway: a sandbox that filled the disk could then connect without a trace.
+The network log is where the user sees where a sandbox's data went, and in `public` mode it is the only record of it ([0025](0025-public-web-by-default-for-assistants.md)). The proxy writes each connection's record to `state.db` when it decides on it. Before this proposal was built, a write that failed (a full disk, a database it cannot write) was said in its service log and the connection served anyway: a sandbox that filled the disk could then connect without a trace.
 
 Decision: the proxy refuses a connection whose record it could not write, with `503` and a message that names the cause, whatever the policy says of its destination, and still reports the failure in its service log. A connection the proxy served shows in the log. A database that is only busy is waited for first, up to the 10 seconds a write waits for its turn, so another command's write does not refuse an agent. Proxy tests with a log store that refuses writes, and with one that is busy for a moment, show both.
 
