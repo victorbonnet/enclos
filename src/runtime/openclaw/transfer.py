@@ -506,7 +506,8 @@ def extract(source, destination, limit=MAX_BYTES):
             if not (entry.isfile() or entry.isdir() and entry.size == 0) or not p.parts or p.is_absolute() or str(p) != entry.name or '\\' in entry.name or any(x in {'.', '..'} for x in p.parts) or entry.name in seen:
                 fail('unsafe or duplicate OpenClaw export entry')
             seen.add(entry.name); total += entry.size
-            entries.add(entry.name); entries.update(str(parent) for parent in p.parents[:-1])
+            # parents ends with '.'; slicing parents itself needs Python 3.10.
+            entries.add(entry.name); entries.update(str(parent) for parent in list(p.parents)[:-1])
             if total > limit or entry.size < 0: fail('unpacked agent data exceeds its limit')
             if len(entries) > MAX_ENTRIES: fail('agent data holds too many files and folders')
             # Startup files are dropped, even those HOME_SKIP also names.

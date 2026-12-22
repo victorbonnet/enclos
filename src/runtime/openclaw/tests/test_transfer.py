@@ -4,6 +4,8 @@ import json
 from pathlib import Path
 import sqlite3
 import os
+import shutil
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -144,6 +146,23 @@ class TransferTests(unittest.TestCase):
                 transfer.write_archive(data, root / 'out.tgz', 1024)
                 dest = root / 'dest'; dest.mkdir(); transfer.extract(root / 'out.tgz', dest)
             self.assertEqual((dest / 'home/a/b/file').read_text(), 'x')
+
+    def test_archive_export_and_import_run_on_python_3_9(self):
+        # Runs this file's archive, export and import tests, unchanged, on a
+        # Python 3.9 interpreter: ENCLOS_PYTHON39, else python3.9 on the PATH.
+        python = os.environ.get('ENCLOS_PYTHON39') or shutil.which('python3.9')
+        if not python: self.skipTest('no Python 3.9 interpreter (set ENCLOS_PYTHON39 or put python3.9 on the PATH)')
+        version = subprocess.run([python, '-I', '-c', 'import sys; print(*sys.version_info[:2], sep=".")'], capture_output=True, text=True, timeout=60)
+        self.assertEqual(version.stdout.strip(), '3.9', version.stderr)
+        names = ['test_archive_rejects_links_traversal_duplicates_and_runtime_control_files', 'test_archive_bounds_and_startup_files',
+                 'test_startup_files_once_refused_on_import_are_dropped', 'test_import_counts_the_folders_it_makes',
+                 'test_export_counts_folders_as_import_does', 'test_empty_workspace_and_dependency_lockfiles_survive_the_archive',
+                 'test_agent_settings_secret_survives_export_and_rebinds_as_a_reference']
+        command = [python, '-I', '-m', 'unittest', 'discover', '-s', str(Path(__file__).parent), '-p', Path(__file__).name]
+        for name in names: command += ['-k', name]
+        result = subprocess.run(command, capture_output=True, text=True, timeout=300)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f'Ran {len(names)} tests', result.stderr)
 
     def test_snapshot_identity_and_shared_config_never_replace_another_agent(self):
         with tempfile.TemporaryDirectory() as tmp:
