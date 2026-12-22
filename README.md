@@ -114,7 +114,7 @@ enclos connect lab -- main                     # talk to the agent, with Hermes'
 enclos net log lab                             # what it connected to
 ```
 
-The installer takes the latest published stable release for your system and architecture. It checks the archive's SHA-256 checksum and the binary's version, then replaces `~/.local/bin/enclos` in one step. It never uses sudo, edits your shell startup files or creates enclos state. To build from a clone with Rust instead, run `cargo install --locked --path .`.
+The installer takes the latest published stable release for your system and architecture. It checks the archive's SHA-256 checksum, the binary's version and, with the GitHub CLI signed in, that enclos's release workflow built it. Then it replaces `~/.local/bin/enclos` in one step. It never uses sudo, edits your shell startup files or creates enclos state. To build from a clone with Rust instead, run `cargo install --locked --path .`.
 
 The [getting started guide](docs/getting-started.md) explains each step and what does not work yet; [releases](docs/releases.md) says how a release is built and checked.
 

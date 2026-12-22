@@ -80,6 +80,17 @@ gh attestation verify enclos-aarch64-apple-darwin.tar.gz --repo victorbonnet/enc
 
 The same works for each Linux archive, and for a Dev build's.
 
+`install.sh` makes this check when the GitHub CLI is there and signed in, and holds it to `release.yml` and the release's own tag: when it fails, nothing is installed. Without the CLI it installs after the checksum alone and says that it did not check who built the archive.
+
+## Who can change what ships
+
+Every commit of `main` that passes CI ships as a Dev build, so whoever can merge to `main` can ship. The attestation shows where a build came from, not that a person read the change. [`CODEOWNERS`](../.github/CODEOWNERS) names an owner for the files that enforce isolation, hold keys or publish builds. It only asks for a review until these repository settings, which are not in git, enforce it:
+
+- the `main` ruleset requires a pull request approved by a code owner, dismisses an approval when new commits are pushed, and lets only the owner bypass it, for pull requests alone (GitHub does not let authors approve their own);
+- a tag ruleset lets only the owner create, move or delete `v*` tags;
+- a `release` environment, once the publish job runs in one, requires the owner's approval;
+- releases are immutable, so a published asset cannot be replaced.
+
 The macOS binary is not signed with an Apple Developer ID or notarized. `curl` does not mark what it downloads for Gatekeeper, so the installed binary runs without a prompt; a browser download would be blocked.
 
 ## The website
