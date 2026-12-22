@@ -26,10 +26,10 @@ test('openClawTestPackage accepts matching default tested package and rejects mi
   const dir = mkdtempSync(path.join(tmpdir(), 'enclos-openclaw-version-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const manifest = path.join(dir, 'package.json');
-  writeFileSync(manifest, JSON.stringify({ name: 'openclaw', version: '2026.12.13' }));
+  writeFileSync(manifest, JSON.stringify({ name: 'openclaw', version: '2026.12.17' }));
   assert.deepEqual(openClawTestPackage({ ENCLOS_OPENCLAW_PACKAGE: dir }), {
     installed: dir,
-    installedVersion: '2026.12.13',
+    installedVersion: '2026.12.17',
   });
   writeFileSync(manifest, JSON.stringify({ name: 'openclaw', version: '2026.12.6' }));
   assert.throws(() => openClawTestPackage({ ENCLOS_OPENCLAW_PACKAGE: dir }), assert.AssertionError);
