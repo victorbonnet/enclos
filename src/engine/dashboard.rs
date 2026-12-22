@@ -29,6 +29,7 @@ use super::session::{SessionEnd, exit_code};
 use super::start::{Started, Starting};
 use crate::backend::NamespaceHolder;
 use crate::error::{Error, Result};
+use crate::layout::LayoutError;
 use crate::model::audit::Actor;
 use crate::model::now;
 use crate::model::sandbox::{SandboxName, SandboxRecord};
@@ -276,6 +277,12 @@ impl Engine {
             });
         }
         let log = self.dashboard_log(name);
+        self.create_logs_dir(name)?;
+        crate::service::log::make_private(&log).map_err(|source| LayoutError::Io {
+            path: log.clone(),
+            source,
+        })?;
+        crate::service::log::keep_bounded_for_a_child(log.clone());
         let command = local
             .as_ref()
             .map(|local| local.command.clone())

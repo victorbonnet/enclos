@@ -4,7 +4,7 @@
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::net::{Ipv4Addr, TcpListener};
-use std::os::unix::fs::{FileExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -243,7 +243,10 @@ impl Engine {
                 "something already listens on 127.0.0.1:{port}. If it is a bridge in a terminal (`enclos app serve`), stop it with Ctrl-C and try again; else give another --port. Nothing was changed"
             )));
         }
-        private_log(&log)?;
+        crate::service::log::make_private(&log).map_err(|source| LayoutError::Io {
+            path: log.clone(),
+            source,
+        })?;
         // Before anything is stopped: what is not kept could not be put back.
         self.record_bridge(asked)?;
         let failure = match replaced.then(|| self.services.stop(label)) {
@@ -648,22 +651,4 @@ fn within(wait: Duration, mut done: impl FnMut() -> bool) -> bool {
         }
         std::thread::sleep(LISTEN_POLL);
     }
-}
-
-/// Makes the log the user's alone before the service manager, which would
-/// make it with its own mode, appends to it.
-fn private_log(log: &std::path::Path) -> Result<()> {
-    let io = |source| LayoutError::Io {
-        path: log.to_owned(),
-        source,
-    };
-    let file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .open(log)
-        .map_err(io)?;
-    file.set_permissions(std::fs::Permissions::from_mode(0o600))
-        .map_err(io)?;
-    Ok(())
 }

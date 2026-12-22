@@ -118,8 +118,7 @@ impl Engine {
             ));
             // Made by no one else yet when nothing of the sandbox ran before.
             self.create_logs_dir(name)?;
-            self.services
-                .start(&self.service_unit(record, Unit::Holder, &[])?)?;
+            self.install(&self.service_unit(record, Unit::Holder, &[])?)?;
         }
         drop(turn);
         self.holder_answers(name, holder, &ctx, PROXY_WAIT)?;
@@ -625,6 +624,7 @@ impl Engine {
     /// as the service manager runs it (ADR 0039), with `stderr` as its
     /// stderr. How it ended, or why it could not start.
     pub fn run_holder(&self, name: &SandboxName, stderr: &File) -> Result<ExitStatus> {
+        crate::service::log::keep_bounded(self.log_file(name, Unit::Holder));
         let record = self.record(name)?;
         let backend = self.backend_of(name)?;
         let holder = backend.namespace_holder().ok_or_else(|| Error::Holder {

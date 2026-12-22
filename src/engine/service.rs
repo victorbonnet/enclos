@@ -129,8 +129,13 @@ impl Engine {
         self.layout.sandbox_dir(name.as_str()).join("logs")
     }
 
-    fn log_file(&self, name: &SandboxName, unit: Unit) -> PathBuf {
-        self.logs_dir(name).join(format!("{}.log", unit.as_str()))
+    pub(super) fn log_file(&self, name: &SandboxName, unit: Unit) -> PathBuf {
+        self.service_log(name, unit.as_str())
+    }
+
+    /// The log of the sandbox's service called `service`.
+    pub(super) fn service_log(&self, name: &SandboxName, service: &str) -> PathBuf {
+        self.logs_dir(name).join(format!("{service}.log"))
     }
 
     /// Where `enclos runtime update` keeps the last 64 KiB of the updater's
@@ -147,6 +152,17 @@ impl Engine {
         let logs = self.logs_dir(name);
         std::fs::create_dir_all(&logs).map_err(|source| LayoutError::Io { path: logs, source })?;
         Ok(())
+    }
+
+    /// Has the service manager install `unit`, once its log is the user's
+    /// alone: the manager would make it for the user's group to write, and
+    /// for all to read.
+    pub(super) fn install(&self, unit: &ServiceUnit) -> Result<()> {
+        crate::service::log::make_private(&unit.log).map_err(|source| LayoutError::Io {
+            path: unit.log.clone(),
+            source,
+        })?;
+        Ok(self.services.start(unit)?)
     }
 
     /// The proxy's log, whether the service manager or a session started
@@ -838,7 +854,7 @@ impl Engine {
                             // Asked, it may be installed in part when it
                             // fails.
                             trace.borrow_mut().attempted.push(unit.label.clone());
-                            self.services.start(unit)?;
+                            self.install(unit)?;
                         }
                         drop(turn);
                         return Ok(units.into_iter().map(|(_, u)| u.label).collect());
@@ -904,7 +920,7 @@ impl Engine {
                             continue;
                         }
                         trace.borrow_mut().attempted.push(label.clone());
-                        match self.services.start(service) {
+                        match self.install(service) {
                             Ok(()) => {
                                 trace.borrow_mut().accepted.push(label.clone());
                                 done.push(label.clone());
@@ -1244,6 +1260,21 @@ impl Engine {
             }
         }
         files.sort_by_key(|p| (*p != proxy, p.clone()));
+        Ok(files)
+    }
+
+    /// [`Engine::log_files`] to show the last `lines` lines of each: before
+    /// one that holds fewer, as after it was emptied for its size, the file
+    /// that keeps what it held before (`service::log`).
+    pub fn log_files_for(&self, name: &SandboxName, lines: usize) -> Result<Vec<PathBuf>> {
+        let mut files = Vec::new();
+        for log in self.log_files(name)? {
+            let older = crate::service::log::older(&log);
+            if older.is_file() && crate::service::log::holds_fewer(&log, lines) {
+                files.push(older);
+            }
+            files.push(log);
+        }
         Ok(files)
     }
 }

@@ -46,6 +46,9 @@ impl Engine {
     /// active policy for each new connection, so policy changes apply
     /// without a restart.
     pub fn run_proxy(&self, name: &SandboxName, port: u16, record: Option<&Actor>) -> Result<()> {
+        // Before anything can fail: a proxy that ends each time it starts
+        // writes to its log each time.
+        crate::service::log::keep_bounded(self.proxy_log(name));
         let sandbox = self.record(name)?;
         self.policy(name)?;
         let store =

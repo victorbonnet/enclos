@@ -436,7 +436,7 @@ impl Engine {
             if (missing && installed.contains(&unit.label)) || held.contains(&unit.label) {
                 continue;
             }
-            self.services.start(&unit)?;
+            self.install(&unit)?;
             labels.push(unit.label);
         }
         Ok(Some(labels))
