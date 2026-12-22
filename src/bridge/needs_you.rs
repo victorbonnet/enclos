@@ -113,7 +113,8 @@ impl Sending {
             return false;
         };
         if connected {
-            // The device gets the items as it syncs: seen.
+            // The device gets the items as it syncs: seen, unless its
+            // connection turns out to be dead ([`Hub::unheard`]).
             self.each(&store, "UPDATE needs_you_alerts SET live=?6 WHERE person=?1 AND kind=?2 AND agent=?3 AND item=?4 AND told=?5", Some(now()));
             return false;
         }
@@ -273,6 +274,18 @@ impl Hub {
             )
             .map_err(said)?;
         Ok(())
+    }
+
+    /// A device of `person`'s, last heard at `heard`, turned out to be gone:
+    /// what was only shown to it since is news again.
+    pub(super) fn unheard(&self, store: &Store, person: &str, heard: i64) {
+        if let Err(e) = store.db.execute(
+            "UPDATE needs_you_alerts SET told=0, due=?3, live=NULL, sending=0 WHERE person=?1 AND live>=?2",
+            params![person, heard, now()],
+        ) {
+            eprintln!("enclos app: what a lost device missed cannot be read: {e}");
+        }
+        self.alert_person(store, person);
     }
 
     /// Tells the host's person of something wrong with the host itself:

@@ -4077,6 +4077,15 @@ fn connection(
         "disconnected",
         ended.as_ref().err().map(String::as_str),
     );
+    // It did not say it left: what was sent since it was last heard may have
+    // reached nobody. A second more, as both times are whole seconds.
+    if let Err(why) = &ended
+        && why != CLOSED
+        && why != UNPAIRED
+    {
+        let silent = link.heard.elapsed().as_secs() as i64 + 1;
+        hub.unheard(&store, &person, now() - silent);
+    }
     ended
 }
 
@@ -9088,6 +9097,50 @@ printf '%s\n' '{"sandbox":"lab","runtime":"hermes","installed":true,"login":"enc
         assert!(eventually(|| store.log_lines(10).unwrap().iter().any(
             |l| l.event == "disconnected" && l.reason.as_deref() == Some(SILENT)
         )));
+    }
+
+    #[test]
+    fn what_a_silent_device_was_shown_is_news_again_and_not_what_one_that_left_was() {
+        for says_goodbye in [false, true] {
+            let folder = tempfile::tempdir().unwrap();
+            let bridge = bridge_with(folder.path(), Duration::from_millis(500));
+            let phone = paired(&bridge, "n-pixel");
+            let (mut device, _) = connect(&bridge, &phone);
+            let store = Store::open(&bridge.store).unwrap();
+            store
+                .db
+                .execute(
+                    "INSERT INTO needs_you_alerts (person, kind, agent, item, told, due, live)
+                     VALUES (?1, 'question', 'lab/main', 'q-1', 1, 0, ?2)",
+                    rusqlite::params![PERSON, now()],
+                )
+                .unwrap();
+            if says_goodbye {
+                device.socket.close(None).unwrap();
+                let _ = device.socket.flush();
+            } else {
+                while device.receive().is_some() {}
+            }
+            let ended = || {
+                let log = store.log_lines(10).unwrap();
+                log.into_iter().find(|line| line.event == "disconnected")
+            };
+            assert!(eventually(|| ended().is_some()));
+            let reason = if says_goodbye { CLOSED } else { SILENT };
+            assert_eq!(ended().unwrap().reason.as_deref(), Some(reason));
+            let told = || -> i64 {
+                store
+                    .db
+                    .query_row("SELECT told FROM needs_you_alerts", [], |row| row.get(0))
+                    .unwrap()
+            };
+            if says_goodbye {
+                std::thread::sleep(Duration::from_millis(200));
+                assert_eq!(told(), 1);
+            } else {
+                assert!(eventually(|| told() == 0));
+            }
+        }
     }
 
     /// A stand-in plugin at `socket` that answers the bridge's hello, then

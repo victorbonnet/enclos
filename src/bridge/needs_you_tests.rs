@@ -254,6 +254,22 @@ fn an_upgrade_pings_once_for_everything_that_already_waited() {
 }
 
 #[test]
+fn an_item_shown_to_a_connection_that_died_is_pushed() {
+    let b = bridge();
+    let phone = b.connect();
+    b.ask("q-1");
+    assert!(b.pushed().is_empty());
+    b.leave();
+    b.pass();
+    assert!(b.pushed().is_empty(), "a device that said it left saw it");
+    b.hub.unheard(&b.store, OWNER, now() + 1);
+    assert!(b.pushed().is_empty(), "heard since it was shown");
+    b.hub.unheard(&b.store, OWNER, now() - 60);
+    assert_eq!(b.texts(), ["Needs you: Which one, q-1?"]);
+    drop(phone);
+}
+
+#[test]
 fn no_reminder_comes_right_after_the_person_was_connected() {
     let b = bridge();
     b.ask("q-1");
