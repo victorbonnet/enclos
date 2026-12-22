@@ -2912,6 +2912,56 @@ STUB
 chmod 700 \"$HOME/.local/bin/hermes\"
 ";
 
+/// A runtime whose gateway exits 0: at once the first time, then only once
+/// told to end.
+const ENDS_CLEANLY: &str = "#!/bin/sh
+mkdir -p \"$HOME/.local/bin\"
+cat > \"$HOME/.local/bin/hermes\" <<'STUB'
+#!/bin/sh
+[ \"$3\" = gateway ] || exit 0
+[ -e \"$HOME/ran\" ] || { : > \"$HOME/ran\"; exit 0; }
+trap 'exit 0' TERM
+: > \"$HOME/gateway-up\"
+while :; do sleep 0.1; done
+STUB
+chmod 700 \"$HOME/.local/bin/hermes\"
+";
+
+/// A service that exits 0 on its own is told from one that exits 0 as it is
+/// stopped: only the first is to be started again.
+#[test]
+fn a_service_that_ends_on_its_own_is_told_from_one_told_to_end() {
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let lab = Lab::new();
+    assert!(done(lab.install(ENDS_CLEANLY, Confirm::Yes).unwrap()).installed);
+    let ended = std::sync::atomic::AtomicBool::new(false);
+    let launch = || {
+        lab.engine
+            .launch_until(&alice(), &lab.name, "gateway", &ended)
+            .unwrap()
+    };
+    let end = launch();
+    assert_eq!((end.exit, end.told_to_end), (0, false), "{end:?}");
+    assert!(
+        end.notes.iter().any(|n| n.contains("ended on its own")),
+        "{end:?}"
+    );
+
+    let up = lab.home.join("gateway-up");
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let start = std::time::Instant::now();
+            while !up.exists() && start.elapsed() < std::time::Duration::from_secs(30) {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            ended.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        let end = launch();
+        assert_eq!((end.exit, end.told_to_end), (0, true), "{end:?}");
+        assert!(end.notes.is_empty(), "{end:?}");
+    });
+}
+
 /// A runtime whose gateway records its open-file limit, and whether a
 /// variable of enclos's own environment reached it.
 const RECORDS_LIMITS: &str = "#!/bin/sh

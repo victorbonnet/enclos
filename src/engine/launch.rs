@@ -307,6 +307,16 @@ impl Engine {
         self.stop_left(&session, &mut waited);
         let mut end = self.finish_session(by, "service end", &session, waited)?;
         end.restarting = restarting;
+        // Read last: a stop that came as the program ended is one too.
+        end.told_to_end = ended.load(Ordering::Relaxed);
+        if !end.told_to_end && !restarting && end.exit == 0 {
+            super::session::note(
+                &mut end.notes,
+                format!(
+                    "the {service} service ended on its own: the service manager starts it again"
+                ),
+            );
+        }
         Ok(end)
     }
 

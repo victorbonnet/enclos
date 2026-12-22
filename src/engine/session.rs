@@ -50,6 +50,10 @@ pub struct SessionEnd {
     pub notes: Vec<String>,
     /// Asked to restart because its settings changed (ADR 0031).
     pub restarting: bool,
+    /// The service's `launch` was told to end, as by `sandbox stop`, a pause
+    /// or the service manager, so its end is no failure. False for a service
+    /// that ended on its own, and for every other session.
+    pub told_to_end: bool,
 }
 
 /// What the program left running when it exited.
@@ -796,6 +800,7 @@ impl Engine {
             left,
             notes: waited.notes,
             restarting: false,
+            told_to_end: false,
         })
     }
 

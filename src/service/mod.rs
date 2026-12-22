@@ -162,7 +162,8 @@ pub struct ServiceError {
 ///   replaces a unit of the same label already installed. The manager
 ///   restarts the program after a non-zero exit or a signal, never after
 ///   exit 0, with a throttle between restarts: a proxy or a runtime that
-///   stops serving exits with an error to be started again.
+///   stops serving exits with an error to be started again, and `launch`
+///   exits 0 for its runtime only when told to end or waiting for the user.
 /// - `stop` tells the program to end, waits for it up to the unit's
 ///   `stop_timeout`, then kills it, and removes the unit; a label that is
 ///   not installed is not an error.

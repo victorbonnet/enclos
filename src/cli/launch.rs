@@ -49,10 +49,11 @@ fn waits_for_the_user(error: &Error) -> bool {
     )
 }
 
-/// A service asked to restart exits non-zero, so the service manager starts
-/// it again, even when its program exits 0 (ADR 0031).
+/// A service asked to restart (ADR 0031), or that ended with nobody asking,
+/// exits non-zero even when its program exits 0, so the service manager
+/// starts it again, at its own pace. One told to end keeps its program's exit.
 fn service_exit(end: &SessionEnd) -> u8 {
-    let exit = if end.restarting && end.exit == 0 {
+    let exit = if end.exit == 0 && (end.restarting || !end.told_to_end) {
         EX_TEMPFAIL
     } else {
         end.exit
@@ -426,20 +427,25 @@ mod tests {
     }
 
     #[test]
-    fn a_service_asked_to_restart_never_exits_0() {
-        let end = |exit, restarting| SessionEnd {
+    fn a_service_exits_0_only_when_told_to_end() {
+        let end = |exit, restarting, told_to_end| SessionEnd {
             session: enclos::model::session::SessionId(1),
             exit,
             signal: None,
             left: enclos::engine::Left::Nothing,
             notes: Vec::new(),
             restarting,
+            told_to_end,
         };
-        assert_eq!(service_exit(&end(0, true)), 75);
-        assert_eq!(service_exit(&end(75, true)), 75);
-        assert_eq!(service_exit(&end(143, true)), 143);
-        assert_eq!(service_exit(&end(0, false)), 0);
-        assert_eq!(service_exit(&end(3, false)), 3);
+        assert_eq!(service_exit(&end(0, true, false)), 75);
+        assert_eq!(service_exit(&end(75, true, false)), 75);
+        assert_eq!(service_exit(&end(143, true, false)), 143);
+        // On its own.
+        assert_eq!(service_exit(&end(0, false, false)), 75);
+        assert_eq!(service_exit(&end(3, false, false)), 3);
+        // By a stop or a pause.
+        assert_eq!(service_exit(&end(0, false, true)), 0);
+        assert_eq!(service_exit(&end(143, false, true)), 143);
     }
 
     fn pieces(written: &[u8]) -> Vec<serde_json::Value> {
