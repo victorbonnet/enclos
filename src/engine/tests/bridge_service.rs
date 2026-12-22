@@ -506,3 +506,89 @@ fn a_signal_between_a_sessions_start_and_its_record_waits() {
         "{ended:?}"
     );
 }
+
+/// Run again by the test below, as a process of its own to end.
+#[test]
+fn told_to_end_beside_a_session() {
+    use super::runtime::Lab;
+    use crate::model::plan::Confirm;
+    use std::time::Instant;
+    let Ok(case) = std::env::var("ENCLOS_TEST_TOLD_BESIDE") else {
+        return;
+    };
+    crate::signals::end_when_free().unwrap();
+    let _ports = crate::host_ports::HostPorts
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let lab = Lab::new();
+    let exec = |script: &str| {
+        let command = ["/bin/sh", "-c", script].map(Into::into).to_vec();
+        lab.engine.exec(&alice(), &lab.name, command, Confirm::Yes)
+    };
+    let tell = || signal_hook::low_level::raise(signal_hook::consts::SIGTERM).unwrap();
+    if case == "waiting for its turn" {
+        // As a runtime update holds it, for as long as it takes.
+        let _turn = lab.engine.lifecycle_turn(&lab.name).unwrap();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            tell();
+            std::thread::sleep(Duration::from_secs(5));
+            println!("it goes on");
+            std::process::exit(0);
+        });
+        let _ = exec("exit 0");
+        println!("it ran");
+        return;
+    }
+    let held = crate::signals::Held::new();
+    let up = lab.home.join("up");
+    let begun = Instant::now();
+    std::thread::spawn({
+        let up = up.clone();
+        move || {
+            while !up.exists() && begun.elapsed() < Duration::from_secs(30) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            tell();
+        }
+    });
+    let end = exec("trap '' TERM; : > \"$HOME/up\"; while :; do sleep 0.1; done").unwrap();
+    let crate::model::plan::Planned::Done(end) = end else {
+        panic!("a plan");
+    };
+    assert_eq!(end.signal, Some(9), "{end:?}");
+    assert!(begun.elapsed() < super::super::bridge_service::STOP_TIMEOUT);
+    // None starts while the process stays for another.
+    let refused = exec("exit 0").unwrap_err().to_string();
+    assert!(refused.contains("told to end"), "{refused}");
+    println!("recorded");
+    drop(held);
+    println!("it goes on");
+}
+
+/// A program that ignores TERM, or a session that waits behind another
+/// command, does not keep the bridge until its service manager kills it.
+#[test]
+fn a_bridge_told_to_end_does_not_wait_for_a_program_or_a_turn() {
+    use std::os::unix::process::ExitStatusExt;
+    for case in ["waiting for its turn", "ignoring TERM"] {
+        let ended = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "--nocapture",
+                "engine::tests::bridge_service::told_to_end_beside_a_session",
+            ])
+            .env("ENCLOS_TEST_TOLD_BESIDE", case)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&ended.stdout);
+        assert_eq!(
+            ended.status.signal(),
+            Some(signal_hook::consts::SIGTERM),
+            "{case}: {ended:?}"
+        );
+        assert!(!said.contains("it goes on"), "{case}: {ended:?}");
+        assert!(!said.contains("it ran"), "{case}: {ended:?}");
+        assert_eq!(said.contains("recorded"), case == "ignoring TERM");
+    }
+}

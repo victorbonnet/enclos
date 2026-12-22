@@ -302,9 +302,6 @@ impl Engine {
         ) -> Result<()>,
         spawned: &mut bool,
     ) -> Result<(SessionEnd, bool)> {
-        // First, so dropped last: a signal that would end the bridge waits
-        // from before the program starts until the session's end is recorded.
-        let _held = Held::new();
         let (command, reads) = command.into_parts();
         let summary = |started: &Started<KeepWaiting>| format!("session {}", started.session.id);
         let me = std::process::id();
@@ -317,6 +314,15 @@ impl Engine {
         // Until the session is recorded, which records the sandbox running:
         // a lifecycle command that looked at the sandbox acts on what it read.
         let turn = self.session_turn(name)?;
+        // A signal that would end the bridge waits from before the program
+        // starts until the session's end is recorded; not while this waited
+        // for its turn above, which another command can hold for minutes.
+        let _held = Held::new();
+        if crate::signals::ending() {
+            return Err(Error::Session {
+                what: format!("told to end before the session in sandbox {name} started"),
+            });
+        }
         let Started {
             session,
             mut child,
@@ -347,6 +353,7 @@ impl Engine {
         // Past its deadline, it is told to end: each member, whatever its
         // process group, is stopped, not only the group it leads.
         let ended = AtomicBool::new(false);
+        let timed_out = std::cell::Cell::new(false);
         // In a group of its own, the program hears of a signal only when
         // this process passes it on, to the group it leads. In a terminal,
         // it hears the terminal's signals itself, but not a TERM sent to
@@ -356,6 +363,12 @@ impl Engine {
         let mut heard = Vec::new();
         let mut pass_on = |notes: &mut Vec<String>| {
             if deadline.is_some_and(|at| Instant::now() >= at) {
+                timed_out.set(true);
+            }
+            // A bridge told to end does not wait for a program that may not
+            // heed the signal: every member is stopped, with KILL after a
+            // short grace.
+            if timed_out.get() || crate::signals::ending() {
                 ended.store(true, Ordering::Relaxed);
             }
             for signal in keep_waiting.received() {
@@ -376,16 +389,20 @@ impl Engine {
                 note(notes, format!("could not pass {} on: {why}", signal.name()));
             }
         };
-        let waited =
-            self.wait_session(&session, &mut child, deadline.map(|_| &ended), &mut pass_on);
+        let waited = self.wait_session(&session, &mut child, Some(&ended), &mut pass_on);
         // Ends this process, as the first signal it heard would have, once
         // the session's end is recorded (or could not be), on every return.
         let _then_end = ThenEnd(match then_end {
             true => heard.first().copied(),
             false => None,
         });
-        let timed_out = ended.load(Ordering::Relaxed);
-        let why = timed_out.then_some("stopped at its time limit");
+        let timed_out = timed_out.get();
+        let stopped = ended.load(Ordering::Relaxed);
+        let why = match (timed_out, stopped) {
+            (true, _) => Some("stopped at its time limit"),
+            (false, true) => Some("stopped as enclos was told to end"),
+            (false, false) => None,
+        };
         let mut waited = match (waited, why) {
             (Ok(waited), _) => waited,
             // A member survived TERM and KILL: the session stays open.
@@ -397,7 +414,7 @@ impl Engine {
             }
             (Err(error), None) => return Err(error),
         };
-        if timed_out {
+        if stopped {
             // Nobody is there to end what it left running.
             self.stop_left(&session, &mut waited);
         }
@@ -901,8 +918,14 @@ impl Engine {
                 members.tracked = known.clone();
                 let stop_members = self.stop_members;
                 let cgroups = self.cgroups().into_owned();
+                // A bridge told to end is waited for by its service manager,
+                // which kills it after `bridge_service::STOP_TIMEOUT`.
+                let grace = match crate::signals::ending() {
+                    true => GRACE,
+                    false => STOP_GRACE,
+                };
                 stopping = Some(std::thread::spawn(move || {
-                    stop_members(&cgroups, &members, STOP_GRACE)
+                    stop_members(&cgroups, &members, grace)
                 }));
             }
             if stopping

@@ -280,15 +280,15 @@ const FAKE_PROXY: &str = "use Socket; my $parent = getppid(); \
 /// A sandbox whose proxy is a listener this test stands in ([`FAKE_PROXY`]),
 /// so that sessions can run through the fake backend; stopped when dropped,
 /// so the listener never outlives the test.
-struct Lab {
+pub(super) struct Lab {
     _dir: TempDir,
-    engine: Engine,
-    name: SandboxName,
-    home: PathBuf,
+    pub(super) engine: Engine,
+    pub(super) name: SandboxName,
+    pub(super) home: PathBuf,
 }
 
 impl Lab {
-    fn new() -> Lab {
+    pub(super) fn new() -> Lab {
         Lab::with_services(None)
     }
 

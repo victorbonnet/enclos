@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use super::Engine;
 use crate::error::{Error, Result};
 use crate::layout::LayoutError;
+use crate::lifecycle::stop::GRACE;
 use crate::model::audit::{Actor, Intent, Outcome};
 use crate::model::secret::StoreName;
 use crate::service::{LABEL_PREFIX, Owner, ServiceLabel, ServiceStatus, ServiceUnit};
@@ -26,8 +27,9 @@ const FREE_WAIT: Duration = Duration::from_secs(5);
 const LOCK_WAIT: Duration = Duration::from_millis(500);
 /// How long the service manager waits for the bridge to end before it
 /// kills it: it ends at once when told to, or once a session it waits for
-/// has ended (`signals::end_when_free`).
-const STOP_TIMEOUT: Duration = Duration::from_secs(10);
+/// has ended (`signals::end_when_free`), which it stops itself, TERM then
+/// KILL with [`GRACE`] after each, and records.
+pub(super) const STOP_TIMEOUT: Duration = Duration::from_secs(2 * GRACE.as_secs() + 20);
 
 /// Where a bridge listens, and for which transport.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
