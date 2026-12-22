@@ -90,6 +90,50 @@ class AheadTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.ahead.next(), b"")
         self.assertEqual(self.answered, ["p1", "p2", "p3"])
 
+    async def test_cancelling_the_join_stops_the_in_flight_answer(self):
+        started, leaving, stopped = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def answer(of):
+            started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                stopped.set()
+
+        ahead = lines.Ahead(self.reader, answer)
+
+        async def handle():
+            async with ahead.meanwhile():
+                await started.wait()
+                leaving.set()
+
+        self.reader.feed_data(b'one\n{"v":1,"id":"p","type":"ping"}\ntwo\n')
+        handler = asyncio.create_task(handle())
+        async with asyncio.timeout(2):
+            await leaving.wait()
+            handler.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await handler
+            self.assertTrue(stopped.is_set())
+            self.assertEqual(await ahead.next(), b"one\n")
+            self.assertEqual(await ahead.next(), b"two\n")
+
+    async def test_answer_failure_propagates_and_kept_lines_stay_in_order(self):
+        started = asyncio.Event()
+
+        async def answer(of):
+            started.set()
+            raise ConnectionResetError()
+
+        ahead = lines.Ahead(self.reader, answer)
+        self.reader.feed_data(b'one\n{"v":1,"id":"p","type":"ping"}\ntwo\n')
+        async with asyncio.timeout(2):
+            with self.assertRaises(ConnectionResetError):
+                async with ahead.meanwhile():
+                    await started.wait()
+            self.assertEqual(await ahead.next(), b"one\n")
+            self.assertEqual(await ahead.next(), b"two\n")
+
     async def test_pings_behind_a_full_message_with_files_and_backpressure_beyond_it(self):
         def transfer():
             files = [{"name": f"{n}.txt", "mime": "text/plain", "size": incoming.MAX_FILE_BYTES}

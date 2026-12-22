@@ -124,19 +124,23 @@ class Ahead:
     async def meanwhile(self):
         """Reads on for as long as the block runs, answering each `ping` and
         keeping the other lines for `next`."""
-        reading = asyncio.create_task(self._read_on())
+        stop = asyncio.Event()
+        reading = asyncio.create_task(self._read_on(stop))
         try:
             yield
         finally:
-            # Waiting for a line, it has taken nothing of it from the reader.
+            # Finish a pong already under way, but never start another read
+            # after the handler returns. A pending read has consumed nothing.
+            stop.set()
             if not self._answering:
                 reading.cancel()
-            await asyncio.wait([reading])
+            # Cancellation during the join must also stop the child.
+            await asyncio.gather(reading, return_exceptions=True)
             if not reading.cancelled() and (error := reading.exception()):
                 raise error
 
-    async def _read_on(self) -> None:
-        while self._bytes < AHEAD_BYTES:
+    async def _read_on(self, stop: asyncio.Event) -> None:
+        while not stop.is_set() and self._bytes < AHEAD_BYTES:
             try:
                 line = await self._reader.readuntil(b"\n")
             except asyncio.IncompleteReadError as e:

@@ -200,6 +200,79 @@ class AdapterTest(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(received.wait(), 15)
         self.assertEqual(delivered, ["hi", "look", "after"])
 
+    async def test_next_message_after_a_pong_outlasts_the_first_handler(self):
+        await self.check_next_message(ping=True, gate=True)
+
+    async def test_next_message_after_an_immediate_pong(self):
+        await self.check_next_message(ping=True, gate=False)
+
+    async def test_next_message_without_a_ping(self):
+        await self.check_next_message(ping=False, gate=False)
+
+    async def check_next_message(self, *, ping, gate):
+        first, release_first, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        answering, release_pong, answered = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        second = asyncio.Event()
+        events = []
+        write = self.adapter._write
+
+        async def send(message):
+            if message["type"] != "pong":
+                return await write(message)
+            answering.set()
+            if gate:
+                await release_pong.wait()
+            sent = await write(message)
+            events.append(("pong", message["of"], sent))
+            answered.set()
+            return sent
+
+        async def handle(message, media=None):
+            if message["text"] == "first":
+                first.set()
+                await release_first.wait()
+                events.append("first")
+                finished.set()
+            else:
+                events.append(message["text"])
+                second.set()
+
+        self.adapter._write = send
+        self.adapter._on_message = handle
+        reader, writer = await self.bridge()
+        try:
+            async with asyncio.timeout(5):
+                writer.write(line("hello", token=TOKEN, capabilities=["ping"] if ping else []))
+                hello = json.loads(await reader.readline())
+                self.assertEqual("ping" in hello["capabilities"], ping)
+                writer.write(line("message.in", conversation="c", person="p", text="first"))
+                await first.wait()
+                writer.write((line("ping", id="p1") if ping else b"") +
+                             line("message.in", conversation="c", person="p", text="second"))
+                await writer.drain()
+                if ping:
+                    await answering.wait()
+                    if not gate:
+                        await answered.wait()
+                release_first.set()
+                await finished.wait()
+                if gate:
+                    self.assertEqual(events, ["first"])
+                    release_pong.set()
+                if ping:
+                    self.assertEqual((await self.frames_until(reader, "pong", []))["of"], "p1")
+                # The socket stays open and idle until delivery.
+                await second.wait()
+                expected = ["first", "second"]
+                if ping:
+                    expected.insert(1 if gate else 0, ("pong", "p1", True))
+                self.assertEqual(events, expected)
+        finally:
+            release_first.set()
+            release_pong.set()
+            writer.close()
+            await writer.wait_closed()
+
     async def test_a_bridge_that_sends_no_ping_is_not_told_of_it(self):
         reader, writer = await self.bridge()
         writer.write(line("hello", token=TOKEN))
