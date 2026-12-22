@@ -383,6 +383,30 @@ fn batched_chat_preserves_each_decisions_pre_transport_check() {
     }
 }
 
+#[test]
+fn messages_are_coalesced_per_conversation_and_needs_you_never() {
+    let said = |conversation: &str, seq| Job {
+        preview: format!(r#"{{"agent":"lab/main","conversation":"{conversation}","text":"hi"}}"#)
+            .into_bytes(),
+        ..job("d-1", seq)
+    };
+    let asked = |seq| Job {
+        decision_is_current: Some(Box::new(|| true)),
+        ..said("c-1", seq)
+    };
+    let kept = batch([
+        asked(1),
+        said("c-1", 2),
+        said("c-2", 3),
+        asked(4),
+        said("c-1", 5),
+    ]);
+    assert_eq!(
+        kept.iter().map(|job| job.seq).collect::<Vec<_>>(),
+        [1, 4, 3, 5]
+    );
+}
+
 fn device(id: &str) -> Device {
     Device {
         id: id.to_owned(),

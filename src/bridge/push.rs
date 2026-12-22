@@ -571,6 +571,14 @@ pub struct Job {
     pub decision_is_current: Option<Box<dyn Fn() -> bool + Send>>,
 }
 
+impl Job {
+    /// The conversation its preview names, if it names one.
+    fn conversation(&self) -> Option<String> {
+        let preview: serde_json::Value = serde_json::from_slice(&self.preview).ok()?;
+        Some(preview["conversation"].as_str()?.to_owned())
+    }
+}
+
 impl std::fmt::Debug for Job {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Job")
@@ -627,25 +635,29 @@ impl Pusher {
     }
 }
 
-/// Chat previews share a per-device message cursor. Keep every quiet
-/// decision alert for its own currentness check, independent of chat.
+/// The jobs to send of those that wait together: every one that needs the
+/// person, then the newest ordinary message of each conversation for each
+/// device, as the app shows one notification a conversation.
 fn batch(jobs: impl IntoIterator<Item = Job>) -> Vec<Job> {
-    let mut newest: HashMap<String, Job> = HashMap::new();
-    let mut decisions = Vec::new();
+    let mut newest: HashMap<(String, Option<String>), Job> = HashMap::new();
+    let mut kept = Vec::new();
     for job in jobs {
         if job.decision_is_current.is_some() {
-            decisions.push(job);
+            kept.push(job);
             continue;
         }
-        match newest.get(&job.device) {
+        let key = (job.device.clone(), job.conversation());
+        match newest.get(&key) {
             Some(kept) if kept.seq >= job.seq => {}
             _ => {
-                newest.insert(job.device.clone(), job);
+                newest.insert(key, job);
             }
         }
     }
-    decisions.extend(newest.into_values());
-    decisions
+    let mut messages: Vec<Job> = newest.into_values().collect();
+    messages.sort_by_key(|job| job.seq);
+    kept.extend(messages);
+    kept
 }
 
 fn work(waiting: Receiver<Job>, mut service: Box<dyn PushService>, host: &str, store: &Path) {
