@@ -150,6 +150,14 @@ const MAX_WAITING: usize = 64;
 /// before its last connection ended.
 const MAX_WAITING_PER_CALLER: usize = 4;
 
+/// How long a caller in [`Doubt`] has to show, with its handshake's first
+/// message, that it holds a paired device's key.
+const PROVE_WAIT: Duration = Duration::from_secs(5);
+
+/// How many callers in [`Doubt`] may be showing it at once: well under
+/// [`MAX_WAITING`], so that they never take every place.
+const MAX_PROVING: usize = 16;
+
 /// How often the bridge reads again who its transport lets reach its port
 /// ([`Exposure`]): a funnel turned on while it runs closes it within this.
 const EXPOSURE_EVERY: Duration = Duration::from_secs(30);
@@ -159,8 +167,10 @@ const EXPOSURE_EVERY: Duration = Duration::from_secs(30);
 /// or slept rarely says goodbye.
 const SILENCE: Duration = Duration::from_secs(75);
 
-/// Refusals the log keeps per caller address and minute; past them, that
-/// address's connections are closed unlogged and unexamined.
+/// Refusals the log keeps per caller address, or per paired device once a
+/// caller showed its key, and minute; past them, connections are closed
+/// unlogged and without asking the transport. A caller past its address's is
+/// closed so only if it holds no paired device's key ([`Doubt`]).
 const REFUSALS_PER_MINUTE: u32 = 10;
 
 /// The longest device name the bridge keeps.
@@ -397,6 +407,8 @@ struct Hub {
     waiting: AtomicUsize,
     /// Those of them whose caller's address is known, by address.
     waiting_callers: Mutex<HashMap<String, usize>>,
+    /// How many callers in [`Doubt`] are showing a device's key now.
+    proving: AtomicUsize,
     /// Why the bridge takes no caller now, when its transport opens its
     /// port to more than the network's named nodes (ADR 0083).
     closed: Mutex<Option<String>>,
@@ -468,6 +480,28 @@ impl Drop for CallerPlace {
                 callers.remove(&self.1);
             }
         }
+    }
+}
+
+/// Why a caller's address alone would have it closed. The address is what
+/// the transport's header says, which any program of this host can write
+/// too, so it never decides about a device that shows its key: the caller
+/// may still send its handshake's first message, and is closed unless that
+/// holds a paired device's key, which no other caller can make.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Doubt {
+    /// Refused [`REFUSALS_PER_MINUTE`] times this minute.
+    RefusedOften,
+    /// [`MAX_WAITING_PER_CALLER`] of its connections are waiting.
+    WaitingOften,
+}
+
+/// A place among the callers in [`Doubt`], given back when dropped.
+struct Proving(Arc<Hub>);
+
+impl Drop for Proving {
+    fn drop(&mut self) {
+        self.0.proving.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -978,6 +1012,7 @@ impl Hub {
             presentation_revisions: Mutex::new(HashMap::new()),
             waiting: AtomicUsize::new(0),
             waiting_callers: Mutex::new(HashMap::new()),
+            proving: AtomicUsize::new(0),
             closed: Mutex::new(None),
             exposure_unread: AtomicBool::new(false),
             refusals: Mutex::new(HashMap::new()),
@@ -3620,6 +3655,25 @@ fn binary(
     }
 }
 
+/// The paired device whose key a caller in [`Doubt`] shows with its
+/// handshake's first message, as its key and its id; `None` for any other
+/// caller, one too slow, or one past the few that may show it at once.
+fn shown_device_key(
+    hub: &Arc<Hub>,
+    store: &Store,
+    socket: &mut WebSocket<TcpStream>,
+    responder: &mut Responder,
+    deadline: std::time::Instant,
+) -> Option<(Vec<u8>, String)> {
+    let _place = hub.proving_place()?;
+    let deadline = deadline.min(std::time::Instant::now() + PROVE_WAIT);
+    let _due = close_at(socket.get_ref(), deadline).ok()?;
+    let hello = binary(socket, deadline).ok()?;
+    let key = responder.read_hello(&hello).ok()?;
+    let device = store.device_by_noise_key(&key).ok().flatten()?;
+    Some((key, device.id))
+}
+
 /// `why` a connection ended, or [`TOO_SLOW`] when it went away ([`GONE`])
 /// once `deadline` had passed: a connection [`close_at`] shut ends as one
 /// that went away, which this names for what it is. Any other reason, an
@@ -3722,6 +3776,12 @@ impl Hub {
         Some(CallerPlace(Arc::clone(self), address.to_owned()))
     }
 
+    /// A place among the callers in [`Doubt`], unless [`MAX_PROVING`] are.
+    fn proving_place(self: &Arc<Hub>) -> Option<Proving> {
+        let place = Proving(Arc::clone(self));
+        (self.proving.fetch_add(1, Ordering::Relaxed) < MAX_PROVING).then_some(place)
+    }
+
     fn over_refusals(&self, address: &str) -> bool {
         let minute = now() / 60;
         self.refusals
@@ -3777,25 +3837,50 @@ fn connection(
     );
     let mut socket = accepted.map_err(|e| e.to_string())?;
     let at = address.clone().unwrap_or_else(|| "no address".to_owned());
-    if hub.over_refusals(&at) {
-        return Err(format!("{at} was refused too often this minute"));
-    }
+    let too_often = |who: &str| format!("{who} was refused too often this minute");
+    let of_device = |id: &str| format!("device {id}");
+    // A refusal of a caller that showed a device's key counts against that
+    // device, never against an address another caller can claim.
     let refuse = |device: Option<&str>, person: Option<&str>, why: &str| {
-        if hub.may_refuse_aloud(&at) {
+        if hub.may_refuse_aloud(&device.map_or_else(|| at.clone(), of_device)) {
             let _ = store.log(device, person, "refused", Some(why));
         }
         why.to_owned()
     };
+    let refused_often = hub.over_refusals(&at);
     let (Some(person), Some(address)) = (login, address) else {
-        return Err(refuse(None, None, hub.transport.no_login()));
+        return Err(match refused_often {
+            true => too_often(&at),
+            false => refuse(None, None, hub.transport.no_login()),
+        });
     };
+    let mut responder = Responder::new(&hub.bridge_private).map_err(|e| e.to_string())?;
     // Before the transport is asked who calls, which costs a command
-    let Some(caller_place) = hub.caller_place(&address) else {
-        return Err(refuse(
-            None,
-            Some(&person),
-            "too many of its connections are waiting to authenticate",
-        ));
+    let caller_place = hub.caller_place(&address);
+    let doubt = match &caller_place {
+        _ if refused_often => Some(Doubt::RefusedOften),
+        None => Some(Doubt::WaitingOften),
+        Some(_) => None,
+    };
+    let shown = match doubt {
+        None => None,
+        Some(doubt) => {
+            let key = shown_device_key(hub, &store, &mut socket, &mut responder, deadline);
+            let Some((key, device)) = key else {
+                return Err(match doubt {
+                    Doubt::RefusedOften => too_often(&at),
+                    Doubt::WaitingOften => refuse(
+                        None,
+                        Some(&person),
+                        "too many of its connections are waiting to authenticate",
+                    ),
+                });
+            };
+            if hub.over_refusals(&of_device(&device)) {
+                return Err(too_often(&of_device(&device)));
+            }
+            Some(key)
+        }
     };
     let caller = (hub.whois)(&address)
         .map_err(|e| refuse(None, Some(&person), &format!("cannot tell who calls: {e}")))?;
@@ -3809,14 +3894,18 @@ fn connection(
             ),
         ));
     }
-    let mut responder = Responder::new(&hub.bridge_private).map_err(|e| e.to_string())?;
-    let hello = binary(&mut socket, deadline).map_err(|e| match e.as_str() {
-        TOO_SLOW => refuse(None, Some(&person), TOO_SLOW),
-        _ => e,
-    })?;
-    let noise_key = responder
-        .read_hello(&hello)
-        .map_err(|e| refuse(None, Some(&person), &format!("handshake: {e}")))?;
+    let noise_key = match shown {
+        Some(key) => key,
+        None => {
+            let hello = binary(&mut socket, deadline).map_err(|e| match e.as_str() {
+                TOO_SLOW => refuse(None, Some(&person), TOO_SLOW),
+                _ => e,
+            })?;
+            responder
+                .read_hello(&hello)
+                .map_err(|e| refuse(None, Some(&person), &format!("handshake: {e}")))?
+        }
+    };
     let (answer, session) = responder.answer().map_err(|e| e.to_string())?;
     socket.send(Message::Binary(answer.into())).map_err(ended)?;
     let mut link = Link {
@@ -8654,6 +8743,49 @@ printf '%s\n' '{"sandbox":"lab","runtime":"hermes","installed":true,"login":"enc
         );
     }
 
+    /// Any program of this host can claim the phone's address in the
+    /// transport's header.
+    #[test]
+    fn callers_refused_too_often_do_not_lock_out_the_device_at_that_address() {
+        let folder = tempfile::tempdir().unwrap();
+        let bridge = bridge(folder.path());
+        let phone = paired(&bridge, "n-pixel");
+        let stranger = generate_keypair().unwrap();
+        // Two minutes' worth, should the minute turn
+        for _ in 0..REFUSALS_PER_MINUTE * 2 {
+            bridge.hub.may_refuse_aloud("100.64.0.9");
+        }
+        assert!(bridge.hub.over_refusals("100.64.0.9"));
+        // Still closed without an answer
+        assert!(handshake(&bridge, &stranger.private, PERSON).is_none());
+        assert!(matches!(
+            connect(&bridge, &phone).1,
+            Some(ToDevice::Authenticated { .. })
+        ));
+        // One that shows the key and is refused has a limit of its own.
+        let mut wrong = phone;
+        wrong.signing = SigningKey::from_slice(&[8u8; 32]).unwrap();
+        let answered = (0..REFUSALS_PER_MINUTE * 2 + 5)
+            .filter(|_| {
+                handshake(&bridge, &wrong.noise_private, PERSON).is_some_and(|mut link| {
+                    let signature: Signature = wrong
+                        .signing
+                        .sign(&Signed::Auth.message(link.session.handshake_hash()));
+                    link.send(
+                        "auth-1",
+                        FromDevice::Auth {
+                            device: wrong.id.clone(),
+                            sig: encode(signature.to_der().as_bytes()),
+                            capabilities: Vec::new(),
+                        },
+                    );
+                    link.receive().is_none()
+                })
+            })
+            .count();
+        assert!(answered <= REFUSALS_PER_MINUTE as usize * 2, "{answered}");
+    }
+
     #[test]
     fn pairing_refusals_past_the_limit_are_closed_unlogged() {
         // A loop of bad proofs must not push what the log is kept for
@@ -8838,9 +8970,14 @@ printf '%s\n' '{"sandbox":"lab","runtime":"hermes","installed":true,"login":"enc
             .map(|_| websocket(&bridge, PERSON))
             .collect();
         std::thread::sleep(Duration::from_millis(200));
-        // Its next one is refused before the handshake, and the others'
-        // places are still free
-        assert!(handshake(&bridge, &phone.noise_private, PERSON).is_none());
+        // Its next one is refused before the handshake's answer, and the
+        // others' places are still free
+        let stranger = generate_keypair().unwrap();
+        assert!(handshake(&bridge, &stranger.private, PERSON).is_none());
+        // Not so the paired device, whose address any of them may claim
+        let (link, first) = connect(&bridge, &phone);
+        assert!(matches!(first, Some(ToDevice::Authenticated { .. })));
+        drop(link);
         assert!(bridge.hub.waiting.load(Ordering::Relaxed) < MAX_WAITING);
         let store = Store::open(&bridge.store).unwrap();
         assert!(eventually(|| store.log_lines(20).unwrap().iter().any(
@@ -8851,6 +8988,18 @@ printf '%s\n' '{"sandbox":"lab","runtime":"hermes","installed":true,"login":"enc
                         .is_some_and(|why| why.contains("too many of its connections are waiting"))
             }
         )));
+        // One that shows no key gives its place up soon, and few do at once
+        let silent: Vec<_> = (0..MAX_PROVING)
+            .map(|_| websocket(&bridge, PERSON))
+            .collect();
+        assert!(eventually(
+            || bridge.hub.proving.load(Ordering::Relaxed) == MAX_PROVING
+        ));
+        assert!(handshake(&bridge, &phone.noise_private, PERSON).is_none());
+        drop(silent);
+        assert!(eventually(
+            || bridge.hub.proving.load(Ordering::Relaxed) == 0
+        ));
         // Once they leave, the device gets in
         drop(quiet);
         assert!(eventually(|| bridge
