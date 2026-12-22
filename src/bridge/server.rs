@@ -2852,7 +2852,7 @@ impl Hub {
     /// plugin (ADR 0077): only for the host's person's message in
     /// a direct conversation, which a device sent and the person wrote
     /// (not a held task's answer, whose text the bridge composes around
-    /// the agent's own words), and only when the bridge holds its signing
+    /// the agent's own words, nor a reply the agent suggested), and only when the bridge holds its signing
     /// key. Signed as it is sent, so that a message
     /// waiting for its plugin is fresh when it arrives. A conversation whose
     /// members cannot be read is not known to be direct: its message goes
@@ -2874,6 +2874,18 @@ impl Hub {
         if !from_host || !direct || message.composed {
             return None;
         }
+        // So is a reply the agent suggested, which one tap sends: the same
+        // words typed are not told from it. Replies that cannot be read may
+        // hold this text.
+        let suggested = store
+            .suggested_in(&message.conversation)
+            .map_or(true, |replies| {
+                let text = same_words(&message.text);
+                replies.iter().any(|reply| same_words(reply) == text)
+            });
+        if suggested {
+            return None;
+        }
         let statement = enclos_protocol::decision::HostMessage {
             agent,
             conversation: &message.conversation,
@@ -2883,6 +2895,16 @@ impl Hub {
         };
         Some(key.sign_message(&statement, now()))
     }
+}
+
+/// `text` as compared with a suggested reply: neither spacing, letter case
+/// nor what does not show makes other words of it.
+fn same_words(text: &str) -> String {
+    enclos_protocol::visible::bare(text)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
 }
 
 /// `message`'s text in pieces that each fit on the device leg, with the id

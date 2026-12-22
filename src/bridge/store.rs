@@ -2498,6 +2498,25 @@ impl Store {
         )
     }
 
+    /// The replies the agents of `conversation` suggested, as they wrote
+    /// them, on any of its messages: the app may still show an old one.
+    pub fn suggested_in(&self, conversation: &str) -> rusqlite::Result<Vec<String>> {
+        let mut query = self.db.prepare(
+            "SELECT DISTINCT suggested_replies FROM messages
+             WHERE conversation = ?1 AND suggested_replies IS NOT NULL",
+        )?;
+        let rows = query
+            .query_map(params![conversation], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.iter()
+            .map(|replies| {
+                serde_json::from_str::<Vec<String>>(replies)
+                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
+            })
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map(|all| all.into_iter().flatten().collect())
+    }
+
     /// Whether a message with this id is stored.
     pub fn has_message(&self, id: &str) -> rusqlite::Result<bool> {
         self.db.query_row(

@@ -529,6 +529,8 @@ the sandbox's other owners, which it keeps, just before it enables the account
 ([ADR 0077](adr/0077-the-hosts-person-speaks-to-openclaw-with-its-owner-authority.md)).
 The channel passes a message to OpenClaw from the sender `host` only
 when the bridge signed it as the host's person's, in a direct conversation.
+A reply the agent suggested is not signed so, tapped or typed: what needs the
+owner is asked in the person's own words.
 By OpenClaw 2026.11.5's source, those turns, Home's included, then have its
 owner-only tools, such as `automations` for the agent's scheduled jobs; other
 persons, groups and `enclos app chat` keep their own sender and, with an owner

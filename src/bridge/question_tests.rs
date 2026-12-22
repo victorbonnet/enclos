@@ -2516,6 +2516,52 @@ fn a_message_the_bridge_composed_is_not_signed_as_the_hosts_persons_own() {
 }
 
 #[test]
+fn a_reply_the_agent_suggested_is_not_signed_as_the_hosts_persons_own() {
+    let (_dir, hub, store, _device, _rx) = fixture();
+    let signed = |conversation: &str, text: &str| {
+        let message = crate::bridge::store::Pending {
+            spoken: false,
+            id: "m-1".into(),
+            conversation: conversation.into(),
+            person: OWNER.into(),
+            text: text.into(),
+            composed: false,
+        };
+        hub.host_signature(&store, AGENT, &message, true).is_some()
+    };
+    let suggestion = "Yes, add the nightly job";
+    assert!(signed("owned", suggestion));
+    store
+        .add_pieces_with_replies(
+            &[("r-1".to_owned(), "Shall I?".to_owned())],
+            "owned",
+            &crate::bridge::store::From::Agent,
+            "reply",
+            &[],
+            &[suggestion.to_owned(), "Not now".to_owned()],
+        )
+        .unwrap()
+        .unwrap();
+    // Later messages do not take it off the person's screen.
+    store
+        .add_pieces_with_replies(
+            &[("r-2".to_owned(), "Or this?".to_owned())],
+            "owned",
+            &crate::bridge::store::From::Agent,
+            "reply",
+            &[],
+            &["Later".to_owned()],
+        )
+        .unwrap()
+        .unwrap();
+    for text in [suggestion, "yes,  add the nightly job ", "Not now", "Later"] {
+        assert!(!signed("owned", text), "{text}");
+    }
+    // The person's own words keep the signature.
+    assert!(signed("owned", "Yes, add the nightly job at 3"));
+}
+
+#[test]
 fn a_held_task_answer_pending_across_an_upgrade_is_not_signed() {
     let (_dir, hub, store, _device, _rx) = fixture();
     drop(store);
