@@ -8,6 +8,7 @@ import asyncio
 import contextlib
 import copy
 import importlib
+import inspect
 import json
 import os
 import sys
@@ -364,6 +365,25 @@ class NativeHermesRoutines(unittest.TestCase):
     def native(self, routine):
         with self.manager._scope():
             return self.manager.jobs.get_job(routine["id"])
+
+    def test_native_delivery_lane_is_observed_before_routing(self):
+        from cron import scheduler
+        original = scheduler._deliver_result
+        self.addCleanup(setattr, scheduler, "_deliver_result", original)
+        routines.observe_deliveries()
+
+        class StopBeforeDelivery(Exception):
+            pass
+
+        def check(job, **kwargs):
+            self.assertIs(routines.routine_ref(job["id"])["success"], not kwargs["for_failure"])
+            raise StopBeforeDelivery
+
+        with patch.dict(inspect.unwrap(original).__globals__, {"_resolve_delivery_targets": check}):
+            for failure in (True, False):
+                with self.assertRaises(StopBeforeDelivery):
+                    scheduler._deliver_result({"id": "test"}, "report", for_failure=failure)
+                self.assertEqual(routines.routine_ref("test"), {"id": "test"})
 
     def test_a_created_routine_keeps_who_made_it_from_which_device(self):
         origin = self.native(self.create())["origin"]

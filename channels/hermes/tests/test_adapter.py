@@ -722,6 +722,38 @@ class AdapterTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("suggested_replies", following)
         writer.close()
 
+    async def test_cron_outcome_follows_only_the_matching_delivery_across_threads(self):
+        from enclos import routines
+        reader, writer = await self.bridge()
+        await self.hello(reader, writer)
+        loop = asyncio.get_running_loop()
+
+        def deliver(job, *, for_failure=False):
+            self.assertEqual(routines.routine_ref("another"), {"id": "another"})
+            send = self.adapter.send("c-1", "Same text", metadata={"job_id": job["id"]})
+            return asyncio.run_coroutine_threadsafe(send, loop).result(5)
+
+        scheduler = types.SimpleNamespace(_deliver_result=deliver)
+        with patch.dict(sys.modules, {"cron": types.SimpleNamespace(scheduler=scheduler)}):
+            routines.observe_deliveries()
+            observed = scheduler._deliver_result
+            routines.observe_deliveries()
+            self.assertIs(scheduler._deliver_result, observed)
+
+        def run(kwargs):
+            result = observed({"id": "job"}, **kwargs)
+            self.assertTrue(result.success)
+            self.assertEqual(routines.routine_ref("job"), {"id": "job"})
+
+        with patch.object(self.adapter._routines, "name_of", return_value=None):
+            for kwargs, expected in [({"for_failure": True}, False), ({"for_failure": False}, True),
+                                     ({}, None), ({"for_failure": "false"}, None)]:
+                await asyncio.to_thread(run, kwargs)
+                sent = json.loads(await asyncio.wait_for(reader.readline(), 5))
+                self.assertIs(sent["routine"].get("success"), expected)
+        writer.close()
+        await writer.wait_closed()
+
     async def test_a_routines_result_goes_without_hermes_wrapper_and_names_its_routine(self):
         reader, writer = await self.bridge()
         await self.hello(reader, writer)

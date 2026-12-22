@@ -7,6 +7,7 @@ Replies are transient RPC results, never messages in the durable chat outbox.
 
 import contextlib
 import copy
+import functools
 import hashlib
 import inspect
 import json
@@ -225,6 +226,40 @@ def cron_result(text, job):
     return body, name or None
 
 
+# Hermes sends job_id but drops the delivery lane before the channel send.
+# Carry the explicit flag through the scheduler's thread-safe coroutine dispatch.
+# Never read last_status: delivery can precede recording, or follow another run.
+_delivery = ContextVar("enclos_cron_delivery", default=(None, None))
+
+
+def observe_deliveries():
+    try:
+        from cron import scheduler
+        deliver = scheduler._deliver_result
+        if getattr(deliver, "_enclos_delivery", False):
+            return
+        flag = inspect.signature(deliver).parameters.get("for_failure")
+        if not flag or flag.kind != inspect.Parameter.KEYWORD_ONLY or inspect.iscoroutinefunction(deliver):
+            return
+    except Exception:
+        # Older schedulers still deliver ordinary messages.
+        return
+
+    @functools.wraps(deliver)
+    def observed(*args, **kwargs):
+        job = args[0] if args else kwargs.get("job")
+        job_id = job.get("id") if isinstance(job, dict) else None
+        failure = kwargs.get("for_failure")
+        token = _delivery.set((job_id, not failure if isinstance(failure, bool) else None))
+        try:
+            return deliver(*args, **kwargs)
+        finally:
+            _delivery.reset(token)
+
+    observed._enclos_delivery = True
+    scheduler._deliver_result = observed
+
+
 def routine_ref(job, name=None):
     """The `routine` of a `message.out`: the runtime's id for the job, and its
     name when it has one; none for an id the bridge would not take (blank, over
@@ -232,6 +267,9 @@ def routine_ref(job, name=None):
     if not isinstance(job, str) or not job.strip() or len(job.encode("utf-8")) > 128 or visible.has_hidden(job):
         return None
     ref = {"id": job}
+    current, success = _delivery.get()
+    if current == job and success is not None:
+        ref["success"] = success
     if isinstance(name, str) and name.strip():
         ref["name"] = name.strip()
     return ref
