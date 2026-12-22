@@ -231,10 +231,12 @@ fn fcm_answers_are_sorted_into_sent_gone_and_failed() {
     assert!(why.contains("another Firebase project"), "{why}");
     assert_eq!(
         outcome(503, ""),
-        Outcome::Failed("FCM answered 503".to_owned())
+        Outcome::Unavailable("FCM answered 503".to_owned())
     );
+    assert!(matches!(outcome(429, ""), Outcome::Unavailable(_)));
+    assert!(matches!(outcome(400, ""), Outcome::Failed(_)));
     // Google's words are kept on one visible line, and short.
-    let Outcome::Failed(why) = outcome(
+    let Outcome::Unavailable(why) = outcome(
         500,
         &fcm_error(500, "INTERNAL", &format!("a\nb\u{202E}{}", "x".repeat(500))),
     ) else {
@@ -368,6 +370,7 @@ fn batched_chat_preserves_each_decisions_pre_transport_check() {
             }),
             "mac",
             &path,
+            &RETRY_AFTER,
         );
         assert_eq!(*checks.lock().unwrap(), [1, 3]);
         let mut sent = sent.lock().unwrap().clone();
@@ -405,6 +408,86 @@ fn messages_are_coalesced_per_conversation_and_needs_you_never() {
         kept.iter().map(|job| job.seq).collect::<Vec<_>>(),
         [1, 4, 3, 5]
     );
+}
+
+/// Runs a worker over `jobs` until `count` sends were tried, then a little
+/// longer; what it tried, by `seq`.
+fn tried(jobs: Vec<Job>, answers: Vec<Outcome>, count: usize) -> Vec<i64> {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("app.db");
+    Store::open(&path)
+        .unwrap()
+        .add_device(&device("d-1"))
+        .unwrap();
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let service = Box::new(Fake {
+        answers: Arc::new(Mutex::new(answers.into_iter().map(Some).collect())),
+        sent: Arc::clone(&sent),
+    });
+    let (sender, receiver) = channel();
+    let worker = std::thread::spawn(move || {
+        work(
+            receiver,
+            service,
+            "mac",
+            &path,
+            &[Duration::from_millis(300); 2],
+        )
+    });
+    for job in jobs {
+        sender.send(job).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(eventually(|| sent.lock().unwrap().len() >= count));
+    std::thread::sleep(Duration::from_millis(600));
+    drop(sender);
+    worker.join().unwrap();
+    sent.lock().unwrap().iter().map(|(_, seq)| *seq).collect()
+}
+
+fn asking(seq: i64, current: impl Fn() -> bool + Send + 'static) -> Job {
+    Job {
+        decision_is_current: Some(Box::new(current)),
+        ..job("d-1", seq)
+    }
+}
+
+fn busy() -> Outcome {
+    Outcome::Unavailable("FCM answered 503".to_owned())
+}
+
+#[test]
+fn a_needs_you_push_is_tried_again_and_holds_no_other_back() {
+    assert_eq!(
+        tried(vec![asking(1, || true), job("d-1", 2)], vec![busy()], 3),
+        [1, 2, 1]
+    );
+}
+
+#[test]
+fn a_push_is_tried_again_a_bounded_number_of_times() {
+    assert_eq!(
+        tried(
+            vec![asking(1, || true)],
+            vec![busy(), busy(), busy(), busy()],
+            3
+        ),
+        [1, 1, 1]
+    );
+}
+
+#[test]
+fn a_refusal_and_an_ordinary_message_are_not_tried_again() {
+    let refused = Outcome::Failed("FCM answered 400".to_owned());
+    assert_eq!(tried(vec![asking(1, || true)], vec![refused], 1), [1]);
+    assert_eq!(tried(vec![job("d-1", 1)], vec![busy()], 1), [1]);
+}
+
+#[test]
+fn a_push_no_longer_needed_is_not_tried_again() {
+    let asked = std::sync::atomic::AtomicBool::new(false);
+    let once = move || !asked.swap(true, Ordering::Relaxed);
+    assert_eq!(tried(vec![asking(1, once)], vec![busy()], 1), [1]);
 }
 
 fn device(id: &str) -> Device {
@@ -554,6 +637,7 @@ fn pushes_waiting_together_go_once_per_device_the_newest_each_to_devices_still_p
         }),
         "mac",
         &path,
+        &RETRY_AFTER,
     );
     let mut sent = sent.lock().unwrap().clone();
     sent.sort();
@@ -758,14 +842,16 @@ fn a_token_endpoint_that_is_unavailable_is_not_a_refused_key() {
         (200, "{}".to_owned()),
     ]);
     let mut fcm = Fcm::at(path, &google.base);
+    assert_eq!(
+        fcm.send("t", &push),
+        Some(Outcome::Unavailable(
+            "Google's token endpoint is unavailable (503)".to_owned()
+        ))
+    );
     let failed = |fcm: &mut Fcm| match fcm.send("t", &push) {
         Some(Outcome::Failed(why)) => why,
         other => panic!("{other:?}"),
     };
-    assert_eq!(
-        failed(&mut fcm),
-        "Google's token endpoint is unavailable (503)"
-    );
     assert_eq!(
         failed(&mut fcm),
         "Google refused the push key (400): Invalid JWT Signature."
