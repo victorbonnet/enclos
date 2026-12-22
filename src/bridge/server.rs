@@ -3212,7 +3212,8 @@ fn serve_on(listener: TcpListener, hub: Arc<Hub>, retry: Duration) {
     {
         eprintln!("enclos app: the pings under way cannot be read: {e}");
     }
-    {
+    // With push off there is nobody to ping.
+    if hub.push.is_some() {
         let hub = Arc::clone(&hub);
         std::thread::spawn(move || {
             std::thread::sleep(needs_you::SETTLE);
