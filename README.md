@@ -2,7 +2,7 @@
 
 *enclos* (French for an enclosure, said "ahn-KLOH") creates sandboxes on your machine, installs agent runtimes in them and runs agents there, with a policy and an audit log. It manages only the sandboxes it creates.
 
-> **For enclos 0.6.0.** enclos runs [Hermes](https://hermes-agent.nousresearch.com) agents in sandboxes on an Apple silicon Mac with Seatbelt and on Linux (Ubuntu 24.04 and 26.04, Debian 13, 64-bit Raspberry Pi OS, x86_64 or arm64) with bubblewrap. 0.5.0 was the first release with the bridge for the mobile app. The app is still in development and its acceptance scenario has yet to run. 0.6.0 adds a second runtime, OpenClaw, with [live acceptance incomplete on macOS and pending on Linux](docs/m5-openclaw-acceptance.md). State may fail to carry over between 0.x releases. See the [0.6.0 release notes](docs/release-notes/0.6.0.md) and [published releases](https://github.com/victorbonnet/enclos/releases).
+> **For enclos 0.7.0.** enclos runs [Hermes](https://hermes-agent.nousresearch.com) agents in sandboxes on an Apple silicon Mac with Seatbelt and on Linux (Ubuntu 24.04 and 26.04, Debian 13, 64-bit Raspberry Pi OS, x86_64 or arm64) with bubblewrap. 0.5.0 was the first release with the bridge for the mobile app. The app is still in development and its acceptance scenario has yet to run. 0.6.0 added a second runtime, OpenClaw, with [live acceptance incomplete on macOS and pending on Linux](docs/m5-openclaw-acceptance.md). 0.7.0 runs the bridge as a background service. State may fail to carry over between 0.x releases. See the [0.7.0 release notes](docs/release-notes/0.7.0.md) and [published releases](https://github.com/victorbonnet/enclos/releases).
 
 The installer follows the [latest published stable release](https://github.com/victorbonnet/enclos/releases/latest).
 
@@ -95,8 +95,8 @@ See [architecture](docs/architecture.md) for what runs on your Mac and a session
 
 If enclos is already installed, don't run the installer or `enclos init` below until you have the upgrade guidance for your version (`enclos --version`):
 
-- **0.5.0:** read the 0.6.0 [important changes](docs/release-notes/0.6.0.md#important-changes), then follow its [upgrade steps](docs/release-notes/0.6.0.md#upgrading). They send you to a newer release's instructions when the [latest published stable release](https://github.com/victorbonnet/enclos/releases/latest) is newer than 0.6.0, and say when to stop. The upgrade to 0.6.0's final state schema remains untested.
-- **0.6.0:** continue at [step 4](docs/release-notes/0.6.0.md#upgrading) only if you are upgrading from 0.5.0, stopped all sandboxes and any running app bridge before the installer ran, confirmed it successfully installed 0.6.0, and have not yet run `enclos init`. In any other case, stop and leave the installation as it is, and [open an issue](https://github.com/victorbonnet/enclos/issues/new) for help.
+- **0.5.0 or 0.6.0:** read the 0.7.0 [important changes and upgrade guidance](docs/release-notes/0.7.0.md#upgrading) before doing anything. No upgrade to 0.7.0 has been tested.
+- **0.7.0:** if an upgrade was interrupted or its state is uncertain, stop and leave the installation as it is; [open an issue](https://github.com/victorbonnet/enclos/issues/new) for help.
 - **Any other version, or if you aren't sure what is installed or whether an earlier install or upgrade finished:** stop and leave the installation as it is, and [open an issue](https://github.com/victorbonnet/enclos/issues/new) for help.
 
 On an Apple silicon Mac running macOS 15 or later, or on Linux with systemd 254 or later, bubblewrap 0.9.0 or later and user namespaces (the [Linux requirements](docs/getting-started.md#linux-requirements) say how to set each up), with an account with a model provider Hermes supports. The commands are the same on both: `enclos init` picks the backend this host runs, and `sandbox create` uses it.

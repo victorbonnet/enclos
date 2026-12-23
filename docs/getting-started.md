@@ -41,9 +41,9 @@ GitHub's Ubuntu 26.04 runner needs none: its AppArmor has a rule for bubblewrap,
 
 ## Install enclos
 
-This guide covers enclos 0.6.0. The installer follows the [latest published stable release](https://github.com/victorbonnet/enclos/releases/latest).
+This guide covers enclos 0.7.0. The installer follows the [latest published stable release](https://github.com/victorbonnet/enclos/releases/latest).
 
-For an existing 0.5.0 installation, follow the [upgrade steps](release-notes/0.6.0.md#upgrading) before running the installer.
+For an existing 0.5.0 or 0.6.0 installation, follow the [upgrade steps](release-notes/0.7.0.md#upgrading) before running the installer.
 
 ```bash
 curl -fsSL https://enclos.dev/install.sh | bash
@@ -236,11 +236,11 @@ enclos refuses a variable the policy does not grant the agent, and a value that 
 
 - **Browser tools:** Hermes's browser tools are unavailable on macOS and unverified on Linux. Historical Ubuntu 24.04 runner probes loaded a page in Chromium inside bubblewrap with Chromium's own sandbox disabled. See the [Linux prototype record](../prototype/m3/README.md) for what those probes covered.
 
-The [0.6.0 release notes](release-notes/0.6.0.md#known-gaps) list the known gaps and link to the limitations from earlier releases.
+The [0.7.0 release notes](release-notes/0.7.0.md#known-gaps) list the known gaps and link to the limitations from earlier releases.
 
 ## If you used an earlier build
 
-For 0.5.0, use the [0.6.0 upgrade steps](release-notes/0.6.0.md#upgrading). The notes below apply to earlier installations.
+For 0.5.0 or 0.6.0, use the [0.7.0 upgrade steps](release-notes/0.7.0.md#upgrading). The notes below apply to earlier installations.
 
 A sandbox made from `mcp-only` under 0.1.0 keeps running, but `policy allow`, `runtime install` and `policy refresh` stop with `unknown template`: that template had the same rules as `minimal` and is gone. Run `enclos policy edit <sandbox>` and change `extends` to `minimal`.
 

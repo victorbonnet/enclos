@@ -1,8 +1,8 @@
 #[test]
-fn stable_cheatsheet_lists_app_serve_without_start_or_stop() {
+fn cheatsheet_lists_app_serve_start_and_stop() {
     let page = std::fs::read_to_string("site/cheatsheet.html").unwrap();
-    // In v0.6.0 the bridge runs in the foreground. Check command examples
-    // in both the entry titles and descriptions, where stop used to appear.
+    // From 0.7.0 the bridge also runs as a service. Check command examples
+    // in both the entry titles and descriptions, where stop appears.
     let commands = page
         .split("<dl")
         .skip(1)
@@ -12,8 +12,7 @@ fn stable_cheatsheet_lists_app_serve_without_start_or_stop() {
         .map(|(command, _)| command.trim())
         .collect::<Vec<_>>();
 
-    assert!(commands.contains(&"enclos app serve"));
-    for unavailable in ["enclos app start", "enclos app stop"] {
-        assert!(!commands.contains(&unavailable), "advertises {unavailable}");
+    for command in ["enclos app serve", "enclos app start", "enclos app stop"] {
+        assert!(commands.contains(&command), "does not list {command}");
     }
 }
