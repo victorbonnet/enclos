@@ -8,10 +8,10 @@
 //!   installing anything, including when resuming an interrupted update.
 //! - **Missing production verifier**: the expected production [`Verifier`]
 //!   implementation wraps
-//!   `crate::build::archive::preflight(Box<[u8]>, &[u8], Offer) -> Result<CheckedArchive, _>`
-//!   from the updater candidate on card `t_6b694f73`. That function does not
-//!   exist at base `6abfda62df3`, so this module ships no production
-//!   `Verifier` implementation and [`run`] has no production caller yet.
+//!   `crate::build::archive::preflight(Box<[u8]>, &[u8], Offer) -> Result<CheckedArchive, _>`,
+//!   which the updater work still has to provide. That function does not
+//!   exist in this revision, so this module ships no production `Verifier`
+//!   implementation and [`run`] has no production caller yet.
 //! - **Linux only**: macOS is refused immediately before any journal read,
 //!   verification, or host mutation.
 //! - **Scoped journal**: [`Record`] is this coordinator's own durable
