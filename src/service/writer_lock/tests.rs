@@ -411,7 +411,7 @@ fn a_linked_recovery_folder_is_refused_in_every_spelling() {
         let err = refused(&spelling);
         assert!(
             matches!(&err, WriterLockError::Root { root, why }
-                if *root == spelling && why.contains("never through a link")),
+                if root.as_os_str() == spelling.as_os_str() && why.contains("never through a link")),
             "{tail:?}: {err}"
         );
         // The target: no lock file made, mode kept; the link kept.
