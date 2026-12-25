@@ -25,7 +25,23 @@ struct World {
 }
 
 /// What stands in for a bridge: its port, and its turn as the only one.
-type Serves = (TcpListener, std::fs::File);
+type Serves = (TcpListener, Claim);
+
+/// The fake bridge's claim on the serving file, let go when it stops.
+///
+/// It unlocks rather than only closing: a child of this process that was
+/// forked while the claim was open keeps a copy of the descriptor, and
+/// `flock` holds the lock while any copy is open. Closing alone would leave
+/// the claim standing until that child runs its own program, and the next
+/// [`serves`] would find it held.
+#[derive(Debug)]
+struct Claim(std::fs::File);
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
 
 /// The process the fake runs for the service.
 const PID: u32 = 4242;
@@ -41,7 +57,7 @@ fn serves(layout: &crate::layout::Layout, pid: u32, port: u16, stage: &str) -> S
     std::fs::write(&path, said.to_string()).unwrap();
     let file = std::fs::File::open(&path).unwrap();
     file.try_lock().unwrap();
-    (listener, file)
+    (listener, Claim(file))
 }
 
 /// A port nothing listens on now.
