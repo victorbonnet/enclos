@@ -41,7 +41,7 @@ if [[ -n ${ENCLOS_BUILD_NUMBER-}${ENCLOS_BUILD_TRACK-}${ENCLOS_BUILD_COMMIT-} ]]
   COPYFILE_DISABLE=1 tar -cf "$work/$name" -C "$work" enclos
   gzip -Nc "$work/$name" > "$out/$asset"
   # Refuse to publish if this gzip didn't store exactly that basename.
-  printf '%s\0' "$name" | cmp - <(dd if="$out/$asset" bs=1 skip=10 count=$(("${#name}" + 1)) 2>/dev/null)
+  printf '%s\0' "$name" | cmp - <(dd if="$out/$asset" bs=1 skip=10 count=$(( ${#name} + 1 )) 2>/dev/null)
 else
   COPYFILE_DISABLE=1 tar -czf "$out/$asset" -C "$work" enclos
 fi
