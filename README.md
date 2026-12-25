@@ -93,7 +93,7 @@ See [architecture](docs/architecture.md) for what runs on your Mac and a session
 
 ## Quick start
 
-The quick start below is for a fresh installation. If enclos is already installed, skip the installer and `enclos init`, and read the 0.7.0 [important changes and upgrade guidance](docs/release-notes/0.7.0.md#upgrading) for your version (`enclos --version`):
+The quick start below is for a fresh installation. If enclos is already installed, skip the quick start's installer and `enclos init` steps, and follow the 0.7.0 [important changes and upgrade guidance](docs/release-notes/0.7.0.md#upgrading) for your version (`enclos --version`):
 
 - **0.6.0 on Linux x86_64:** the upgrade steps were tested once from the 0.6.0 release archive to a 0.7.0 candidate. The final 0.7.0 release archives are still unverified for upgrades.
 - **0.5.0, or 0.6.0 on another system:** no upgrade has been tested. Read the important changes and leave the installation unchanged until guidance for your setup exists.
