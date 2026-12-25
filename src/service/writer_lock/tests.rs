@@ -388,3 +388,96 @@ fn a_wrong_recovery_folder_is_refused_and_left_alone() {
     assert_eq!(mode_of(&root), 0o750);
     assert!(!root.join(LOCK_FILE).exists());
 }
+
+/// `path` with `tail` appended as written, `/` and `.` kept.
+fn spelled(path: &Path, tail: &str) -> PathBuf {
+    let mut spelled = path.as_os_str().to_owned();
+    spelled.push(tail);
+    PathBuf::from(spelled)
+}
+
+/// Trailing forms that make Linux follow a link in the last named component.
+const TRAILING: [&str; 7] = ["", "/", "//", "/.", "/./", "/./.", "/.//./"];
+
+#[test]
+fn a_linked_recovery_folder_is_refused_in_every_spelling() {
+    let (data, root) = folder();
+    let link = data.path().join("link");
+    symlink(&root, &link).unwrap();
+    let before = snapshot(&root);
+    assert!(before.is_empty());
+    for tail in TRAILING {
+        let spelling = spelled(&link, tail);
+        let err = refused(&spelling);
+        assert!(
+            matches!(&err, WriterLockError::Root { root, why }
+                if *root == spelling && why.contains("never through a link")),
+            "{tail:?}: {err}"
+        );
+        // The target: no lock file made, mode kept; the link kept.
+        assert_eq!(snapshot(&root), before, "{tail:?}");
+        assert_eq!(mode_of(&root), 0o700, "{tail:?}");
+        assert_eq!(std::fs::read_link(&link).unwrap(), root, "{tail:?}");
+    }
+    // Through a linked parent, the linked last component is still refused.
+    let links = tempfile::tempdir().unwrap();
+    let alias = links.path().join("alias");
+    symlink(data.path(), &alias).unwrap();
+    for tail in TRAILING {
+        let spelling = spelled(&alias.join("link"), tail);
+        assert!(
+            matches!(refused(&spelling), WriterLockError::Root { .. }),
+            "{tail:?}"
+        );
+        assert_eq!(snapshot(&root), before, "{tail:?}");
+    }
+}
+
+#[test]
+fn a_recovery_folder_spelled_ending_in_dot_dot_is_refused() {
+    let (data, root) = folder();
+    let inner = root.join("inner");
+    std::fs::create_dir(&inner).unwrap();
+    std::fs::set_permissions(&inner, std::fs::Permissions::from_mode(0o700)).unwrap();
+    // A link to a child of the folder, whose `..` is the folder itself.
+    let link = data.path().join("link");
+    symlink(&inner, &link).unwrap();
+    let before = snapshot(&root);
+    for spelling in [
+        spelled(&inner, "/.."),
+        spelled(&inner, "/../"),
+        spelled(&link, "/.."),
+        spelled(&link, "/../."),
+    ] {
+        let err = refused(&spelling);
+        assert!(
+            matches!(&err, WriterLockError::Root { why, .. } if why.contains("name")),
+            "{}: {err}",
+            spelling.display()
+        );
+        assert_eq!(snapshot(&root), before, "{}", spelling.display());
+        assert_eq!(mode_of(&root), 0o700);
+    }
+    assert!(!root.join(LOCK_FILE).exists());
+}
+
+#[test]
+fn an_ordinary_folder_is_taken_in_every_spelling_and_reaches_one_lock() {
+    let (_data, root) = folder();
+    for tail in TRAILING {
+        let spelling = spelled(&root, tail);
+        let guard = WriterGuard::acquire(&spelling);
+        assert!(guard.is_ok(), "{tail:?}: {:?}", guard.err());
+        let before = snapshot(&root);
+        // Every other spelling of the same folder is busy meanwhile.
+        for other in TRAILING {
+            let err = refused(&spelled(&root, other));
+            assert!(
+                matches!(err, WriterLockError::Busy { .. }),
+                "{tail:?} held, {other:?}: {err}"
+            );
+        }
+        assert_eq!(snapshot(&root), before);
+        drop(guard);
+    }
+}

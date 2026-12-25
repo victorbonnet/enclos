@@ -12,8 +12,9 @@
 //!   folder for this install's recovery journal and lock. A proposal, not an
 //!   existing canonical updater folder; nothing creates it here.
 //! - [`WriterGuard::acquire`]`(root)`: opens `root` (an existing absolute
-//!   directory, not a symbolic link, this user's, no access for group or
-//!   others), opens `writer.lock` in it relative to that folder, never
+//!   directory, not a symbolic link in any spelling, a trailing `/` or `.`
+//!   included, nor a path ending in `..`, this user's, no access for group
+//!   or others), opens `writer.lock` in it relative to that folder, never
 //!   through a link and close-on-exec, creating it with mode 0600 only when
 //!   it is missing, and checks it is a plain file with one name, this
 //!   user's, mode exactly 0600. Then takes an exclusive `flock` without
@@ -121,8 +122,10 @@
 //! process exits, and after one is killed; a program started while it was
 //! held does not keep it; a link, a wrong mode, a second name, a folder, a
 //! FIFO or a relative, missing, linked or open folder is refused with the
-//! protected action not run. Not run: a wrong owner (needs another user),
-//! power loss, a network file system, any service manager.
+//! protected action not run, a linked folder also when spelled with a
+//! trailing `/` or `.`, or a folder spelled ending in `..`. Not run: a
+//! wrong owner (needs another user), power loss, a network file system,
+//! any service manager.
 //!
 //! ## Proposed, for the integrating slice
 //!
@@ -155,7 +158,7 @@ mod tests;
 
 use std::fs::{File, TryLockError};
 use std::os::fd::OwnedFd;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use rustix::fs::{AtFlags, FileType, Mode, OFlags, Stat};
 use rustix::io::Errno;
@@ -247,8 +250,18 @@ fn open_root(root: &Path) -> Result<OwnedFd, WriterLockError> {
     if !root.is_absolute() {
         return Err(refused("is not an absolute path".into()));
     }
+    // `O_NOFOLLOW` covers only the last component as spelled: Linux follows
+    // a link before a trailing `/` or `/.`, so `link/` and `link/.` would
+    // open its target. `components` drops trailing separators and every `.`
+    // past the start, so the path opened ends with the name itself, and any
+    // spelling of a link is refused like the link. A path ending in `..` (or
+    // `/` alone) names no entry to open without following, and is refused.
+    let Some(Component::Normal(_)) = root.components().next_back() else {
+        return Err(refused("does not end in a folder's name".into()));
+    };
+    let named: PathBuf = root.components().collect();
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let dir = rustix::fs::open(root, flags, Mode::empty()).map_err(|e| {
+    let dir = rustix::fs::open(&named, flags, Mode::empty()).map_err(|e| {
         refused(format!(
             "cannot be opened as a folder, never through a link ({e})"
         ))
