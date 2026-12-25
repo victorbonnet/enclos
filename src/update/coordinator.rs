@@ -11,7 +11,9 @@
 //!   `crate::build::archive::preflight(Box<[u8]>, &[u8], Offer) -> Result<CheckedArchive, _>`,
 //!   which the updater work still has to provide. That function does not
 //!   exist in this revision, so this module ships no production `Verifier`
-//!   implementation and [`run`] has no production caller yet.
+//!   implementation and [`run`] has no production caller yet. The
+//!   production journal, installer and services adapters now exist in
+//!   [`adapters`], and are still reached by no caller.
 //! - **Linux only**: macOS is refused immediately before any journal read,
 //!   verification, or host mutation.
 //! - **Scoped journal**: [`Record`] is this coordinator's own durable
@@ -36,6 +38,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::layout::Os;
 use crate::service::ServiceLabel;
+
+pub mod adapters;
 
 /// Source identity that the candidate's signed provenance must match.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -115,17 +119,30 @@ pub trait Verifier {
 }
 
 /// Stops and restarts the host service units affected by an update.
+///
+/// Both must be safe to repeat: `stop` must be harmless on a unit that is
+/// not running, and `restart` harmless on one that already runs, because a
+/// resumed run restarts every requested unit.
 pub trait Services {
     fn stop(&self, unit: &ServiceLabel) -> Result<(), PortError>;
     fn restart(&self, unit: &ServiceLabel) -> Result<(), PortError>;
 }
 
 /// Installs the verified executable bytes onto the host.
+///
+/// `install` must be safe to repeat: a crash between installing and
+/// recording the install makes a resumed run install the same checked bytes
+/// again.
 pub trait Installer {
     fn install(&self, verified: &Verified) -> Result<(), PortError>;
 }
 
 /// Persists the coordinator's progress record across interruptions.
+///
+/// `save` returns only once the record is durable (written, flushed,
+/// atomically replacing the previous one, and its folder synced), because a
+/// resumed run depends on finding the record saved before each effect.
+/// `load` returns the last record saved, and `clear` removes it.
 pub trait Journal {
     fn load(&self) -> Result<Option<Record>, PortError>;
     fn save(&self, record: &Record) -> Result<(), PortError>;
