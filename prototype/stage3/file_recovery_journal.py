@@ -176,7 +176,8 @@ def copy_file(root, source, target):
 def recover(root, target):
     """Roll back an unfinished copy. Verify terminal states on every call.
 
-    In an accessible root, FileNotFoundError means no journal was published.
+    In an accessible root, FileNotFoundError means only that no journal is
+    present. Under the exclusive-access assumption, no transaction was published.
     InvalidRecovery means to keep the tree for inspection.
     """
     *dst, name = _parts(target)

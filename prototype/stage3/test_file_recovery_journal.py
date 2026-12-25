@@ -60,6 +60,8 @@ def operation_log(root):
             raise AssertionError(temp)
         if synced is None or not os.path.samestat(synced, info):
             raise AssertionError(f"missing temp fsync for {dest}: {events}")
+        if synced.st_size != info.st_size or synced.st_mode != info.st_mode:
+            raise AssertionError(f"temp size or mode changed after fsync for {dest}: {events}")
         replace(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
         synced = None
         events.append(("replace", dest))
@@ -96,11 +98,11 @@ class RecoveryTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, -signal.SIGKILL, label)
 
-    def replay_twice(self, phase):
+    def replay_twice(self, phase, mode=0o700):
         for _ in range(2):
             self.assertEqual(journal.recover(self.root, TARGET), phase)
             self.assertEqual(self.target.read_bytes(), NEW if phase == "done" else OLD)
-            self.assertEqual(self.target.stat().st_mode & 0o777, 0o700)
+            self.assertEqual(stat.S_IMODE(self.target.stat().st_mode), mode)
             self.assertEqual(self.backup.read_bytes(), OLD)
             self.assertEqual(json.loads(self.log.read_bytes())["phase"], phase)
 
@@ -206,6 +208,40 @@ class RecoveryTests(unittest.TestCase):
         self.log.write_bytes(b" " * 8193)
         with patch.object(json, "loads", side_effect=AssertionError("oversized input")):
             self.refused()
+
+    def test_rejects_non_private_root(self):
+        self.tree()
+        self.addCleanup(self.root.chmod, 0o700)
+        self.root.chmod(0o755)
+        with self.assertRaises(journal.InvalidRecovery):
+            journal.copy_file(self.root, "source", TARGET)
+        self.assertFalse(self.log.exists())
+        self.assertEqual(self.target.read_bytes(), OLD)
+
+    def test_copy_rejects_public_target(self):
+        self.tree()
+        self.target.chmod(0o644)
+        with self.assertRaises(journal.InvalidRecovery):
+            journal.copy_file(self.root, "source", TARGET)
+        self.assertFalse(self.log.exists())
+        self.assertEqual(self.target.read_bytes(), OLD)
+        self.assertEqual(stat.S_IMODE(self.target.stat().st_mode), 0o644)
+
+    def test_copy_and_restore_private_non_executable_target(self):
+        self.tree()
+        self.target.chmod(0o600)
+        self.kill("copy", "copy.directory")
+        self.assertEqual(self.target.read_bytes(), NEW)
+        self.assertEqual(stat.S_IMODE(self.target.stat().st_mode), 0o600)
+        self.replay_twice("restored", mode=0o600)
+
+    def test_copy_accepts_public_source_modes(self):
+        for mode in (0o644, 0o755):
+            with self.subTest(mode=mode):
+                self.tree()
+                self.source.chmod(mode)
+                journal.copy_file(self.root, "source", TARGET)
+                self.replay_twice("done")
 
     def test_replay_rejects_mode_changes(self):
         self.tree()
