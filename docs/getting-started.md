@@ -43,13 +43,17 @@ GitHub's Ubuntu 26.04 runner needs none: its AppArmor has a rule for bubblewrap,
 
 This guide covers enclos 0.7.0. The installer follows the [latest published stable release](https://github.com/victorbonnet/enclos/releases/latest).
 
-For an existing 0.5.0 or 0.6.0 installation, follow the [upgrade steps](release-notes/0.7.0.md#upgrading) before running the installer.
+**Fresh installations only.** If the host already has any version of enclos, stop here. No upgrade to 0.7.0 has been tested. Do not run the installer, install from source or run `enclos init` on that host. See [Upgrading](release-notes/0.7.0.md#upgrading).
 
 ```bash
 curl -fsSL https://enclos.dev/install.sh | bash
 ```
 
-The installer takes the latest published stable release from [GitHub Releases](https://github.com/victorbonnet/enclos/releases): it checks the archive's SHA-256 checksum and the binary's version, then installs `enclos` into `~/.local/bin`, replacing an older one in one step. If that folder is not on your PATH, run the `export` line it prints. It never uses sudo, edits your shell startup files or creates sandboxes. On Linux it takes the static build for the kernel's architecture ([releases](releases.md)) and warns, but still installs, when systemd is older than 254. To install elsewhere, pass a prefix: `curl -fsSL https://enclos.dev/install.sh | bash -s -- --prefix "$HOME/tools"`, which installs into `~/tools/bin`. To check where a release was built, run `gh attestation verify` on its archive ([releases](releases.md)).
+The installer checks the archive's SHA-256 checksum, which detects download corruption but cannot identify the publisher. If the GitHub CLI is installed, signed in to GitHub.com and supports `gh attestation verify`, the installer also checks that the release workflow built the archive from the release tag. A failed check, including a connection failure during verification, stops the installation. If any prerequisite is missing, the installer warns that it skipped this check and continues. See [Checking a release](releases.md#checking-one) for manual verification.
+
+In either case, the installer checks that the archive contains only `enclos` and that the binary's version matches the tag. It installs into `~/.local/bin`. If that folder is missing from your PATH, run the `export` line it prints. To install into `~/tools/bin`, use `curl -fsSL https://enclos.dev/install.sh | bash -s -- --prefix "$HOME/tools"`. The installer never uses sudo, edits your shell startup files or creates sandboxes.
+
+On Linux the installer selects the [static build](releases.md) for the kernel's architecture. It warns but still installs if systemd is older than 254 or its version cannot be read.
 
 To build from a clone instead, with Rust installed through [rustup](https://rustup.rs) (it picks the version pinned in `rust-toolchain.toml`):
 
@@ -240,8 +244,4 @@ The [0.7.0 release notes](release-notes/0.7.0.md#known-gaps) list the known gaps
 
 ## If you used an earlier build
 
-For 0.5.0 or 0.6.0, use the [0.7.0 upgrade steps](release-notes/0.7.0.md#upgrading). The notes below apply to earlier installations.
-
-A sandbox made from `mcp-only` under 0.1.0 keeps running, but `policy allow`, `runtime install` and `policy refresh` stop with `unknown template`: that template had the same rules as `minimal` and is gone. Run `enclos policy edit <sandbox>` and change `extends` to `minimal`.
-
-A build from before the runtime and agent names stored its state differently, and this one refuses it with a message saying so. Remove the old sandboxes with the old build first (`enclos sandbox stop <name>`, then `enclos sandbox rm <name>`), or move `~/.enclos` aside, then install this build and start again from `enclos init`.
+If enclos is already installed, whatever its version, [do not upgrade to 0.7.0](release-notes/0.7.0.md#upgrading). Leave the installation in place. Do not run the installer, `enclos init` or removal commands, or move `~/.enclos` aside until verified instructions are available. If an install or migration was interrupted or its state is uncertain, leave the installation as it is and [open an issue for help](https://github.com/victorbonnet/enclos/issues/new), omitting keys and tokens.
