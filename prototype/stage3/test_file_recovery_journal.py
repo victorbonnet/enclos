@@ -144,9 +144,8 @@ class RecoveryTests(unittest.TestCase):
                 changed = label in ("copy.rename", "copy.directory") or label.startswith("done.")
                 self.assertEqual(self.target.read_bytes(), NEW if changed else OLD)
                 if label == "intent.file":
-                    with self.assertRaises(FileNotFoundError):
-                        journal.recover(self.root, TARGET)
                     self.assertTrue(list(self.root.glob(".recovery-temp-*")))
+                    self.refused()
                     continue
                 if changed:
                     self.assertEqual(self.backup.read_bytes(), OLD)
@@ -170,8 +169,12 @@ class RecoveryTests(unittest.TestCase):
 
     def refused(self, target=TARGET):
         def snapshot():
-            return {p: p.read_bytes() for p in self.root.rglob("*")
-                    if not p.is_symlink() and p.is_file()}
+            entries = {}
+            for path in self.root.rglob("*"):
+                info = path.lstat()
+                data = path.read_bytes() if stat.S_ISREG(info.st_mode) else None
+                entries[path] = (info.st_ino, info.st_mode, data)
+            return entries
 
         before = snapshot()
         with self.assertRaises(journal.InvalidRecovery) as error:
@@ -179,10 +182,50 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(snapshot(), before)
         return error.exception
 
-    def test_missing_journal_and_missing_evidence(self):
+    def test_missing_journal_with_backup(self):
         self.tree()
-        with self.assertRaises(FileNotFoundError):
+        self.backup.write_bytes(OLD)
+        self.refused()
+
+    def test_clean_root_without_journal(self):
+        self.tree()
+        with self.assertRaises(FileNotFoundError) as error:
             journal.recover(self.root, TARGET)
+        self.assertEqual(error.exception.filename, self.log.name)
+        self.assertEqual(self.target.read_bytes(), OLD)
+        self.assertFalse(self.backup.exists())
+        self.assertFalse(self.log.exists())
+        with self.assertRaises(FileNotFoundError):
+            journal.recover(self.root, "absent/tool")
+
+    def test_missing_journal_after_interrupted_or_completed_copy(self):
+        for stop in ("backup.directory", "copy.directory", None):
+            with self.subTest(stop=stop):
+                self.tree()
+                if stop:
+                    self.kill("copy", stop)
+                else:
+                    journal.copy_file(self.root, "source", TARGET)
+                self.log.unlink()
+                self.assertEqual(self.backup.read_bytes(), OLD)
+                self.assertEqual(self.target.read_bytes(), OLD if stop == "backup.directory" else NEW)
+                self.refused()
+
+    def test_missing_journal_with_only_target_temporary(self):
+        self.tree()
+        self.kill("copy", "copy.file")
+        self.log.unlink()
+        self.backup.unlink()
+        self.assertTrue(list(self.target.parent.glob(".recovery-temp-*")))
+        self.refused()
+
+    def test_missing_journal_with_dangling_backup(self):
+        self.tree()
+        self.backup.symlink_to("missing")
+        self.refused()
+
+    def test_missing_evidence_with_journal(self):
+        self.tree()
         self.kill("copy", "copy.directory")
         for path in (self.backup, self.target, self.target.parent):
             with self.subTest(path=path):

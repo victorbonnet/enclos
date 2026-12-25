@@ -2,7 +2,8 @@
 
 One transaction per root. The caller supplies stable paths and exclusive access
 through recovery. There is NO fencing, writer exclusion, service inventory,
-stop/start, download verification, installation integration or system recovery.
+service stop/start or restoration, download verification, installation
+integration or system recovery.
 Only bytes and private 0600/0700 target mode are supported, without extended
 metadata. Use ordinary local filesystems and small files. Checksums detect
 corruption, not an attacker controlling the tree. Evidence (including abandoned
@@ -10,17 +11,19 @@ temporary files) is retained. Before the first journal rename a crash leaves
 the target untouched and recovery refuses a missing journal.
 """
 
+import errno
 import hashlib
 import json
 import os
 import re
 import secrets
 import stat
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 
 
 _JOURNAL = ".recovery-journal"
 _BACKUP = ".recovery-backup"
+_TEMP_PREFIX = ".recovery-temp-"
 _LIMIT = 16 * 1024 * 1024
 _DIR = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
 
@@ -93,7 +96,7 @@ def _boundary(label):
 
 
 def _publish(parent, name, data, mode, label):
-    temp = ".recovery-temp-" + secrets.token_hex(16)
+    temp = _TEMP_PREFIX + secrets.token_hex(16)
     fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=parent)
     with os.fdopen(fd, "wb") as stream:
         stream.write(data)
@@ -173,21 +176,42 @@ def copy_file(root, source, target):
         _save(base, record, "done")
 
 
+def _check_clean(base, dst):
+    def check_temps(parent):
+        with os.scandir(parent) as entries:
+            _require(not any(entry.name.startswith(_TEMP_PREFIX) for entry in entries))
+
+    # Journal and backup temporaries live in the root. Copy and restore
+    # temporaries live alongside the target.
+    _require(_absent(base, _BACKUP))
+    check_temps(base)
+    if not dst:
+        return
+    with ExitStack() as stack:
+        try:
+            out = stack.enter_context(_directory(dst, base))
+        except FileNotFoundError:
+            # A clean root need not contain the target directory yet.
+            return
+        check_temps(out)
+
+
 def recover(root, target):
     """Roll back an unfinished copy. Verify terminal states on every call.
 
-    In an accessible root, FileNotFoundError means only that no journal is
-    present. Under the exclusive-access assumption, no transaction was published.
+    In an accessible root, FileNotFoundError means no journal, backup or
+    temporary file was found in the expected locations for this target.
     InvalidRecovery means to keep the tree for inspection.
     """
     *dst, name = _parts(target)
     with _root(root) as base:
-        # Only this lookup may report a missing journal as no transaction.
-        os.stat(_JOURNAL, dir_fd=base, follow_symlinks=False)
         try:
-            return _recover(base, target, dst, name)
+            if not _absent(base, _JOURNAL):
+                return _recover(base, target, dst, name)
+            _check_clean(base, dst)
         except OSError as exc:
             raise InvalidRecovery("cannot read or persist recovery state") from exc
+        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), _JOURNAL)
 
 
 def _recover(base, target, dst, name):
