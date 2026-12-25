@@ -322,6 +322,10 @@ pub enum Boundary {
     Cleared,
 }
 
+/// Test-only interruption hook, boxed so test instrumentation stays compact.
+#[cfg(test)]
+type InterruptHook<'a> = Box<dyn FnMut(&Boundary) -> bool + 'a>;
+
 #[derive(Debug, thiserror::Error)]
 pub enum RecoveryError {
     #[error("the recovery folder {root}: {why}")]
@@ -333,7 +337,7 @@ pub enum RecoveryError {
     )]
     JournalPresent { phase: Phase },
     #[error(
-        "the recovery folder holds a partly written journal (service-recovery.json.new) and no journal; nothing was stopped, and it is kept for a person to look at and remove"
+        "the recovery folder has temporary journal evidence (service-recovery.json.new); this call took no service action and the evidence is preserved for inspection"
     )]
     Leftover,
     #[error("no service-recovery journal: nothing is known to restore, so nothing was done")]
@@ -525,7 +529,7 @@ pub struct ServiceRecovery<'a> {
     dir: OwnedFd,
     services: &'a dyn ServiceManager,
     #[cfg(test)]
-    hook: Option<Box<dyn FnMut(&Boundary) -> bool + 'a>>,
+    hook: Option<InterruptHook<'a>>,
 }
 
 impl<'a> ServiceRecovery<'a> {
@@ -595,6 +599,9 @@ impl<'a> ServiceRecovery<'a> {
     /// The journal, read and checked, without asking the manager anything;
     /// `None` when there is none.
     pub fn inspect(&self) -> Result<Option<Journal>, RecoveryError> {
+        if self.temp_exists()? {
+            return Err(RecoveryError::Leftover);
+        }
         self.read()
     }
 

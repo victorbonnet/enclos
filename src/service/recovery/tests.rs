@@ -1087,10 +1087,13 @@ fn each_write_syncs_its_file_renames_it_then_syncs_the_folder_before_acting() {
     assert_eq!(*seen.borrow(), expected);
 }
 
+/// Simulated interruptions recover when journal evidence is unambiguous and
+/// preserve temporary-file evidence without acting when it is not.
 #[test]
-fn an_interruption_at_any_boundary_is_recovered_once() {
+fn interruptions_recover_or_preserve_ambiguous_temp_evidence() {
     let boundaries = every_boundary();
     assert_eq!(boundaries.len(), 24);
+    let mut blocked_boundaries = 0;
     for (i, at) in boundaries.iter().enumerate() {
         let fake = fixture();
         let dir = private_dir();
@@ -1120,12 +1123,14 @@ fn an_interruption_at_any_boundary_is_recovered_once() {
         let logged = Logged::new(&fake);
         let mut recovery = ServiceRecovery::open(dir.path(), &logged).unwrap();
         if matches!(at, Boundary::JournalTemp(_)) {
+            blocked_boundaries += 1;
             let journal_before = std::fs::read(journal_path(dir.path())).ok();
             let temp_before = std::fs::read(temp_path(dir.path())).unwrap();
             assert!(matches!(
                 recovery.restore(&unit),
                 Err(RecoveryError::Leftover)
             ));
+            assert!(matches!(recovery.inspect(), Err(RecoveryError::Leftover)));
             assert_eq!(std::fs::read(journal_path(dir.path())).ok(), journal_before);
             assert_eq!(std::fs::read(temp_path(dir.path())).unwrap(), temp_before);
             assert_eq!(logged.calls(), Vec::<String>::new(), "{at:?}");
@@ -1154,4 +1159,6 @@ fn an_interruption_at_any_boundary_is_recovered_once() {
         assert!(recovery.restore(&unit).unwrap().earlier, "{at:?}");
         assert_eq!(logged.calls(), Vec::<String>::new(), "{at:?}");
     }
+    assert_eq!(blocked_boundaries, 4);
+    assert_eq!(boundaries.len() - blocked_boundaries, 20);
 }
