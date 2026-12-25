@@ -364,6 +364,87 @@ fn packager_marks_the_archive_without_changing_the_member() {
     assert_eq!(checked.number(), HOST + 1);
 }
 
+// Real workflow evidence, unlike the synthetic `Evidence` above: the macOS
+// archive and its GitHub build provenance bundle that Dev run 51856258847
+// published as Dev build 483, commit 46e41b5d3c925deef969879fce14c457cab25caa
+// on `main` (docs/releases.md). The bytes are kept as downloaded; replace
+// neither file, or the signature no longer covers the archive.
+const MARKED: &[u8] = include_bytes!(
+    "../../../tests/fixtures/marked-macos-dev-483/enclos-aarch64-apple-darwin.tar.gz"
+);
+const MARKED_SHA256: &str = include_str!(
+    "../../../tests/fixtures/marked-macos-dev-483/enclos-aarch64-apple-darwin.tar.gz.sha256"
+);
+const MARKED_BUNDLE: &[u8] =
+    include_bytes!("../../../tests/fixtures/marked-macos-dev-483/attestation.jsonl");
+
+/// The real signature chain through the production `authenticate`, offline
+/// against the embedded trust root: no synthetic facts, no stubbed verifier.
+#[test]
+fn real_marked_macos_dev_archive_passes_production_check() {
+    use sha2::{Digest, Sha256};
+    let digest: [u8; 32] = Sha256::digest(MARKED).into();
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(
+        MARKED_SHA256,
+        format!("{hex}  enclos-aarch64-apple-darwin.tar.gz\n"),
+        "fixture archive does not match its published checksum"
+    );
+
+    let checked = check(
+        MARKED.into(),
+        Offer::Dev,
+        482,
+        "aarch64-apple-darwin",
+        |d, p| authenticate(d, p, MARKED_BUNDLE),
+    )
+    .unwrap_or_else(|e| panic!("real Dev build 483 refused: {e}"));
+    assert_eq!(checked.number(), 483);
+    assert_eq!(checked.bytes(), MARKED);
+
+    // The member is the archive's own `enclos`, decoded independently here,
+    // and an arm64 Mach-O executable.
+    let mut tar = Vec::new();
+    flate2::read::GzDecoder::new(MARKED)
+        .read_to_end(&mut tar)
+        .unwrap();
+    let executable = checked.executable();
+    assert_eq!(&tar[..7], b"enclos\0");
+    assert_eq!(&tar[512..512 + executable.len()], executable);
+    assert_eq!(
+        executable[..8],
+        [0xcf, 0xfa, 0xed, 0xfe, 0x0c, 0x00, 0x00, 0x01]
+    );
+
+    // Refused all the same: changed bytes the real bundle does not cover, a
+    // Release offer for a mark that says Dev, and a host already at 483.
+    let mut changed = MARKED.to_vec();
+    changed[4] ^= 1; // gzip mtime only, same mark and member
+    for (bytes, offer, installed, refusal) in [
+        (
+            changed.into_boxed_slice(),
+            Offer::Dev,
+            482,
+            Refusal::Provenance,
+        ),
+        (
+            MARKED.into(),
+            Offer::Release("v0.7.0"),
+            482,
+            Refusal::Archive,
+        ),
+        (MARKED.into(), Offer::Dev, 483, Refusal::NotNewer),
+    ] {
+        assert_eq!(
+            check(bytes, offer, installed, "aarch64-apple-darwin", |d, p| {
+                authenticate(d, p, MARKED_BUNDLE)
+            })
+            .err(),
+            Some(refusal)
+        );
+    }
+}
+
 #[test]
 fn no_mark_wrong_target_or_invalid_tar_member_is_refused() {
     let mut unmarked = GzBuilder::new().write(Vec::new(), Compression::fast());
