@@ -3,6 +3,8 @@
 //! commit (`scripts/build-mark.sh`). One built elsewhere, such as with
 //! cargo, has no mark.
 
+pub mod archive;
+
 use std::sync::LazyLock;
 
 use serde::Serialize;
