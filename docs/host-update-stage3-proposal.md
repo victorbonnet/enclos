@@ -28,14 +28,17 @@ The phone durably records the operation ID before sending a single confirmation.
 
 Record the actual running, stopped and paused service inventory and restore only the prior intended state, preserving stopped and paused states and service configuration. Start the bridge without serving devices or agents until migration and health checks pass; preserve required proxy-before-runtime order. Report file restoration separately from observed service restoration, including unknown or failed services. If any expected service cannot remain healthy, do not report whole-host success. A foreground bridge makes phone mutation unavailable and causes CLI preflight to refuse until it is stopped. Policies, secrets and sandbox home files are not rolled back; external actions cannot be undone and restored databases may lose records written after the snapshot.
 
+### Retry after an unknown outcome
+
+A person may acknowledge a warning and request a manual retry when an earlier update's outcome remains unknown, accepting that the earlier operation may still finish. Acknowledgment clears only the local presentation; it does not erase the earlier operation, its receipt, journal or recovery evidence, or establish that it stopped. The new request uses a fresh preview, explicit confirmation and a new operation ID; the earlier ID remains independently traceable, including any late result. A retry request is not permission to mutate: the host must establish effective exclusion and lawful recovery as described above, recheck the relevant facts, and retain evidence and refuse or remain pending if it cannot do so. The warning does not waive these requirements or guarantee that a retry can execute immediately.
+
 ## Owner choices — unresolved
 
-These are separate choices; none is inferred by this draft or by a review of it.
+These three choices remain separate and unresolved; review of this draft does not decide them. The warned manual retry choice above is recorded, not approval of this proposal or its implementation.
 
-1. **Permanently unknown outcomes:** whether and under what explicit conditions a person may clear an unresolved operation or start another, and what continuing uncertainty and risk must be shown.
-2. **Lost records and external actions:** where and how the person is told that restored databases can lose later session/network records and actions already performed outside Enclos cannot be undone.
-3. **Dev warning and track placement:** the wording and confirmation for opting in to manually untested Dev builds, and whether track selection belongs in host settings or the update sheet. Exact visual design requires separate approval.
-4. **Outcome push:** whether to send a completion/failure outcome push, what it may claim and how failed delivery is represented. This is distinct from ADR 0092's no unsolicited update-availability push. A push cannot prove receipt or restoration.
+1. **Lost records and external actions:** where and how the person is told that restored databases can lose later session/network records and actions already performed outside Enclos cannot be undone.
+2. **Dev warning and track placement:** the wording and confirmation for opting in to manually untested Dev builds, and whether track selection belongs in host settings or the update sheet. Exact visual design requires separate approval.
+3. **Outcome push:** whether to send a completion/failure outcome push, what it may claim and how failed delivery is represented. This is distinct from ADR 0092's no unsolicited update-availability push. A push cannot prove receipt or restoration.
 
 ## Sources and evidence boundaries
 
