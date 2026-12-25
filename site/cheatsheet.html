@@ -4,7 +4,7 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="theme-color" content="#fafaf8">
-    <meta name="description" content="Commands for enclos 0.6.0 covering sandboxes, runtimes and agents, policy and network, secrets, the mobile app, and host health. Another installed version may differ; enclos &lt;command&gt; --help gives its full text.">
+    <meta name="description" content="Commands for enclos 0.7.0 covering sandboxes, runtimes and agents, policy and network, secrets, the mobile app, and host health. Another installed version may differ; enclos &lt;command&gt; --help gives its full text.">
     <meta http-equiv="Content-Security-Policy" content="default-src 'self'; base-uri 'none'; form-action 'none'">
     <meta name="color-scheme" content="light dark">
     <link rel="canonical" href="https://enclos.dev/cheatsheet.html">
@@ -25,10 +25,10 @@
 
     <main id="main" class="doc wrap">
       <h1>Command cheatsheet</h1>
-      <p class="lead">Commands for enclos 0.6.0. Entries marked “From 0.6.0” need that version or later. <code>lab</code> stands for a sandbox, <code>lab/main</code> for one of its agents. <code>enclos &lt;command&gt; --help</code> gives the full text for your installed version.</p>
+      <p class="lead">Commands for enclos 0.7.0. Entries marked “From 0.6.0” or “From 0.7.0” need that version or later. <code>lab</code> stands for a sandbox, <code>lab/main</code> for one of its agents. <code>enclos &lt;command&gt; --help</code> gives the full text for your installed version.</p>
 
       <h2 id="quick-start">Quick start</h2>
-      <p>From a fresh install to talking to a Hermes agent. The <a href="./getting-started.html">getting started guide</a> explains each step. For an existing 0.5.0 installation, follow the <a href="https://github.com/victorbonnet/enclos/blob/main/docs/release-notes/0.6.0.md#upgrading">upgrade instructions</a> before running the installer.</p>
+      <p>From a fresh install to talking to a Hermes agent. The <a href="./getting-started.html">getting started guide</a> explains each step. For an existing installation, skip the installer and follow the <a href="https://github.com/victorbonnet/enclos/blob/main/docs/release-notes/0.7.0.md#upgrading">upgrade instructions</a>; they cover 0.6.0 on Linux x86_64 only.</p>
       <div class="terminal"><pre><code><span class="command">curl -fsSL https://enclos.dev/install.sh | bash</span>
 <span class="command">enclos init</span>
 <span class="command">enclos sandbox create lab --template assistant</span>
@@ -100,12 +100,13 @@
       <h2 id="app">Mobile app</h2>
       <p>The bridge serves the enclos app’s paired devices on this host’s loopback; Tailscale puts it on your network.</p>
       <dl class="commands cheatsheet">
+        <div><dt><code>enclos app start</code></dt><dd>From 0.7.0. Run the bridge in the background, also at each login; <code>enclos app stop</code> removes it</dd></div>
         <div><dt><code>enclos app serve</code></dt><dd>Run the bridge in this terminal; <code>--port</code> defaults to 47100</dd></div>
         <div><dt><code>enclos app pair</code></dt><dd>Show a QR code for the app to scan, then confirm the device that used it</dd></div>
         <div><dt><code>enclos app devices</code></dt><dd>Every paired device</dd></div>
         <div><dt><code>enclos app unpair &lt;device&gt;</code></dt><dd>Remove a device: it can no longer connect</dd></div>
         <div><dt><code>enclos app host</code></dt><dd>The host’s person, whom each agent’s Home conversation belongs to; name a person to make it them</dd></div>
-        <div><dt><code>enclos app status</code></dt><dd>Who can reach the agents, from which devices, and when each was last seen</dd></div>
+        <div><dt><code>enclos app status</code></dt><dd>Whether the bridge runs as a service, who can reach the agents, from which devices, and when each was last seen</dd></div>
         <div><dt><code>enclos app log</code></dt><dd>Connections, disconnections and refusals; <code>-n</code> sets how many lines</dd></div>
         <div><dt><code>enclos app chat lab/main</code></dt><dd>Talk to an agent through its app channel from this terminal; <code>--conversation</code> goes on with one</dd></div>
         <div><dt><code>enclos app push key &lt;file&gt;</code></dt><dd>From 0.6.0. Set or replace the bridge’s Firebase service-account key for Android push notifications</dd></div>
@@ -114,7 +115,7 @@
 
       <h2 id="host">Host, logs and audit</h2>
       <dl class="commands cheatsheet">
-        <div><dt><code>enclos init</code></dt><dd>Create enclos’s folders, state database and audit log, and pick the host’s backend. On an existing installation, see the <a href="https://github.com/victorbonnet/enclos/blob/main/docs/release-notes/0.6.0.md#upgrading">upgrade instructions</a> before running it after an update</dd></div>
+        <div><dt><code>enclos init</code></dt><dd>Create enclos’s folders, state database and audit log, and pick the host’s backend. On an existing installation, see the <a href="https://github.com/victorbonnet/enclos/blob/main/docs/release-notes/0.7.0.md#upgrading">upgrade instructions</a> before running it after an update</dd></div>
         <div><dt><code>enclos status</code></dt><dd>What is on this host, what it costs on disk, and what you could do; name a sandbox for only that one</dd></div>
         <div><dt><code>enclos usage lab --since 7d</code></dt><dd>From 0.6.0. Show model usage and estimated cost from runtime records. <code>--by day</code> uses records kept by the bridge instead</dd></div>
         <div><dt><code>enclos prices [model]</code></dt><dd>From 0.6.0. Inspect the model price list or look up a model. Use <code>--model-provider</code> to specify the provider</dd></div>

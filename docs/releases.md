@@ -1,8 +1,8 @@
 # Releases
 
-See the [0.6.0 release notes](release-notes/0.6.0.md) for highlights, known gaps and upgrade guidance.
+See the [0.7.0 release notes](release-notes/0.7.0.md) for highlights, known gaps and upgrade guidance.
 
-enclos 0.5.0 introduced CLI JSON schema 2, which 0.6.0 also uses. In status output, read `dashboard_command` in place of the old `dashboard` URL field. It is null when the dashboard command is unavailable. Consumers that require schema 1 must handle version 2 before upgrading. The [0.6.0 upgrade steps](release-notes/0.6.0.md#upgrading) cover the separate state database migration.
+enclos 0.5.0 introduced CLI JSON schema 2, which 0.6.0 and 0.7.0 also use. In status output, read `dashboard_command` in place of the old `dashboard` URL field. It is null when the dashboard command is unavailable. Consumers that require schema 1 must handle version 2 before upgrading. 0.7.0 adds an `enclos` object, the version and build mark, to `status` and `doctor` output. See the [0.7.0 upgrade guidance](release-notes/0.7.0.md#upgrading) before upgrading an existing installation.
 
 A release is a GitHub Release with three archives, each with its checksum beside it:
 
