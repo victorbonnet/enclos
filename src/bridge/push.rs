@@ -18,7 +18,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
@@ -47,6 +47,17 @@ const TOKEN_MARGIN: Duration = Duration::from_secs(300);
 
 /// How long one call to Google may take, connecting included.
 const CALL_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// How long after each transient failure a needs-you push is tried again:
+/// about 30 minutes in all, the first wait what FCM asks for after a 429.
+/// The first reminder comes about when these end.
+const RETRY_AFTER: [Duration; 5] = [
+    Duration::from_secs(60),
+    Duration::from_secs(120),
+    Duration::from_secs(240),
+    Duration::from_secs(480),
+    Duration::from_secs(900),
+];
 
 /// The most of Google's answer the bridge reads.
 const MAX_ANSWER_BYTES: u64 = 64 * 1024;
@@ -292,8 +303,25 @@ pub enum Outcome {
     /// FCM no longer knows the token: the app was removed, or its data
     /// cleared. The bridge forgets it until the device gives a new one.
     Unregistered,
-    /// Failed submission or missing confirmation, for `app status` and `app log`.
+    /// Google could not be reached, was overloaded or did not confirm: the
+    /// same push may go through later. Told as a failure meanwhile.
+    Unavailable(String),
+    /// Refused for good, for `app status` and `app log`.
     Failed(String),
+}
+
+/// Whether an answer of `status` may be another one later.
+fn transient(status: u16) -> bool {
+    status == 429 || (500..600).contains(&status)
+}
+
+/// A failure told by an answer of `status`, tried again when it may pass.
+fn failure(status: u16, why: String) -> Outcome {
+    if transient(status) {
+        Outcome::Unavailable(why)
+    } else {
+        Outcome::Failed(why)
+    }
 }
 
 /// Where pushes go: FCM, or a stand-in in tests.
@@ -324,7 +352,7 @@ pub fn outcome(status: u16, body: &str) -> Outcome {
             "FCM refused it: the push key is for another Firebase project than the one the device's app uses (SENDER_ID_MISMATCH)"
                 .to_owned(),
         ),
-        _ => Outcome::Failed(reason(&format!(
+        _ => failure(status, reason(&format!(
             "FCM answered {status}{}{}",
             if code.is_empty() { String::new() } else { format!(" {code}") },
             if message.is_empty() { String::new() } else { format!(": {message}") },
@@ -462,7 +490,7 @@ impl Fcm {
     }
 
     /// An access token, asked of Google when the one kept is near its end.
-    fn access_token(&mut self, key: &PushKey) -> Result<String, String> {
+    fn access_token(&mut self, key: &PushKey) -> Result<String, Outcome> {
         if let Some((token, until)) = &self.access
             && Instant::now() < *until
         {
@@ -470,9 +498,9 @@ impl Fcm {
         }
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map_err(|e| e.to_string())?
+            .map_err(|e| Outcome::Failed(e.to_string()))?
             .as_secs();
-        let assertion = Zeroizing::new(key.assertion(now)?);
+        let assertion = Zeroizing::new(key.assertion(now).map_err(Outcome::Failed)?);
         let mut answer = self
             .agent
             .post(&self.token_url)
@@ -480,7 +508,11 @@ impl Fcm {
                 ("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer"),
                 ("assertion", assertion.as_str()),
             ])
-            .map_err(|e| reason(&format!("cannot reach Google for an access token: {e}")))?;
+            .map_err(|e| {
+                Outcome::Unavailable(reason(&format!(
+                    "cannot reach Google for an access token: {e}"
+                )))
+            })?;
         let status = answer.status().as_u16();
         let body = Zeroizing::new(
             answer
@@ -488,11 +520,13 @@ impl Fcm {
                 .with_config()
                 .limit(MAX_ANSWER_BYTES)
                 .read_to_string()
-                .map_err(|e| reason(&format!("cannot read Google's answer: {e}")))?,
+                .map_err(|e| {
+                    Outcome::Unavailable(reason(&format!("cannot read Google's answer: {e}")))
+                })?,
         );
         let value: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
         let (Some(token), 200) = (value["access_token"].as_str(), status) else {
-            return Err(token_refusal(status, &value));
+            return Err(failure(status, token_refusal(status, &value)));
         };
         let lasts = Duration::from_secs(value["expires_in"].as_u64().unwrap_or(0));
         let until = Instant::now() + lasts.saturating_sub(TOKEN_MARGIN);
@@ -503,7 +537,7 @@ impl Fcm {
     fn send_once(&mut self, key: &PushKey, token: &str, payload: &Payload) -> (Outcome, u16) {
         let access = match self.access_token(key) {
             Ok(access) => Zeroizing::new(access),
-            Err(why) => return (Outcome::Failed(why), 0),
+            Err(outcome) => return (outcome, 0),
         };
         let url = format!("{}/{}/messages:send", self.fcm_url, key.project());
         let answer = self
@@ -516,7 +550,7 @@ impl Fcm {
             Ok(answer) => answer,
             Err(e) => {
                 return (
-                    Outcome::Failed(reason(&format!("FCM submission was not confirmed: {e}"))),
+                    Outcome::Unavailable(reason(&format!("FCM submission was not confirmed: {e}"))),
                     0,
                 );
             }
@@ -530,9 +564,12 @@ impl Fcm {
         {
             Ok(body) => (outcome(status, &body), status),
             Err(e) => (
-                Outcome::Failed(reason(&format!(
-                    "FCM answered {status}, but its answer cannot be read: {e}"
-                ))),
+                failure(
+                    status,
+                    reason(&format!(
+                        "FCM answered {status}, but its answer cannot be read: {e}"
+                    )),
+                ),
                 status,
             ),
         }
@@ -567,8 +604,21 @@ pub struct Job {
     pub push_key: Vec<u8>,
     pub seq: i64,
     pub preview: Vec<u8>,
-    /// Optional final check for a quiet decision alert.
+    /// Set on a push for something that needs the person, and none for an
+    /// ordinary message: whether it still does and none of their devices has
+    /// connected, asked just before each attempt. Such a push is never
+    /// dropped for a newer one, and is tried again after a transient failure.
+    /// It goes under the `needs_you` topic when a newer push of its
+    /// conversation went first ([`readdress`]).
     pub decision_is_current: Option<Box<dyn Fn() -> bool + Send>>,
+}
+
+impl Job {
+    /// The conversation its preview names, if it names one.
+    fn conversation(&self) -> Option<String> {
+        let preview: serde_json::Value = serde_json::from_slice(&self.preview).ok()?;
+        Some(preview["conversation"].as_str()?.to_owned())
+    }
 }
 
 impl std::fmt::Debug for Job {
@@ -596,7 +646,7 @@ impl Pusher {
         let (jobs, waiting) = channel();
         std::thread::Builder::new()
             .name("push-worker".to_owned())
-            .spawn(move || work(waiting, service, &host, &store_path))
+            .spawn(move || work(waiting, service, &host, &store_path, &RETRY_AFTER))
             .expect("a thread starts");
         Pusher {
             jobs,
@@ -627,60 +677,170 @@ impl Pusher {
     }
 }
 
-/// Chat previews share a per-device message cursor. Keep every quiet
-/// decision alert for its own currentness check, independent of chat.
+/// The jobs to send of those that wait together: every one that needs the
+/// person, then the newest ordinary message of each conversation for each
+/// device, as the app shows one notification a conversation.
 fn batch(jobs: impl IntoIterator<Item = Job>) -> Vec<Job> {
-    let mut newest: HashMap<String, Job> = HashMap::new();
-    let mut decisions = Vec::new();
+    let mut newest: HashMap<(String, Option<String>), Job> = HashMap::new();
+    let mut kept = Vec::new();
     for job in jobs {
         if job.decision_is_current.is_some() {
-            decisions.push(job);
+            kept.push(job);
             continue;
         }
-        match newest.get(&job.device) {
+        let key = (job.device.clone(), job.conversation());
+        match newest.get(&key) {
             Some(kept) if kept.seq >= job.seq => {}
             _ => {
-                newest.insert(job.device.clone(), job);
+                newest.insert(key, job);
             }
         }
     }
-    decisions.extend(newest.into_values());
-    decisions
+    let mut messages: Vec<Job> = newest.into_values().collect();
+    messages.sort_by_key(|job| job.seq);
+    kept.extend(messages);
+    kept
 }
 
-fn work(waiting: Receiver<Job>, mut service: Box<dyn PushService>, host: &str, store: &Path) {
-    while let Ok(first) = waiting.recv() {
-        for job in batch(std::iter::once(first).chain(waiting.try_iter())) {
-            // A device unpaired, or that gave another token, while its push
-            // waited gets none: the push was for the device as it was.
-            if !still_paired(store, &job) {
-                continue;
+/// The topic of needs-you pushes about no single conversation, which no
+/// phone has as a conversation (`docs/protocol.md`, Needs-you pushes).
+pub(super) const NEEDS_YOU: &str = "needs_you";
+
+/// The newest `seq` handed to the push service for each device and
+/// conversation its previews named, whether or not it was confirmed.
+type Pushed = HashMap<(String, String), i64>;
+
+/// Whether a needs-you preview of `kind` names the item's own conversation,
+/// and its `seq` that of a message there (`docs/protocol.md`, Needs-you
+/// pushes).
+fn in_conversation(kind: &str) -> bool {
+    use enclos_protocol::open_items::OpenItemKind;
+    [
+        OpenItemKind::Question,
+        OpenItemKind::RuntimeApproval,
+        OpenItemKind::HeldTask,
+    ]
+    .iter()
+    .any(|item| item.as_str() == kind)
+}
+
+/// An app drops a push whose `seq` is not newer than one it showed in the
+/// same conversation. A needs-you push about an item of a conversation its
+/// device has since been pushed a newer message of (it waited for a retry,
+/// or is made again) would be dropped so: it goes under the `needs_you`
+/// topic instead, numbered by the time, after every push of that topic to
+/// the device. A push with no newer one, or a topic's, is left as it is.
+fn readdress(job: &mut Job, pushed: &Pushed, now: i64) {
+    if job.decision_is_current.is_none() {
+        return;
+    }
+    let Ok(mut preview) = serde_json::from_slice::<serde_json::Value>(&job.preview) else {
+        return;
+    };
+    let (Some(kind), Some(conversation)) =
+        (preview["kind"].as_str(), preview["conversation"].as_str())
+    else {
+        return;
+    };
+    let pushed_after =
+        |conversation: &str| pushed.get(&(job.device.clone(), conversation.to_owned()));
+    if !in_conversation(kind) || pushed_after(conversation).is_none_or(|seq| *seq <= job.seq) {
+        return;
+    }
+    job.seq = pushed_after(NEEDS_YOU).map_or(now, |seq| now.max(seq + 1));
+    preview["conversation"] = NEEDS_YOU.into();
+    job.preview = preview.to_string().into_bytes();
+}
+
+/// A push to try again at `at`, after `failures` transient failures.
+struct Retry {
+    at: Instant,
+    failures: usize,
+    job: Job,
+}
+
+/// Sends what comes in `waiting` until the pusher is gone. A push to try
+/// again waits aside in `later`, so it holds no other back.
+fn work(
+    waiting: Receiver<Job>,
+    mut service: Box<dyn PushService>,
+    host: &str,
+    store: &Path,
+    retry_after: &[Duration],
+) {
+    let mut later: Vec<Retry> = Vec::new();
+    let mut pushed = Pushed::new();
+    loop {
+        let first = match later.iter().map(|retry| retry.at).min() {
+            None => waiting.recv().map(Some).map_err(|_| ()),
+            Some(at) => match waiting.recv_timeout(at.saturating_duration_since(Instant::now())) {
+                Ok(job) => Ok(Some(job)),
+                Err(RecvTimeoutError::Timeout) => Ok(None),
+                Err(RecvTimeoutError::Disconnected) => Err(()),
+            },
+        };
+        let Ok(first) = first else { return };
+        let now = Instant::now();
+        let fresh = batch(first.into_iter().chain(waiting.try_iter()))
+            .into_iter()
+            .map(|job| (0, job));
+        let due = later
+            .extract_if(.., |retry| retry.at <= now)
+            .map(|retry| (retry.failures, retry.job));
+        for (failures, mut job) in fresh.chain(due).collect::<Vec<_>>() {
+            readdress(&mut job, &pushed, super::store::now());
+            let outcome = attempt(&job, service.as_mut(), host, store);
+            if let Some(outcome) = &outcome {
+                record(store, &job, outcome);
             }
-            let sent = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                match payload(host, &job) {
-                    Ok(payload) => {
-                        if job
-                            .decision_is_current
-                            .as_ref()
-                            .is_some_and(|check| !check())
-                        {
-                            return None;
-                        }
-                        service.send(&job.token, &payload)
-                    }
-                    Err(why) => Some(Outcome::Failed(why)),
-                }
-            }));
-            let outcome = sent.unwrap_or_else(|_| {
-                Some(Outcome::Failed(
-                    "the push failed in the bridge: see its output".to_owned(),
-                ))
-            });
-            if let Some(outcome) = outcome {
-                record(store, &job, &outcome);
+            // One that was not confirmed may have reached the device all the same.
+            if matches!(outcome, Some(Outcome::Sent | Outcome::Unavailable(_)))
+                && let Some(conversation) = job.conversation()
+            {
+                let newest = pushed
+                    .entry((job.device.clone(), conversation))
+                    .or_default();
+                *newest = (*newest).max(job.seq);
+            }
+            if matches!(outcome, Some(Outcome::Unavailable(_)))
+                && job.decision_is_current.is_some()
+                && let Some(wait) = retry_after.get(failures)
+            {
+                later.push(Retry {
+                    at: Instant::now() + *wait,
+                    failures: failures + 1,
+                    job,
+                });
             }
         }
     }
+}
+
+/// Sends `job` once; `None` when nothing was tried.
+fn attempt(job: &Job, service: &mut dyn PushService, host: &str, store: &Path) -> Option<Outcome> {
+    // A device unpaired, or that gave another token, while its push
+    // waited gets none: the push was for the device as it was.
+    if !still_paired(store, job) {
+        return None;
+    }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match payload(host, job) {
+        Ok(payload) => {
+            if job
+                .decision_is_current
+                .as_ref()
+                .is_some_and(|check| !check())
+            {
+                return None;
+            }
+            service.send(&job.token, &payload)
+        }
+        Err(why) => Some(Outcome::Failed(why)),
+    }))
+    .unwrap_or_else(|_| {
+        Some(Outcome::Failed(
+            "the push failed in the bridge: see its output".to_owned(),
+        ))
+    })
 }
 
 /// Whether `job`'s device is still paired, with the token the job carries.
@@ -759,7 +919,7 @@ fn record(path: &Path, job: &Job, outcome: &Outcome) {
                     Ok(())
                 })
         }
-        Outcome::Failed(why) => store
+        Outcome::Unavailable(why) | Outcome::Failed(why) => store
             .set_push_failure(&job.device, Some(why))
             .and_then(|()| {
                 if before.as_deref() != Some(why.as_str()) {

@@ -81,6 +81,7 @@ impl Hub {
             )? {
                 continue;
             }
+            self.held_told(store, &card, true);
             for device in &devices {
                 let Some(token) = device.push_token.clone() else {
                     continue;
@@ -124,6 +125,7 @@ impl Hub {
         card: &StoredHeldTask,
         seq: i64,
         source: SnapshotReport<'_>,
+        sending: Arc<needs_you::Sending>,
     ) {
         let Some((pusher, _)) = &self.push else {
             return;
@@ -146,7 +148,10 @@ impl Hub {
                 device.clone(),
             );
             let generation = source.generation;
+            let sending = Arc::clone(&sending);
             let check = move || {
+                // Kept with the push, so the hold's ping settles with it.
+                let _sending = &sending;
                 hub.upgrade().is_some_and(|hub| {
                     hub.fallback_still_current(&card, &expected_device, &connection, generation)
                 })
