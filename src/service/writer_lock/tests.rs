@@ -7,7 +7,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Barrier, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
 
@@ -67,6 +67,34 @@ fn mode_of(path: &Path) -> u32 {
 
 /// How long the child has to say it is ready.
 const READY_WAIT: Duration = Duration::from_secs(60);
+
+/// How long a fresh acquisition in an ordinary folder may keep finding the
+/// lock held by a child forked while the guard was open, before that child has
+/// exec'd and closed the inherited copy.
+const RELEASE_WAIT: Duration = Duration::from_secs(5);
+
+/// Runs `attempt`, which expects the lock in an ordinary folder to be free,
+/// until a child forked from another thread while this test held it has
+/// exec'd.
+///
+/// Dropping a guard closes this test's descriptor, but `flock` is held by the
+/// open file description, and `fork` copies that description into the child:
+/// any thread of this test binary may spawn one while the guard is held, and
+/// the child keeps the lock until its `exec` closes the close-on-exec
+/// descriptor. That gap is milliseconds, so this waits for it and then returns
+/// the refusal unchanged; a lock held while a guard in this test is alive is
+/// still `Busy` to every caller that does not go through here.
+fn after_drop<T>(attempt: impl Fn() -> Result<T, WriterLockError>) -> Result<T, WriterLockError> {
+    let deadline = Instant::now() + RELEASE_WAIT;
+    loop {
+        match attempt() {
+            Err(WriterLockError::Busy { .. }) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            result => return result,
+        }
+    }
+}
 
 /// The child process, killed and reaped when dropped, also on a panic.
 struct Other(Child);
@@ -182,10 +210,10 @@ fn the_lock_is_free_again_once_the_guard_is_dropped() {
         Err(WriterLockError::Busy { .. })
     ));
     drop(guard);
-    let ran = guarded(&root, |guard| guard.lock_path().to_owned()).unwrap();
+    let ran = after_drop(|| guarded(&root, |guard| guard.lock_path().to_owned())).unwrap();
     assert_eq!(ran, root.join(LOCK_FILE));
     // Released when `guarded` returned.
-    drop(WriterGuard::acquire(&root).unwrap());
+    drop(after_drop(|| WriterGuard::acquire(&root)).unwrap());
 }
 
 #[test]
@@ -239,7 +267,7 @@ fn a_program_started_while_it_is_held_does_not_keep_it() {
     let mut started = child(&root, "idle");
     drop(guard);
     // The program still runs, and holds no copy of the lock.
-    let again = WriterGuard::acquire(&root);
+    let again = after_drop(|| WriterGuard::acquire(&root));
     assert!(again.is_ok(), "{:?}", again.err());
     assert!(started.runs());
     drop(again);
@@ -256,7 +284,7 @@ fn the_lock_file_is_made_private_and_never_truncated_or_removed() {
     // A file found holding bytes keeps them, and its inode.
     std::fs::write(&lock, b"not read, not truncated").unwrap();
     let ino = std::fs::metadata(&lock).unwrap().ino();
-    drop(WriterGuard::acquire(&root).unwrap());
+    drop(after_drop(|| WriterGuard::acquire(&root)).unwrap());
     assert_eq!(std::fs::read(&lock).unwrap(), b"not read, not truncated");
     assert_eq!(std::fs::metadata(&lock).unwrap().ino(), ino);
 }
@@ -513,7 +541,7 @@ fn an_ordinary_folder_is_taken_in_every_spelling_and_reaches_one_lock() {
     let (_data, root) = folder();
     for tail in TRAILING {
         let spelling = spelled(&root, tail);
-        let guard = WriterGuard::acquire(&spelling);
+        let guard = after_drop(|| WriterGuard::acquire(&spelling));
         assert!(guard.is_ok(), "{tail:?}: {:?}", guard.err());
         let before = snapshot(&root);
         // Every other spelling of the same folder is busy meanwhile.

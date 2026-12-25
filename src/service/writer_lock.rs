@@ -53,6 +53,11 @@
 //! - Close-on-exec keeps programs started with `exec` from holding the
 //!   lock. A `fork` without `exec` would share it, and handing it to a
 //!   child on purpose has no protocol here.
+//! - A forked child keeps it until its `exec`: the descriptor is
+//!   close-on-exec, so that `exec` closes the child's copy, but between
+//!   `fork` and `exec` the copy holds the same open file description, so a
+//!   fresh acquisition right after a guard is dropped in this process can be
+//!   [`WriterLockError::Busy`] for that gap.
 //! - Releasing the lock says the holder's process let go, not that work it
 //!   asked for is over: a stop or start the service manager accepted may
 //!   still run after it.
