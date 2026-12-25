@@ -441,10 +441,20 @@ impl JournalFile {
 
     /// The most bytes any record of the update `record` belongs to can take
     /// in this journal: the same source, digest and units, every unit
-    /// stopped (the coordinator only records a unit of `units` as stopped,
-    /// and each once), installed or not, and the binary's identity with
-    /// every number at its longest. The checksum is always 64 hex digits.
+    /// stopped, installed or not, and the binary's identity with every
+    /// number at its longest. The checksum is always 64 hex digits.
+    ///
+    /// The stopped units are those `record` already lists, kept as they are
+    /// (a loaded record may list a unit outside `units`, or one twice), then
+    /// each unit of `units` not among them, in order: the coordinator keeps
+    /// what a record says is stopped and appends only a unit not yet listed.
     fn largest(&self, record: &Record) -> Result<u64, String> {
+        let mut stopped = record.stopped.clone();
+        for unit in &record.units {
+            if !stopped.contains(unit) {
+                stopped.push(unit.clone());
+            }
+        }
         let mut most = 0;
         for installed in [false, true] {
             let envelope = Envelope {
@@ -462,7 +472,7 @@ impl JournalFile {
                     source: record.source.clone(),
                     digest: record.digest.clone(),
                     units: record.units.clone(),
-                    stopped: record.units.clone(),
+                    stopped: stopped.clone(),
                     installed,
                 },
                 checksum: "0".repeat(64),
@@ -1490,6 +1500,74 @@ mod tests {
                     .expect("the step loads"),
                 Some(step.clone())
             );
+        }
+    }
+
+    #[test]
+    fn stopped_units_outside_the_update_count_toward_its_largest_record() {
+        let scratch = Scratch::new("extra-stopped");
+        let folder = scratch.join("journal");
+        let binary = scratch.binary(b"enclos 0.6.0");
+        let journal = JournalFile::open(&folder, binary.clone()).expect("open");
+
+        // An update whose every unit stopped takes exactly the limit.
+        let mut at_limit = record_of(&many_labels(4));
+        let missing = MAX_JOURNAL_BYTES - journal.largest(&at_limit).expect("size");
+        at_limit.units[0].push_str(&"x".repeat((missing / 2) as usize));
+        at_limit
+            .source
+            .reference
+            .push_str(&"r".repeat((missing % 2) as usize));
+        assert_eq!(journal.largest(&at_limit).expect("size"), MAX_JOURNAL_BYTES);
+
+        // The same update, with a stopped unit that is not one of its units,
+        // and with one of its units stopped twice. Each fits as it is, but
+        // the coordinator keeps those entries and appends every unit not yet
+        // stopped, so a later record would be larger than the limit.
+        let mut outside = at_limit.clone();
+        outside.stopped = vec!["enclos.test.sb.elsewhere".to_owned()];
+        let mut twice = at_limit.clone();
+        twice.stopped = vec![at_limit.units[1].clone(), at_limit.units[1].clone()];
+        for growing in [outside, twice] {
+            let mut eventual = growing.clone();
+            for unit in &growing.units {
+                if !eventual.stopped.contains(unit) {
+                    eventual.stopped.push(unit.clone());
+                }
+            }
+            assert!(eventual.stopped.len() > growing.units.len());
+            assert!(journal.largest(&growing).expect("size") > MAX_JOURNAL_BYTES);
+
+            let err = journal
+                .save(&growing)
+                .expect_err("a record that would outgrow the journal is refused");
+            assert!(err.what.contains("65536"), "{err}");
+            assert!(entries(&folder).is_empty(), "nothing was written");
+
+            // Found on disk, it is refused before recovery can act on it.
+            let bytes = Envelope {
+                version: VERSION,
+                folder: folder.clone(),
+                binary: identify(&binary).expect("identify"),
+                record: growing,
+                checksum: String::new(),
+            }
+            .encode()
+            .expect("encode");
+            assert!(bytes.len() as u64 <= MAX_JOURNAL_BYTES);
+            std::fs::write(folder.join(JOURNAL_FILE), &bytes).expect("write");
+            std::fs::set_permissions(
+                folder.join(JOURNAL_FILE),
+                std::fs::Permissions::from_mode(0o600),
+            )
+            .expect("protect");
+            let err = journal.load().expect_err("refused before effects");
+            assert!(err.what.contains("65536"), "{err}");
+            assert_eq!(
+                std::fs::read(folder.join(JOURNAL_FILE)).expect("read"),
+                bytes
+            );
+            std::fs::remove_file(folder.join(JOURNAL_FILE)).expect("remove");
         }
     }
 
