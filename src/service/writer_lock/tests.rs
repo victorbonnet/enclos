@@ -19,6 +19,12 @@ const CHILD_ROOT: &str = "ENCLOS_TEST_WRITER_LOCK_ROOT";
 const CHILD_MODE: &str = "ENCLOS_TEST_WRITER_LOCK_MODE";
 const MARKER: &str = "writer-lock-child: ";
 
+thread_local! {
+    /// Set by a test: the next `fchmod` of a just-created lock file on this
+    /// thread fails with it instead of running. Taken once used.
+    pub(super) static CHMOD_FAILS: Cell<Option<Errno>> = const { Cell::new(None) };
+}
+
 /// A data folder holding the recovery folder, mode 0700.
 fn folder() -> (TempDir, PathBuf) {
     let data = tempfile::tempdir().unwrap();
@@ -253,6 +259,47 @@ fn the_lock_file_is_made_private_and_never_truncated_or_removed() {
     drop(WriterGuard::acquire(&root).unwrap());
     assert_eq!(std::fs::read(&lock).unwrap(), b"not read, not truncated");
     assert_eq!(std::fs::metadata(&lock).unwrap().ino(), ino);
+}
+
+#[test]
+fn a_new_lock_file_whose_mode_cannot_be_set_is_refused_and_said_to_be_created() {
+    let (_data, root) = folder();
+    let lock = root.join(LOCK_FILE);
+    assert!(snapshot(&root).is_empty());
+    CHMOD_FAILS.set(Some(Errno::PERM));
+    let err = refused(&root);
+    // Used, so the failure came after an actual `O_CREAT | O_EXCL`: only
+    // that branch sets the mode.
+    assert_eq!(
+        CHMOD_FAILS.take(),
+        None,
+        "the injected failure was not reached"
+    );
+    assert!(matches!(&err, WriterLockError::LockFile { .. }), "{err}");
+    assert_eq!(
+        err.to_string(),
+        format!(
+            "the host-update writer lock {} was newly created by this attempt, but its mode cannot be set ({}); the protected operation did not run",
+            lock.display(),
+            Errno::PERM
+        )
+    );
+    // The new file, as created: empty, one name, this user's, no mode bit
+    // beyond the 0600 asked of `openat` (the umask may clear some).
+    let after = snapshot(&root);
+    assert_eq!(after.len(), 1, "{after:?}");
+    let meta = std::fs::symlink_metadata(&lock).unwrap();
+    assert!(meta.is_file());
+    assert_eq!((meta.nlink(), meta.len()), (1, 0));
+    assert_eq!(meta.uid(), rustix::process::geteuid().as_raw());
+    assert_eq!(meta.mode() & 0o7777 & !0o600, 0);
+    // Not removed or replaced: the next attempt opens that same file, and
+    // takes it or refuses it as found, never changing it.
+    let mode = mode_of(&lock);
+    let again = WriterGuard::acquire(&root);
+    assert_eq!(std::fs::metadata(&lock).unwrap().ino(), meta.ino());
+    assert_eq!(mode_of(&lock), mode);
+    drop(again);
 }
 
 #[test]

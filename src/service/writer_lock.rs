@@ -123,9 +123,12 @@
 //! held does not keep it; a link, a wrong mode, a second name, a folder, a
 //! FIFO or a relative, missing, linked or open folder is refused with the
 //! protected action not run, a linked folder also when spelled with a
-//! trailing `/` or `.`, or a folder spelled ending in `..`. Not run: a
-//! wrong owner (needs another user), power loss, a network file system,
-//! any service manager.
+//! trailing `/` or `.`, or a folder spelled ending in `..`; a lock file
+//! this attempt created whose mode then cannot be set (an injected `fchmod`
+//! failure, test builds only) is refused with the protected action not run.
+//! Not run: a real `fchmod` failure, a refusal at the later checks or `Busy`
+//! after this attempt created the file, a wrong owner (needs another user),
+//! power loss, a network file system, any service manager.
 //!
 //! ## Proposed, for the integrating slice
 //!
@@ -176,19 +179,28 @@ pub fn candidate_dir(data: &Path) -> PathBuf {
     data.join(RECOVERY_DIR)
 }
 
+/// Refusals report the protected operation did not run, except a refusal of
+/// the folder: that one happens before any lock file is opened or created and
+/// says nothing was done. One that comes after a lock file was opened or
+/// created does not promise that file is still in place: this implementation
+/// never writes, truncates, renames or removes a lock file it opened or
+/// created, but a later check can find another process removed or replaced
+/// the name.
 #[derive(Debug, thiserror::Error)]
 pub enum WriterLockError {
     /// Held elsewhere, by another process or another acquisition in this
-    /// one: nothing was done.
+    /// one: the protected action did not run.
     #[error(
-        "the host-update writer lock {lock} is held, by another enclos process or by this one; nothing was done (run the command again once it has ended)"
+        "the host-update writer lock {lock} is held, by another enclos process or by this one; the protected operation did not run (run the command again once it has ended)"
     )]
     Busy { lock: PathBuf },
     #[error("the host-update recovery folder {root} {why}; nothing was done")]
     Root { root: PathBuf, why: String },
-    #[error("the host-update writer lock {lock} {why}; it is kept as it is and nothing was done")]
+    #[error("the host-update writer lock {lock} {why}; the protected operation did not run")]
     LockFile { lock: PathBuf, why: String },
-    #[error("the host-update writer lock {lock} cannot be taken ({source}); nothing was done")]
+    #[error(
+        "the host-update writer lock {lock} cannot be taken ({source}); the protected operation did not run"
+    )]
     Lock {
         lock: PathBuf,
         source: std::io::Error,
@@ -296,8 +308,9 @@ fn open_lock(dir: &OwnedFd) -> Result<File, String> {
         Ok(fd) => {
             // Created here: the mode is set past the umask. An existing
             // file is never changed.
-            rustix::fs::fchmod(&fd, Mode::from_raw_mode(PRIVATE))
-                .map_err(|e| format!("was created but its mode cannot be set ({e})"))?;
+            set_private(&fd).map_err(|e| {
+                format!("was newly created by this attempt, but its mode cannot be set ({e})")
+            })?;
             Ok(File::from(fd))
         }
         // Made meanwhile by another process, or a link: opened as found.
@@ -306,6 +319,16 @@ fn open_lock(dir: &OwnedFd) -> Result<File, String> {
             .map_err(opened),
         Err(e) => Err(format!("cannot be created ({e})")),
     }
+}
+
+/// `fchmod` to 0600 of a file just created. In this module's tests only, a
+/// failure can be injected in its place; other builds always call `fchmod`.
+fn set_private(fd: &OwnedFd) -> rustix::io::Result<()> {
+    #[cfg(test)]
+    if let Some(e) = tests::CHMOD_FAILS.take() {
+        return Err(e);
+    }
+    rustix::fs::fchmod(fd, Mode::from_raw_mode(PRIVATE))
 }
 
 fn check_file(file: &File) -> Result<Stat, String> {
