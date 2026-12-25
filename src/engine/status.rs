@@ -87,6 +87,10 @@ impl Engine {
             bytes: sandboxes.iter().map(|s| s.disk.total).sum(),
             // A sandbox left out is left out of `bytes` too.
             complete: unlisted.is_empty() && sandboxes.iter().all(|s| s.disk.incomplete.is_none()),
+            disk_space: match crate::disk_space::disk_space(self.layout.data()) {
+                Ok(space) => Fact::Known(space),
+                Err(e) => Fact::CannotTell(e.to_string()),
+            },
             idle_days: IDLE_DAYS,
             pause,
             sandboxes,

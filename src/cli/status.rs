@@ -37,6 +37,9 @@ pub fn run(engine: &Engine, args: StatusArgs) -> Result<u8> {
 }
 
 fn print(view: &StatusView, now: Timestamp, user_home: Option<&str>) {
+    if let Some(warning) = view.disk_space.known().and_then(|space| space.warning()) {
+        println!("Low disk space: {warning}\n");
+    }
     if view.sandboxes.is_empty() && view.unlisted.is_empty() {
         if let Some(line) = view.pause.summary_line() {
             println!("{line}");

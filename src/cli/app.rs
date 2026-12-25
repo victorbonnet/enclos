@@ -435,6 +435,9 @@ fn reach(transport: Transport, port: u16) -> String {
 }
 
 fn serve(engine: &Engine, port: u16, transport: Transport) -> Result<u8> {
+    // Before anything can fail: a bridge that ends each time it starts
+    // writes to its log each time.
+    enclos::service::log::keep_bounded(engine.bridge_log());
     // The bridge runs sessions (a model saved, a check), each of which
     // catches signals for good: without this, it would end only by KILL.
     enclos::signals::end_when_free()

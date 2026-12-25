@@ -78,6 +78,8 @@ impl Engine {
     /// the end, as failed when the program outlives that.
     pub fn launch(&self, by: &Actor, name: &SandboxName, service: &str) -> Result<SessionEnd> {
         use crate::backend::seatbelt::{BASELINE_VAR, Baseline};
+        // Its log holds what the runtime's service writes too.
+        crate::service::log::keep_bounded(self.service_log(name, service));
         // A service runs only on `(deny default)` (ADR 0006): the job file
         // never carries the comparison baseline, and one the service
         // manager's own environment carries, or a hand-run `launch`, is

@@ -1442,6 +1442,44 @@ fn the_logs_are_the_log_files_of_the_sandbox_the_proxy_first() {
         .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
         .collect();
     assert_eq!(files, ["proxy.log", "gateway.log", "mail.log"]);
+    // To show the last lines, what a log emptied for its size held before
+    // comes first, until the log holds enough of its own.
+    let shown = |lines| -> Vec<String> {
+        let files = engine.log_files_for(&name, lines).unwrap();
+        let name = |p: &PathBuf| p.file_name().unwrap().to_string_lossy().into_owned();
+        files.iter().map(name).collect()
+    };
+    std::fs::write(logs.join("proxy.log"), "one\ntwo\n").unwrap();
+    assert_eq!(
+        shown(3),
+        ["proxy.log.1", "proxy.log", "gateway.log", "mail.log"]
+    );
+    assert_eq!(shown(2), files);
+}
+
+/// The service manager would make a log for all to read: it is there, the
+/// user's alone, before the manager is asked.
+#[test]
+fn a_services_log_is_private_before_the_service_starts() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_dir, engine, fake, name) = sandbox_with_services(Some(RuntimeKind::Hermes));
+    let logs = engine.layout.sandbox_dir("home").join("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    std::fs::write(logs.join("proxy.log"), "kept\n").unwrap();
+    std::fs::set_permissions(
+        logs.join("proxy.log"),
+        std::fs::Permissions::from_mode(0o664),
+    )
+    .unwrap();
+    engine.start_sandbox(&alice(), &name).unwrap();
+    for unit in fake.started.borrow().iter() {
+        let mode = std::fs::metadata(&unit.log).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "{}", unit.log.display());
+    }
+    assert_eq!(
+        std::fs::read_to_string(logs.join("proxy.log")).unwrap(),
+        "kept\n"
+    );
 }
 
 #[test]

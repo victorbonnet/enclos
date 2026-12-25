@@ -72,8 +72,16 @@ pub struct LogsArgs {
     follow: bool,
 }
 
+/// How many of each log's last lines are shown.
+const LINES: usize = 40;
+
 pub fn logs(engine: &Engine, args: LogsArgs) -> Result<u8> {
-    let files = engine.log_files(&args.sandbox)?;
+    // Followed, only the files written to now: `tail -F` would show the
+    // whole of the one that keeps their past each time it is replaced.
+    let files = match args.follow {
+        true => engine.log_files(&args.sandbox)?,
+        false => engine.log_files_for(&args.sandbox, LINES)?,
+    };
     // With --json, JSON Lines: one `{"line": …}` per line, escaped as
     // every document is. Which file a line is from is left out: tail's
     // headers are lines a sandbox could write too.
@@ -92,7 +100,7 @@ pub fn logs(engine: &Engine, args: LogsArgs) -> Result<u8> {
     // By its path, as every program enclos runs on the host: never one a
     // sandbox could have put first on the PATH.
     let mut tail = Command::new("/usr/bin/tail");
-    tail.args(["-n", "40"]);
+    tail.args(["-n", &LINES.to_string()]);
     if json {
         tail.arg("-q");
     }
