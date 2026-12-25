@@ -7,7 +7,11 @@ pub mod fake;
 #[cfg(target_os = "macos")]
 pub mod launchd;
 mod linger;
+#[cfg(target_os = "linux")]
+pub mod recovery;
 pub mod systemd;
+#[cfg(target_os = "linux")]
+pub mod writer_lock;
 
 use std::ffi::OsString;
 use std::fmt;
