@@ -10,8 +10,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use super::masks::{
-    Grants, Masks, agents_socket, at_a_workspaces_name, home_sockets, in_grants_as_written,
-    refuse_workspace_reaching_an_entry, resolved_entries, unmovable, where_links_lead,
+    Grants, Masks, agents_socket, at_a_workspaces_name, host_sockets, in_grants_as_written,
+    mounted, refuse_workspace_reaching_an_entry, resolved_entries, unmovable, where_links_lead,
 };
 use super::paths;
 use crate::backend::WrapError;
@@ -64,8 +64,9 @@ pub(in crate::backend::bubblewrap) struct Host {
     /// The masks inside a grant, after its bind, at the path the grant is
     /// written by.
     pub in_grants: Vec<(PathBuf, Kind)>,
-    /// The host's listening sockets under the user's home that the home's
-    /// mask would show, each masked after it.
+    /// The host's listening sockets that the root's or the home's mask
+    /// would show, under the home or anywhere else, each masked after them
+    /// and before the compiled mounts, under which none lies.
     pub sockets: Vec<PathBuf>,
 }
 
@@ -168,13 +169,37 @@ fn with_kinds(mut found: Vec<PathBuf>) -> Result<Vec<(PathBuf, Kind)>, WrapError
         .collect()
 }
 
+/// Of the listening sockets outside the home, each the host still holds,
+/// as anything but a folder. One gone since the table was read gets no
+/// mask, which bubblewrap would make as a file. One whose path this user
+/// cannot look up gets none either: a connection looks up the same path
+/// with the same rights in the sandbox, which bubblewrap gives no
+/// capability, and is refused there too, and bubblewrap could not mount on
+/// it (a service's private folder, such as `/var/spool/postfix/private`).
+fn reachable(mut found: Vec<PathBuf>) -> Result<Vec<PathBuf>, WrapError> {
+    found.sort();
+    found.dedup();
+    let mut there = Vec::new();
+    for path in found {
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if !meta.is_dir() => there.push(path),
+            Ok(_) => {}
+            Err(e) if gone(&e) || e.kind() == io::ErrorKind::PermissionDenied => {}
+            Err(e) => return Err(unreadable(&path, &e)),
+        }
+    }
+    Ok(there)
+}
+
 /// What this launch's masks depend on, in the order design §5 gives:
 /// workspaces that reach a place the sandbox has its own of or a deny entry
 /// refused, the masks inside the grants, where links lead, the agent's
-/// socket, the home's listening sockets, the folders that cannot move, then
-/// the home's folders listed. `ssh_auth_sock` is the socket the host's
-/// `SSH_AUTH_SOCK` names, and `sockets` the files the host's listening
-/// sockets are bound to now.
+/// socket, the host's listening sockets the root's and the home's masks
+/// would show, the folders that cannot move, then the home's folders
+/// listed. `ssh_auth_sock` is the socket the host's `SSH_AUTH_SOCK` names,
+/// and `sockets` the files the host's listening sockets are bound to now.
+/// A socket bound after this read is not masked: this launch's mounts are
+/// made once.
 pub(in crate::backend::bubblewrap) fn read_host(
     compiled: &CompiledSandbox,
     sandbox_home: &Path,
@@ -206,11 +231,15 @@ pub(in crate::backend::bubblewrap) fn read_host(
 
     // One that went away since the table was read gets no mask, which
     // bubblewrap would otherwise make as a file.
-    let home_sockets = with_kinds(home_sockets(sockets, &grants, &masks.hidden))?
+    let found = host_sockets(sockets, &grants, &masks, &mounted(compiled));
+    let mut listening: Vec<PathBuf> = with_kinds(found.in_home)?
         .into_iter()
         .filter(|(_, kind)| *kind == Kind::Other)
         .map(|(socket, _)| socket)
         .collect();
+    listening.extend(reachable(found.elsewhere)?);
+    listening.sort();
+    listening.dedup();
     let mut host = Host {
         unmovable: unmovable(
             &compiled.bubblewrap.grant_masks.unmovable,
@@ -219,7 +248,7 @@ pub(in crate::backend::bubblewrap) fn read_host(
         ),
         in_grants: with_kinds(masks.in_grants)?,
         elsewhere: with_kinds(masks.elsewhere)?,
-        sockets: home_sockets,
+        sockets: listening,
         ..Host::default()
     };
     let roots: Vec<PathBuf> = grants.present.into_iter().map(|(_, real)| real).collect();
