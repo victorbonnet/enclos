@@ -2,7 +2,7 @@
 //! masked at each launch: which are, from a `/proc/net/unix` table, and
 //! where their masks go among bubblewrap's arguments.
 
-use super::super::masks::mounted;
+use super::super::masks::{mounted, under_own};
 use super::*;
 use crate::backend::bubblewrap::sockets::paths_in;
 
@@ -92,6 +92,36 @@ fn a_socket_under_the_home_that_the_sandbox_would_see_is_masked() {
     );
     let host = read_host(&c, &home.sandbox_home(), None, &paths_in(&table(&listed))).unwrap();
     assert_eq!(host.sockets, [other_install]);
+}
+
+/// A place the sandbox has its own of covers where it really is on the
+/// host as well, as `/tmp` is `/private/tmp` on macOS: a path is under it by
+/// either name, and one beside it is not. A place that is not there is
+/// taken as written. The host's own `/tmp`, named as it really is, holds no
+/// socket the sandbox would see.
+#[test]
+fn a_place_the_sandbox_has_its_own_of_covers_where_it_really_is() {
+    let home = Home::outside_tmp();
+    let real = beside_folder(&home, "private/tmp");
+    let own = beside(&home, "tmp");
+    symlink(&real, &own).unwrap();
+    let own = text(&own);
+    let gone = text(&beside(&home, "gone"));
+    assert!(under_own(&beside(&home, "tmp/x.sock"), [own.as_str()]));
+    assert!(under_own(&real.join("x.sock"), [own.as_str()]));
+    assert!(!under_own(
+        &beside(&home, "private/srv/x.sock"),
+        [own.as_str()]
+    ));
+    assert!(under_own(&beside(&home, "gone/x.sock"), [gone.as_str()]));
+    assert!(!under_own(&real.join("x.sock"), [gone.as_str()]));
+
+    let host_tmp = tempfile::tempdir_in("/tmp").unwrap();
+    let socket = real_path(host_tmp.path()).join("x.sock");
+    std::fs::write(&socket, "x").unwrap();
+    let c = compiled(&home, Lists::default());
+    let host = read_host(&c, &home.sandbox_home(), None, &[socket]).unwrap();
+    assert!(host.sockets.is_empty(), "{host:?}");
 }
 
 /// Each is masked as a file is, by bubblewrap's `/dev/null`, after the

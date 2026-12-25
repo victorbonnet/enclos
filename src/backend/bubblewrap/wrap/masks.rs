@@ -93,10 +93,18 @@ fn place(real: &Path, grants: &Grants<'_>) -> Place {
 
 /// Whether `path` lies under a place the sandbox has its own of.
 fn sandbox_own(path: &Path) -> bool {
-    OWN_TMPFS
-        .iter()
-        .chain(OWN_MOUNTS)
-        .any(|own| is_within(path, Path::new(own)))
+    under_own(path, OWN_TMPFS.iter().chain(OWN_MOUNTS).copied())
+}
+
+/// Whether `path` lies under one of `places`, as written or where it really
+/// is now: the sandbox's own mount there follows the host's link, so it
+/// hides what the link leads to as well (`/tmp` -> `/private/tmp` on
+/// macOS). A place [`real_path`] cannot resolve is kept as written.
+pub(super) fn under_own<'a>(path: &Path, places: impl IntoIterator<Item = &'a str>) -> bool {
+    places
+        .into_iter()
+        .map(Path::new)
+        .any(|own| is_within(path, own) || is_within(path, &real_path(own)))
 }
 
 /// The masks of one launch, before the host says what each path is.
