@@ -788,13 +788,13 @@ fn an_allowed_name_on_a_closed_port_failed_and_was_not_refused() {
     // kernel reserves the port while connections to it are refused. Keep it
     // outside the proxy range so a parallel proxy cannot need this port.
     let reservation = crate::test_ports::clear_of_proxies(|| {
-        let reservation = rustix::net::socket_with(
+        let reservation = rustix::net::socket(
             rustix::net::AddressFamily::INET,
             rustix::net::SocketType::STREAM,
-            rustix::net::SocketFlags::CLOEXEC,
             Some(rustix::net::ipproto::TCP),
         )
         .unwrap();
+        rustix::io::fcntl_setfd(&reservation, rustix::io::FdFlags::CLOEXEC).unwrap();
         rustix::net::bind(
             &reservation,
             &rustix::net::SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
