@@ -39,3 +39,4 @@ pub mod state;
 mod test_ports;
 #[cfg(test)]
 mod test_scripts;
+pub mod update;
