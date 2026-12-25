@@ -785,18 +785,26 @@ fn an_allowed_name_that_does_not_resolve_failed_and_was_not_refused() {
 
 fn an_allowed_name_on_a_closed_port_failed_and_was_not_refused() {
     // Bind an ephemeral port with a stream socket but never listen: the
-    // kernel reserves the port while connections to it are refused.
-    let reservation = rustix::net::socket(
-        rustix::net::AddressFamily::INET,
-        rustix::net::SocketType::STREAM,
-        Some(rustix::net::ipproto::TCP),
-    )
-    .unwrap();
-    rustix::net::bind(
-        &reservation,
-        &rustix::net::SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
-    )
-    .unwrap();
+    // kernel reserves the port while connections to it are refused. Keep it
+    // outside the proxy range so a parallel proxy cannot need this port.
+    let reservation = crate::test_ports::clear_of_proxies(|| {
+        let reservation = rustix::net::socket_with(
+            rustix::net::AddressFamily::INET,
+            rustix::net::SocketType::STREAM,
+            rustix::net::SocketFlags::CLOEXEC,
+            Some(rustix::net::ipproto::TCP),
+        )
+        .unwrap();
+        rustix::net::bind(
+            &reservation,
+            &rustix::net::SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+        )
+        .unwrap();
+        let addr =
+            rustix::net::SocketAddrV4::try_from(rustix::net::getsockname(&reservation).unwrap())
+                .unwrap();
+        (reservation, addr.port())
+    });
     let addr = rustix::net::SocketAddrV4::try_from(rustix::net::getsockname(&reservation).unwrap())
         .unwrap();
     let port = addr.port();
