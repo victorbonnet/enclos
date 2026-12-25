@@ -71,6 +71,19 @@ struct NotRun {
     why: String,
 }
 
+/// This process's turn as the one that starts or stops the bridge, until
+/// dropped. Let go by unlocking, not only by closing: a child forked while
+/// the turn was held keeps a copy of the descriptor, and the lock outlives
+/// the command until that child runs its own program.
+#[derive(Debug)]
+struct Turn(File);
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// This process's turn as the install's only bridge, until dropped.
 #[derive(Debug)]
 pub struct BridgeTurn {
@@ -440,7 +453,7 @@ impl Engine {
         Ok(value)
     }
 
-    fn bridge_turn(&self) -> Result<File> {
+    fn bridge_turn(&self) -> Result<Turn> {
         let path = self.layout.run_dir().join("app-bridge.lock");
         let io = |source| LayoutError::Io {
             path: path.clone(),
@@ -454,7 +467,7 @@ impl Engine {
             .open(&path)
             .map_err(io)?;
         match file.try_lock() {
-            Ok(()) => Ok(file),
+            Ok(()) => Ok(Turn(file)),
             Err(TryLockError::WouldBlock) => Err(failed(
                 "another `enclos app start` or `enclos app stop` is under way: try again once it has ended".into(),
             )),
