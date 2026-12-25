@@ -325,7 +325,10 @@ fn the_journal_holds_labels_and_states_only_in_one_spelling() {
         "/var/log",
         SEEDED,
     ] {
-        assert!(!text.contains(secretish), "{secretish} reached the journal");
+        assert!(
+            !text.contains(secretish),
+            "excluded fixture value reached the journal"
+        );
     }
     let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o7777;
     assert_eq!(mode, 0o600);
