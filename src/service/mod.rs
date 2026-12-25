@@ -7,6 +7,8 @@ pub mod fake;
 #[cfg(target_os = "macos")]
 pub mod launchd;
 mod linger;
+#[cfg(target_os = "linux")]
+pub mod recovery;
 pub mod systemd;
 
 use std::ffi::OsString;
