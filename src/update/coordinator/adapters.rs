@@ -3,7 +3,9 @@
 //! - [`JournalFile`] keeps the coordinator's [`Record`] in one file of the
 //!   install's own private folder, bound to that folder and to the installed
 //!   binary, and returns from a save only once the new record is written,
-//!   flushed, moved over the old one and its folder synced.
+//!   flushed, moved over the old one and its folder synced. A record it
+//!   could not load back, or one whose update could outgrow the file, is
+//!   refused before the file is touched.
 //! - [`BinaryInstaller`] installs the checked bytes of a [`Verified`], and
 //!   nothing else: never a path, an archive or a download.
 //! - [`UnitServices`] maps the coordinator's [`Services`] onto
@@ -259,6 +261,12 @@ impl Envelope {
 /// then: the file is the old record or the new one, never a mixture, and a
 /// record the coordinator saved before an effect is the one a resumed run
 /// loads. A refused load leaves the file exactly as it was.
+///
+/// A file holds at most [`MAX_JOURNAL_BYTES`]. A save refuses, before it
+/// touches the folder, a record it could not load back and a record whose
+/// update could need a larger one once every unit is stopped, so the
+/// coordinator's first save, made before any effect, refuses an update the
+/// journal could not follow to its end.
 pub struct JournalFile {
     dir: File,
     dir_path: PathBuf,
@@ -399,6 +407,74 @@ impl JournalFile {
         Ok(Some(bytes))
     }
 
+    /// Refuses `record`, whose encoding is `bytes`, unless this journal can
+    /// hold it and every later record of the same update, and a load would
+    /// read `bytes` back. It changes nothing on disk.
+    ///
+    /// The coordinator saves an update's first record before its first
+    /// effect, and only that record's stopped units and installed flag, and
+    /// the binary's identity, change afterwards: refusing here an update
+    /// whose largest record would not fit makes the update refused before
+    /// anything is done, rather than stranded later by a record too large
+    /// to save.
+    fn admit(&self, record: &Record, bytes: &[u8]) -> Result<(), PortError> {
+        if bytes.len() as u64 > MAX_JOURNAL_BYTES {
+            return Err(self.unwritable(format!(
+                "the record is {} bytes, more than the {MAX_JOURNAL_BYTES} a journal may hold, so the previous record is kept as it was",
+                bytes.len()
+            )));
+        }
+        let largest = self.largest(record).map_err(|why| self.unwritable(why))?;
+        if largest > MAX_JOURNAL_BYTES {
+            return Err(self.unwritable(format!(
+                "with all {} of its units stopped, this update's record could take {largest} bytes, more than the {MAX_JOURNAL_BYTES} a journal may hold, so the update is refused before it starts and the previous record is kept as it was",
+                record.units.len()
+            )));
+        }
+        Envelope::decode(bytes).map_err(|why| {
+            self.unwritable(format!(
+                "the record would not read back ({why}), so the previous record is kept as it was"
+            ))
+        })?;
+        Ok(())
+    }
+
+    /// The most bytes any record of the update `record` belongs to can take
+    /// in this journal: the same source, digest and units, every unit
+    /// stopped (the coordinator only records a unit of `units` as stopped,
+    /// and each once), installed or not, and the binary's identity with
+    /// every number at its longest. The checksum is always 64 hex digits.
+    fn largest(&self, record: &Record) -> Result<u64, String> {
+        let mut most = 0;
+        for installed in [false, true] {
+            let envelope = Envelope {
+                version: VERSION,
+                folder: self.dir_path.clone(),
+                binary: BinaryIdentity {
+                    path: self.binary.clone(),
+                    device: u64::MAX,
+                    inode: u64::MAX,
+                    size: u64::MAX,
+                    modified_ns: i64::MIN,
+                    sha256: "0".repeat(64),
+                },
+                record: Record {
+                    source: record.source.clone(),
+                    digest: record.digest.clone(),
+                    units: record.units.clone(),
+                    stopped: record.units.clone(),
+                    installed,
+                },
+                checksum: "0".repeat(64),
+            };
+            let len = serde_json::to_vec(&envelope)
+                .map_err(|_| "the record cannot be written as JSON".to_owned())?
+                .len();
+            most = most.max(len as u64);
+        }
+        Ok(most)
+    }
+
     /// Removes a [`TEMP_FILE`] a crashed save left, when it is a plain file
     /// of this user's with mode 0600; anything else there is refused and
     /// kept.
@@ -454,6 +530,15 @@ impl Journal for JournalFile {
                 envelope.folder.display()
             )));
         }
+        let largest = self
+            .largest(&envelope.record)
+            .map_err(|why| self.unreadable(why))?;
+        if largest > MAX_JOURNAL_BYTES {
+            return Err(self.unreadable(format!(
+                "with all {} of its units stopped, this update's record could take {largest} bytes, more than the {MAX_JOURNAL_BYTES} a journal may hold",
+                envelope.record.units.len()
+            )));
+        }
         if envelope.binary.path != self.binary {
             return Err(self.unreadable(format!(
                 "it was written for another binary, {}",
@@ -474,6 +559,12 @@ impl Journal for JournalFile {
     /// synced, renamed over [`JOURNAL_FILE`], and the folder synced. On an
     /// error the staged file is removed while it is still the one written,
     /// and the previous record stays as it was.
+    ///
+    /// Before it touches the folder, the save refuses a record the journal
+    /// could not load back (see [`JournalFile::admit`]), or one whose update
+    /// could later need a record larger than [`MAX_JOURNAL_BYTES`]; the
+    /// previous record and any leftover staged file are then kept as they
+    /// were.
     fn save(&self, record: &Record) -> Result<(), PortError> {
         let bytes = Envelope {
             version: VERSION,
@@ -484,6 +575,7 @@ impl Journal for JournalFile {
         }
         .encode()
         .map_err(|why| self.unwritable(why))?;
+        self.admit(record, &bytes)?;
         self.remove_leftover()?;
 
         let flags =
@@ -707,14 +799,17 @@ impl Services for UnitServices<'_> {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::collections::BTreeSet;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::process::ExitStatusExt;
+    use std::time::{Duration, Instant};
 
     use super::*;
     use crate::layout::Os;
     use crate::update::coordinator::{
-        Candidate, Outcome, Ports, Refusal, SourceRequirements, UpdateRequest, Verifier, run_on,
+        Candidate, Outcome, Ports, Refusal, SourceRequirements, Step, UpdateRequest, Verifier,
+        run_on,
     };
 
     /// A folder of its own under the system's temporary folder, removed when
@@ -824,15 +919,23 @@ mod tests {
         }
     }
 
-    /// Records the calls it receives; fails `start` when told to.
+    /// Records the calls it receives; fails `start` when told to, and each
+    /// `stop` once `stops_left` stops were done.
     #[derive(Default)]
     struct FakeUnits {
         calls: RefCell<Vec<String>>,
         fail_start: bool,
+        stops_left: Cell<Option<usize>>,
     }
 
     impl UpdateUnits for FakeUnits {
         fn stop(&self, label: &ServiceLabel) -> Result<(), PortError> {
+            if let Some(left) = self.stops_left.get() {
+                if left == 0 {
+                    return Err(refuse(format!("{label} would not stop")));
+                }
+                self.stops_left.set(Some(left - 1));
+            }
             self.calls.borrow_mut().push(format!("stop:{label}"));
             Ok(())
         }
@@ -1182,6 +1285,555 @@ mod tests {
         assert_eq!(
             std::fs::read(folder.join(JOURNAL_FILE)).expect("read"),
             before
+        );
+    }
+
+    /// `count` unit labels of `width` characters each (at least 21).
+    fn labels_of(count: usize, width: usize) -> Vec<ServiceLabel> {
+        (0..count)
+            .map(|i| {
+                let label = format!("enclos.test.sb.u{i:0digits$}", digits = width - 16);
+                assert_eq!(label.len(), width);
+                ServiceLabel::parse(&label).expect("valid")
+            })
+            .collect()
+    }
+
+    /// `count` unit labels of 25 characters each.
+    fn many_labels(count: usize) -> Vec<ServiceLabel> {
+        labels_of(count, 25)
+    }
+
+    /// A record of the update to 0.7.0 over `units`, none stopped yet.
+    fn record_of(units: &[ServiceLabel]) -> Record {
+        Record {
+            source: requirements(),
+            digest: hex(&sha256(b"enclos 0.7.0")),
+            units: units.iter().map(|l| l.as_str().to_owned()).collect(),
+            stopped: Vec::new(),
+            installed: false,
+        }
+    }
+
+    #[test]
+    fn a_loaded_record_that_could_outgrow_the_journal_is_refused_before_effects() {
+        let scratch = Scratch::new("loaded-growth");
+        let folder = scratch.join("journal");
+        let binary = scratch.binary(b"enclos 0.6.0");
+        let journal = JournalFile::open(&folder, binary.clone()).expect("open");
+        let record = record_of(&many_labels(1500));
+        let bytes = Envelope {
+            version: VERSION,
+            folder: folder.clone(),
+            binary: identify(&binary).expect("identify"),
+            record,
+            checksum: String::new(),
+        }
+        .encode()
+        .expect("encode a valid prior-format record");
+        assert!(bytes.len() as u64 <= MAX_JOURNAL_BYTES);
+        std::fs::write(folder.join(JOURNAL_FILE), &bytes).expect("write prior record");
+        std::fs::set_permissions(
+            folder.join(JOURNAL_FILE),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .expect("protect prior record");
+
+        let err = journal
+            .load()
+            .expect_err("recovery must refuse before an effect can outgrow this record");
+        assert!(err.what.contains("65536"), "{err}");
+        assert_eq!(
+            std::fs::read(folder.join(JOURNAL_FILE)).expect("read"),
+            bytes
+        );
+    }
+
+    #[test]
+    fn an_oversized_record_is_refused_before_anything_changes() {
+        let scratch = Scratch::new("oversized");
+        let folder = scratch.join("journal");
+        let binary = scratch.binary(b"enclos 0.6.0");
+        let good = record(1, false);
+
+        let mut journal = JournalFile::open(&folder, binary.clone()).expect("open");
+        journal.save(&good).expect("save the good record");
+        let saved = std::fs::read(folder.join(JOURNAL_FILE)).expect("read");
+
+        // A crashed save left a staged file; a refused save must not even
+        // remove that.
+        journal.halt_at(HALT_BEFORE_RENAME);
+        journal.save(&record(2, false)).expect_err("halted");
+        drop(journal);
+        let staged = std::fs::read(folder.join(TEMP_FILE)).expect("the staged file");
+
+        // Too large as it is, and one whose stopped units would make it too
+        // large later, though it fits now.
+        let mut whole = record_of(&many_labels(5000));
+        whole.stopped = whole.units.clone();
+        let growing = record_of(&many_labels(1500));
+        let journal = JournalFile::open(&folder, binary.clone()).expect("open");
+        for oversized in [whole, growing] {
+            let err = journal
+                .save(&oversized)
+                .expect_err("an oversized record is refused");
+            assert!(err.what.contains("65536"), "{err}");
+            assert_eq!(
+                std::fs::read(folder.join(JOURNAL_FILE)).expect("read"),
+                saved,
+                "the previous record is kept byte for byte"
+            );
+            assert_eq!(
+                std::fs::read(folder.join(TEMP_FILE)).expect("read"),
+                staged,
+                "nothing was removed or staged"
+            );
+            assert_eq!(
+                JournalFile::open(&folder, binary.clone())
+                    .expect("open")
+                    .load()
+                    .expect("the previous record still loads"),
+                Some(good.clone())
+            );
+        }
+    }
+
+    #[test]
+    fn an_update_whose_last_record_would_not_fit_is_refused_before_any_effect() {
+        let scratch = Scratch::new("too-many-units");
+        let folder = scratch.join("journal");
+        let binary = scratch.binary(b"enclos 0.6.0");
+        let archive = b"enclos 0.7.0";
+        // The first record fits; with every unit stopped it would not.
+        let request = UpdateRequest {
+            candidate: Candidate {
+                archive: archive.to_vec().into_boxed_slice(),
+                provenance: b"test-only".to_vec().into_boxed_slice(),
+                requirements: requirements(),
+            },
+            units: many_labels(1500),
+        };
+
+        let journal = JournalFile::open(&folder, binary.clone()).expect("open");
+        let units = FakeUnits::default();
+        let services = UnitServices::new(&units);
+        let installer = BinaryInstaller::new(binary.clone()).expect("installer");
+        let outcome = run_on(
+            Os::Linux,
+            &request,
+            Ports {
+                verifier: &FakeVerifier,
+                services: &services,
+                installer: &installer,
+                journal: &journal,
+            },
+        );
+        assert!(
+            matches!(
+                &outcome,
+                Outcome::Refused(Refusal::JournalUnwritable { reason }) if reason.contains("65536")
+            ),
+            "{outcome:?}"
+        );
+        assert!(units.calls.borrow().is_empty(), "no unit was touched");
+        assert_eq!(std::fs::read(&binary).expect("read"), b"enclos 0.6.0");
+        assert!(entries(&folder).is_empty(), "nothing was written");
+    }
+
+    #[test]
+    fn the_largest_admitted_record_saves_at_every_step_and_one_byte_more_is_refused() {
+        let scratch = Scratch::new("boundary");
+        let folder = scratch.join("journal");
+        let binary = scratch.binary(b"enclos 0.6.0");
+        let journal = JournalFile::open(&folder, binary.clone()).expect("open");
+
+        // A unit's name counts twice (in the units and, once it is stopped,
+        // in the stopped ones), the reference once: pad them until the
+        // largest record of the update is exactly the limit.
+        let mut at_limit = record_of(&many_labels(4));
+        let missing = MAX_JOURNAL_BYTES - journal.largest(&at_limit).expect("size");
+        at_limit.units[0].push_str(&"x".repeat((missing / 2) as usize));
+        at_limit
+            .source
+            .reference
+            .push_str(&"r".repeat((missing % 2) as usize));
+        assert_eq!(journal.largest(&at_limit).expect("size"), MAX_JOURNAL_BYTES);
+
+        let mut over = at_limit.clone();
+        over.source.reference.push('r');
+        let err = journal
+            .save(&over)
+            .expect_err("one byte more is refused, though the first record fits");
+        assert!(err.what.contains("65536"), "{err}");
+        assert!(entries(&folder).is_empty(), "nothing was written");
+
+        // Every record the update saves on its way fits and loads back.
+        let mut steps = vec![at_limit.clone()];
+        for n in 1..=at_limit.units.len() {
+            let mut step = at_limit.clone();
+            step.stopped = at_limit.units[..n].to_vec();
+            steps.push(step);
+        }
+        let mut installed = steps.last().expect("a step").clone();
+        installed.installed = true;
+        steps.push(installed);
+        for step in &steps {
+            journal.save(step).expect("save the step");
+            let len = std::fs::metadata(folder.join(JOURNAL_FILE))
+                .expect("look at the journal")
+                .len();
+            assert!(len <= MAX_JOURNAL_BYTES, "{len} bytes");
+            assert_eq!(
+                JournalFile::open(&folder, binary.clone())
+                    .expect("open")
+                    .load()
+                    .expect("the step loads"),
+                Some(step.clone())
+            );
+        }
+    }
+
+    /// An update to 0.7.0 of `units`, with the test-only verifier's
+    /// candidate.
+    fn update_of(units: Vec<ServiceLabel>) -> UpdateRequest {
+        UpdateRequest {
+            candidate: Candidate {
+                archive: b"enclos 0.7.0".to_vec().into_boxed_slice(),
+                provenance: b"test-only".to_vec().into_boxed_slice(),
+                requirements: requirements(),
+            },
+            units,
+        }
+    }
+
+    #[test]
+    fn the_largest_admitted_update_goes_on_after_each_interruption() {
+        let scratch = Scratch::new("repeated");
+        let folder = scratch.join("journal");
+        let binary = scratch.binary(b"enclos 0.6.0");
+        let journal = JournalFile::open(&folder, binary.clone()).expect("open");
+        let width = 200;
+        let mut count = 1;
+        while journal
+            .largest(&record_of(&labels_of(count + 1, width)))
+            .expect("size")
+            <= MAX_JOURNAL_BYTES
+        {
+            count += 1;
+        }
+        let run = |request: &UpdateRequest, units: &FakeUnits| {
+            let journal = JournalFile::open(&folder, binary.clone()).expect("open");
+            let services = UnitServices::new(units);
+            let installer = BinaryInstaller::new(binary.clone()).expect("installer");
+            run_on(
+                Os::Linux,
+                request,
+                Ports {
+                    verifier: &FakeVerifier,
+                    services: &services,
+                    installer: &installer,
+                    journal: &journal,
+                },
+            )
+        };
+
+        // One unit more is refused before anything is done.
+        let units = FakeUnits::default();
+        let outcome = run(&update_of(labels_of(count + 1, width)), &units);
+        assert!(
+            matches!(outcome, Outcome::Refused(Refusal::JournalUnwritable { .. })),
+            "{outcome:?}"
+        );
+        assert!(units.calls.borrow().is_empty());
+        assert!(entries(&folder).is_empty());
+
+        // The largest admitted update, interrupted every 40 stops and once
+        // at a restart, goes on from its record each time to the end.
+        let request = update_of(labels_of(count, width));
+        let all: Vec<String> = request.units.iter().map(|l| format!("stop:{l}")).collect();
+        let (mut stops, mut stop_interruptions, mut restart_failed) = (Vec::new(), 0, false);
+        let mut recorded = 0;
+        let outcome = loop {
+            assert!(stop_interruptions <= count / 40 + 1, "no progress");
+            let units = FakeUnits {
+                stops_left: Cell::new(Some(40)),
+                fail_start: !restart_failed,
+                ..FakeUnits::default()
+            };
+            let outcome = run(&request, &units);
+            stops.extend(
+                units
+                    .calls
+                    .borrow()
+                    .iter()
+                    .filter(|c| c.starts_with("stop:"))
+                    .cloned(),
+            );
+            match outcome {
+                Outcome::Interrupted {
+                    step: Step::Stop, ..
+                } => stop_interruptions += 1,
+                Outcome::Interrupted {
+                    step: Step::Restart,
+                    ..
+                } if !restart_failed => restart_failed = true,
+                other => break other,
+            }
+            let len = std::fs::metadata(folder.join(JOURNAL_FILE))
+                .expect("look at the journal")
+                .len();
+            assert!(len <= MAX_JOURNAL_BYTES, "{len} bytes");
+            let saved = JournalFile::open(&folder, binary.clone())
+                .expect("open")
+                .load()
+                .expect("the record loads")
+                .expect("a record");
+            assert_eq!(saved.units, record_of(&request.units).units);
+            assert_eq!(saved.stopped, saved.units[..saved.stopped.len()]);
+            assert!(
+                saved.stopped.len() > recorded || saved.installed,
+                "progress"
+            );
+            recorded = saved.stopped.len();
+        };
+        assert_eq!(outcome, Outcome::Updated);
+        assert!(
+            stop_interruptions >= 3,
+            "{stop_interruptions} interruptions"
+        );
+        assert!(restart_failed);
+        assert_eq!(stops, all, "every unit was stopped once, in order");
+        assert_eq!(std::fs::read(&binary).expect("read"), b"enclos 0.7.0");
+        assert!(entries(&folder).is_empty(), "the journal is cleared");
+    }
+
+    /// The folder of the process [`killed_at`] starts.
+    const CRASH_DIR: &str = "ENCLOS_TEST_UPDATE_CRASH_DIR";
+    /// The operation at which that process holds still until it is killed.
+    const CRASH_AT: &str = "ENCLOS_TEST_UPDATE_CRASH_AT";
+    /// The test that process runs, named exactly.
+    const CRASH_TEST: &str =
+        "update::coordinator::adapters::tests::runs_an_update_until_it_is_killed";
+
+    /// Holds still after creating `ready`, until the process is killed; fails
+    /// the test after a minute.
+    fn hold_still(ready: &Path) -> ! {
+        std::fs::write(ready, b"").expect("say it holds still");
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(60) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("not killed within a minute");
+    }
+
+    /// Inert units: each stop and start is only a line appended to
+    /// `effects`. The one named `pause` holds still instead, before it is
+    /// done.
+    struct LoggedUnits {
+        effects: PathBuf,
+        ready: PathBuf,
+        pause: Option<String>,
+    }
+
+    impl LoggedUnits {
+        fn effect(&self, what: String) -> Result<(), PortError> {
+            if self.pause.as_ref() == Some(&what) {
+                hold_still(&self.ready);
+            }
+            let mut log = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.effects)
+                .expect("open the effects");
+            writeln!(log, "{what}").expect("log the effect");
+            Ok(())
+        }
+    }
+
+    impl UpdateUnits for LoggedUnits {
+        fn stop(&self, label: &ServiceLabel) -> Result<(), PortError> {
+            self.effect(format!("stop:{label}"))
+        }
+
+        fn start(&self, label: &ServiceLabel) -> Result<(), PortError> {
+            self.effect(format!("start:{label}"))
+        }
+    }
+
+    /// The real installer, holding still before (`install`) or after
+    /// (`installed`) it installs, when `pause` says so.
+    struct PausingInstaller {
+        inner: BinaryInstaller,
+        ready: PathBuf,
+        pause: Option<String>,
+    }
+
+    impl Installer for PausingInstaller {
+        fn install(&self, verified: &Verified) -> Result<(), PortError> {
+            if self.pause.as_deref() == Some("install") {
+                hold_still(&self.ready);
+            }
+            self.inner.install(verified)?;
+            if self.pause.as_deref() == Some("installed") {
+                hold_still(&self.ready);
+            }
+            Ok(())
+        }
+    }
+
+    /// Runs the update of [`labels`] in `dir`: its journal in `journal`,
+    /// its binary at `bin/enclos`, its unit effects logged to `effects`.
+    fn run_in(dir: &Path, pause: Option<String>) -> Outcome {
+        let binary = dir.join("bin/enclos");
+        let journal = JournalFile::open(&dir.join("journal"), binary.clone()).expect("open");
+        let units = LoggedUnits {
+            effects: dir.join("effects"),
+            ready: dir.join("ready"),
+            pause: pause.clone(),
+        };
+        let services = UnitServices::new(&units);
+        let installer = PausingInstaller {
+            inner: BinaryInstaller::new(binary).expect("installer"),
+            ready: dir.join("ready"),
+            pause,
+        };
+        run_on(
+            Os::Linux,
+            &update_of(labels()),
+            Ports {
+                verifier: &FakeVerifier,
+                services: &services,
+                installer: &installer,
+                journal: &journal,
+            },
+        )
+    }
+
+    /// Not a test on its own: the process [`killed_at`] starts runs it, and
+    /// it holds still at [`CRASH_AT`] until killed. Without [`CRASH_DIR`] it
+    /// does nothing.
+    #[test]
+    fn runs_an_update_until_it_is_killed() {
+        let Some(dir) = std::env::var_os(CRASH_DIR) else {
+            return;
+        };
+        let at = std::env::var(CRASH_AT).expect("where to hold still");
+        let outcome = run_in(Path::new(&dir), Some(at.clone()));
+        panic!("the run ended ({outcome:?}) without reaching {at}");
+    }
+
+    /// Runs the update in a process of its own, this test binary running
+    /// exactly [`CRASH_TEST`], and kills it with SIGKILL once it holds still
+    /// at `at`. Its folder, with only inert units and temporary files.
+    ///
+    /// SIGKILL ends the process, not the machine: what it wrote stays in
+    /// the page cache. This shows what a fresh process finds after one
+    /// killed between a record and its effect; it is no evidence about
+    /// power loss, and the units are not a service manager's.
+    fn killed_at(at: &str) -> Scratch {
+        struct Reaped(std::process::Child);
+        impl Drop for Reaped {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let scratch = Scratch::new("killed");
+        scratch.binary(b"enclos 0.6.0");
+        let log = File::create(scratch.join("child.log")).expect("create the log");
+        let said = || std::fs::read_to_string(scratch.join("child.log")).unwrap_or_default();
+        let mut child = Reaped(
+            crate::lifecycle::marker::spawn_unmarked(
+                std::process::Command::new(std::env::current_exe().expect("this test binary"))
+                    .args(["--exact", CRASH_TEST, "--nocapture", "--test-threads=1"])
+                    .env(CRASH_DIR, &scratch.0)
+                    .env(CRASH_AT, at)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(log.try_clone().expect("the log"))
+                    .stderr(log),
+            )
+            .expect("start the process"),
+        );
+        let started = Instant::now();
+        while !scratch.join("ready").exists() {
+            if let Some(status) = child.0.try_wait().expect("look at the process") {
+                panic!("the process ended ({status}) before {at}:\n{}", said());
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "the process did not reach {at} within 30 seconds:\n{}",
+                said()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        child.0.kill().expect("kill the process");
+        let status = child.0.wait().expect("reap the process");
+        assert_eq!(status.signal(), Some(9), "SIGKILL ended it: {status}");
+        scratch
+    }
+
+    fn effects(dir: &Path) -> Vec<String> {
+        std::fs::read_to_string(dir.join("effects"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Kills the update at `at`, checks what the killed process left, then
+    /// has a fresh run go on from it to the end.
+    fn killed_then_resumed(at: &str, saved: Record, done: &[&str], binary: &[u8]) {
+        let scratch = killed_at(at);
+        let dir = &scratch.0;
+        assert_eq!(effects(dir), done, "the effects before the kill");
+        assert_eq!(std::fs::read(dir.join("bin/enclos")).expect("read"), binary);
+        assert_eq!(
+            entries(&dir.join("journal")),
+            BTreeSet::from([JOURNAL_FILE.to_owned()])
+        );
+        let journal = JournalFile::open(&dir.join("journal"), dir.join("bin/enclos"))
+            .expect("open after the kill");
+        assert_eq!(journal.load().expect("load after the kill"), Some(saved));
+
+        assert_eq!(run_in(dir, None), Outcome::Updated);
+        assert_eq!(
+            effects(dir),
+            [
+                "stop:enclos.test.sb.first",
+                "stop:enclos.test.sb.second",
+                "start:enclos.test.sb.first",
+                "start:enclos.test.sb.second",
+            ],
+            "each unit stopped once and started"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("bin/enclos")).expect("read"),
+            b"enclos 0.7.0"
+        );
+        assert!(
+            entries(&dir.join("journal")).is_empty(),
+            "the journal is cleared"
+        );
+    }
+
+    #[test]
+    fn a_process_killed_after_a_stop_is_recorded_goes_on_from_that_record() {
+        killed_then_resumed(
+            "stop:enclos.test.sb.second",
+            record(1, false),
+            &["stop:enclos.test.sb.first"],
+            b"enclos 0.6.0",
+        );
+    }
+
+    #[test]
+    fn a_process_killed_after_the_install_and_before_its_record_installs_again() {
+        killed_then_resumed(
+            "installed",
+            record(2, false),
+            &["stop:enclos.test.sb.first", "stop:enclos.test.sb.second"],
+            b"enclos 0.7.0",
         );
     }
 
