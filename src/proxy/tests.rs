@@ -784,18 +784,50 @@ fn an_allowed_name_that_does_not_resolve_failed_and_was_not_refused() {
 }
 
 fn an_allowed_name_on_a_closed_port_failed_and_was_not_refused() {
-    let listener = tcp_listener(Ipv4Addr::LOCALHOST);
-    let port = listener.local_addr().unwrap().port();
-    let proxy = start(
+    // Bind an ephemeral port with a stream socket but never listen: the
+    // port stays held, so no other test can take it, while nothing accepts
+    // connections to it. Keep it outside the proxy range so a parallel
+    // proxy cannot need this port.
+    let (reservation, port) = crate::test_ports::clear_of_proxies(|| {
+        let reservation = rustix::net::socket(
+            rustix::net::AddressFamily::INET,
+            rustix::net::SocketType::STREAM,
+            Some(rustix::net::ipproto::TCP),
+        )
+        .unwrap();
+        // macOS has no SOCK_CLOEXEC, so set it apart from `socket`.
+        rustix::io::fcntl_setfd(&reservation, rustix::io::FdFlags::CLOEXEC).unwrap();
+        rustix::net::bind(
+            &reservation,
+            &rustix::net::SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+        )
+        .unwrap();
+        let port =
+            rustix::net::SocketAddrV4::try_from(rustix::net::getsockname(&reservation).unwrap())
+                .unwrap()
+                .port();
+        ((reservation, port), port)
+    });
+    // Linux refuses a connection to a bound, non-listening port at once;
+    // another system may leave it pending instead. The proxy's own connect
+    // deadline caps the wait, so either way the connection fails, quickly.
+    let connect_timeout = Duration::from_millis(200);
+    let proxy = start_with(
         &[format!("closed.example.com:{port}")],
-        LOCAL,
+        Box::new(FakeResolver(LOCAL)),
         loopback_is_global,
+        |proxy| proxy.connect_timeout = connect_timeout,
     );
     let conn = proxy.addr.connect();
-    drop(listener);
+    let started = Instant::now();
     let (_conn, reply) = exchange(
         conn,
         &format!("CONNECT closed.example.com:{port} HTTP/1.1\r\n\r\n"),
+    );
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "{elapsed:?} with a connect timeout of {connect_timeout:?}"
     );
     assert!(reply.starts_with("HTTP/1.1 502"), "{reply}");
     assert!(!reply.contains("policy allow"), "{reply}");
@@ -804,6 +836,8 @@ fn an_allowed_name_on_a_closed_port_failed_and_was_not_refused() {
         (events[0].verdict, events[0].reason),
         (Verdict::Allowed, Some(Reason::ConnectFailed))
     );
+    // Held until the proxy has tried the port.
+    drop(reservation);
 }
 
 fn connections_over_the_limit_are_turned_away() {

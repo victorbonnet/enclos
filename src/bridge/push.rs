@@ -645,7 +645,7 @@ impl Pusher {
     pub fn start(service: Box<dyn PushService>, host: String, store_path: PathBuf) -> Pusher {
         let (jobs, waiting) = channel();
         std::thread::Builder::new()
-            .name("enclos-push".to_owned())
+            .name("push-worker".to_owned())
             .spawn(move || work(waiting, service, &host, &store_path, &RETRY_AFTER))
             .expect("a thread starts");
         Pusher {
