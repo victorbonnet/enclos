@@ -43,7 +43,7 @@ GitHub's Ubuntu 26.04 runner needs none: its AppArmor has a rule for bubblewrap,
 
 This guide covers enclos 0.7.0. The installer follows the [latest published stable release](https://github.com/victorbonnet/enclos/releases/latest).
 
-**Fresh installations only.** If the host already has any version of enclos, stop here. No upgrade to 0.7.0 has been tested. Do not run the installer, install from source or run `enclos init` on that host. See [Upgrading](release-notes/0.7.0.md#upgrading).
+**Fresh installations only.** If enclos is already installed, skip the installer and read [Upgrading](release-notes/0.7.0.md#upgrading). The move from 0.6.0 to 0.7.0 is a one-time manual step.
 
 ```bash
 curl -fsSL https://enclos.dev/install.sh | bash
@@ -244,4 +244,4 @@ The [0.7.0 release notes](release-notes/0.7.0.md#known-gaps) list the known gaps
 
 ## If you used an earlier build
 
-If enclos is already installed, whatever its version, [do not upgrade to 0.7.0](release-notes/0.7.0.md#upgrading). Leave the installation in place. Do not run the installer, `enclos init` or removal commands, or move `~/.enclos` aside until verified instructions are available. If an install or migration was interrupted or its state is uncertain, leave the installation as it is and [open an issue for help](https://github.com/victorbonnet/enclos/issues/new), omitting keys and tokens.
+For an existing installation, see [Upgrading](release-notes/0.7.0.md#upgrading) before making any changes. The manual steps cover 0.6.0 on Linux x86_64 only. If an install or migration was interrupted, its state is uncertain or an agent name contains a dot, leave the installation as it is and [open an issue for help](https://github.com/victorbonnet/enclos/issues/new), omitting keys and tokens.
