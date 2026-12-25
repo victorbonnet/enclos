@@ -6,12 +6,11 @@
 //! - **Verification before mutation**: [`run`] always verifies the candidate
 //!   archive bytes against its provenance before stopping any unit or
 //!   installing anything, including when resuming an interrupted update.
-//! - **Missing production verifier**: the expected production [`Verifier`]
-//!   implementation wraps
-//!   `crate::build::archive::preflight(Box<[u8]>, &[u8], Offer) -> Result<CheckedArchive, _>`,
-//!   which the updater work still has to provide. That function does not
-//!   exist in this revision, so this module ships no production `Verifier`
-//!   implementation and [`run`] has no production caller yet.
+//! - **Production verifier**: [`ProductionVerifier`] wraps
+//!   `crate::build::archive::preflight`. Its policy comes from this module's
+//!   constants and the [`Offered`] discovery named; it installs only the
+//!   `enclos` member an accepted preflight decoded from the exact archive
+//!   bytes it checked. [`run`] still has no production caller.
 //! - **Linux only**: macOS is refused immediately before any journal read,
 //!   verification, or host mutation.
 //! - **Scoped journal**: [`Record`] is this coordinator's own durable
@@ -21,21 +20,102 @@
 //!   from the journal (stop, install, restart). ADR 0093's restore of the old
 //!   binary and databases on failure belongs to the executor slice and is
 //!   not implemented here.
+//! - **A refused resume leaves the host as it was**: a run that refuses
+//!   after reading the journal restarts every unit the journal says it
+//!   stopped and clears its record, so services keep running on the binary
+//!   that is installed (the old one unless the record says the checked bytes
+//!   were installed). The candidate bytes are not needed for that, so a
+//!   candidate deleted meanwhile neither leaves services stopped nor blocks
+//!   the next attempt. When the recorded install is complete and the record
+//!   is for this exact request, the restart is all that was left and the run
+//!   is `Updated`.
 //!
 //! [`Verified`] has private fields and no public constructor, so only code
-//! in this module can mint one. The future production adapter over
-//! `preflight` must therefore live in this module, and a caller cannot pass
-//! in a checked result of its own. A run records `installed` only after the
-//! installer returns, so an interruption between installing and recording
-//! that fact makes a resumed run install again over the same checked bytes:
-//! an installer must be safe to repeat.
+//! in this module can mint one. The production adapter over `preflight`
+//! therefore lives in this module, and a caller cannot pass in a checked
+//! result of its own. A run records `installed` only after the installer
+//! returns, so an interruption between installing and recording that fact
+//! makes a resumed run install again over the same checked bytes: an
+//! installer must be safe to repeat.
+//!
+//! # One track per host (ADR 0092)
+//!
+//! `preflight` compares build numbers and never compares tracks, so without
+//! a rule here a newer Dev build would satisfy a Release host, and a newer
+//! release a Dev host. [`ProductionVerifier`] refuses both directions before
+//! the preflight runs:
+//!
+//! - **Release host, Dev offer**: switching to Dev is an explicit choice made
+//!   after a warning (ADR 0092), not part of an update.
+//! - **Dev host, Release offer**: ADR 0092 says a host that goes back to
+//!   Release keeps its build until a release contains it, so a track change
+//!   installs nothing.
+//!
+//! Build numbers stay comparable across tracks, but a number never decides a
+//! track. An unmarked build has no track and is offered no update (ADR 0092).
+//!
+//! # Anti-rollback limit
+//!
+//! The only rollback comparison is the preflight's `number > installed`,
+//! where `installed` is the number [`Build::this`] reports about the running
+//! binary. No part of this module verifies that the running binary is
+//! genuine.
 
 use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
+use crate::build::archive;
+use crate::build::{Build, Track};
 use crate::layout::Os;
 use crate::service::ServiceLabel;
+
+/// The repository both tracks are published from. It must stay equal to
+/// `build::archive`'s constant; the preflight enforces its own pinned copy of
+/// the name and numeric ids, so a drift here can only mis-report a source,
+/// never widen what is accepted.
+const REPOSITORY: &str = "victorbonnet/enclos";
+
+/// What the discovery layer found for this host: the track it follows and,
+/// for a release, the exact tag the offer names. This is the only caller
+/// input that may shape what the preflight checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Offered {
+    /// The exact `vX.Y.Z` tag discovery named.
+    Release(String),
+    Dev,
+}
+
+impl Offered {
+    fn archive_offer(&self) -> archive::Offer<'_> {
+        match self {
+            Offered::Release(tag) => archive::Offer::Release(tag),
+            Offered::Dev => archive::Offer::Dev,
+        }
+    }
+
+    fn track(&self) -> Track {
+        match self {
+            Offered::Release(_) => Track::Release,
+            Offered::Dev => Track::Dev,
+        }
+    }
+
+    /// The source a candidate for this offer must come from, built from the
+    /// module constants and the offer alone.
+    fn source(&self) -> SourceRequirements {
+        let (workflow, reference) = match self {
+            Offered::Release(tag) => ("release.yml", format!("refs/tags/{tag}")),
+            Offered::Dev => ("dev.yml", "refs/heads/main".to_owned()),
+        };
+        SourceRequirements {
+            repository: REPOSITORY.to_owned(),
+            workflow: workflow.to_owned(),
+            reference,
+        }
+    }
+}
 
 /// Source identity that the candidate's signed provenance must match.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,12 +139,18 @@ pub struct Candidate {
 pub struct UpdateRequest {
     pub candidate: Candidate,
     pub units: Vec<ServiceLabel>,
+    /// What discovery offered; the production caller builds its
+    /// [`ProductionVerifier`] from this same offer.
+    pub offer: Offered,
 }
 
 /// Proof that a [`Candidate`] passed verification.
 ///
 /// Fields are private and no public constructor exists, so only code in this
-/// module can mint one; the production adapter over `preflight` belongs here.
+/// module can mint one. From [`ProductionVerifier`], [`Self::digest`] is the
+/// SHA-256 of the exact archive bytes the preflight verified, and
+/// [`Self::executable`] is the decoded `enclos` member of that archive, not
+/// the compressed archive.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Verified {
     source: SourceRequirements,
@@ -78,7 +164,7 @@ impl Verified {
         &self.source
     }
 
-    /// SHA-256 digest of the archive bytes, as verified.
+    /// SHA-256 digest of the archive bytes the verifier checked.
     pub fn digest(&self) -> &[u8; 32] {
         &self.digest
     }
@@ -92,9 +178,116 @@ impl Verified {
         out
     }
 
-    /// The checked bytes the installer must install.
+    /// The checked bytes the installer must install: the decoded `enclos`
+    /// member of the verified archive.
     pub fn executable(&self) -> &[u8] {
         &self.executable
+    }
+}
+
+/// Bytes an accepted preflight hands over. Copied out of `CheckedArchive`
+/// through its accessors; nothing reopens a path or refetches anything.
+struct Checked {
+    archive: Box<[u8]>,
+    executable: Box<[u8]>,
+}
+
+/// The preflight seam: the real one is [`archive_preflight`]; only tests
+/// substitute another.
+type Preflight = fn(Box<[u8]>, &[u8], archive::Offer<'_>) -> Result<Checked, Refusal>;
+
+fn archive_preflight(
+    archive: Box<[u8]>,
+    bundle: &[u8],
+    offer: archive::Offer<'_>,
+) -> Result<Checked, Refusal> {
+    let checked = archive::preflight(archive, bundle, offer).map_err(map_archive_refusal)?;
+    Ok(Checked {
+        archive: checked.bytes().to_vec().into_boxed_slice(),
+        executable: checked.executable().to_vec().into_boxed_slice(),
+    })
+}
+
+/// Each preflight refusal keeps its own coordinator refusal.
+fn map_archive_refusal(refusal: archive::Refusal) -> Refusal {
+    match refusal {
+        archive::Refusal::Unmarked => Refusal::Unmarked,
+        archive::Refusal::Unsupported => Refusal::UnsupportedArchive,
+        archive::Refusal::Provenance => Refusal::ProvenanceRejected,
+        archive::Refusal::Archive => Refusal::MalformedArchive,
+        archive::Refusal::NotNewer => Refusal::NotNewer,
+    }
+}
+
+/// The production adapter over `crate::build::archive::preflight`.
+///
+/// Policy comes from the module constants and the [`Offered`] only. The
+/// candidate's [`SourceRequirements`] is compared, never turned into policy.
+/// The anti-rollback check is the preflight's `number > installed`, where
+/// `installed` is `Build::this().number` — the number the running binary
+/// reports about itself. Nothing here establishes that the running binary is
+/// genuine, and nothing here claims it is.
+pub struct ProductionVerifier {
+    offer: Offered,
+    host: Option<Build>,
+    preflight: Preflight,
+}
+
+impl ProductionVerifier {
+    /// A verifier for `offer` on this host, over the real preflight.
+    pub fn new(offer: Offered) -> Self {
+        Self {
+            offer,
+            host: Build::this(),
+            preflight: archive_preflight,
+        }
+    }
+
+    #[cfg(test)]
+    fn with(host: Option<Build>, offer: Offered, preflight: Preflight) -> Self {
+        Self {
+            offer,
+            host,
+            preflight,
+        }
+    }
+}
+
+impl Verifier for ProductionVerifier {
+    fn verify(&self, candidate: &Candidate) -> Result<Verified, Refusal> {
+        // An unmarked build has no track and is offered no update.
+        let host = self.host.ok_or(Refusal::Unmarked)?;
+
+        // One track per host (ADR 0092), exact in both directions: see the
+        // module docs. The preflight compares numbers, never tracks.
+        let offer_track = self.offer.track();
+        if host.track != offer_track {
+            return Err(Refusal::WrongTrack {
+                host: host.track,
+                offer: offer_track,
+            });
+        }
+
+        // The candidate's requirements are compared, never used as policy.
+        let source = self.offer.source();
+        if source != candidate.requirements {
+            return Err(Refusal::WrongSource {
+                field: "requirements",
+                expected: format!("{source:?}"),
+                found: format!("{:?}", candidate.requirements),
+            });
+        }
+
+        let checked = (self.preflight)(
+            candidate.archive.clone(),
+            &candidate.provenance,
+            self.offer.archive_offer(),
+        )?;
+        Ok(Verified {
+            source,
+            digest: Sha256::digest(&checked.archive).into(),
+            executable: checked.executable,
+        })
     }
 }
 
@@ -109,8 +302,8 @@ pub struct PortError {
 /// Verifies a candidate archive against its provenance and requested source.
 pub trait Verifier {
     /// Authenticates the exact archive bytes against the signed provenance
-    /// and the requested source. Implemented in production by wrapping
-    /// `crate::build::archive::preflight` (see module docs).
+    /// and the requested source. Implemented in production by
+    /// [`ProductionVerifier`], which wraps `crate::build::archive::preflight`.
     fn verify(&self, candidate: &Candidate) -> Result<Verified, Refusal>;
 }
 
@@ -179,14 +372,32 @@ pub enum Refusal {
     JournalUnreadable { reason: String },
     #[error("update journal could not be written: {reason}")]
     JournalUnwritable { reason: String },
+    #[error("the installed build has no workflow mark, so it is offered no update")]
+    Unmarked,
+    #[error("this host follows the {host:?} track and the update is on the {offer:?} track")]
+    WrongTrack { host: Track, offer: Track },
+    #[error("unsupported update track, tag or platform")]
+    UnsupportedArchive,
+    #[error("the archive's GitHub build provenance was rejected")]
+    ProvenanceRejected,
+    #[error("invalid update archive or build mark")]
+    MalformedArchive,
+    #[error("the update must be newer than the installed build")]
+    NotNewer,
 }
 
 /// Result of a host-update run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
+    /// The host runs the checked candidate of this run, or — when a run found
+    /// the install of this exact request already recorded — the candidate
+    /// that earlier run installed, with every unit restarted.
     Updated,
     Refused(Refusal),
-    Interrupted { step: Step, error: String },
+    Interrupted {
+        step: Step,
+        error: String,
+    },
 }
 
 /// Mutating step at which a run was interrupted.
@@ -198,7 +409,7 @@ pub enum Step {
     Clear,
 }
 
-/// External capabilities injected into [`run`].
+/// External capabilities injected into [`run_on`].
 pub struct Ports<'a> {
     pub verifier: &'a dyn Verifier,
     pub services: &'a dyn Services,
@@ -206,10 +417,100 @@ pub struct Ports<'a> {
     pub journal: &'a dyn Journal,
 }
 
+/// The production ports for [`run`]. There is no verifier to supply: [`run`]
+/// always builds [`ProductionVerifier`] from the request's offer, so a
+/// production caller cannot substitute a weaker check.
+pub struct ProductionPorts<'a> {
+    pub services: &'a dyn Services,
+    pub installer: &'a dyn Installer,
+    pub journal: &'a dyn Journal,
+}
+
 /// The single host-update entry point. Linux only. Unwired at this base:
-/// no production caller exists and no production `Verifier` is provided.
-pub fn run(request: &UpdateRequest, ports: Ports<'_>) -> Outcome {
-    run_on(Os::current(), request, ports)
+/// no production caller exists yet.
+pub fn run(request: &UpdateRequest, ports: ProductionPorts<'_>) -> Outcome {
+    let verifier = ProductionVerifier::new(request.offer.clone());
+    run_on(
+        Os::current(),
+        request,
+        Ports {
+            verifier: &verifier,
+            services: ports.services,
+            installer: ports.installer,
+            journal: ports.journal,
+        },
+    )
+}
+
+/// The end of a run that refuses after it read the journal.
+///
+/// A refused or impossible resume must not leave the host worse off than it
+/// was before the update started, and must not need the candidate bytes to
+/// get there: every unit the journal lists as stopped is restarted in
+/// recorded order, and the record is then cleared. The host ends at an end
+/// state — services running on the binary that is installed (the old one
+/// unless the record says the checked bytes were installed) — so a candidate
+/// deleted meanwhile neither leaves services stopped nor blocks the next
+/// attempt.
+///
+/// When the recorded install is complete and the record is for exactly this
+/// request, the restart is all that was left, so the run is `Updated`.
+/// Otherwise the refusal is returned. A failed restart, or a journal that
+/// cannot be rewritten, is an interruption at that step, and the record is
+/// kept as it was.
+fn restore_after_refusal(
+    existing: Option<&Record>,
+    request: &UpdateRequest,
+    refusal: Refusal,
+    ports: &Ports<'_>,
+) -> Outcome {
+    let Some(record) = existing else {
+        return Outcome::Refused(refusal);
+    };
+    for label in &record.stopped {
+        let Some(unit) = ServiceLabel::parse(label) else {
+            return Outcome::Interrupted {
+                step: Step::Restart,
+                error: format!("the update journal lists an invalid stopped unit {label:?}"),
+            };
+        };
+        if let Err(err) = ports.services.restart(&unit) {
+            return Outcome::Interrupted {
+                step: Step::Restart,
+                error: err.what,
+            };
+        }
+    }
+    // The units run again, so the record must stop claiming they are down:
+    // otherwise a later resume would install without stopping them first.
+    if !record.stopped.is_empty() {
+        let mut restored = record.clone();
+        restored.stopped.clear();
+        if let Err(err) = ports.journal.save(&restored) {
+            return Outcome::Interrupted {
+                step: Step::Restart,
+                error: err.what,
+            };
+        }
+    }
+    if let Err(err) = ports.journal.clear() {
+        return Outcome::Interrupted {
+            step: Step::Clear,
+            error: err.what,
+        };
+    }
+    let installed_for_this_request = record.installed
+        && record.source == request.candidate.requirements
+        && record.units == unit_labels(&request.units);
+    if installed_for_this_request {
+        Outcome::Updated
+    } else {
+        Outcome::Refused(refusal)
+    }
+}
+
+fn unit_labels(units: &[ServiceLabel]) -> Vec<String> {
+    units.iter().map(|unit| unit.as_str().to_owned()).collect()
 }
 
 fn run_on(os: Os, request: &UpdateRequest, ports: Ports<'_>) -> Outcome {
@@ -217,6 +518,8 @@ fn run_on(os: Os, request: &UpdateRequest, ports: Ports<'_>) -> Outcome {
         return Outcome::Refused(Refusal::UnsupportedPlatform { os: "macOS" });
     }
 
+    // An unreadable journal cannot say what was stopped, so this refusal
+    // restarts nothing.
     let existing = match ports.journal.load() {
         Ok(record) => record,
         Err(err) => {
@@ -224,44 +527,47 @@ fn run_on(os: Os, request: &UpdateRequest, ports: Ports<'_>) -> Outcome {
         }
     };
 
+    // Every refusal from here on goes through `restore_after_refusal`.
     let verified = match ports.verifier.verify(&request.candidate) {
         Ok(verified) => verified,
-        Err(refusal) => return Outcome::Refused(refusal),
+        Err(refusal) => {
+            return restore_after_refusal(existing.as_ref(), request, refusal, &ports);
+        }
     };
 
     if verified.source() != &request.candidate.requirements {
-        return Outcome::Refused(Refusal::WrongSource {
+        let refusal = Refusal::WrongSource {
             field: "verified source",
             expected: format!("{:?}", request.candidate.requirements),
             found: format!("{:?}", verified.source()),
-        });
+        };
+        return restore_after_refusal(existing.as_ref(), request, refusal, &ports);
     }
 
     let digest_hex = verified.digest_hex();
-    let units: Vec<String> = request
-        .units
-        .iter()
-        .map(|unit| unit.as_str().to_owned())
-        .collect();
+    let units = unit_labels(&request.units);
     let mut record = match existing {
         Some(record) => {
-            if record.source != request.candidate.requirements {
-                return Outcome::Refused(Refusal::JournalSource {
-                    expected: Box::new(record.source),
+            let mismatch = if record.source != request.candidate.requirements {
+                Some(Refusal::JournalSource {
+                    expected: Box::new(record.source.clone()),
                     found: Box::new(request.candidate.requirements.clone()),
-                });
-            }
-            if record.units != units {
-                return Outcome::Refused(Refusal::JournalUnits {
-                    expected: record.units,
+                })
+            } else if record.units != units {
+                Some(Refusal::JournalUnits {
+                    expected: record.units.clone(),
                     found: units,
-                });
-            }
-            if record.digest != digest_hex {
-                return Outcome::Refused(Refusal::JournalMismatch {
-                    expected: record.digest,
+                })
+            } else if record.digest != digest_hex {
+                Some(Refusal::JournalMismatch {
+                    expected: record.digest.clone(),
                     found: digest_hex,
-                });
+                })
+            } else {
+                None
+            };
+            if let Some(refusal) = mismatch {
+                return restore_after_refusal(Some(&record), request, refusal, &ports);
             }
             record
         }
@@ -350,6 +656,10 @@ mod tests {
     struct World {
         calls: Vec<String>,
         journal: Option<Record>,
+        /// The digest of every record the journal saved, in order.
+        saved_digests: Vec<String>,
+        /// Every install attempt, including one a test aborts.
+        install_attempts: usize,
         installed_digest: Option<String>,
         installed_bytes: Option<Vec<u8>>,
         abort: Option<&'static str>,
@@ -516,6 +826,7 @@ mod tests {
     impl Installer for FakeInstaller {
         fn install(&self, verified: &Verified) -> Result<(), PortError> {
             let mut w = self.world.borrow_mut();
+            w.install_attempts += 1;
             if w.abort == Some("install") {
                 return Err(PortError {
                     what: "aborted at install".to_owned(),
@@ -552,6 +863,7 @@ mod tests {
                     what: "simulated journal write failure".to_owned(),
                 });
             }
+            w.saved_digests.push(record.digest.clone());
             w.journal = Some(record.clone());
             Ok(())
         }
@@ -618,6 +930,7 @@ mod tests {
                 requirements,
             },
             units: two_units(),
+            offer: Offered::Release("v0.7.0".to_owned()),
         }
     }
 
@@ -625,6 +938,63 @@ mod tests {
         let verifier = FakeVerifier {
             world: Rc::clone(world),
         };
+        run_with(os, request, world, &verifier)
+    }
+
+    /// Records a `verify` call in the world, then delegates to a real
+    /// verifier such as [`ProductionVerifier`].
+    struct Recording<'a> {
+        world: Rc<RefCell<World>>,
+        inner: &'a dyn Verifier,
+    }
+
+    impl Verifier for Recording<'_> {
+        fn verify(&self, candidate: &Candidate) -> Result<Verified, Refusal> {
+            self.world.borrow_mut().calls.push("verify".to_owned());
+            self.inner.verify(candidate)
+        }
+    }
+
+    fn run_production(
+        request: &UpdateRequest,
+        world: &Rc<RefCell<World>>,
+        verifier: &ProductionVerifier,
+    ) -> Outcome {
+        let recording = Recording {
+            world: Rc::clone(world),
+            inner: verifier,
+        };
+        run_with(Os::Linux, request, world, &recording)
+    }
+
+    /// Runs the production entry point: `run` builds its own
+    /// [`ProductionVerifier`], so no verifier is injected.
+    fn run_entry(request: &UpdateRequest, world: &Rc<RefCell<World>>) -> Outcome {
+        let services = FakeServices {
+            world: Rc::clone(world),
+        };
+        let installer = FakeInstaller {
+            world: Rc::clone(world),
+        };
+        let journal = FakeJournal {
+            world: Rc::clone(world),
+        };
+        run(
+            request,
+            ProductionPorts {
+                services: &services,
+                installer: &installer,
+                journal: &journal,
+            },
+        )
+    }
+
+    fn run_with(
+        os: Os,
+        request: &UpdateRequest,
+        world: &Rc<RefCell<World>>,
+        verifier: &dyn Verifier,
+    ) -> Outcome {
         let services = FakeServices {
             world: Rc::clone(world),
         };
@@ -638,7 +1008,7 @@ mod tests {
             os,
             request,
             Ports {
-                verifier: &verifier,
+                verifier,
                 services: &services,
                 installer: &installer,
                 journal: &journal,
@@ -654,6 +1024,22 @@ mod tests {
                 || c == "journal:save"
                 || c == "journal:clear"
         })
+    }
+
+    /// The calls of a resume refused after reading a journal that lists
+    /// every unit of `units` as stopped: read, verify, the restarts that put
+    /// the services back up, the record cleared of stops, then the record
+    /// dropped — and nothing else.
+    fn refused_resume_calls(units: &[ServiceLabel]) -> Vec<String> {
+        let mut calls = vec!["journal:load".to_owned(), "verify".to_owned()];
+        calls.extend(
+            units
+                .iter()
+                .map(|unit| format!("restart:{}", unit.as_str())),
+        );
+        calls.push("journal:save".to_owned());
+        calls.push("journal:clear".to_owned());
+        calls
     }
 
     #[test]
@@ -764,6 +1150,7 @@ mod tests {
                     requirements: default_requirements(),
                 },
                 units: two_units(),
+                offer: Offered::Release("v0.7.0".to_owned()),
             };
             let world = World::with_running(&request.units);
 
@@ -956,6 +1343,7 @@ mod tests {
             }
         ));
         assert!(world.borrow().journal.is_some());
+        let calls_after_first = world.borrow().calls.len();
 
         // Alter archive bytes before resuming.
         world.borrow_mut().abort = None;
@@ -969,7 +1357,19 @@ mod tests {
 
         let w = world.borrow();
         assert!(!w.calls.iter().any(|c| c == "install"));
-        assert!(w.journal.is_some(), "journal must remain on refusal");
+        assert!(
+            all_running(&w, &request.units),
+            "a refused resume puts the services back up"
+        );
+        assert!(
+            w.journal.is_none(),
+            "a refused resume leaves no record: the host is as it was"
+        );
+        assert_eq!(
+            &w.calls[calls_after_first..],
+            refused_resume_calls(&request.units).as_slice(),
+            "the resume restores service and clears its record"
+        );
     }
 
     #[test]
@@ -1001,11 +1401,15 @@ mod tests {
         );
 
         let w = world.borrow();
-        assert!(w.journal.is_some(), "journal must remain on mismatch");
         assert!(
-            !has_any_mutation(&w.calls[calls_after_first..]),
-            "resumed refusal must not mutate: {:?}",
-            &w.calls[calls_after_first..]
+            w.journal.is_none(),
+            "the refused resume drops the record for bytes it never installed"
+        );
+        assert!(all_running(&w, &request_a.units));
+        // The refused resume advances nothing; it only restores service.
+        assert_eq!(
+            &w.calls[calls_after_first..],
+            refused_resume_calls(&request_a.units).as_slice(),
         );
     }
 
@@ -1039,10 +1443,12 @@ mod tests {
             outcome,
             Outcome::Refused(Refusal::JournalUnits { .. })
         ));
-        assert!(world.borrow().journal.is_some());
-        assert!(!has_any_mutation(
-            &world.borrow().calls[calls_after_interruption..]
-        ));
+        assert!(world.borrow().journal.is_none());
+        assert!(all_running(&world.borrow(), &request.units));
+        assert_eq!(
+            &world.borrow().calls[calls_after_interruption..],
+            refused_resume_calls(&request.units).as_slice(),
+        );
 
         // Same archive, different confirmed source.
         let world = journal_after_interruption();
@@ -1060,10 +1466,12 @@ mod tests {
             outcome,
             Outcome::Refused(Refusal::JournalSource { .. })
         ));
-        assert!(world.borrow().journal.is_some());
-        assert!(!has_any_mutation(
-            &world.borrow().calls[calls_after_interruption..]
-        ));
+        assert!(world.borrow().journal.is_none());
+        assert!(all_running(&world.borrow(), &request.units));
+        assert_eq!(
+            &world.borrow().calls[calls_after_interruption..],
+            refused_resume_calls(&request.units).as_slice(),
+        );
     }
 
     #[test]
@@ -1181,5 +1589,479 @@ mod tests {
             "the unrecorded stop is repeated once: {:?}",
             w.calls
         );
+    }
+
+    // ---- ProductionVerifier ----
+
+    const FIXTURE_COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+    const CHECKED_MEMBER: &[u8] = b"checked member";
+
+    fn marked(track: Track) -> Option<Build> {
+        Some(Build {
+            track,
+            number: 41,
+            commit: FIXTURE_COMMIT,
+        })
+    }
+
+    fn offered_request(offer: Offered, archive: &[u8]) -> UpdateRequest {
+        UpdateRequest {
+            candidate: Candidate {
+                archive: archive.to_vec().into_boxed_slice(),
+                provenance: b"{\"recorded\":\"bundle\"}".to_vec().into_boxed_slice(),
+                requirements: offer.source(),
+            },
+            units: two_units(),
+            offer,
+        }
+    }
+
+    #[derive(Deserialize)]
+    struct Fixture {
+        archive: String,
+        member: String,
+        archive_sha256: String,
+    }
+
+    struct Recorded {
+        archive: Vec<u8>,
+        member: Vec<u8>,
+        archive_sha256: String,
+    }
+
+    fn from_hex(text: &str) -> Vec<u8> {
+        assert!(text.len().is_multiple_of(2), "odd hex length");
+        (0..text.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&text[i..i + 2], 16).expect("hex digit"))
+            .collect()
+    }
+
+    fn recorded() -> Recorded {
+        let fixture: Fixture =
+            serde_json::from_str(include_str!("fixtures/checked-dev-archive.json"))
+                .expect("fixture is valid JSON");
+        Recorded {
+            archive: from_hex(&fixture.archive),
+            member: from_hex(&fixture.member),
+            archive_sha256: fixture.archive_sha256,
+        }
+    }
+
+    /// Replays the recorded accepted Dev preflight for exactly its archive.
+    fn replay_recorded(
+        archive: Box<[u8]>,
+        _bundle: &[u8],
+        offer: archive::Offer<'_>,
+    ) -> Result<Checked, Refusal> {
+        let recorded = recorded();
+        assert!(
+            matches!(offer, archive::Offer::Dev),
+            "the recording is a Dev archive"
+        );
+        assert_eq!(
+            &archive[..],
+            recorded.archive.as_slice(),
+            "the seam must receive the candidate's exact archive bytes"
+        );
+        Ok(Checked {
+            archive,
+            executable: recorded.member.into_boxed_slice(),
+        })
+    }
+
+    fn accept_release(
+        archive: Box<[u8]>,
+        _bundle: &[u8],
+        offer: archive::Offer<'_>,
+    ) -> Result<Checked, Refusal> {
+        assert!(matches!(offer, archive::Offer::Release("v0.7.0")));
+        Ok(Checked {
+            archive,
+            executable: CHECKED_MEMBER.into(),
+        })
+    }
+
+    fn accept_dev(
+        archive: Box<[u8]>,
+        _bundle: &[u8],
+        offer: archive::Offer<'_>,
+    ) -> Result<Checked, Refusal> {
+        assert!(matches!(offer, archive::Offer::Dev));
+        Ok(Checked {
+            archive,
+            executable: CHECKED_MEMBER.into(),
+        })
+    }
+
+    /// Proves the preflight never ran: reaching it fails the test.
+    fn never_called(_: Box<[u8]>, _: &[u8], _: archive::Offer<'_>) -> Result<Checked, Refusal> {
+        panic!("the preflight must not run")
+    }
+
+    // The real preflight's own tests (`build::archive::tests`) show which
+    // inputs produce each refusal; these seams only stand in for its answer.
+    fn refuse_provenance(
+        _: Box<[u8]>,
+        _: &[u8],
+        _: archive::Offer<'_>,
+    ) -> Result<Checked, Refusal> {
+        Err(map_archive_refusal(archive::Refusal::Provenance))
+    }
+
+    fn refuse_archive(_: Box<[u8]>, _: &[u8], _: archive::Offer<'_>) -> Result<Checked, Refusal> {
+        Err(map_archive_refusal(archive::Refusal::Archive))
+    }
+
+    fn refuse_not_newer(_: Box<[u8]>, _: &[u8], _: archive::Offer<'_>) -> Result<Checked, Refusal> {
+        Err(map_archive_refusal(archive::Refusal::NotNewer))
+    }
+
+    fn all_running(world: &World, units: &[ServiceLabel]) -> bool {
+        units
+            .iter()
+            .all(|unit| world.running.contains(unit.as_str()))
+    }
+
+    #[test]
+    fn every_preflight_refusal_keeps_its_own_coordinator_refusal() {
+        let mapped = [
+            archive::Refusal::Unmarked,
+            archive::Refusal::Unsupported,
+            archive::Refusal::Provenance,
+            archive::Refusal::Archive,
+            archive::Refusal::NotNewer,
+        ]
+        .map(map_archive_refusal);
+        assert_eq!(
+            mapped,
+            [
+                Refusal::Unmarked,
+                Refusal::UnsupportedArchive,
+                Refusal::ProvenanceRejected,
+                Refusal::MalformedArchive,
+                Refusal::NotNewer,
+            ]
+        );
+    }
+
+    #[test]
+    fn an_unmarked_host_refuses_before_any_journal_mutation() {
+        assert_eq!(
+            Build::this(),
+            None,
+            "a cargo test binary carries no workflow mark"
+        );
+        // The real preflight refuses an unmarked host itself, and the
+        // mapping keeps that refusal.
+        assert!(matches!(
+            archive_preflight(
+                b"any bytes".to_vec().into_boxed_slice(),
+                b"{}",
+                archive::Offer::Dev
+            ),
+            Err(Refusal::Unmarked)
+        ));
+        // `new` reads the same mark and installs the real preflight.
+        let request = offered_request(Offered::Dev, b"any bytes");
+        assert_eq!(
+            ProductionVerifier::new(Offered::Dev).verify(&request.candidate),
+            Err(Refusal::Unmarked)
+        );
+
+        // The production entry point builds that same verifier itself: the
+        // refusal comes from the real preflight through `run`.
+        let world = World::with_running(&request.units);
+        let outcome = run_entry(&request, &world);
+        assert_eq!(outcome, Outcome::Refused(Refusal::Unmarked));
+
+        let w = world.borrow();
+        assert_eq!(w.calls, ["journal:load"]);
+        assert!(!has_any_mutation(&w.calls));
+        assert!(w.journal.is_none());
+        assert!(w.saved_digests.is_empty());
+        assert_eq!(w.install_attempts, 0);
+        assert!(all_running(&w, &request.units));
+    }
+
+    #[test]
+    fn the_track_rule_refuses_both_mismatches_and_accepts_both_matches() {
+        let release = || Offered::Release("v0.7.0".to_owned());
+        let cases: [(Track, Offered, Preflight, Option<Refusal>); 4] = [
+            (Track::Release, release(), accept_release, None),
+            (Track::Dev, Offered::Dev, accept_dev, None),
+            (
+                Track::Release,
+                Offered::Dev,
+                never_called,
+                Some(Refusal::WrongTrack {
+                    host: Track::Release,
+                    offer: Track::Dev,
+                }),
+            ),
+            (
+                Track::Dev,
+                release(),
+                never_called,
+                Some(Refusal::WrongTrack {
+                    host: Track::Dev,
+                    offer: Track::Release,
+                }),
+            ),
+        ];
+
+        let archive = b"candidate archive bytes";
+        for (host, offer, preflight, expected) in cases {
+            let request = offered_request(offer.clone(), archive);
+            let verifier = ProductionVerifier::with(marked(host), offer.clone(), preflight);
+            match (verifier.verify(&request.candidate), expected) {
+                (Err(refusal), Some(expected)) => assert_eq!(refusal, expected),
+                (Ok(verified), None) => {
+                    assert_eq!(verified.source(), &offer.source());
+                    assert_eq!(verified.executable(), CHECKED_MEMBER);
+                    assert_eq!(verified.digest_hex(), sha256_hex(archive));
+                }
+                (got, expected) => {
+                    panic!("{host:?} host, {offer:?}: got {got:?}, expected {expected:?}")
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn candidate_requirements_are_compared_never_used_as_policy() {
+        let offer = Offered::Release("v0.7.0".to_owned());
+        let mut request = offered_request(offer.clone(), b"candidate archive bytes");
+        request.candidate.requirements.reference = "refs/tags/v9.9.9".to_owned();
+        let verifier = ProductionVerifier::with(marked(Track::Release), offer, never_called);
+        assert!(matches!(
+            verifier.verify(&request.candidate),
+            Err(Refusal::WrongSource {
+                field: "requirements",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn a_refused_archive_stops_before_any_journal_mutation() {
+        let cases: [(&str, Preflight, Refusal); 3] = [
+            (
+                "wrong repository",
+                refuse_provenance,
+                Refusal::ProvenanceRejected,
+            ),
+            ("tampered bytes", refuse_archive, Refusal::MalformedArchive),
+            ("not newer", refuse_not_newer, Refusal::NotNewer),
+        ];
+        let archive = recorded().archive;
+        for (case, preflight, expected) in cases {
+            let request = offered_request(Offered::Dev, &archive);
+            let verifier = ProductionVerifier::with(marked(Track::Dev), Offered::Dev, preflight);
+            let world = World::with_running(&request.units);
+
+            let outcome = run_production(&request, &world, &verifier);
+            assert_eq!(outcome, Outcome::Refused(expected), "{case}");
+
+            let w = world.borrow();
+            assert_eq!(w.calls, ["journal:load", "verify"], "{case}");
+            assert!(!has_any_mutation(&w.calls), "{case}");
+            assert!(w.journal.is_none(), "{case}");
+            assert!(w.saved_digests.is_empty(), "{case}");
+            assert_eq!(w.install_attempts, 0, "{case}");
+            assert!(w.installed_bytes.is_none(), "{case}");
+            assert!(all_running(&w, &request.units), "{case}");
+        }
+    }
+
+    /// The fixture records the shape of an accepted preflight: a packaged Dev
+    /// archive and the `enclos` member decoded from it. It is not a live
+    /// signature check, because no attested, marked archive exists yet; the
+    /// seam replays the recording in place of `archive::preflight`.
+    #[test]
+    fn installs_the_member_bytes_the_preflight_checked() {
+        use std::io::Read as _;
+
+        let recorded = recorded();
+        // The recording is self-consistent: its digest is over the archive,
+        // and the archive's one tar member is the recorded member.
+        assert_eq!(sha256_hex(&recorded.archive), recorded.archive_sha256);
+        let mut tar = Vec::new();
+        flate2::read::GzDecoder::new(recorded.archive.as_slice())
+            .read_to_end(&mut tar)
+            .expect("the recorded archive is gzip");
+        assert_eq!(&tar[..6], b"enclos");
+        assert_eq!(
+            &tar[512..512 + recorded.member.len()],
+            recorded.member.as_slice()
+        );
+        assert_ne!(recorded.member, recorded.archive);
+
+        let request = offered_request(Offered::Dev, &recorded.archive);
+        let verifier = ProductionVerifier::with(marked(Track::Dev), Offered::Dev, replay_recorded);
+        let verified = verifier
+            .verify(&request.candidate)
+            .expect("the recorded preflight accepts");
+        assert_eq!(verified.digest_hex(), recorded.archive_sha256);
+        assert_eq!(verified.executable(), recorded.member.as_slice());
+        assert_eq!(verified.source(), &Offered::Dev.source());
+
+        let world = World::with_running(&request.units);
+        let outcome = run_production(&request, &world, &verifier);
+        assert_eq!(outcome, Outcome::Updated);
+
+        let w = world.borrow();
+        assert_eq!(
+            w.installed_bytes.as_deref(),
+            Some(recorded.member.as_slice())
+        );
+        assert_eq!(
+            w.installed_digest.as_deref(),
+            Some(recorded.archive_sha256.as_str())
+        );
+        assert!(!w.saved_digests.is_empty());
+        assert!(
+            w.saved_digests
+                .iter()
+                .all(|digest| digest == &recorded.archive_sha256),
+            "every journal record names the verified archive: {:?}",
+            w.saved_digests
+        );
+        assert_eq!(w.install_attempts, 1);
+        assert!(w.journal.is_none());
+        assert!(all_running(&w, &request.units));
+    }
+
+    /// Interrupts a working Dev update at install, leaving every unit
+    /// stopped and journalled.
+    fn interrupted_at_install(request: &UpdateRequest) -> Rc<RefCell<World>> {
+        let world = World::with_running(&request.units);
+        world.borrow_mut().abort = Some("install");
+        let working = ProductionVerifier::with(marked(Track::Dev), Offered::Dev, replay_recorded);
+        let first = run_production(request, &world, &working);
+        assert!(matches!(
+            first,
+            Outcome::Interrupted {
+                step: Step::Install,
+                ..
+            }
+        ));
+        {
+            let w = world.borrow();
+            assert!(
+                request
+                    .units
+                    .iter()
+                    .all(|unit| !w.running.contains(unit.as_str()))
+            );
+            let stopped: Vec<String> = request
+                .units
+                .iter()
+                .map(|unit| unit.as_str().to_owned())
+                .collect();
+            assert_eq!(w.journal.as_ref().map(|r| &r.stopped), Some(&stopped));
+        }
+        world.borrow_mut().abort = None;
+        world
+    }
+
+    /// A resume whose candidate no longer verifies puts every unit the
+    /// journal says it stopped back up and drops the record, so the host ends
+    /// as it was before the update started — no stopped services and no
+    /// record that would block the next attempt.
+    #[test]
+    fn a_refused_resume_restores_the_units_the_journal_says_are_stopped() {
+        let request = offered_request(Offered::Dev, &recorded().archive);
+        let world = interrupted_at_install(&request);
+        let calls_before = world.borrow().calls.len();
+
+        let refusing =
+            ProductionVerifier::with(marked(Track::Dev), Offered::Dev, refuse_provenance);
+        let second = run_production(&request, &world, &refusing);
+        assert_eq!(second, Outcome::Refused(Refusal::ProvenanceRejected));
+
+        let w = world.borrow();
+        assert!(all_running(&w, &request.units));
+        assert_eq!(
+            &w.calls[calls_before..],
+            refused_resume_calls(&request.units).as_slice()
+        );
+        assert!(
+            w.journal.is_none(),
+            "the record is dropped: nothing was installed"
+        );
+        assert_eq!(w.install_attempts, 1, "no second install");
+        assert!(w.installed_bytes.is_none());
+    }
+
+    /// A run interrupted after the install was recorded has nothing left to
+    /// do but restart the units. A resume that cannot re-verify the candidate
+    /// still finishes that work: the bytes were verified by the run that
+    /// recorded the install, and restarting needs no candidate at all.
+    #[test]
+    fn a_refused_resume_after_a_recorded_install_finishes_it() {
+        let request = offered_request(Offered::Dev, &recorded().archive);
+        let world = World::with_running(&request.units);
+        world.borrow_mut().abort = Some("restart:first");
+
+        let working = ProductionVerifier::with(marked(Track::Dev), Offered::Dev, replay_recorded);
+        let first = run_production(&request, &world, &working);
+        assert!(
+            matches!(
+                first,
+                Outcome::Interrupted {
+                    step: Step::Restart,
+                    ..
+                }
+            ),
+            "got {first:?}"
+        );
+        {
+            let w = world.borrow();
+            let record = w.journal.as_ref().expect("the journal records the install");
+            assert!(record.installed);
+            assert_eq!(w.install_attempts, 1);
+        }
+        world.borrow_mut().abort = None;
+
+        let refusing =
+            ProductionVerifier::with(marked(Track::Dev), Offered::Dev, refuse_provenance);
+        let second = run_production(&request, &world, &refusing);
+        assert_eq!(second, Outcome::Updated);
+
+        let w = world.borrow();
+        assert!(w.journal.is_none(), "the finished record is dropped");
+        assert!(all_running(&w, &request.units));
+        assert_eq!(w.install_attempts, 1, "no second install");
+        assert_eq!(
+            w.installed_bytes.as_deref(),
+            Some(recorded().member.as_slice()),
+            "the host keeps the bytes the earlier run verified and installed"
+        );
+    }
+
+    #[test]
+    fn a_failed_recovery_restart_is_reported_as_interrupted() {
+        let request = offered_request(Offered::Dev, &recorded().archive);
+        let world = interrupted_at_install(&request);
+        world.borrow_mut().abort = Some("restart:first");
+
+        let refusing =
+            ProductionVerifier::with(marked(Track::Dev), Offered::Dev, refuse_provenance);
+        let second = run_production(&request, &world, &refusing);
+        assert!(
+            matches!(
+                second,
+                Outcome::Interrupted {
+                    step: Step::Restart,
+                    ..
+                }
+            ),
+            "got {second:?}"
+        );
+
+        let w = world.borrow();
+        assert!(w.journal.is_some(), "the journal is kept");
+        assert_eq!(w.install_attempts, 1, "no second install");
     }
 }
