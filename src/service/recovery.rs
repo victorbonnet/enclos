@@ -75,8 +75,12 @@
 //! (`RENAME_NOREPLACE`), so it never overwrites a journal that appeared
 //! meanwhile. A pre-existing `.new` file blocks `begin`, `restore`, `clear`
 //! and every journal write ([`RecoveryError::Leftover`]); it is preserved for
-//! a person to inspect. With no journal, `restore` reports `NoJournal` only
-//! when there is no temporary evidence either.
+//! a person to inspect. Every call, `inspect` and `begin` included, looks for
+//! it before the journal: it may be the first write's, with no journal, or a
+//! later phase's, beside a valid journal while services may be stopped, so
+//! it is never read as telling what the services do. With no journal,
+//! `restore` reports `NoJournal` only when there is no temporary evidence
+//! either.
 //!
 //! # Phases and recovery
 //!
@@ -337,7 +341,7 @@ pub enum RecoveryError {
     )]
     JournalPresent { phase: Phase },
     #[error(
-        "the recovery folder has temporary journal evidence (service-recovery.json.new); this call took no service action and the evidence is preserved for inspection"
+        "the recovery folder holds temporary journal evidence (service-recovery.json.new); it is retained as it is for inspection, and recovery refuses to act or write the journal while it is there (it does not tell what the services do now)"
     )]
     Leftover,
     #[error("no service-recovery journal: nothing is known to restore, so nothing was done")]
@@ -597,7 +601,9 @@ impl<'a> ServiceRecovery<'a> {
     }
 
     /// The journal, read and checked, without asking the manager anything;
-    /// `None` when there is none.
+    /// `None` only when there is neither a journal nor temporary evidence.
+    /// Temporary evidence, with or without a journal beside it, is reported
+    /// as [`RecoveryError::Leftover`] and left in place.
     pub fn inspect(&self) -> Result<Option<Journal>, RecoveryError> {
         if self.temp_exists()? {
             return Err(RecoveryError::Leftover);
@@ -609,13 +615,15 @@ impl<'a> ServiceRecovery<'a> {
     /// that runs. On an error after the journal is written, the services are
     /// as far as it got: call [`ServiceRecovery::restore`].
     pub fn begin(&mut self, scope: &Scope, units: Units<'_>) -> Result<Journal, RecoveryError> {
+        // Temporary evidence first, as in every other call: a later phase's
+        // write may have left it beside a valid journal.
+        if self.temp_exists()? {
+            return Err(RecoveryError::Leftover);
+        }
         if let Some(journal) = self.read()? {
             return Err(RecoveryError::JournalPresent {
                 phase: journal.phase,
             });
-        }
-        if self.temp_exists()? {
-            return Err(RecoveryError::Leftover);
         }
         let entries = self.inventory(scope)?;
         let mut journal = Journal {

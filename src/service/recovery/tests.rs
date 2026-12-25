@@ -794,6 +794,103 @@ fn stale_temp_evidence_blocks_restore_and_is_preserved() {
     assert!(logged.calls().is_empty());
 }
 
+/// The message of temporary evidence is neutral: it says the evidence is
+/// retained and recovery refuses, never what the services do.
+fn assert_neutral_leftover(err: &RecoveryError) {
+    assert!(matches!(err, RecoveryError::Leftover), "{err}");
+    let text = err.to_string();
+    assert!(text.contains(TEMP_FILE), "{text}");
+    assert!(text.contains("retained"), "{text}");
+    assert!(text.contains("refuses"), "{text}");
+    for claim in [
+        "no service action",
+        "nothing was stopped",
+        "nothing was done",
+    ] {
+        assert!(!text.contains(claim), "{text}");
+    }
+}
+
+#[test]
+fn inspect_reports_a_first_write_left_without_a_journal() {
+    let fake = fixture();
+    let logged = Logged::new(&fake);
+    let dir = private_dir();
+    let recovery = ServiceRecovery::open(dir.path(), &logged).unwrap();
+    // The first write's file, never renamed: no journal beside it.
+    write_private(&temp_path(dir.path()), b"partial first write");
+
+    let err = recovery.inspect().unwrap_err();
+
+    assert_neutral_leftover(&err);
+    assert!(!journal_path(dir.path()).exists());
+    assert_eq!(
+        std::fs::read(temp_path(dir.path())).unwrap(),
+        b"partial first write"
+    );
+    assert_eq!(logged.calls(), Vec::<String>::new());
+    assert!(fake.stopped.borrow().is_empty());
+}
+
+#[test]
+fn inspect_reports_a_later_write_left_beside_a_valid_journal() {
+    let fake = fixture();
+    let logged = Logged::new(&fake);
+    let dir = private_dir();
+    let mut recovery = ServiceRecovery::open(dir.path(), &logged).unwrap();
+    recovery.begin(&scope(), &unit).unwrap();
+    let journal_before = std::fs::read(journal_path(dir.path())).unwrap();
+    // A later phase's write, synced but never renamed, while the services
+    // that ran are stopped.
+    let mut later = decode(&journal_before).unwrap();
+    later.phase = Phase::Restoring;
+    let temp_before = encode(&later);
+    write_private(&temp_path(dir.path()), &temp_before);
+    let stopped_before = fake.stopped.borrow().clone();
+    logged.log.borrow_mut().clear();
+
+    let err = recovery.inspect().unwrap_err();
+
+    assert_neutral_leftover(&err);
+    assert_eq!(
+        std::fs::read(journal_path(dir.path())).unwrap(),
+        journal_before
+    );
+    assert_eq!(std::fs::read(temp_path(dir.path())).unwrap(), temp_before);
+    assert_eq!(logged.calls(), Vec::<String>::new());
+    assert_eq!(*fake.stopped.borrow(), stopped_before);
+    for l in RUNNING {
+        assert!(!fake.installed(SCOPE).unwrap().contains(&label(l)), "{l}");
+    }
+}
+
+#[test]
+fn begin_reports_temp_evidence_before_an_existing_journal() {
+    let fake = fixture();
+    let logged = Logged::new(&fake);
+    let dir = private_dir();
+    let mut recovery = ServiceRecovery::open(dir.path(), &logged).unwrap();
+    recovery.begin(&scope(), &unit).unwrap();
+    let journal_before = std::fs::read(journal_path(dir.path())).unwrap();
+    let mut later = decode(&journal_before).unwrap();
+    later.phase = Phase::Restoring;
+    let temp_before = encode(&later);
+    write_private(&temp_path(dir.path()), &temp_before);
+    let stopped_before = fake.stopped.borrow().clone();
+    logged.log.borrow_mut().clear();
+
+    let err = recovery.begin(&scope(), &unit).unwrap_err();
+
+    assert_neutral_leftover(&err);
+    assert_eq!(logged.calls(), Vec::<String>::new());
+    assert_eq!(
+        std::fs::read(journal_path(dir.path())).unwrap(),
+        journal_before
+    );
+    assert_eq!(std::fs::read(temp_path(dir.path())).unwrap(), temp_before);
+    assert_eq!(*fake.stopped.borrow(), stopped_before);
+}
+
 #[test]
 fn restore_without_a_journal_does_nothing() {
     let fake = fixture();
