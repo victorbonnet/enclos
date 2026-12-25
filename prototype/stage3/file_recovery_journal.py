@@ -163,7 +163,8 @@ def copy_file(root, source, target):
     *src, source_name = _parts(source)
     *dst, target_name = _parts(target)
     with _root(root) as base, _directory(src, base) as incoming, _directory(dst, base) as out:
-        _require(_absent(base, _JOURNAL) and _absent(base, _BACKUP))
+        _require(_absent(base, _JOURNAL))
+        _check_clean(base, dst)
         new, _ = _read(incoming, source_name, (0o600, 0o700, 0o644, 0o755))
         old, mode = _read(out, target_name, (0o600, 0o700))
         record = dict(version=1, target=target, mode=mode, old=_digest(old), new=_digest(new))

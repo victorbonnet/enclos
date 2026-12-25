@@ -145,7 +145,7 @@ class RecoveryTests(unittest.TestCase):
                 self.assertEqual(self.target.read_bytes(), NEW if changed else OLD)
                 if label == "intent.file":
                     self.assertTrue(list(self.root.glob(".recovery-temp-*")))
-                    self.refused()
+                    self.refused(retry_copy=True)
                     continue
                 if changed:
                     self.assertEqual(self.backup.read_bytes(), OLD)
@@ -167,7 +167,7 @@ class RecoveryTests(unittest.TestCase):
                 self.kill("recover", label)
                 self.replay_twice("restored")
 
-    def refused(self, target=TARGET):
+    def refused(self, target=TARGET, *, retry_copy=False):
         def snapshot():
             entries = {}
             for path in self.root.rglob("*"):
@@ -180,6 +180,10 @@ class RecoveryTests(unittest.TestCase):
         with self.assertRaises(journal.InvalidRecovery) as error:
             journal.recover(self.root, target)
         self.assertEqual(snapshot(), before)
+        if retry_copy:
+            with self.assertRaises(journal.InvalidRecovery):
+                journal.copy_file(self.root, "source", target)
+            self.assertEqual(snapshot(), before)
         return error.exception
 
     def test_missing_journal_with_backup(self):
@@ -197,6 +201,8 @@ class RecoveryTests(unittest.TestCase):
         self.assertFalse(self.log.exists())
         with self.assertRaises(FileNotFoundError):
             journal.recover(self.root, "absent/tool")
+        journal.copy_file(self.root, "source", TARGET)
+        self.replay_twice("done")
 
     def test_missing_journal_after_interrupted_or_completed_copy(self):
         for stop in ("backup.directory", "copy.directory", None):
@@ -217,7 +223,7 @@ class RecoveryTests(unittest.TestCase):
         self.log.unlink()
         self.backup.unlink()
         self.assertTrue(list(self.target.parent.glob(".recovery-temp-*")))
-        self.refused()
+        self.refused(retry_copy=True)
 
     def test_missing_journal_with_dangling_backup(self):
         self.tree()
