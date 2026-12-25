@@ -331,6 +331,37 @@ impl PushService for Fake {
 }
 
 #[test]
+fn push_worker_has_a_descriptive_name_and_sends_normally() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("app.db");
+    let store = Store::open(&path).unwrap();
+    store.add_device(&device("d-1")).unwrap();
+    let (observed_name, observed_token) = std::sync::mpsc::channel();
+    struct NamedFake {
+        observed: std::sync::mpsc::Sender<(Option<String>, String)>,
+    }
+    impl PushService for NamedFake {
+        fn send(&mut self, token: &str, _: &Payload) -> Option<Outcome> {
+            let name = std::thread::current().name().map(str::to_owned);
+            let _ = self.observed.send((name, token.to_owned()));
+            Some(Outcome::Sent)
+        }
+    }
+    let pusher = Pusher::start(
+        Box::new(NamedFake {
+            observed: observed_name,
+        }),
+        "mac".to_owned(),
+        path,
+    );
+    pusher.push(job("d-1", 1));
+    assert_eq!(
+        observed_token.recv_timeout(Duration::from_secs(2)).unwrap(),
+        (Some("push-worker".to_owned()), "token-d-1".to_owned())
+    );
+}
+
+#[test]
 fn batched_chat_preserves_each_decisions_pre_transport_check() {
     let folder = tempfile::tempdir().unwrap();
     let path = folder.path().join("app.db");
