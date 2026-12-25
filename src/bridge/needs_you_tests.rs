@@ -138,16 +138,28 @@ impl Bridge {
         self.hub.devices.lock().unwrap().clear();
     }
 
-    fn hold(&self, waits_on: WaitsOn) {
-        let mut held: HeldTask = serde_json::from_value(serde_json::json!({
+    /// Reports a held task waiting on `waits_on`, with `decision_owner` as
+    /// given, or the field absent for `None`.
+    fn hold(&self, waits_on: WaitsOn, decision_owner: Option<&str>) {
+        let mut task = serde_json::json!({
             "task": "t-1", "title": "Ship it", "reason": "Decision needed",
             "since": now(), "revision": "r1", "resume": "Resume"
-        }))
-        .unwrap();
+        });
+        if let Some(owner) = decision_owner {
+            task["decision_owner"] = owner.into();
+        }
+        let mut held: HeldTask = serde_json::from_value(task).unwrap();
         held.waits_on = waits_on;
         self.store
             .report_held_tasks(&self.agent, "c-1", &[held])
             .unwrap();
+    }
+
+    /// The agent's source reports again: its snapshot is current, so a
+    /// person-owned hold stays eligible (ADR 0096, "its source is current").
+    fn still_current(&self) {
+        self.hub
+            .observe_hold_snapshot_for_test(&self.agent, OWNER, now());
     }
 }
 
@@ -351,22 +363,57 @@ fn an_agents_request_that_cannot_be_approved_is_not_looked_at_each_pass() {
 #[test]
 fn a_held_task_missed_by_a_stopped_bridge_pings_and_the_teams_never_does() {
     let b = bridge();
-    b.hold(WaitsOn::Team);
+    b.hold(WaitsOn::Team, None);
     b.pass();
     b.later(DAY);
     assert!(b.pushed().is_empty());
 
     let b = bridge();
-    b.hold(WaitsOn::Person);
+    b.hold(WaitsOn::Person, Some("person"));
+    b.still_current();
     b.pass();
     assert!(b.pushed().is_empty(), "its report may still be pinging");
+    b.still_current();
     b.later(MISSED_HOLD);
     let pushed = b.pushed();
     assert_eq!(pushed.len(), 1);
     assert_eq!(pushed[0]["kind"], "held_task");
     assert_eq!(pushed[0]["text"], "Needs you: Ship it");
-    b.later(30 * MINUTE);
-    assert_eq!(b.pushed().len(), 1);
+    for wait in [30 * MINUTE, 120 * MINUTE] {
+        b.still_current();
+        b.later(wait);
+        let pushed = b.pushed();
+        assert_eq!(pushed.len(), 1, "{wait}");
+        assert_eq!(pushed[0]["kind"], "needs_you", "{wait}");
+        assert_eq!(
+            pushed[0]["text"], "Needs you: a request is still waiting",
+            "{wait}"
+        );
+    }
+}
+
+#[test]
+fn an_unknown_owners_hold_is_neither_pinged_nor_reminded() {
+    // The field absent, then explicitly unknown (ADR 0096; protocol.md).
+    for owner in [None, Some("unknown")] {
+        let b = bridge();
+        b.hold(WaitsOn::Person, owner);
+        b.still_current();
+        b.pass();
+        assert!(b.pushed().is_empty(), "{owner:?}: after its report");
+        for wait in [MISSED_HOLD, 30 * MINUTE, 120 * MINUTE, DAY] {
+            b.still_current();
+            b.later(wait);
+            assert!(b.pushed().is_empty(), "{owner:?}: after {wait}");
+        }
+        // Still in Needs you, just without a ping.
+        let open = b.hub.collect_open_items(&b.store, OWNER).unwrap();
+        assert!(
+            open.iter()
+                .any(|item| matches!(item.kind, OpenItemKind::HeldTask) && item.id == "t-1"),
+            "{owner:?}: left the open items"
+        );
+    }
 }
 
 #[test]

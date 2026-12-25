@@ -233,6 +233,37 @@ impl HoldObservation {
     }
 }
 
+#[cfg(test)]
+impl Hub {
+    /// Records a current decision snapshot for `agent`, as its plugin's
+    /// `held_task_snapshot` would, so a reminder test can stand in for a
+    /// source that keeps reporting (ADR 0096: its source is current).
+    pub(in crate::bridge::server) fn observe_hold_snapshot_for_test(
+        &self,
+        agent: &str,
+        person: &str,
+        observed_at: i64,
+    ) {
+        self.decision_projection
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned)
+            .hold_observations
+            .insert(
+                agent.to_owned(),
+                (
+                    person.to_owned(),
+                    HoldObservation {
+                        revision: 1,
+                        observed_at,
+                        received_at: Instant::now(),
+                        invalidated: false,
+                        truncated: false,
+                    },
+                ),
+            );
+    }
+}
+
 fn continuous(before: HoldObservation, now: HoldObservation) -> bool {
     let Some(elapsed) = now.received_at.checked_duration_since(before.received_at) else {
         return false;
