@@ -93,9 +93,10 @@ See [architecture](docs/architecture.md) for what runs on your Mac and a session
 
 ## Quick start
 
-If enclos is already installed, don't run the installer or `enclos init` below until you have the upgrade guidance for your version (`enclos --version`):
+The quick start below is for a fresh installation. If enclos is already installed, skip the installer and `enclos init`, and read the 0.7.0 [important changes and upgrade guidance](docs/release-notes/0.7.0.md#upgrading) for your version (`enclos --version`):
 
-- **0.5.0 or 0.6.0:** read the 0.7.0 [important changes and upgrade guidance](docs/release-notes/0.7.0.md#upgrading) before doing anything. No upgrade to 0.7.0 has been tested.
+- **0.6.0 on Linux x86_64:** the upgrade steps were tested once from the 0.6.0 release archive to a 0.7.0 candidate. The final 0.7.0 release archives are still unverified for upgrades.
+- **0.5.0, or 0.6.0 on another system:** no upgrade has been tested. Read the important changes and leave the installation unchanged until guidance for your setup exists.
 - **0.7.0:** if an upgrade was interrupted or its state is uncertain, stop and leave the installation as it is; [open an issue](https://github.com/victorbonnet/enclos/issues/new) for help.
 - **Any other version, or if you aren't sure what is installed or whether an earlier install or upgrade finished:** stop and leave the installation as it is, and [open an issue](https://github.com/victorbonnet/enclos/issues/new) for help.
 
@@ -114,7 +115,7 @@ enclos connect lab -- main                     # talk to the agent, with Hermes'
 enclos net log lab                             # what it connected to
 ```
 
-The installer takes the latest published stable release for your system and architecture. It checks the archive's SHA-256 checksum, the binary's version and, with the GitHub CLI signed in, that enclos's release workflow built it. Then it replaces `~/.local/bin/enclos` in one step. It never uses sudo, edits your shell startup files or creates enclos state. To build from a clone with Rust instead, run `cargo install --locked --path .`.
+The installer takes the latest published stable release for your system and architecture. It checks the archive's SHA-256 checksum, the binary's version and, when the GitHub CLI is installed, signed in and supports `gh attestation verify`, that enclos's release workflow built it; otherwise it warns that it skipped that check. It installs `~/.local/bin/enclos`; run it only on a fresh installation, because upgrading an existing one is a manual step ([0.7.0 upgrade guidance](docs/release-notes/0.7.0.md#upgrading)). It never uses sudo, edits your shell startup files or creates enclos state. To build from a clone with Rust instead, run `cargo install --locked --path .`.
 
 The [getting started guide](docs/getting-started.md) explains each step and what does not work yet; [releases](docs/releases.md) says how a release is built and checked.
 
