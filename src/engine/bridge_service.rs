@@ -166,6 +166,13 @@ impl Engine {
         })
     }
 
+    /// Whether this process is the one the service manager runs as the
+    /// bridge, which it starts again when it fails. Not when that cannot be
+    /// told: a bridge in a terminal is started again by its person.
+    pub fn runs_as_the_bridge_service(&self) -> bool {
+        matches!(self.bridge_service(), Ok(BridgeService::Running { pid }) if pid == std::process::id())
+    }
+
     /// Rejects port 0 for the bridge service: a background service needs a
     /// fixed port of its own rather than an ephemeral one.
     pub fn validate_bridge_port(port: u16) -> Result<()> {
@@ -465,6 +472,21 @@ impl Engine {
     /// Where `app start` keeps what the installed bridge was started with.
     fn bridge_record(&self) -> PathBuf {
         self.layout.run_dir().join("app-bridge.json")
+    }
+
+    /// The bridge that runs for this install, if one does, in words.
+    pub(super) fn bridge_running(&self) -> Result<Option<String>> {
+        Ok(self.serving_bridge()?.map(|serving| serving.said()))
+    }
+
+    /// The command that starts the installed bridge as it was started.
+    pub(super) fn bridge_start_command(&self) -> String {
+        match self.recorded_bridge() {
+            Some(Listens { port, transport }) => {
+                format!("enclos app start --port {port} --transport {transport}")
+            }
+            None => "enclos app start".to_owned(),
+        }
     }
 
     /// What the installed bridge was started with, when it is known.

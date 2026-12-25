@@ -50,6 +50,15 @@ pub fn end_when_free() -> io::Result<()> {
     Ok(())
 }
 
+/// Waits until no [`Held`] lives, or `most` passed: for a process about to
+/// end for a reason of its own.
+pub fn wait_until_free(most: std::time::Duration) {
+    let begun = std::time::Instant::now();
+    while *HOLDERS.lock().unwrap_or_else(PoisonError::into_inner) > 0 && begun.elapsed() < most {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
 /// Whether `signal` came while a [`Held`] lived, in a process that asked for
 /// [`end_when_free`]: it ends once the last of them goes.
 pub(crate) fn came(signal: i32) -> bool {

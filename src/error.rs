@@ -339,6 +339,17 @@ pub enum Error {
         "{what} needs confirmation: run it again with --yes, or with --dry-run to see the plan"
     )]
     NeedsConfirmation { what: String },
+    /// `enclos init` would upgrade the database under programs of the
+    /// earlier enclos, which cannot use it then.
+    #[error(
+        "upgrading state.db from schema {from} to {to} while enclos runs needs confirmation. Running now:\n{running}\nTo stop them first, the safe order:\n{first}\nOr run `enclos init --yes` to upgrade under them: sandboxes lose network access until their proxies are started again, and agents go on, on the earlier enclos, until `enclos sandbox restart`"
+    )]
+    UpgradeWhileRunning {
+        from: u32,
+        to: u32,
+        running: String,
+        first: String,
+    },
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -424,7 +435,9 @@ impl Error {
         match self {
             Error::Policy(e) if e.is_refused() => exit::REFUSED,
             Error::BackendUnavailable { .. } => exit::REFUSED,
-            Error::NeedsConfirmation { .. } => exit::NEEDS_CONFIRMATION,
+            Error::NeedsConfirmation { .. } | Error::UpgradeWhileRunning { .. } => {
+                exit::NEEDS_CONFIRMATION
+            }
             Error::Inside { .. } | Error::Holder { .. } => exit::EXEC_FAILED,
             Error::Layout(_)
             | Error::State(_)

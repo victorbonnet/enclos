@@ -70,6 +70,14 @@ pub(super) fn until_one_ends<T: Send + 'static>(
 }
 
 impl Proxy {
+    /// Waits until no connection is open, or `most` passed.
+    pub fn finish_connections(&self, most: Duration) {
+        let begun = Instant::now();
+        while self.open.load(Ordering::Relaxed) > 0 && begun.elapsed() < most {
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+
     /// Serves every listener the same way, with one connection limit, until
     /// the process ends. Returns only if one of them stopped accepting, or
     /// an accept thread could not start: an error, so the service manager

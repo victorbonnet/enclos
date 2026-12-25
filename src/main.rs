@@ -495,6 +495,10 @@ fn init_json(planned: &Planned<InitReport>) -> serde_json::Value {
                 "backend": u.backend.to_string(),
                 "reason": u.reason,
             })).collect::<Vec<_>>(),
+            "ran_during_upgrade": report.running.as_ref().map(|r| serde_json::json!({
+                "running": r.lines(),
+                "next": r.afterwards("restart"),
+            })),
             "config_backend": report.config_backend.as_ref().map(|c| match c {
                 ConfigBackend::Written(kind) => serde_json::json!({"state": "written", "backend": kind.to_string()}),
                 ConfigBackend::NotNamed(kind) => serde_json::json!({"state": "not_named", "backend": kind.to_string()}),
@@ -531,13 +535,18 @@ fn current_actor() -> Actor {
 
 fn print_init(planned: Planned<InitReport>) {
     match planned {
-        Planned::DryRun(Plan { create, .. }) if create.is_empty() => {
-            println!("Nothing to create: enclos is already initialized.");
-        }
-        Planned::DryRun(Plan { create, .. }) => {
-            println!("Would create:");
+        Planned::DryRun(Plan { create, changes }) => {
+            if create.is_empty() && changes.is_empty() {
+                println!("Nothing to create: enclos is already initialized.");
+            }
+            if !create.is_empty() {
+                println!("Would create:");
+            }
             for path in create {
                 println!("  {}", path.display());
+            }
+            for change in changes {
+                println!("Would {change}.");
             }
         }
         Planned::Done(report) => {
@@ -559,6 +568,19 @@ fn print_init(planned: Planned<InitReport>) {
                     "  upgraded state.db from schema {} to {}",
                     report.migration.from, report.migration.to
                 );
+            }
+            if let Some(running) = &report.running {
+                println!("Upgraded while these ran on the earlier enclos:");
+                for line in running.lines() {
+                    println!("  {line}");
+                }
+                let next = running.afterwards("restart");
+                if !next.is_empty() {
+                    println!("Put them on this one with:");
+                }
+                for command in next {
+                    println!("  {command}");
+                }
             }
             match report.default_backend {
                 Some(kind) if report.created.contains(&config) => {

@@ -371,6 +371,13 @@ impl ServiceManager for Launchd {
     fn unset_env_command(&self, var: &str) -> String {
         format!("launchctl unsetenv {var}")
     }
+
+    fn stop_command(&self, labels: &[ServiceLabel]) -> String {
+        format!(
+            "for job in {}; do launchctl bootout gui/$(id -u)/$job; done",
+            super::words(labels, "")
+        )
+    }
 }
 
 #[cfg(test)]

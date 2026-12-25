@@ -3894,6 +3894,65 @@ fn app_serve_whose_database_cannot_be_opened_fails_before_it_is_ready() {
     assert!(!said.contains("listening"), "{said}");
 }
 
+/// A bridge that runs while a later enclos upgrades the state database can
+/// no longer read it: it ends with an error once its program is replaced,
+/// for the service manager to start the newer one, and not before.
+#[test]
+fn a_bridge_outgrown_by_the_state_database_ends_once_its_program_is_replaced() {
+    let home = Home::new();
+    home.init(1);
+    let layout = enclos::layout::Layout::at(&home.root);
+    // Beside the program tested, to link rather than copy it.
+    let built = Path::new(env!("CARGO_BIN_EXE_enclos"));
+    let folder = tempfile::tempdir_in(built.parent().unwrap()).unwrap();
+    let program = folder.path().join("enclos");
+    std::fs::hard_link(built, &program).unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut serve = Command::new(&program);
+    serve
+        .args(["app", "serve", "--port", &port.to_string()])
+        .env("ENCLOS_HOME", &home.root)
+        .env("HOME", home._dir.path())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    without_host_service_manager(&mut serve);
+    let mut serve = serve.spawn().unwrap();
+    let mut until = |wait: u64, done: &dyn Fn(&mut std::process::Child) -> bool| {
+        let start = std::time::Instant::now();
+        while !done(&mut serve) && start.elapsed() < Duration::from_secs(wait) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        done(&mut serve)
+    };
+    let said = layout.run_dir().join("app-bridge.serving");
+    let ready = until(30, &|_| {
+        std::fs::read_to_string(&said).is_ok_and(|said| said.contains("ready"))
+    });
+    let db = rusqlite::Connection::open(layout.state_db()).unwrap();
+    db.pragma_update(None, "user_version", 9999).unwrap();
+    let early = until(5, &|serve| serve.try_wait().unwrap().is_some());
+    std::fs::write(folder.path().join("new"), "the newer one").unwrap();
+    std::fs::rename(folder.path().join("new"), &program).unwrap();
+    let ended = until(30, &|serve| serve.try_wait().unwrap().is_some());
+    let _ = serve.kill();
+    let out = Run(serve.wait_with_output().unwrap());
+    assert!(
+        ready && !early && ended,
+        "{ready} {early}: {}",
+        out.stderr()
+    );
+    assert_eq!(out.code(), 1, "{}", out.stderr());
+    assert!(
+        out.stderr().contains("written by a newer enclos"),
+        "{}",
+        out.stderr()
+    );
+}
+
 #[test]
 fn app_push_key_keeps_a_copy_for_the_user_alone_audited_and_push_off_removes_it() {
     use std::os::unix::fs::PermissionsExt;

@@ -7,6 +7,7 @@ use std::net::TcpListener;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixListener;
 use std::sync::Arc;
+use std::time::Duration;
 
 use super::Engine;
 use crate::error::{Error, Result};
@@ -18,6 +19,10 @@ use crate::model::sandbox::{BackendKind, SandboxName};
 use crate::proxy::{ActivePolicy, Listener, Proxy, listen, listen_unix};
 use crate::state::Wait;
 use crate::state::sqlite::{NetLogWriter, SqliteStateStore};
+
+/// How long a proxy that is to end leaves the connections open then: long
+/// enough for most answers under way, while new ones are refused.
+const FINISH_WAIT: Duration = Duration::from_secs(30);
 
 impl Engine {
     /// The sandbox's connections, oldest first, from `since` on.
@@ -46,6 +51,10 @@ impl Engine {
     /// active policy for each new connection, so policy changes apply
     /// without a restart.
     pub fn run_proxy(&self, name: &SandboxName, port: u16, record: Option<&Actor>) -> Result<()> {
+        // One `connect` started, which records nothing itself, is started
+        // again by the next session once it ended.
+        let outgrown = self.outgrown("proxy", record.is_some());
+        outgrown.check_at_start(|| record.is_some())?;
         let sandbox = self.record(name)?;
         self.policy(name)?;
         let store =
@@ -72,18 +81,39 @@ impl Engine {
         if let Some(by) = record {
             self.record_proxy(by, name)?;
         }
-        // Serving ends only if an accept thread ended or could not start:
-        // an error, so the service manager starts the proxy again.
-        Err(Error::ProxyStopped {
+        let listeners = listeners
+            .into_iter()
+            .map(Listener::from)
+            .chain(socket.map(Listener::from))
+            .collect();
+        // Each end is an error, so the service manager starts the proxy
+        // again: an accept thread ended or could not start, or `state.db`
+        // was upgraded past this program, once the connections open then
+        // are done or had their time. New ones are refused meanwhile, as
+        // none can be recorded.
+        let (ended, end) = std::sync::mpsc::channel();
+        let (proxy, stopped) = (Arc::new(proxy), ended.clone());
+        let (serving, sandbox) = (Arc::clone(&proxy), name.to_string());
+        let thread = |what: &str| std::thread::Builder::new().name(format!("enclos-proxy-{what}"));
+        let started = thread("serve").spawn(move || {
+            let source = serving.serve_all(listeners);
+            let _ = stopped.send(Error::ProxyStopped { sandbox, source });
+        });
+        let watching = thread("schema").spawn(move || {
+            let newer = outgrown.wait();
+            proxy.finish_connections(FINISH_WAIT);
+            let _ = ended.send(newer.into());
+        });
+        for spawned in [started, watching] {
+            spawned.map_err(|source| Error::ProxyStopped {
+                sandbox: name.to_string(),
+                source,
+            })?;
+        }
+        Err(end.recv().unwrap_or_else(|_| Error::ProxyStopped {
             sandbox: name.to_string(),
-            source: Arc::new(proxy).serve_all(
-                listeners
-                    .into_iter()
-                    .map(Listener::from)
-                    .chain(socket.map(Listener::from))
-                    .collect(),
-            ),
-        })
+            source: std::io::Error::other("its threads ended"),
+        }))
     }
 
     /// The proxy's listeners at `port` on both loopbacks, or on 127.0.0.1

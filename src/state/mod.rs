@@ -100,6 +100,10 @@ pub trait StateStore: NetLogStore {
     fn lock(&self) -> Result<StateLock>;
     /// Takes the state lock if no other command holds it, without waiting.
     fn try_lock(&self) -> Result<Option<StateLock>>;
+    /// The database's schema and the one this enclos knows, as migrating it
+    /// would go from one to the other: from 0 where there is no database.
+    /// Changes nothing.
+    fn schema(&self) -> Result<Migration>;
     /// Creates the database if needed and applies pending schema migrations.
     fn migrate(&self, lock: &StateLock) -> Result<Migration>;
     fn get(&self, name: &SandboxName) -> Result<Option<SandboxRecord>>;

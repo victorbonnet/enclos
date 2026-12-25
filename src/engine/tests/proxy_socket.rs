@@ -1090,3 +1090,115 @@ fn a_proxy_service_records_itself_after_a_long_sandbox_start() {
     assert!(recorded, "the proxy did not record itself");
     proxy.end();
 }
+
+/// Runs the sandbox's proxy on a thread as one its service runs, from the
+/// program at `exe`. The sandbox is on a backend whose sessions reach the
+/// proxy over its socket alone, so it holds no port.
+fn outgrown_proxy_of(
+    engine: &Engine,
+    name: &SandboxName,
+    exe: &std::path::Path,
+    record: bool,
+) -> std::thread::JoinHandle<crate::error::Result<()>> {
+    let (layout, name, exe) = (engine.layout.clone(), name.clone(), exe.to_owned());
+    std::thread::spawn(move || {
+        let state = SqliteStateStore::new(
+            layout.state_db(),
+            layout.state_lock(),
+            crate::state::Wait::Command,
+        );
+        let audit = JsonlAuditLog::new(layout.audit_log());
+        let engine =
+            Engine::new(layout, Box::new(state), Box::new(audit), Vec::new()).with_exe(exe);
+        engine.run_proxy(&name, 41000, record.then_some(&alice()))
+    })
+}
+
+fn upgrade_past_this_enclos(engine: &Engine) {
+    let newer = engine.state.schema().unwrap().to + 1;
+    rusqlite::Connection::open(engine.layout.state_db())
+        .unwrap()
+        .pragma_update(None, "user_version", newer)
+        .unwrap();
+}
+
+/// Whether a proxy serves `socket`: it takes connections there a little
+/// before it is started, and ends at once if the upgrade comes in between.
+fn answers(socket: &std::path::Path) -> bool {
+    use std::io::{Read, Write};
+    let Ok(mut proxy) = UnixStream::connect(socket) else {
+        return false;
+    };
+    let mut answer = String::new();
+    proxy
+        .write_all(b"CONNECT refused.example.com:443 HTTP/1.1\r\n\r\n")
+        .and_then(|()| proxy.read_to_string(&mut answer))
+        .is_ok()
+        && answer.starts_with("HTTP/1.1 ")
+}
+
+fn until(mut done: impl FnMut() -> bool) {
+    let start = std::time::Instant::now();
+    while !done() {
+        assert!(start.elapsed() < std::time::Duration::from_secs(30));
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn a_proxy_outgrown_by_the_database_ends_once_its_program_is_replaced() {
+    let (dir, engine, name) = on_backend(BackendKind::Bubblewrap);
+    let exe = dir.path().join("enclos-program");
+    std::fs::write(&exe, "this one").unwrap();
+    let proxy = outgrown_proxy_of(&engine, &name, &exe, true);
+    let socket = engine.layout.proxy_socket(name.as_str());
+    until(|| answers(&socket));
+    upgrade_past_this_enclos(&engine);
+    // The program there is still this one, which would only end again.
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(!proxy.is_finished());
+    std::fs::write(dir.path().join("new"), "the newer one").unwrap();
+    std::fs::rename(dir.path().join("new"), &exe).unwrap();
+    let err = proxy.join().unwrap().unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            Error::State(crate::state::StateError::NewerSchema { .. })
+        ),
+        "{err}"
+    );
+    assert_eq!(err.exit_code(), 1);
+}
+
+#[test]
+fn a_proxy_that_starts_outgrown_waits_a_while_before_it_ends() {
+    let (dir, engine, name) = on_backend(BackendKind::Bubblewrap);
+    let exe = dir.path().join("enclos-program");
+    std::fs::write(&exe, "this one").unwrap();
+    upgrade_past_this_enclos(&engine);
+    let begun = std::time::Instant::now();
+    let waited = outgrown_proxy_of(&engine, &name, &exe, true)
+        .join()
+        .unwrap();
+    assert!(waited.is_err());
+    assert!(begun.elapsed() >= std::time::Duration::from_secs(2));
+    // One nothing starts again fails at once.
+    let begun = std::time::Instant::now();
+    let failed = outgrown_proxy_of(&engine, &name, &exe, false)
+        .join()
+        .unwrap();
+    assert!(failed.is_err());
+    assert!(begun.elapsed() < std::time::Duration::from_secs(2));
+}
+
+#[test]
+fn a_proxy_no_service_runs_ends_as_soon_as_it_is_outgrown() {
+    let (dir, engine, name) = on_backend(BackendKind::Bubblewrap);
+    let exe = dir.path().join("enclos-program");
+    std::fs::write(&exe, "this one").unwrap();
+    let proxy = outgrown_proxy_of(&engine, &name, &exe, false);
+    let socket = engine.layout.proxy_socket(name.as_str());
+    until(|| answers(&socket));
+    upgrade_past_this_enclos(&engine);
+    until(|| proxy.is_finished());
+}
