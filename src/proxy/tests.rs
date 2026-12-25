@@ -784,15 +784,28 @@ fn an_allowed_name_that_does_not_resolve_failed_and_was_not_refused() {
 }
 
 fn an_allowed_name_on_a_closed_port_failed_and_was_not_refused() {
-    let listener = tcp_listener(Ipv4Addr::LOCALHOST);
-    let port = listener.local_addr().unwrap().port();
+    // Bind an ephemeral port with a stream socket but never listen: the
+    // kernel reserves the port while connections to it are refused.
+    let reservation = rustix::net::socket(
+        rustix::net::AddressFamily::INET,
+        rustix::net::SocketType::STREAM,
+        Some(rustix::net::ipproto::TCP),
+    )
+    .unwrap();
+    rustix::net::bind(
+        &reservation,
+        &rustix::net::SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+    )
+    .unwrap();
+    let addr = rustix::net::SocketAddrV4::try_from(rustix::net::getsockname(&reservation).unwrap())
+        .unwrap();
+    let port = addr.port();
     let proxy = start(
         &[format!("closed.example.com:{port}")],
         LOCAL,
         loopback_is_global,
     );
     let conn = proxy.addr.connect();
-    drop(listener);
     let (_conn, reply) = exchange(
         conn,
         &format!("CONNECT closed.example.com:{port} HTTP/1.1\r\n\r\n"),
