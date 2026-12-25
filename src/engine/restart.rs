@@ -1,9 +1,11 @@
-//! Restarts a runtime service once its settings files change (ADR 0031).
+//! Restarts a runtime service once its settings files change (ADR 0031) and
+//! its running work ends (ADR 0097).
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use super::Engine;
+use super::idle::{Gate, Hold, Work};
 use crate::error::Result;
 use crate::lifecycle::proc::program_in_pid_namespace;
 use crate::lifecycle::process::{Signalled, is_same, reference, signal_process};
@@ -28,6 +30,10 @@ type Read = std::result::Result<Option<String>, Unreadable>;
 /// The part of a settings file whose change needs a restart, as the
 /// runtime says ([`crate::runtime::RuntimeAdapter::restart_relevant`]).
 type Relevant = Box<dyn Fn(&HomePath, &str) -> String>;
+/// Whether a settings file changed from one text to the other in a way that
+/// may take an access away
+/// ([`crate::runtime::RuntimeAdapter::settings_may_narrow`]).
+type Narrows = Box<dyn Fn(&HomePath, &str, &str) -> bool>;
 
 /// Where a service session's program runs, which the restart signal must
 /// reach (ADR 0031).
@@ -48,12 +54,17 @@ pub(super) struct SettingsWatch {
     home: PathBuf,
     files: Vec<HomePath>,
     relevant: Relevant,
+    narrows: Narrows,
     started: Vec<Read>,
     /// The last read that differs from `started`, and since when.
     changed: Option<(Vec<Read>, Instant)>,
     read_at: Option<Instant>,
     retry_at: Option<Instant>,
     retry: Duration,
+    /// How long the restart has waited for running work (ADR 0097).
+    hold: Hold,
+    /// Whether the audit log says it waits.
+    hold_recorded: bool,
 }
 
 impl SettingsWatch {
@@ -70,12 +81,47 @@ impl SettingsWatch {
             home,
             files,
             relevant,
+            narrows: Box::new(|_, _, _| false),
             started,
             changed: None,
             read_at: None,
             retry_at: None,
             retry: RETRY,
+            hold: Hold::default(),
+            hold_recorded: false,
         })
+    }
+
+    fn narrowing(mut self, narrows: Narrows) -> SettingsWatch {
+        self.narrows = narrows;
+        self
+    }
+
+    /// Whether the change last read may take an access away. A file that
+    /// cannot be read, on either side, may.
+    fn may_narrow(&self) -> bool {
+        let Some((read, _)) = &self.changed else {
+            return false;
+        };
+        self.files
+            .iter()
+            .zip(self.started.iter().zip(read))
+            .filter(|(_, (then, now))| then != now)
+            .any(|(file, (then, now))| match (then, now) {
+                (Ok(then), Ok(now)) => (self.narrows)(
+                    file,
+                    then.as_deref().unwrap_or_default(),
+                    now.as_deref().unwrap_or_default(),
+                ),
+                _ => true,
+            })
+    }
+
+    /// Whether the restart a settled change asks for may go ahead with the
+    /// runtime at `work`.
+    pub(super) fn gate(&mut self, work: &Work, now: Instant) -> Gate {
+        let narrows = self.may_narrow();
+        self.hold.gate(work, narrows, now)
     }
 
     /// The files that differ from the start, once unchanged for `SETTLE`.
@@ -91,6 +137,8 @@ impl SettingsWatch {
         if read == self.started {
             self.changed = None;
             self.retry_at = None;
+            self.hold.forget();
+            self.hold_recorded = false;
             return None;
         }
         match &self.changed {
@@ -150,7 +198,9 @@ impl Engine {
         let agents = runtime.agents_in(&home).unwrap_or_default();
         let files = runtime.settings_files(&agents);
         let relevant: Relevant = Box::new(move |file, text| runtime.restart_relevant(file, text));
-        let watch = SettingsWatch::new(home, files, relevant)?;
+        let watch = SettingsWatch::new(home, files, relevant)?.narrowing(Box::new(
+            move |file, before, after| adapter(kind).settings_may_narrow(file, before, after),
+        ));
         Some((watch, signal))
     }
 
@@ -165,7 +215,40 @@ impl Engine {
             .any(|s| s.kind == SessionKind::Interactive && is_same(&s.root).unwrap_or(true)))
     }
 
-    /// `Ok(None)`: the lock is busy or someone is connected; ask later.
+    /// Records, once per wait, that a settings restart waits for `work`.
+    pub(super) fn record_held(
+        &self,
+        by: &Actor,
+        session: &SessionRecord,
+        watch: &mut SettingsWatch,
+        changed: &[HomePath],
+        work: &str,
+    ) {
+        if watch.hold_recorded {
+            return;
+        }
+        // As in `ask_restart`, never waits; tried again at the next look.
+        let Ok(Some(lock)) = self.state.try_lock() else {
+            return;
+        };
+        let intent = Intent {
+            by: by.clone(),
+            command: "service restart wait".to_owned(),
+            target: Some(format!("{} session {}", session.sandbox, session.id)),
+        };
+        let files: Vec<String> = changed.iter().map(ToString::to_string).collect();
+        if let Ok(ticket) = self.audit.begin(&lock, intent) {
+            let outcome = Outcome::ok(format!(
+                "{} changed: the restart waits for {work}",
+                files.join(", ")
+            ));
+            watch.hold_recorded = self.audit.finish(ticket, outcome).is_ok();
+        }
+    }
+
+    /// Sends the restart signal; `waited` says, for the audit log, what the
+    /// wait for running work came to. `Ok(None)`: the lock is busy or
+    /// someone is connected; ask later.
     pub(super) fn ask_restart(
         &self,
         by: &Actor,
@@ -173,6 +256,7 @@ impl Engine {
         at: ProgramAt,
         signal: Signal,
         changed: &[HomePath],
+        waited: Option<&str>,
     ) -> Result<Option<std::result::Result<(), String>>> {
         // Never waits: the wait loop would miss the program's exit.
         let Some(lock) = self.state.try_lock()? else {
@@ -198,7 +282,10 @@ impl Engine {
             Ok(Signalled::Failed(why)) | Err(why) => Err(why),
         };
         let outcome = match &sent {
-            Ok(()) => Outcome::ok(format!("{changed}: sent {}", signal.name())),
+            Ok(()) => Outcome::ok(match waited {
+                Some(waited) => format!("{changed}: sent {}, {waited}", signal.name()),
+                None => format!("{changed}: sent {}", signal.name()),
+            }),
             Err(why) => Outcome::failed(format!(
                 "{changed}, but {} was not sent: {why}",
                 signal.name()
@@ -339,6 +426,45 @@ mod tests {
         let later = t + 2 * READ_EVERY + 2 * SETTLE;
         assert_eq!(watch.settled(later), None);
         assert_eq!(watch.settled(later + 2 * SETTLE), Some(vec![rel("a")]));
+    }
+
+    /// A `.env` line taken out or changed may revoke a person or a token, so
+    /// it does not wait for running work; one added, or a change of
+    /// `config.yaml`, does.
+    #[test]
+    fn a_hermes_env_line_taken_out_does_not_wait_for_running_work() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir(home.path().join(".hermes")).unwrap();
+        let env = home.path().join(".hermes/.env");
+        std::fs::write(&env, "TELEGRAM_ALLOWED_USERS=1,2\nA=x\n").unwrap();
+        let mut watch = SettingsWatch::new(
+            home.path().to_owned(),
+            vec![rel(".hermes/.env"), rel(".hermes/config.yaml")],
+            Box::new(|_, text| text.to_owned()),
+        )
+        .unwrap()
+        .narrowing(Box::new(|file, before, after| {
+            adapter(RuntimeKind::Hermes).settings_may_narrow(file, before, after)
+        }));
+        let busy = Work::Busy(Vec::new());
+        let mut t = Instant::now();
+        let mut held = |watch: &mut SettingsWatch| {
+            t += READ_EVERY;
+            assert_eq!(watch.settled(t), None);
+            t += 2 * SETTLE;
+            assert!(watch.settled(t).is_some());
+            matches!(watch.gate(&busy, t), Gate::Hold(_))
+        };
+        std::fs::write(home.path().join(".hermes/config.yaml"), "a: 1\n").unwrap();
+        assert!(held(&mut watch));
+        std::fs::write(&env, "A=x\nB=y\nTELEGRAM_ALLOWED_USERS=1,2\n").unwrap();
+        assert!(held(&mut watch));
+        std::fs::write(&env, "TELEGRAM_ALLOWED_USERS=1\nA=x\n").unwrap();
+        assert!(!held(&mut watch));
+        std::fs::write(&env, "TELEGRAM_ALLOWED_USERS=1,2\n").unwrap();
+        assert!(!held(&mut watch));
+        std::fs::remove_file(&env).unwrap();
+        assert!(!held(&mut watch));
     }
 
     #[test]

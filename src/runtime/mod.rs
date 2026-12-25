@@ -432,6 +432,13 @@ pub trait RuntimeAdapter {
     fn restart_relevant(&self, _file: &HomePath, text: &str) -> String {
         text.to_owned()
     }
+    /// Whether `file`, a settings file, changed from `before` to `after` in a
+    /// way that may take an access away, such as a person allowed to talk to
+    /// an agent: the restart it needs then never waits for running work
+    /// (ADR 0097).
+    fn settings_may_narrow(&self, _file: &HomePath, _before: &str, _after: &str) -> bool {
+        false
+    }
     /// Whether `text`, a settings file of an agent, has it read its secrets
     /// from `secrets_file`, as [`RuntimeAdapter::agent_secrets_source`] sets
     /// up (ADR 0036).

@@ -44,4 +44,9 @@ pub struct Approval {
     pub available: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// With `state` `applying`: approved, and waiting for the sandbox's
+    /// running work before it restarts into the change; `reason` says for
+    /// what and until when. Left out otherwise.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub waiting: bool,
 }

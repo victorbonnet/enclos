@@ -312,7 +312,9 @@ fn run(cli: Cli) -> Result<u8> {
         _ => Vec::new(),
     };
     let layout = Layout::from_env()?;
-    let engine = Engine::open(layout.clone(), writes_wait(&command)).accepting_unenforced(accepted);
+    let engine = Engine::open(layout.clone(), writes_wait(&command))
+        .accepting_unenforced(accepted)
+        .restarting_now(matches!(&command, Command::Agent(args) if args.restart_now()));
     let confirm = Confirm::from_flags(cli.yes, cli.dry_run);
     match command {
         Command::Init => {

@@ -1,8 +1,8 @@
 //! An approval changes only the scope the phone saw, under the state lock.
-use super::pending::{Change, Recorded};
+use super::pending::Recorded;
 use super::{Engine, PolicyApplied};
 use crate::error::{Error, Result};
-use crate::model::{audit::Actor, plan::Confirm, sandbox::SandboxName};
+use crate::model::{audit::Actor, sandbox::SandboxName};
 use crate::net::host::{AllowEntry, HostPattern};
 use crate::policy::sha256_hex;
 use enclos_protocol::approval::{Access, AccessKind};
@@ -145,6 +145,9 @@ fn host_path() -> Vec<std::path::PathBuf> {
         })
         .unwrap_or_default()
 }
+
+/// Added to the audit outcome of a change from the phone that waits.
+pub(super) const WAITS: &str = "; it waits for running work before the sandbox restarts into it";
 
 impl Engine {
     pub fn deny_access(&self, by: &Actor, name: &SandboxName, id: &str) -> Result<()> {
@@ -372,14 +375,15 @@ impl Engine {
             return Err(refused(reason));
         }
         let view = self.policy(name)?;
-        if view.pending.is_some() {
+        // One that waits for running work takes this scope along.
+        let Some((base, _)) = self.phone_base(&view) else {
             return Err(refused(
                 "A policy change is pending. Apply or discard it on the host first.",
             ));
-        }
+        };
         let before = self.layout.read_policy(name.as_str())?;
         let current = self.checked_policy(name, &before)?;
-        if current.policy != view.snapshot.policy {
+        if current.policy != base.policy {
             return Err(refused(
                 "The policy file has unapplied edits. Review them on the host first.",
             ));
@@ -447,7 +451,7 @@ impl Engine {
                     expected.fs.write.push(target.clone());
                 }
                 format!(
-                    "{}Allow every agent in {name} to create, change or delete files at {target} and everything beneath it, hidden files and folders included (such as .git, .envrc or .vscode), which tools on the host may read and run outside the sandbox. A running sandbox restarts to apply it. Future writes in this scope need no further approval.",
+                    "{}Allow every agent in {name} to create, change or delete files at {target} and everything beneath it, hidden files and folders included (such as .git, .envrc or .vscode), which tools on the host may read and run outside the sandbox. A running sandbox restarts to apply it, once its agents' running work ends or after an hour. Future writes in this scope need no further approval.",
                     risk.map(|r| format!("Warning: {r} ")).unwrap_or_default()
                 )
             }
@@ -478,7 +482,7 @@ impl Engine {
         let revision = sha256_hex(
             format!(
                 "{}:{}:{}:{restart}",
-                view.snapshot.id,
+                base.id,
                 sha256_hex(before.as_bytes()),
                 snapshot.id
             )
@@ -508,15 +512,16 @@ impl Engine {
             by,
             "app approval",
             Some(format!("{name} {:?} {}", access.kind, access.target)),
-            |_: &Recorded| {
+            |(_, waits): &(Recorded, bool)| {
                 format!(
-                    "approved the requested policy scope: {}{}",
+                    "approved the requested policy scope: {}{}{}",
                     written.borrow(),
                     if access.private {
                         ", private addresses"
                     } else {
                         ""
-                    }
+                    },
+                    if *waits { WAITS } else { "" }
                 )
             },
             |lock| {
@@ -530,10 +535,10 @@ impl Engine {
                 let snapshot = self.checked_policy(name, &plan.after)?;
                 // The plan was made under the same lock as this write.
                 debug_assert_eq!(self.layout.read_policy(name.as_str())?, plan.before);
-                self.propose(lock, by, name, Change::edit(&plan.after, &snapshot))
+                self.propose_from_phone(lock, by, name, &plan.after, &snapshot)
             },
         )?;
-        self.restart_if_asked(by, name, Confirm::Yes, recorded)
+        self.restart_unless_waiting(by, name, recorded)
     }
 
     /// A fresh description, not an independent grant: the active snapshot

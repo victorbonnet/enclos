@@ -1399,6 +1399,124 @@ fn an_agent_added_while_the_gateway_runs_restarts_it_once_the_agent_exists() {
     assert_eq!(plan("after").len(), 3);
 }
 
+/// An agent added or imported while another agent's task runs: the task is
+/// named, waited for, and cut only with `--restart-now` (ADR 0097).
+#[test]
+fn an_agent_added_while_a_task_runs_waits_for_it() {
+    use crate::runtime::ServiceName;
+    use crate::service::fake::FakeServices;
+
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let fake = std::rc::Rc::new(FakeServices::default());
+    let mut lab = Lab::with_services(Some(Box::new(std::rc::Rc::clone(&fake))));
+    assert!(done(lab.install(INSTALLS, Confirm::Yes).unwrap()).installed);
+    let gateway = lab
+        .engine
+        .label(&lab.name, Unit::Runtime(ServiceName::new("gateway")))
+        .unwrap();
+    fake.seed(gateway.as_str());
+    let archive = lab._dir.path().join("main.tar.gz");
+    std::fs::write(&archive, b"an export").unwrap();
+    let work = super::idle::AtWork::on(&lab.engine, "home/engineer", "t_1");
+    let tracked = |lab: &Lab| lab.engine.agents(&lab.name).unwrap().len();
+
+    let add = |lab: &Lab, a: &str, confirm| {
+        lab.engine
+            .add_agent(&alice(), &lab.name, agent(a), confirm)
+            .map(done)
+    };
+    let err = add(&lab, "scout", Confirm::Ask).unwrap_err();
+    assert!(matches!(err, Error::NeedsConfirmation { .. }), "{err}");
+    let err = err.to_string();
+    assert!(
+        err.contains("after waiting up to 30 minutes")
+            && err.contains("home/engineer (task t_1)")
+            && err.contains("--restart-now"),
+        "{err}"
+    );
+
+    // The bound: nothing was changed, and the task was not cut.
+    lab.engine.wait_for_work_up_to(Duration::from_millis(50));
+    let audit = lab.audit();
+    for err in [
+        add(&lab, "scout", Confirm::Yes).unwrap_err(),
+        lab.engine
+            .import_agent(&alice(), &lab.name, agent("main"), &archive, Confirm::Yes)
+            .map(done)
+            .unwrap_err(),
+    ] {
+        let err = err.to_string();
+        assert!(
+            err.contains("still has running work: home/engineer (task t_1)"),
+            "{err}"
+        );
+    }
+    assert_eq!(lab.audit(), audit);
+    assert_eq!(tracked(&lab), 0);
+    assert!(fake.stopped.borrow().is_empty());
+
+    // The task ends within the wait: the agent is added after it.
+    lab.engine.wait_for_work_up_to(Duration::from_secs(30));
+    let ending = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        work.ends();
+        work
+    });
+    add(&lab, "scout", Confirm::Yes).unwrap();
+    let work = ending.join().unwrap();
+    assert_eq!(fake.stopped.borrow().len(), 1);
+
+    // `--restart-now` waits for nothing.
+    drop(work);
+    let _work = super::idle::AtWork::on(&lab.engine, "home/engineer", "t_2");
+    lab.engine.on_work = crate::engine::idle::OnWork::Cut;
+    let err = add(&lab, "late", Confirm::Ask).unwrap_err().to_string();
+    assert!(err.contains("cuts its running work"), "{err}");
+    add(&lab, "late", Confirm::Yes).unwrap();
+    assert_eq!(fake.stopped.borrow().len(), 2);
+}
+
+/// A task that starts while the runtime makes the agent is not cut either:
+/// the agent stays added, and the error says how to restart.
+#[test]
+fn a_task_started_while_an_agent_is_made_is_not_cut() {
+    use crate::runtime::ServiceName;
+    use crate::service::fake::FakeServices;
+
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let fake = std::rc::Rc::new(FakeServices::default());
+    let mut lab = Lab::with_services(Some(Box::new(std::rc::Rc::clone(&fake))));
+    assert!(done(lab.install(INSTALLS, Confirm::Yes).unwrap()).installed);
+    let gateway = lab
+        .engine
+        .label(&lab.name, Unit::Runtime(ServiceName::new("gateway")))
+        .unwrap();
+    fake.seed(gateway.as_str());
+    lab.engine.wait_for_work_up_to(Duration::ZERO);
+    let restart = lab.engine.plan_restart(&lab.name).unwrap();
+    let _work = super::idle::AtWork::on(&lab.engine, "home/engineer", "t_1");
+    let err = lab
+        .engine
+        .restart_for(
+            &alice(),
+            &lab.name,
+            &agent("scout"),
+            restart,
+            "adding",
+            std::time::Instant::now(),
+        )
+        .unwrap_err();
+    assert!(matches!(err, Error::FailedAfter { .. }), "{err}");
+    let err = err.to_string();
+    assert!(
+        err.contains("task t_1")
+            && err.contains("`enclos sandbox restart home`")
+            && err.contains("after adding agent home/scout"),
+        "{err}"
+    );
+    assert!(fake.stopped.borrow().is_empty());
+}
+
 #[test]
 fn an_agent_imported_while_the_gateway_runs_restarts_it() {
     use crate::runtime::ServiceName;
@@ -2407,6 +2525,7 @@ fn a_restart_is_not_sent_while_a_session_is_recorded_under_the_lock() {
             crate::engine::restart::ProgramAt::Root,
             crate::runtime::Signal::Usr1,
             &env,
+            None,
         )
         .unwrap();
     assert_eq!(asked, None);
@@ -2424,6 +2543,7 @@ fn a_restart_is_not_sent_while_a_session_is_recorded_under_the_lock() {
                 crate::engine::restart::ProgramAt::Root,
                 crate::runtime::Signal::Usr1,
                 &env,
+                None,
             )
             .unwrap()
     });
@@ -2485,6 +2605,7 @@ fn an_exec_session_does_not_hold_back_a_settings_restart() {
                 crate::engine::restart::ProgramAt::Root,
                 crate::runtime::Signal::Usr1,
                 &env,
+                None,
             )
             .unwrap()
     });
@@ -2560,6 +2681,49 @@ fn a_settings_restart_waits_until_no_one_is_connected() {
     assert!(returned > left, "restarted while someone was connected");
     assert_eq!(end.exit, 75, "{end:?}");
     assert!(end.restarting, "{end:?}");
+}
+
+/// A task running in the gateway holds a settings restart back until it
+/// ends (ADR 0097), and the audit log says both.
+#[test]
+fn a_settings_restart_waits_until_the_running_task_ends() {
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let lab = Lab::new();
+    assert!(done(lab.install(RESTARTS, Confirm::Yes).unwrap()).installed);
+    let work = super::idle::AtWork::on(&lab.engine, "home/engineer", "t_1");
+    let home = lab.home.clone();
+    let edit = std::thread::spawn(move || {
+        let start = std::time::Instant::now();
+        while !home.join("gateway-up").exists() {
+            assert!(start.elapsed() < Duration::from_secs(30), "no gateway");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        std::fs::write(home.join(".hermes/config.yaml"), "terminal:\n  a: b\n").unwrap();
+        std::thread::sleep(Duration::from_secs(12));
+        work.ends();
+        (work, std::time::Instant::now())
+    });
+    let ended = std::sync::atomic::AtomicBool::new(false);
+    let end = lab
+        .engine
+        .launch_until(&alice(), &lab.name, "gateway", &ended)
+        .unwrap();
+    let returned = std::time::Instant::now();
+    let (_work, finished) = edit.join().unwrap();
+    assert!(returned > finished, "restarted while the task ran");
+    assert_eq!(end.exit, 75, "{end:?}");
+    assert!(
+        lab.summary("service restart wait")
+            .contains("waits for running work: home/engineer (task t_1)"),
+        "{}",
+        lab.audit()
+    );
+    assert!(
+        lab.summary("service restart")
+            .contains("sent USR1, after waiting"),
+        "{}",
+        lab.audit()
+    );
 }
 
 /// A runtime whose gateway records whether it was launched in enclos's

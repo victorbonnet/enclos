@@ -1,9 +1,10 @@
 //! Approval requests cross the trust boundary as data. Only the host's person decides.
 use super::*;
 use crate::bridge::store::ApprovalHistory;
+use crate::engine::{AccessStands, Engine, WaitEnd};
 use crate::model::net::DeniedDestination;
+use crate::model::sandbox::SandboxName;
 use crate::proxy::decide::Destination;
-use crate::{engine::Engine, model::sandbox::SandboxName};
 use enclos_protocol::approval::{Access, AccessKind, Approval};
 use std::collections::HashMap;
 
@@ -263,6 +264,22 @@ fn preview(engine: &Engine, a: &mut Approval) {
     }
 }
 
+/// Shows `a` as approved and waiting, when that is where it stands.
+fn wait_for_work(
+    engine: &Engine,
+    name: &SandboxName,
+    a: &mut Approval,
+    stands: Option<AccessStands>,
+) {
+    if let Some(AccessStands::Waits(waiting)) = stands {
+        a.waiting = true;
+        a.reason = Some(crate::engine::waiting_reason(
+            &engine.work_now(name),
+            &waiting,
+        ));
+    }
+}
+
 impl Hub {
     pub(super) fn request_access(
         &self,
@@ -454,6 +471,7 @@ impl Hub {
             revision: String::new(),
             available: false,
             reason: None,
+            waiting: false,
         };
         preview(&engine, &mut a);
         let stored = if reopen {
@@ -635,11 +653,15 @@ impl Hub {
             }
             a = read()?;
         }
-        let state = a.state.clone();
+        let (state, waiting) = (a.state.clone(), a.waiting);
         self.deliver(person, ToDevice::Approval(a));
         self.publish_open_items(store, person);
         match state.as_str() {
             "closed" => Ok(()),
+            "applying" if waiting => Err(
+                "This request is already approved and waits for running work to end. To take it back, remove its entry from the sandbox's policy."
+                    .into(),
+            ),
             "applying" => Err(
                 "This request is already being decided. Wait for the result before closing it."
                     .into(),
@@ -726,6 +748,10 @@ impl Hub {
                 self.publish_open_items(store, person);
                 return Err("The policy changed or this scope cannot be approved. Review the request's current details.".into());
             }
+            // Kept with its exact scope, by which a bridge that stops during
+            // the decision tells, once it starts again, what became of it. A
+            // request another device took meanwhile is refused just below.
+            store.refresh_approval(&a).map_err(|e| e.to_string())?;
         }
         if !store.claim_approval(id).map_err(|e| e.to_string())? {
             return Err("This request is already being decided on another device.".into());
@@ -759,7 +785,15 @@ impl Hub {
             engine.deny_access(&by, &name, id)
         };
         let made = result.is_ok();
+        // Approved, and in force only once running work ends (ADR 0097).
+        let stands = match (&result, approve) {
+            (Ok(()), true) => engine.access_stands(&name, &a.access, &a.scope).ok(),
+            _ => None,
+        };
         match result {
+            Ok(()) if matches!(stands, Some(AccessStands::Waits(_))) => {
+                wait_for_work(&engine, &name, &mut a, stands);
+            }
             Ok(()) => {
                 a.state = if approve { "approved" } else { "denied" }.into();
                 a.reason = None;
@@ -795,6 +829,92 @@ impl Hub {
         self.publish_open_items(store, person);
         // Knowledge is the active policy, never a speculative grant from a button press.
         self.refresh_access_context(&a.sandbox);
+        Ok(())
+    }
+
+    /// Decisions the bridge was making when it stopped. An approval the host
+    /// holds back for running work goes on waiting, and one it put in force
+    /// is approved; the rest is marked failed for review, never replayed.
+    pub(super) fn recover_decisions(&self, store: &Store) -> Result<(), String> {
+        let engine = self.engine(crate::state::Wait::Background);
+        for mut a in store.approvals().map_err(|e| e.to_string())? {
+            if a.state != "applying" || a.waiting {
+                continue;
+            }
+            let Ok(name) = a.sandbox.parse::<SandboxName>() else {
+                continue;
+            };
+            match engine.access_stands(&name, &a.access, &a.scope) {
+                Ok(AccessStands::InForce) => a.state = "approved".into(),
+                Ok(stands @ AccessStands::Waits(_)) => {
+                    wait_for_work(&engine, &name, &mut a, Some(stands));
+                }
+                Ok(AccessStands::Neither) | Err(_) => continue,
+            }
+            store.put_approval(&a).map_err(|e| e.to_string())?;
+        }
+        store.recover_approvals().map_err(|e| e.to_string())
+    }
+
+    /// Applies the policy changes whose wait for running work is over (ADR
+    /// 0097), and tells the person what became of each. From one thread, so
+    /// that a sandbox is never restarted twice for one change.
+    pub(super) fn apply_waiting_policies(self: &Arc<Self>, store: &Store) -> Result<(), String> {
+        let engine = self.engine(crate::state::Wait::Background);
+        let mut failures = HashMap::new();
+        let names = engine
+            .sandboxes_with_waiting_policy()
+            .map_err(|e| e.to_string())?;
+        for name in names {
+            // One sandbox that fails does not stop the others.
+            match engine.apply_waiting_policy(&name) {
+                Ok(None) => continue,
+                Ok(Some(WaitEnd::Applied | WaitEnd::Overtaken)) => {}
+                Ok(Some(WaitEnd::Failed(why))) => {
+                    eprintln!("enclos app: the waiting policy of {name} was not applied: {why}");
+                    failures.insert(name.to_string(), why);
+                }
+                Err(e) => {
+                    eprintln!("enclos app: the waiting policy of {name}: {e}");
+                    continue;
+                }
+            }
+            self.refresh_access_context(name.as_str());
+            if let Ok(Some(person)) = store.host_person()
+                && let Ok(state) = self.managed_policy(store, &name)
+            {
+                self.deliver_fitting(&person, ToDevice::SandboxPolicy(state));
+            }
+        }
+        // Every request, as the host may have settled the change itself.
+        for mut a in store.approvals().map_err(|e| e.to_string())? {
+            let (true, "applying", Ok(name)) = (
+                a.waiting,
+                a.state.as_str(),
+                a.sandbox.parse::<SandboxName>(),
+            ) else {
+                continue;
+            };
+            match engine.access_stands(&name, &a.access, &a.scope) {
+                Ok(AccessStands::InForce) => {
+                    a.state = "approved".into();
+                    a.reason = None;
+                }
+                Ok(AccessStands::Neither) => {
+                    a.state = "failed".into();
+                    a.reason = Some(match failures.get(&a.sandbox) {
+                        Some(why) => format!(
+                            "{why}. Review the active and pending policy on the host before retrying."
+                        ),
+                        None => "This approval no longer waits: the policy change was discarded or replaced before it took effect. Review the policy before retrying.".into(),
+                    });
+                }
+                Ok(AccessStands::Waits(_)) | Err(_) => continue,
+            }
+            a.waiting = false;
+            store.put_approval(&a).map_err(|e| e.to_string())?;
+            self.notify_approval(store, a);
+        }
         Ok(())
     }
 

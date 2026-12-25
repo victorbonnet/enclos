@@ -1522,13 +1522,15 @@ impl Restart {
 
     /// The confirmation `agent add` asks for while it would restart a
     /// service, `adding` naming what it does; `Ok` when it restarts none.
-    pub(super) fn confirm(&self, adding: &str) -> Result<()> {
+    /// `running` says what the restart does with running work, when any.
+    pub(super) fn confirm(&self, adding: &str, running: Option<&str>) -> Result<()> {
         if self.installed.is_empty() {
             return Ok(());
         }
+        let running = running.map(|r| format!(" {r},")).unwrap_or_default();
         Err(Error::NeedsConfirmation {
             what: format!(
-                "{adding}, which restarts the sandbox's service {} and so ends a chat in progress,",
+                "{adding}, which restarts the sandbox's service {} and so ends a chat in progress,{running}",
                 self.installed
                     .iter()
                     .map(|(u, _)| u.as_str())

@@ -16,6 +16,7 @@ mod dashboard;
 mod doctor;
 mod history;
 mod holder;
+mod idle;
 mod import;
 mod launch;
 mod listener;
@@ -47,6 +48,7 @@ mod status;
 pub(crate) mod tests;
 mod unenforced;
 mod usage;
+mod waiting;
 
 pub use crate::runtime::settings::{Held, SettingsFinding};
 pub use agent_rm::{AgentRemoved, FilesKept, Leftover};
@@ -62,6 +64,7 @@ pub use doctor::{
     NextSession, RanFile, Running, SandboxCheck, Sandboxes, Written,
 };
 pub use history::{PolicyDiff, PolicyHistory, Side};
+pub use idle::{AtWork, Work};
 pub use import::{Archive, LeftCopy};
 pub use listener::ServiceWait;
 pub use pause::{
@@ -102,6 +105,8 @@ pub use usage::{
     AgentRecords, AgentUsage, ChatUsage, Cost, CostKind, HourUsage, ModelUsage, PricesRead,
     REPORT_FORMAT, SandboxUsage, Tokens, Total, UsageView,
 };
+
+pub use waiting::{AccessStands, WaitEnd, WaitingPolicy, waiting_reason};
 
 #[cfg(test)]
 pub(crate) fn read_usage_fixture(
@@ -157,6 +162,8 @@ pub struct Engine {
     /// The fields this command accepts running not enforced where the host
     /// does not enforce them (`--accept-unenforced`, ADR 0038).
     accepting: Vec<crate::model::unenforced::UnenforcedField>,
+    /// What a command that restarts a runtime does with its running work.
+    on_work: idle::OnWork,
     /// For a test, a barrier `runtime update` calls at each of its steps
     /// ([`runtime::UpdateAt`]), where the test runs another command of the
     /// same sandbox in between, on this thread.
@@ -315,6 +322,7 @@ impl Engine {
             downloader: Box::new(Curl),
             scopes: None,
             accepting: Vec::new(),
+            on_work: idle::OnWork::default(),
             secrets: Box::new(crate::secrets::Unavailable {
                 why: "this engine has no secret store".to_owned(),
             }),

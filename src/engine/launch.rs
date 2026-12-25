@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 
 use super::Engine;
+use super::idle::Gate;
 use super::service::PROXY_WAIT;
 use super::session::SessionEnd;
 use super::start::{Started, Starting};
@@ -219,7 +220,23 @@ impl Engine {
             };
             let files: Vec<String> = changed.iter().map(ToString::to_string).collect();
             let files = files.join(", ");
-            let why = match self.ask_restart(by, &session, program_at, *signal, &changed) {
+            // Running work first (ADR 0097), then whoever is connected.
+            let waited = match settings.gate(&self.work_now(name), Instant::now()) {
+                Gate::Restart(waited) => waited,
+                Gate::Hold(work) => {
+                    self.record_held(by, &session, settings, &changed, &work);
+                    return;
+                }
+            };
+            let asked = self.ask_restart(
+                by,
+                &session,
+                program_at,
+                *signal,
+                &changed,
+                waited.as_deref(),
+            );
+            let why = match asked {
                 Ok(None) => return,
                 Ok(Some(Ok(()))) => {
                     restarting = true;

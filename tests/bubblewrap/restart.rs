@@ -51,7 +51,10 @@ fn on_a_runner_a_settings_change_signals_the_runtimes_own_program() {
     );
     assert_eq!(
         said("service restart"),
-        ["~/.hermes/.env changed: sent USR1"]
+        // This host has no app bridge, so nothing says what runs (ADR 0097).
+        [
+            "~/.hermes/.env changed: sent USR1, running work not known, as this host has no app bridge to report it"
+        ]
     );
     let ends = said("service end");
     assert!(

@@ -321,7 +321,15 @@ impl Engine {
             }));
         }
         if confirm == Confirm::Ask {
-            restart.confirm(&format!("adding agent {name}/{agent}"))?;
+            restart.confirm(
+                &format!("adding agent {name}/{agent}"),
+                self.work_on_restart(name).as_deref(),
+            )?;
+        }
+        // Before anything changes, so that giving up leaves nothing behind.
+        let deadline = self.work_deadline();
+        if !restart.is_empty() {
+            self.wait_for_work(name, deadline)?;
         }
         let paused = if pause_before {
             Some(self.pause_runtime(by, name, &format!("for agent add {name}/{agent}"))?)
@@ -403,7 +411,7 @@ impl Engine {
                     done: format!("adding agent {name}/{agent}"),
                 })?;
         } else {
-            self.restart_for(by, name, &agent, restart, "adding")?;
+            self.restart_for(by, name, &agent, restart, "adding", deadline)?;
         }
         Ok(Planned::Done(AgentAdded {
             agent: record,
@@ -500,7 +508,8 @@ impl Engine {
     }
 
     /// Restarts the runtime's services `restart` names once `agent` is
-    /// recorded, `adding` saying how it came: when they cannot start again,
+    /// recorded and its running work ended, which it waits for until
+    /// `deadline`, `adding` saying how it came: when they cannot start again,
     /// the agent stays added and the error says how to start them.
     pub(super) fn restart_for(
         &self,
@@ -509,12 +518,25 @@ impl Engine {
         agent: &AgentName,
         restart: Restart,
         adding: &str,
+        deadline: std::time::Instant,
     ) -> Result<()> {
+        let after = |error| Error::FailedAfter {
+            error: Box::new(error),
+            done: format!("{adding} agent {name}/{agent}"),
+        };
+        // Again, as a task may have started while the runtime made the agent.
+        if !restart.is_empty() {
+            self.wait_for_work(name, deadline)
+                .map_err(|error| Error::WithContext {
+                    what: format!(
+                        "{error}, so it was not restarted and may not serve the new agent yet. `enclos sandbox restart {name}` restarts it"
+                    ),
+                    error: Box::new(error),
+                })
+                .map_err(after)?;
+        }
         self.restart_runtime(by, name, restart, &format!("for agent add {name}/{agent}"))
-            .map_err(|error| Error::FailedAfter {
-                error: Box::new(error),
-                done: format!("{adding} agent {name}/{agent}"),
-            })
+            .map_err(after)
     }
 
     /// A command named `agent` on the sandbox's PATH, if there is one: the

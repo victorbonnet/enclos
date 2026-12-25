@@ -181,7 +181,15 @@ impl Engine {
             }));
         }
         if confirm == Confirm::Ask {
-            restart.confirm(&format!("importing agent {name}/{agent}"))?;
+            restart.confirm(
+                &format!("importing agent {name}/{agent}"),
+                self.work_on_restart(name).as_deref(),
+            )?;
+        }
+        // Before anything changes, as for `agent add`.
+        let deadline = self.work_deadline();
+        if !restart.is_empty() {
+            self.wait_for_work(name, deadline)?;
         }
         // Staging is audited on its own, so the archive and its hash are in
         // the audit log before the runtime runs, whatever happens after.
@@ -294,7 +302,7 @@ impl Engine {
                 _ => e,
             })?;
         if portable.is_none() {
-            self.restart_for(by, name, &agent, restart, "importing")?;
+            self.restart_for(by, name, &agent, restart, "importing", deadline)?;
         }
         Ok(Planned::Done(AgentAdded {
             agent: record,

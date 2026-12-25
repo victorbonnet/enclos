@@ -180,6 +180,31 @@ impl Store {
         }
         Ok(out)
     }
+
+    /// The titles of `sandbox`'s tasks that have not ended, by id, read as
+    /// [`Store::read_activity`] reads: to name running work to the person.
+    pub(crate) fn read_task_titles(
+        path: &Path,
+        sandbox: &str,
+    ) -> rusqlite::Result<HashMap<String, String>> {
+        let db = rusqlite::Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        let mut query =
+            db.prepare("SELECT id, body FROM tasks WHERE sandbox = ?1 AND ended IS NULL")?;
+        let rows = query.query_map([sandbox], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let (id, body) = row?;
+            if let Ok(task) = serde_json::from_str::<Task>(&body) {
+                out.insert(id, task.title);
+            }
+        }
+        Ok(out)
+    }
 }
 
 /// The file a running bridge holds a shared lock on, beside its database
@@ -202,6 +227,8 @@ pub fn hold_live(store: &Path) -> Option<std::fs::File> {
         .open(&path)
         .and_then(|file| {
             file.try_lock_shared().map_err(std::io::Error::from)?;
+            // When this bridge started ([`bridge_started_within`]).
+            file.set_modified(std::time::SystemTime::now())?;
             Ok(file)
         });
     match taken {
@@ -229,6 +256,14 @@ pub fn bridge_runs(store: &Path) -> std::io::Result<bool> {
         Err(std::fs::TryLockError::WouldBlock) => Ok(true),
         Err(std::fs::TryLockError::Error(e)) => Err(e),
     }
+}
+
+/// Whether the bridge that runs took its lock less than `time` ago: it
+/// forgot every agent's activity then, and may not have heard them yet.
+pub fn bridge_started_within(store: &Path, time: std::time::Duration) -> std::io::Result<bool> {
+    let started = std::fs::metadata(live_path(store))?.modified()?;
+    // A start in the future is a clock set back since: not recent.
+    Ok(started.elapsed().is_ok_and(|since| since < time))
 }
 
 /// Drops the tasks that ended more than 3 days ago.

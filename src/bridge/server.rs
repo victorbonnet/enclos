@@ -3197,6 +3197,21 @@ pub fn serve(
             }
         });
     }
+    // Policy changes that wait for running work (ADR 0097): on a thread of
+    // their own, as a restart takes a while.
+    {
+        let hub = Arc::clone(&hub);
+        std::thread::spawn(move || {
+            loop {
+                if let Ok(store) = hub.store()
+                    && let Err(e) = hub.apply_waiting_policies(&store)
+                {
+                    eprintln!("enclos app: waiting policy changes: {e}");
+                }
+                std::thread::sleep(Duration::from_secs(3));
+            }
+        });
+    }
     serve_on(listener, hub, RETRY);
     Ok(())
 }
@@ -3278,7 +3293,9 @@ fn serve_on(listener: TcpListener, hub: Arc<Hub>, retry: Duration) {
         });
     }
     if let Ok(store) = hub.store() {
-        let _ = store.recover_approvals();
+        if let Err(e) = hub.recover_decisions(&store) {
+            eprintln!("enclos app approvals: {e}");
+        }
         let _ = hub.dismiss_probe_requests(&store);
     }
     {

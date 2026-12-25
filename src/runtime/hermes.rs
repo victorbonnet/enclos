@@ -90,6 +90,9 @@ const GATEWAY: ServiceName = ServiceName::new("gateway");
 /// command asks for confirmation, so a change to them needs no restart:
 /// what Always in a command confirmation writes.
 const READ_FOR_EACH_COMMAND: &[&str] = &["destructive_slash_confirm", "mcp_reload_confirm"];
+/// The `agent` settings Hermes reads from `config.yaml` again for each new
+/// conversation, so a change to them needs no restart (issue #339).
+const READ_FOR_EACH_CONVERSATION: &[&str] = &["run_budget_seconds"];
 /// How long Hermes's `clarify` waits for the person's answer before the
 /// agent goes on without one. Hermes's own default (90 s on main of
 /// 2026-11-10, `tools/clarify_gateway.py`, `resolve_clarify_timeout`) frees
@@ -672,7 +675,42 @@ impl RuntimeAdapter for Hermes {
         // `_read_user_config` reads from disk before each confirmed command
         // (`gateway/run_busy.py`, `gateway/slash_commands.py`): what its
         // Always writes.
-        facts::without_nested(&rest, "approvals", READ_FOR_EACH_COMMAND).unwrap_or(rest)
+        let rest = facts::without_nested(&rest, "approvals", READ_FOR_EACH_COMMAND).unwrap_or(rest);
+        // Nor does an agent's run budget: Hermes fixes it when it makes a
+        // conversation, from the `config.yaml` on disk then, and every run
+        // of a board task makes one (`gateway/session_kanban.py` through
+        // `_load_gateway_config`, `gateway/session_policy.py`). A chat whose
+        // agent Hermes keeps in memory stays on the earlier budget until
+        // Hermes makes that agent again.
+        facts::without_nested(&rest, "agent", READ_FOR_EACH_CONVERSATION).unwrap_or(rest)
+    }
+
+    fn settings_may_narrow(&self, file: &HomePath, before: &str, after: &str) -> bool {
+        // `.env` holds tokens and who may talk to a bot
+        // (`TELEGRAM_ALLOWED_USERS`): any line of it taken out or changed
+        // may revoke one, and a line only added does not.
+        if file.as_path().file_name() != Some(std::ffi::OsStr::new(".env")) {
+            return false;
+        }
+        let lines = |text: &'_ str| -> Vec<String> {
+            text.lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                .map(str::to_owned)
+                .collect()
+        };
+        let (before, after) = (lines(before), lines(after));
+        // The last of two lines for one name wins, so one added for a name
+        // that was there changes it.
+        let name = |line: &str| {
+            let line = line.strip_prefix("export ").unwrap_or(line);
+            line.split('=').next().unwrap_or("").trim().to_owned()
+        };
+        let names: Vec<String> = before.iter().map(|l| name(l)).collect();
+        before.iter().any(|line| !after.contains(line))
+            || after
+                .iter()
+                .any(|line| !before.contains(line) && names.contains(&name(line)))
     }
 
     fn reads_agent_secrets(&self, text: &str, secrets_file: &Path) -> bool {
@@ -1061,6 +1099,30 @@ mod tests {
         // A flow mapping is compared as before.
         let flow = "approvals: {destructive_slash_confirm: false}\nterminal:\n  backend: local\n";
         assert_ne!(relevant(bare), relevant(flow));
+    }
+
+    #[test]
+    fn a_change_of_an_agents_run_budget_alone_does_not_restart_the_gateway() {
+        let config = at(".hermes/profiles/main/config.yaml");
+        let relevant = |text: &str| Hermes.restart_relevant(&config, text);
+        let before = "model:\n  default: model-1\nagent:\n  max_turns: 90\n  run_budget_seconds: 1200\nterminal:\n  backend: local\n";
+        assert_eq!(relevant(before), relevant(&before.replace("1200", "3600")));
+        // Set for the first time, in a block it has or one it adds.
+        let without = before.replace("  run_budget_seconds: 1200\n", "");
+        assert_eq!(relevant(&without), relevant(before));
+        let bare = "terminal:\n  backend: local\n";
+        let added = "terminal:\n  backend: local\nagent:\n  run_budget_seconds: 3600\n";
+        assert_eq!(relevant(bare), relevant(added));
+        // Any other setting of the block still restarts it, alone or with it.
+        assert_ne!(relevant(before), relevant(&before.replace("90", "60")));
+        let both = before.replace("1200", "3600").replace("90", "60");
+        assert_ne!(relevant(before), relevant(&both));
+        // The same key in another block says nothing of an agent's budget.
+        let other = "terminal:\n  run_budget_seconds: 1\n";
+        assert_ne!(relevant(other), relevant(&other.replace("1\n", "2\n")));
+        // A value the reader does not follow is compared whole.
+        let flow = "agent: {run_budget_seconds: 1200}\n";
+        assert_ne!(relevant(flow), relevant(&flow.replace("1200", "3600")));
     }
 
     /// An agent reads its own secrets file through its own

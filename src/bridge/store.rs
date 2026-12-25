@@ -31,7 +31,9 @@ pub use question_store::{
     MAX_PENDING_APPROVALS_PER_AGENT, MAX_PENDING_APPROVALS_PER_CONVERSATION, MAX_PENDING_PER_AGENT,
     MAX_PENDING_PER_CONVERSATION, QuestionChange, QuestionStoreError, Settlement, StoredQuestion,
 };
-pub use task_store::{TaskChanges, TaskKey, bridge_runs, hold_live, live_path};
+pub use task_store::{
+    TaskChanges, TaskKey, bridge_runs, bridge_started_within, hold_live, live_path,
+};
 
 use enclos_protocol::voice::VoiceConversation;
 
@@ -1352,7 +1354,7 @@ impl Store {
     }
     pub fn recover_approvals(&self) -> rusqlite::Result<()> {
         for mut a in self.approvals()? {
-            if a.state == "applying" {
+            if a.state == "applying" && !a.waiting {
                 a.state = "failed".into();
                 a.reason = Some("The bridge stopped during this decision. Review the active policy on the host; the action was not replayed.".into());
                 self.put_approval(&a)?;
@@ -3674,6 +3676,7 @@ mod tests {
             revision: "revision".into(),
             available: true,
             reason: None,
+            waiting: false,
         }
     }
 
