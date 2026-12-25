@@ -66,6 +66,10 @@ const FROM_BRIDGE: &[(&str, &str)] = &[
         "message_in_spoken_text",
         include_str!("fixtures/plugin/from_bridge_message_in_spoken_text.json"),
     ),
+    (
+        "ping",
+        include_str!("fixtures/plugin/from_bridge_ping.json"),
+    ),
 ];
 
 const FROM_PLUGIN: &[(&str, &str)] = &[
@@ -168,6 +172,10 @@ const FROM_PLUGIN: &[(&str, &str)] = &[
     (
         "message_heard",
         include_str!("fixtures/plugin/from_plugin_message_heard.json"),
+    ),
+    (
+        "pong",
+        include_str!("fixtures/plugin/from_plugin_pong.json"),
     ),
 ];
 

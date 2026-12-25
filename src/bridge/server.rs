@@ -266,15 +266,40 @@ struct PluginOut {
     writer: PluginWriter,
     /// The pending messages given to it already.
     sent: HashSet<String>,
+    files: FileWindow,
+}
+
+// A ping must fit behind the files already on the wire, even when the
+// plugin is still handling an earlier message from another conversation.
+enum FileWindow {
+    Unlimited,
+    Ready,
+    Waiting(String),
+}
+
+impl PluginOut {
+    fn new(writer: PluginWriter, capabilities: &[Capability]) -> Self {
+        Self {
+            writer,
+            sent: HashSet::new(),
+            files: if capabilities.contains(&Capability::Ping) {
+                FileWindow::Ready
+            } else {
+                FileWindow::Unlimited
+            },
+        }
+    }
 }
 
 /// The capabilities the bridge knows of: one it does not (`notify`, from
-/// an older plugin) is not shown to devices as `unknown`.
+/// an older plugin) is not shown to devices as `unknown`, nor is one that
+/// is between the bridge and the plugin alone.
 fn known(capabilities: Vec<Capability>) -> Vec<Capability> {
     let files = capabilities.contains(&Capability::IncomingFiles);
     capabilities
         .into_iter()
-        .filter(|c| *c != Capability::Unknown && (*c != Capability::IncomingImages || files))
+        .filter(|c| !matches!(c, Capability::Unknown | Capability::Ping))
+        .filter(|c| *c != Capability::IncomingImages || files)
         .collect()
 }
 
@@ -1623,16 +1648,14 @@ impl Hub {
                     format!("{agent}'s app channel changed while it was being opened").into(),
                 );
             }
+            let out = PluginOut::new(writer, &hello.capabilities);
             plugins.insert(
                 agent.to_owned(),
                 Plugin {
                     endpoint: Some(endpoint.clone()),
                     capabilities: known(hello.capabilities),
                     generation,
-                    out: Arc::new(Mutex::new(PluginOut {
-                        writer,
-                        sent: HashSet::new(),
-                    })),
+                    out: Arc::new(Mutex::new(out)),
                     closer,
                 },
             );
@@ -2623,6 +2646,14 @@ impl Hub {
         };
         let host = store.host_person().map_err(|e| e.to_string())?;
         let mut plugin = out.lock().unwrap_or_else(crate::bridge::poisoned);
+        // The pending list predates the output lock. Another forward may
+        // have sent a file since then. Check its durable settlement under
+        // the lock, so neither a stale list nor an unrelated ack frees it.
+        if let FileWindow::Waiting(id) = &plugin.files
+            && !store.is_pending(id).map_err(|e| e.to_string())?
+        {
+            plugin.files = FileWindow::Ready;
+        }
         let mut blocked = HashSet::new();
         for message in pending {
             if blocked.contains(&message.conversation) {
@@ -2687,6 +2718,9 @@ impl Hub {
             };
             if !files.is_empty() {
                 blocked.insert(message.conversation.clone());
+                if matches!(plugin.files, FileWindow::Waiting(_)) {
+                    continue;
+                }
             }
             let from_host = host.as_deref() == Some(message.person.as_str());
             // A message with files is never signed: the signature covers its
@@ -2714,6 +2748,7 @@ impl Hub {
                 spoken,
             };
             let id = MessageId::new(message.id.clone()).map_err(|e| e.to_string())?;
+            let sending_files = !files.is_empty();
             if let Err(e) = incoming::send_with_files(&mut plugin.writer, &id, body, files) {
                 // Ended: the next try opens a new one
                 plugin.writer.shutdown();
@@ -2723,6 +2758,9 @@ impl Hub {
                     plugins.remove(agent);
                 }
                 return Err(e.into());
+            }
+            if sending_files && matches!(plugin.files, FileWindow::Ready) {
+                plugin.files = FileWindow::Waiting(message.id.clone());
             }
             plugin.sent.insert(message.id);
         }

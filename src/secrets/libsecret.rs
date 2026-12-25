@@ -24,7 +24,7 @@ use std::time::Duration;
 use zeroize::Zeroizing;
 
 use super::tool::{run, run_for, stderr};
-use super::{Prober, SecretError, SecretStore};
+use super::{Barrier, Prober, SecretError, SecretStore, Unreadable};
 use crate::model::secret::{SecretRef, SecretValue, StoreName};
 
 const SECRET_TOOL: &str = "/usr/bin/secret-tool";
@@ -308,15 +308,21 @@ impl SecretStore for Libsecret {
             .collect()
     }
 
-    fn readable(&self) -> Result<(), SecretError> {
-        let fail = |why: String| SecretError {
-            what: format!("the Secret Service cannot be read without asking: {why}"),
-            untouched: true,
+    fn readable(&self) -> Result<(), Unreadable> {
+        let fail = |why: Barrier, said: String| Unreadable {
+            what: format!("the Secret Service cannot be read without asking: {said}"),
+            why,
         };
         match self.locked() {
             Ok(false) => Ok(()),
-            Ok(true) => Err(fail("its default collection is locked".to_owned())),
-            Err(e) => Err(fail(format!("cannot tell whether it is locked ({e})"))),
+            Ok(true) => Err(fail(
+                Barrier::Locked,
+                "its default collection is locked".to_owned(),
+            )),
+            Err(e) => Err(fail(
+                Barrier::Unknown,
+                format!("cannot tell whether it is locked ({e})"),
+            )),
         }
     }
 }
@@ -674,7 +680,7 @@ esac"#,
         };
         assert!(Stub::new("", &reply("false")).store.readable().is_ok());
         let err = Stub::new("", &reply("true")).store.readable().unwrap_err();
-        assert!(err.untouched, "{err}");
+        assert_eq!(err.why, Barrier::Locked, "{err}");
         assert!(err.what.contains("locked"), "{err}");
     }
 
@@ -684,6 +690,7 @@ esac"#,
         let stub = Stub::new("", "echo 'Error: No such object' >&2; exit 1");
         let err = stub.store.readable().unwrap_err();
         assert!(err.what.contains("No such object"), "{err}");
+        assert_eq!(err.why, Barrier::Unknown, "not taken for locked: {err}");
     }
 
     #[test]

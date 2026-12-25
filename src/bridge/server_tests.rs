@@ -1221,6 +1221,122 @@ fn approval_closed_requests_are_not_recreated_by_collection_or_agent_retries() {
 }
 
 #[test]
+fn files_across_conversations_share_one_transfer_until_settlement() {
+    use crate::bridge::store::StoredAttachment;
+    use enclos_protocol::plugin::decode_from_bridge;
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::net::UnixStream;
+
+    let (_dir, hub, store) = diagnostic_approval_hub();
+    let person = "owner@example.com";
+    let agent = "lab/main";
+    std::fs::create_dir_all(hub.media()).unwrap();
+    for c in ["a", "b", "c"] {
+        store.conversation(c, "lab", "main", person).unwrap();
+    }
+    let queue = |c: &str, id: &str| {
+        std::fs::write(hub.media().join(id), b"x").unwrap();
+        store
+            .add_from_device_with_files(
+                &format!("d/{id}"),
+                id,
+                (c, "lab", "main"),
+                person,
+                id,
+                &[StoredAttachment {
+                    id: id.into(),
+                    conversation: c.into(),
+                    name: "x.txt".into(),
+                    mime: "text/plain".into(),
+                    size: 1,
+                }],
+            )
+            .unwrap()
+            .unwrap();
+    };
+    let connect = |generation, capabilities: Vec<Capability>| {
+        let (writer, peer) = UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let writer = PluginWriter::for_test(writer);
+        hub.plugins.lock().unwrap().insert(
+            agent.into(),
+            Plugin {
+                endpoint: None,
+                capabilities: known(capabilities.clone()),
+                generation,
+                closer: writer.closer().unwrap(),
+                out: Arc::new(Mutex::new(PluginOut::new(writer, &capabilities))),
+            },
+        );
+        BufReader::new(peer)
+    };
+    // Mark the end of each synchronous forward on the wire, so absence
+    // of a second transfer never depends on waiting for a quiet socket.
+    let forward = |peer: &mut BufReader<UnixStream>| {
+        hub.forward(&store, agent).unwrap();
+        let out = Arc::clone(&hub.plugins.lock().unwrap()[agent].out);
+        let mut plugin = out.lock().unwrap();
+        let marker = if matches!(plugin.files, FileWindow::Unlimited) {
+            FromBridge::Ack {
+                of: MessageId::new("marker").unwrap(),
+            }
+        } else {
+            FromBridge::Ping
+        };
+        plugin.writer.send(marker).unwrap();
+        drop(plugin);
+        let mut frames = Vec::new();
+        loop {
+            let mut line = Vec::new();
+            peer.read_until(b'\n', &mut line).unwrap();
+            let frame = decode_from_bridge(&line).unwrap();
+            match frame.body {
+                FromBridge::Ping | FromBridge::Ack { .. } => return frames,
+                FromBridge::MessageIn { .. } => frames.push(frame.id.as_str().to_owned()),
+                FromBridge::MessagePart(part) => {
+                    frames.push(format!("{}-part", part.message.as_str()))
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    };
+    let mut peer = connect(1, vec![Capability::IncomingFiles, Capability::Ping]);
+    queue("a", "first");
+    assert_eq!(forward(&mut peer), ["first", "first-part"]);
+    queue("b", "second");
+    store
+        .add_from_device("d/later", "later", "b", person, "later")
+        .unwrap();
+    store
+        .add_from_device("d/other", "other", "c", person, "other")
+        .unwrap();
+    assert_eq!(forward(&mut peer), ["other"]);
+    assert!(forward(&mut peer).is_empty());
+
+    let mut peer = connect(2, vec![Capability::IncomingFiles, Capability::Ping]);
+    assert_eq!(forward(&mut peer), ["first", "first-part", "other"]);
+    store.delivered("other", agent).unwrap();
+    assert!(forward(&mut peer).is_empty());
+    store.delivered("first", agent).unwrap();
+    assert_eq!(forward(&mut peer), ["second", "second-part"]);
+    queue("a", "third");
+    assert!(forward(&mut peer).is_empty());
+    store
+        .refuse_incoming("second", agent, "refused")
+        .unwrap()
+        .unwrap();
+    assert_eq!(forward(&mut peer), ["later", "third", "third-part"]);
+
+    // Without ping negotiation, independent transfers still proceed.
+    queue("c", "fourth");
+    let mut peer = connect(3, vec![Capability::IncomingFiles]);
+    assert_eq!(
+        forward(&mut peer),
+        ["later", "third", "third-part", "fourth", "fourth-part"]
+    );
+}
+
+#[test]
 fn group_stop_targets_the_original_ingress_only_when_the_plugin_can_abort() {
     use std::io::{BufRead, BufReader, Read};
     use std::os::unix::net::UnixStream;
@@ -1264,10 +1380,7 @@ fn group_stop_targets_the_original_ingress_only_when_the_plugin_can_abort() {
                 },
                 generation: 0,
                 closer,
-                out: Arc::new(Mutex::new(PluginOut {
-                    writer,
-                    sent: HashSet::new(),
-                })),
+                out: Arc::new(Mutex::new(PluginOut::new(writer, &[]))),
             },
         );
 

@@ -2837,7 +2837,17 @@ impl Store {
         if marked > 0 {
             return Ok(Acked::Delivered);
         }
-        let others = self
+        Ok(if self.is_pending(id)? {
+            Acked::NotItsOwn
+        } else {
+            Acked::Nothing
+        })
+    }
+
+    /// Includes a message whose conversation is being deleted, even though
+    /// it is no longer eligible for forwarding.
+    pub(super) fn is_pending(&self, id: &str) -> rusqlite::Result<bool> {
+        Ok(self
             .db
             .query_row(
                 "SELECT 1 FROM messages WHERE id = ?1 AND pending = 1",
@@ -2845,12 +2855,7 @@ impl Store {
                 |_| Ok(()),
             )
             .optional()?
-            .is_some();
-        Ok(if others {
-            Acked::NotItsOwn
-        } else {
-            Acked::Nothing
-        })
+            .is_some())
     }
 
     /// Settle a device operation and append its terminal notice atomically.

@@ -5887,10 +5887,7 @@ mod tests {
                 capabilities: vec![Capability::HeldTasks],
                 generation: 1,
                 endpoint: None,
-                out: Arc::new(Mutex::new(PluginOut {
-                    writer,
-                    sent: HashSet::new(),
-                })),
+                out: Arc::new(Mutex::new(PluginOut::new(writer, &[]))),
                 closer,
             },
         );

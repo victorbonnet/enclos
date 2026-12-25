@@ -317,12 +317,28 @@ pub enum Error {
         variable: String,
     },
     /// A service's secrets cannot be read without a dialog nobody would
-    /// see, or their store does not answer: the service is not started, and
-    /// not started again.
+    /// see: the service is not started until the user acts. `watched`, enclos
+    /// can look without asking, so `enclos launch` waits and starts it then;
+    /// otherwise a `sandbox start` does.
     #[error(
-        "{why}, so sandbox `{sandbox}`'s {service} service, which its policy gives secrets, was not started; once it can be read (logging in usually unlocks it), run `enclos sandbox start {sandbox}`"
+        "{why}, so sandbox `{sandbox}`'s {service} service, which its policy gives secrets, was not started; {}",
+        match watched {
+            true => "it starts on its own once it can be read (logging in usually unlocks it)".to_owned(),
+            false => format!("once it can be read (logging in usually unlocks it), run `enclos sandbox start {sandbox}`"),
+        }
     )]
     SecretsLocked {
+        sandbox: String,
+        service: String,
+        why: String,
+        watched: bool,
+    },
+    /// Whether a service's secrets can be read could not be told, as their
+    /// store does not answer: the service is not started, and is tried again.
+    #[error(
+        "{why}, so sandbox `{sandbox}`'s {service} service, which its policy gives secrets, was not started; the service manager tries it again"
+    )]
+    SecretsUnreadable {
         sandbox: String,
         service: String,
         why: String,
@@ -474,12 +490,24 @@ impl Error {
             | Error::SecretGranted { .. }
             | Error::SecretMissing { .. }
             | Error::SecretsLocked { .. }
+            | Error::SecretsUnreadable { .. }
             | Error::SecretsFileRefused { .. }
             | Error::Unrecorded { .. } => exit::ERROR,
             Error::CleanupFailed { error, .. }
             | Error::CleanupUnrecorded { error, .. }
             | Error::WithContext { error, .. }
             | Error::FailedAfter { error, .. } => error.exit_code(),
+        }
+    }
+
+    /// The error under what was done before it, when everything around it
+    /// was recorded: an error whose cleanup or record failed is its own.
+    pub fn recorded_root(&self) -> &Error {
+        match self {
+            Error::WithContext { error, .. } | Error::FailedAfter { error, .. } => {
+                error.recorded_root()
+            }
+            _ => self,
         }
     }
 
