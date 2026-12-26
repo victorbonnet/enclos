@@ -15,13 +15,18 @@
 //!    present, over `build::archive::preflight_as`: the preflight's own
 //!    checks and its real Sigstore verification against the embedded trust
 //!    root, with the installed build number and the platform target given
-//!    instead of read from the running binary. The inputs are the recorded
-//!    macOS Dev build 483 archive and its GitHub build provenance
-//!    (`tests/fixtures/marked-macos-dev-483`), the only real signed fixture
-//!    in the repository, used as downloaded; nothing is signed here. This
-//!    shows the real checks accepting and refusing through the coordinator
-//!    and the inert ports, but not the production `preflight`'s reading of
-//!    the mark and target, and not a Linux archive.
+//!    instead of read from the running binary. The signed inputs are the
+//!    recorded macOS Dev build 483 archive and its GitHub build provenance
+//!    (`tests/fixtures/marked-macos-dev-483`), used as downloaded. The
+//!    repository's other genuine signed fixture, Linux Dev build 498
+//!    (`tests/fixtures/marked-linux-dev-498`), is not used here but by the
+//!    `verify-update` command's simulated-host tests
+//!    (`src/cli/verify_update.rs`). Nothing is signed here: changed copies
+//!    and the synthetic Release-shaped archive of the tag test carry no
+//!    signature of their own. This shows the real checks accepting and
+//!    refusing through the coordinator and the inert ports, but not the
+//!    production `preflight`'s reading of the mark and target, not a Linux
+//!    archive, and not a signed Release archive.
 //! 3. **Coordinator behavior with injected answers** (`seam_*`): the same
 //!    coordinator with a preflight that must not be reached, or a fixed
 //!    outcome, to show what the verifier refuses before the preflight and
@@ -498,8 +503,9 @@ fn real_checks_refuse_a_release_offer_for_a_dev_archive_before_any_effect() {
 }
 
 /// A tag that is not `vX.Y.Z` is refused by the real checks before any
-/// signature is looked at, so the archive here is unsigned: one gzip stream
-/// whose mark names a release build for the recorded platform.
+/// signature is looked at, so the archive here is synthetic and unsigned:
+/// one gzip stream whose header names a Release build for the recorded
+/// platform, so that the track and target checks before the tag pass.
 #[test]
 fn real_checks_refuse_an_unsupported_release_tag_before_any_effect() {
     let mut gzip = flate2::GzBuilder::new()
