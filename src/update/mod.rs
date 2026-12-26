@@ -13,3 +13,5 @@ mod admission_drain_model;
 pub mod coordinator;
 #[cfg(test)]
 mod shared_target_fixture;
+#[cfg(test)]
+mod target_writer_fence;
