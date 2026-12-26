@@ -68,9 +68,90 @@ fn serves(layout: &crate::layout::Layout, pid: u32, port: u16, stage: &str) -> S
 /// from the sandbox proxies' 41000-41999.
 const TEST_PORTS: std::ops::RangeInclusive<u16> = 23000..=23999;
 
+/// The folder of the files these tests lock to claim ports: `/tmp`, fixed,
+/// and never the run's `TMPDIR`, so that runs of one user given different
+/// `TMPDIR`s (a sandbox or a harness may set its own) still see each
+/// other's claims. Test-only: nothing outside these tests uses it.
+///
+/// - Scope: runs of one user that use these claims. Each file is named for
+///   the effective user, so another user's runs neither meet nor block
+///   these; nothing here coordinates with other users or keeps a process
+///   that ignores the claims from binding a port.
+/// - Ownership: `/tmp` is sticky on Linux and macOS, so only its owner
+///   removes or renames a claim file. [`open_claim`] fails when a file of
+///   that name is another user's.
+/// - Cleanup: the files (empty, at most one per port of [`TEST_PORTS`])
+///   are left in place. A claim file removed while held would let another
+///   run make it anew and claim the same port; one removed while free,
+///   as by a cleaner of old files, is only made again.
+/// - Portability: Unix only, as this module is. The claim is `flock` on a
+///   file in `/tmp`, which Linux and macOS both have (on macOS, a link to
+///   `/private/tmp`); only Linux has run these tests.
+///
+/// There is no fallback: where `/tmp` takes no claim file, as in a
+/// sandbox that denies writing there, [`open_claim`] fails the test with
+/// what it needs, rather than claiming ports where other runs do not look.
+const PORT_CLAIMS: &str = "/tmp";
+
 /// The file a test locks to hold `port` of [`TEST_PORTS`] as its own.
 fn port_claim(port: u16) -> std::path::PathBuf {
-    std::env::temp_dir().join(format!("enclos-tests-bridge-port-{port}.lock"))
+    let me = rustix::process::geteuid().as_raw();
+    std::path::Path::new(PORT_CLAIMS).join(format!("enclos-tests-bridge-port-{me}-{port}.lock"))
+}
+
+/// Opens a claim file, made if missing, for [`Claim`] to lock, or fails
+/// the test saying why the claim cannot be made.
+fn open_claim(port: u16) -> std::fs::File {
+    use std::os::unix::fs::MetadataExt;
+    let path = port_claim(port);
+    let needs = format!(
+        "these tests claim ports through files in {PORT_CLAIMS}, shared by \
+         every run of this user whatever its TMPDIR; give the run a \
+         {PORT_CLAIMS} it may write"
+    );
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .unwrap_or_else(|e| {
+            panic!("cannot open claim file for port {port} in {PORT_CLAIMS}: {e}: {needs}")
+        });
+    let owner = file
+        .metadata()
+        .unwrap_or_else(|e| {
+            panic!("cannot read claim file for port {port} in {PORT_CLAIMS}: {e}: {needs}")
+        })
+        .uid();
+    let me = rustix::process::geteuid().as_raw();
+    assert!(
+        owner == me,
+        "claim file for port {port} in {PORT_CLAIMS} is owned by another user, not this user: {needs}"
+    );
+    file
+}
+
+/// The first port of [`TEST_PORTS`], looking from the `first`th on, that is
+/// claimed for no one and that nothing listens on, with its claim.
+fn claim_port(first: usize) -> (u16, Claim) {
+    let (low, high) = (*TEST_PORTS.start(), *TEST_PORTS.end());
+    let len = usize::from(high - low) + 1;
+    for i in 0..len {
+        let port = low + u16::try_from((first + i) % len).unwrap();
+        let file = open_claim(port);
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => continue,
+            Err(std::fs::TryLockError::Error(e)) => {
+                panic!("cannot lock claim file for port {port} in {PORT_CLAIMS}: {e}")
+            }
+        }
+        let claim = Claim(file);
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return (port, claim);
+        }
+    }
+    panic!("no port of {TEST_PORTS:?} is free");
 }
 
 impl World {
@@ -86,35 +167,13 @@ impl World {
     fn free_port(&self) -> u16 {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let (low, high) = (*TEST_PORTS.start(), *TEST_PORTS.end());
-        let len = usize::from(high - low) + 1;
         // Runs and tests start apart, so they rarely look at the same port.
         let first = (std::process::id() as usize)
             .wrapping_mul(97)
             .wrapping_add(NEXT.fetch_add(1, Ordering::Relaxed));
-        for i in 0..len {
-            let port = low + u16::try_from((first + i) % len).unwrap();
-            let path = port_claim(port);
-            let file = std::fs::OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .write(true)
-                .open(&path)
-                .unwrap_or_else(|e| panic!("cannot open {}: {e}", path.display()));
-            match file.try_lock() {
-                Ok(()) => {}
-                Err(std::fs::TryLockError::WouldBlock) => continue,
-                Err(std::fs::TryLockError::Error(e)) => {
-                    panic!("cannot lock {}: {e}", path.display())
-                }
-            }
-            let claim = Claim(file);
-            if TcpListener::bind(("127.0.0.1", port)).is_ok() {
-                self.ports.borrow_mut().push(claim);
-                return port;
-            }
-        }
-        panic!("no port of {TEST_PORTS:?} is free");
+        let (port, claim) = claim_port(first);
+        self.ports.borrow_mut().push(claim);
+        port
     }
 
     /// A bridge the fake starts listens on the port its unit names when
@@ -199,6 +258,86 @@ fn a_port_given_to_a_test_is_its_own_until_it_ends() {
             *TEST_PORTS.end() < low || high < *TEST_PORTS.start(),
             "the host's ephemeral ports {low}-{high} meet {TEST_PORTS:?}"
         );
+    }
+}
+
+/// Set for [`holds_a_port_as_another_run`] when the test below runs it.
+const HOLDER: &str = "ENCLOS_TEST_BRIDGE_PORT_HOLDER";
+
+/// Run again by the test below, as a process of its own: claims a port
+/// looking from the first of [`TEST_PORTS`] on, says which, and holds it
+/// until its input ends. In a run of the suite, without [`HOLDER`], it does
+/// nothing; it starts no process either way.
+#[test]
+fn holds_a_port_as_another_run() {
+    if std::env::var_os(HOLDER).is_none() {
+        return;
+    }
+    let (port, claim) = claim_port(0);
+    println!("claimed {port}");
+    let _ = std::io::read_to_string(std::io::stdin());
+    drop(claim);
+}
+
+/// Two runs that look at the same port first get two ports, with one
+/// temporary folder or each its own, as when each is given another
+/// `TMPDIR`. Both cases always run: the second is the one a claim folder
+/// taken from `TMPDIR` fails.
+#[test]
+fn runs_with_other_temporary_folders_claim_ports_apart() {
+    use std::io::BufRead;
+    use std::process::{Command, Stdio};
+    // Each run below runs only the holder, by its exact name; this keeps a
+    // holder from ever running this test and starting runs of its own.
+    assert!(
+        std::env::var_os(HOLDER).is_none(),
+        "{HOLDER} is set: only holds_a_port_as_another_run runs as a holder"
+    );
+    let run = |tmp: &TempDir| {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "--nocapture",
+                "engine::tests::bridge_service::holds_a_port_as_another_run",
+            ])
+            .env(HOLDER, "1")
+            .env("TMPDIR", tmp.path());
+        command
+    };
+    let claimed = |said: &mut dyn BufRead| -> u16 {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            assert_ne!(
+                said.read_line(&mut line).unwrap(),
+                0,
+                "the holder said no port; its error is above"
+            );
+            if let Some(port) = line.trim().strip_prefix("claimed ") {
+                return port.parse().unwrap();
+            }
+        }
+    };
+    let (one, other) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    for (case, second_tmp) in [("one folder", &one), ("two folders", &other)] {
+        let mut holder = run(&one)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut said = std::io::BufReader::new(holder.stdout.take().unwrap());
+        let held = claimed(&mut said);
+        // The second looks while the first holds its port.
+        let second = run(second_tmp).stdin(Stdio::null()).output().unwrap();
+        assert!(second.status.success(), "{case}: {second:?}");
+        let got = claimed(&mut second.stdout.as_slice());
+        drop(holder.stdin.take());
+        assert!(holder.wait().unwrap().success(), "{case}");
+        for port in [held, got] {
+            assert!(TEST_PORTS.contains(&port), "{case}: {port}");
+        }
+        assert_ne!(held, got, "{case}: both runs claimed port {held}");
     }
 }
 
