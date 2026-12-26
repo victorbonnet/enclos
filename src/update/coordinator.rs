@@ -77,19 +77,39 @@
 //!
 //! # One track per host (ADR 0092)
 //!
-//! `preflight` compares build numbers and never compares tracks, so without
-//! a rule here a newer Dev build would satisfy a Release host, and a newer
-//! release a Dev host. [`ProductionVerifier`] refuses both directions before
-//! the preflight runs:
+//! The track a host follows is the one its person selected, a
+//! [`SelectedTrack`] the caller passes to [`run`] apart from the
+//! [`Offered`]. It is not the running build's workflow mark: a host that
+//! selects another track keeps its build, marked by the workflow that made
+//! it, until an update on the selected track is newer.
 //!
-//! - **Release host, Dev offer**: switching to Dev is an explicit choice made
-//!   after a warning (ADR 0092), not part of an update.
-//! - **Dev host, Release offer**: ADR 0092 says a host that goes back to
-//!   Release keeps its build until a release contains it, so a track change
-//!   installs nothing.
+//! `preflight` compares build numbers and never compares tracks, so without
+//! a rule here a newer Dev build would satisfy a host on Release, and a
+//! newer release a host on Dev. [`ProductionVerifier`] refuses an offer on
+//! another track than the selected one, in both directions, before the
+//! preflight runs ([`Refusal::SelectionMismatch`]). An offer on the selected
+//! track goes to the preflight whatever the mark, so:
+//!
+//! - **Release selected on a Dev build**: a release is taken only when its
+//!   number is higher than the running Dev build's, which is ADR 0092's
+//!   "keeps the build it has until a release contains it".
+//! - **Dev selected on a release build**: the newer Dev build is checked as
+//!   any Dev update is. Selecting Dev is the explicit choice made after a
+//!   warning (ADR 0092); the selection itself installs nothing.
 //!
 //! Build numbers stay comparable across tracks, but a number never decides a
-//! track. An unmarked build has no track and is offered no update (ADR 0092).
+//! track, and neither does the mark. An unmarked build is offered no update
+//! (ADR 0092), whatever the selection.
+//!
+//! The selection only narrows what is taken. It does not authorize an
+//! install or authenticate a candidate, which stays the preflight's job.
+//! No production caller supplies one and no selection is persisted yet;
+//! [`SelectedTrack`] says what the integration that does must guarantee.
+//! The tests pass fixture selections, which stand for no stored state.
+//!
+//! A refused selection on a resume goes through the same recovery as any
+//! other refusal (`restore_after_refusal`): it restarts the recorded units,
+//! keeps a record whose install is unconfirmed, and never gates recovery.
 //!
 //! # Anti-rollback limit
 //!
@@ -152,6 +172,37 @@ impl Offered {
             repository: REPOSITORY.to_owned(),
             workflow: workflow.to_owned(),
             reference,
+        }
+    }
+}
+
+/// The update track the host follows, as its person selected it (ADR 0092).
+///
+/// A closed input of its own, supplied apart from the [`Offered`] and from
+/// the running build's workflow mark ([`Build::track`]), and never derived
+/// from either, from the candidate's [`SourceRequirements`], or from a
+/// default: it has no `Default` and no conversion from those types.
+///
+/// A value of this type is not authority. It neither authorizes an install
+/// nor says anything about a candidate's provenance; it only lets
+/// [`ProductionVerifier`] refuse an offer on another track. No production
+/// caller supplies one yet, and no selection is persisted. A future caller
+/// must source the current selection from host-owned authoritative state and
+/// synchronize selection changes with a fresh update's stop/install interval.
+/// Recovery must continue to follow its journaled request and conservative
+/// existing refusal path; it must not be made to depend on a fresh selection
+/// read as a blanket gate. This module does neither.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectedTrack {
+    Release,
+    Dev,
+}
+
+impl SelectedTrack {
+    fn track(self) -> Track {
+        match self {
+            SelectedTrack::Release => Track::Release,
+            SelectedTrack::Dev => Track::Dev,
         }
     }
 }
@@ -267,31 +318,46 @@ fn map_archive_refusal(refusal: archive::Refusal) -> Refusal {
 /// The production adapter over `crate::build::archive::preflight`.
 ///
 /// Policy comes from the module constants and the [`Offered`] only. The
-/// candidate's [`SourceRequirements`] is compared, never turned into policy.
+/// [`SelectedTrack`] only refuses an offer on another track; the build mark
+/// only has to be present. The candidate's [`SourceRequirements`] is
+/// compared, never turned into policy.
 /// The anti-rollback check is the preflight's `number > installed`, where
 /// `installed` is `Build::this().number` — the number the running binary
 /// reports about itself. Nothing here establishes that the running binary is
 /// genuine, and nothing here claims it is.
 pub struct ProductionVerifier {
     offer: Offered,
+    selected: SelectedTrack,
     host: Option<Build>,
     preflight: Preflight,
 }
 
 impl ProductionVerifier {
-    /// A verifier for `offer` on this host, over the real preflight.
-    pub fn new(offer: Offered) -> Self {
+    /// A verifier for `offer` on this host, over the real preflight, for a
+    /// host whose person selected the `selected` track. See
+    /// [`SelectedTrack`] for what the caller must guarantee about it.
+    pub fn new(offer: Offered, selected: SelectedTrack) -> Self {
         Self {
             offer,
+            selected,
             host: Build::this(),
             preflight: archive_preflight,
         }
     }
 
+    /// Test seam: `host` stands in for [`Build::this`] in the mark check
+    /// only (the real preflight reads its own), and `preflight` for
+    /// [`archive_preflight`].
     #[cfg(test)]
-    fn with(host: Option<Build>, offer: Offered, preflight: Preflight) -> Self {
+    fn with(
+        host: Option<Build>,
+        selected: SelectedTrack,
+        offer: Offered,
+        preflight: Preflight,
+    ) -> Self {
         Self {
             offer,
+            selected,
             host,
             preflight,
         }
@@ -300,15 +366,19 @@ impl ProductionVerifier {
 
 impl Verifier for ProductionVerifier {
     fn verify(&self, candidate: &Candidate) -> Result<Verified, Refusal> {
-        // An unmarked build has no track and is offered no update.
-        let host = self.host.ok_or(Refusal::Unmarked)?;
+        // An unmarked build is offered no update, whatever the selection.
+        if self.host.is_none() {
+            return Err(Refusal::Unmarked);
+        }
 
-        // One track per host (ADR 0092), exact in both directions: see the
-        // module docs. The preflight compares numbers, never tracks.
+        // One track per host (ADR 0092): the offer must be on the selected
+        // track, exact in both directions; the build mark's track does not
+        // take part. See the module docs. The preflight compares numbers,
+        // never tracks.
         let offer_track = self.offer.track();
-        if host.track != offer_track {
-            return Err(Refusal::WrongTrack {
-                host: host.track,
+        if self.selected.track() != offer_track {
+            return Err(Refusal::SelectionMismatch {
+                selected: self.selected,
                 offer: offer_track,
             });
         }
@@ -486,8 +556,11 @@ pub enum Refusal {
     JournalUnwritable { reason: String },
     #[error("the installed build has no workflow mark, so it is offered no update")]
     Unmarked,
-    #[error("this host follows the {host:?} track and the update is on the {offer:?} track")]
-    WrongTrack { host: Track, offer: Track },
+    #[error("the selected update track is {selected:?}, and the update is on the {offer:?} track")]
+    SelectionMismatch {
+        selected: SelectedTrack,
+        offer: Track,
+    },
     #[error("unsupported update track, tag or platform")]
     UnsupportedArchive,
     #[error("the archive's GitHub build provenance was rejected")]
@@ -547,8 +620,8 @@ pub struct Ports<'a> {
 }
 
 /// The production ports for [`run`]. There is no verifier to supply: [`run`]
-/// always builds [`ProductionVerifier`] from the request's offer, so a
-/// production caller cannot substitute a weaker check.
+/// always builds [`ProductionVerifier`] from the request's offer and the
+/// selected track, so a production caller cannot substitute a weaker check.
 pub struct ProductionPorts<'a> {
     pub services: &'a dyn Services,
     pub installer: &'a dyn Installer,
@@ -557,8 +630,20 @@ pub struct ProductionPorts<'a> {
 
 /// The single host-update entry point. Linux only. Unwired at this base:
 /// no production caller exists yet.
-pub fn run(request: &UpdateRequest, ports: ProductionPorts<'_>) -> Outcome {
-    let verifier = ProductionVerifier::new(request.offer.clone());
+///
+/// `selected` is the host's current update track, supplied apart from
+/// `request.offer`. An offer on another track is refused before the
+/// preflight: a fresh run then writes, stops and installs nothing, and a
+/// resume restores service as any refused resume does
+/// (`restore_after_refusal`). The caller must read it from the
+/// host-owned selection and keep it fenced for the run (see
+/// [`SelectedTrack`]); nothing here checks where it came from.
+pub fn run(
+    request: &UpdateRequest,
+    selected: SelectedTrack,
+    ports: ProductionPorts<'_>,
+) -> Outcome {
+    let verifier = ProductionVerifier::new(request.offer.clone(), selected);
     run_on(
         Os::current(),
         request,
@@ -723,7 +808,7 @@ fn refusal_disowns_record(refusal: &Refusal) -> bool {
         | Refusal::JournalUnits { .. }
         | Refusal::WrongSource { .. }
         // This host takes no update from this offer.
-        | Refusal::WrongTrack { .. }
+        | Refusal::SelectionMismatch { .. }
         | Refusal::Unmarked
         | Refusal::UnsupportedPlatform { .. }
         | Refusal::UnsupportedArchive
@@ -1254,7 +1339,11 @@ mod tests {
     /// [`ProductionVerifier`], so no verifier is injected. `run` refuses
     /// macOS before any port, so only the supported platform uses this.
     #[cfg(not(target_os = "macos"))]
-    fn run_entry(request: &UpdateRequest, world: &Rc<RefCell<World>>) -> Outcome {
+    fn run_entry(
+        request: &UpdateRequest,
+        selected: SelectedTrack,
+        world: &Rc<RefCell<World>>,
+    ) -> Outcome {
         let services = FakeServices {
             world: Rc::clone(world),
         };
@@ -1266,6 +1355,7 @@ mod tests {
         };
         run(
             request,
+            selected,
             ProductionPorts {
                 services: &services,
                 installer: &installer,
@@ -2120,11 +2210,24 @@ mod tests {
         })
     }
 
+    thread_local! {
+        /// How many times an accepting preflight double ran on this thread.
+        static PREFLIGHT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Calls of [`accept_release`] and [`accept_dev`] on this thread so far.
+    fn preflight_calls() -> usize {
+        PREFLIGHT_CALLS.with(std::cell::Cell::get)
+    }
+
+    /// Double for an accepting `archive::preflight` on the `v0.7.0` release
+    /// offer: it checks nothing and counts its call.
     fn accept_release(
         archive: Box<[u8]>,
         _bundle: &[u8],
         offer: archive::Offer<'_>,
     ) -> Result<Checked, Refusal> {
+        PREFLIGHT_CALLS.with(|calls| calls.set(calls.get() + 1));
         assert!(matches!(offer, archive::Offer::Release("v0.7.0")));
         Ok(Checked {
             archive,
@@ -2132,11 +2235,14 @@ mod tests {
         })
     }
 
+    /// Double for an accepting `archive::preflight` on the Dev offer: it
+    /// checks nothing and counts its call.
     fn accept_dev(
         archive: Box<[u8]>,
         _bundle: &[u8],
         offer: archive::Offer<'_>,
     ) -> Result<Checked, Refusal> {
+        PREFLIGHT_CALLS.with(|calls| calls.set(calls.get() + 1));
         assert!(matches!(offer, archive::Offer::Dev));
         Ok(Checked {
             archive,
@@ -2214,69 +2320,174 @@ mod tests {
             ),
             Err(Refusal::Unmarked)
         ));
-        // `new` reads the same mark and installs the real preflight.
+        // `new` reads the same mark and installs the real preflight. A
+        // selection, matching the offer or not, gives an unmarked build no
+        // update.
         let request = offered_request(Offered::Dev, b"any bytes");
-        assert_eq!(
-            ProductionVerifier::new(Offered::Dev).verify(&request.candidate),
-            Err(Refusal::Unmarked)
-        );
+        for selected in [SelectedTrack::Dev, SelectedTrack::Release] {
+            assert_eq!(
+                ProductionVerifier::new(Offered::Dev, selected).verify(&request.candidate),
+                Err(Refusal::Unmarked),
+                "{selected:?} selected"
+            );
 
-        // The production entry point builds that verifier itself; this path
-        // is refused by the host-mark check before the preflight is called.
-        let world = World::with_running(&request.units);
-        let outcome = run_entry(&request, &world);
-        assert_eq!(outcome, Outcome::Refused(Refusal::Unmarked));
+            // The production entry point builds that verifier itself; this
+            // path is refused by the host-mark check before the preflight is
+            // called.
+            let world = World::with_running(&request.units);
+            let outcome = run_entry(&request, selected, &world);
+            assert_eq!(
+                outcome,
+                Outcome::Refused(Refusal::Unmarked),
+                "{selected:?} selected"
+            );
 
-        let w = world.borrow();
-        assert_eq!(w.calls, ["journal:load"]);
-        assert!(!has_any_mutation(&w.calls));
-        assert!(w.journal.is_none());
-        assert!(w.saved_digests.is_empty());
-        assert_eq!(w.install_attempts, 0);
-        assert!(all_running(&w, &request.units));
+            let w = world.borrow();
+            assert_eq!(w.calls, ["journal:load"]);
+            assert!(!has_any_mutation(&w.calls));
+            assert!(w.journal.is_none());
+            assert!(w.saved_digests.is_empty());
+            assert_eq!(w.install_attempts, 0);
+            assert!(all_running(&w, &request.units));
+        }
     }
 
+    /// The selected update track, not the build mark, names the track a
+    /// verifier takes an offer on; the mark only has to exist.
+    ///
+    /// Doubles and limits: `accept_release` and `accept_dev` stand in for an
+    /// accepting `archive::preflight` and count their calls
+    /// ([`preflight_calls`]); `never_called` fails the test if reached. The
+    /// real preflight, with its offer-derived source policy and its strict
+    /// `number > installed` check, is not run here. Each selection is a
+    /// fixture value handed to the verifier, not a host-owned persisted
+    /// selection: none exists yet.
     #[test]
-    fn the_track_rule_refuses_both_mismatches_and_accepts_both_matches() {
+    fn the_selected_track_must_match_the_offer_whatever_the_build_mark() {
         let release = || Offered::Release("v0.7.0".to_owned());
-        let cases: [(Track, Offered, Preflight, Option<Refusal>); 4] = [
-            (Track::Release, release(), accept_release, None),
-            (Track::Dev, Offered::Dev, accept_dev, None),
+        let mismatch = |selected, offer| Some(Refusal::SelectionMismatch { selected, offer });
+        let cases: [(Track, SelectedTrack, Offered, Preflight, Option<Refusal>); 8] = [
+            // Same mark, selection and offer.
             (
                 Track::Release,
-                Offered::Dev,
-                never_called,
-                Some(Refusal::WrongTrack {
-                    host: Track::Release,
-                    offer: Track::Dev,
-                }),
+                SelectedTrack::Release,
+                release(),
+                accept_release,
+                None,
             ),
             (
                 Track::Dev,
+                SelectedTrack::Dev,
+                Offered::Dev,
+                accept_dev,
+                None,
+            ),
+            // Another mark: the selection and the offer agree, so the
+            // preflight decides.
+            (
+                Track::Dev,
+                SelectedTrack::Release,
+                release(),
+                accept_release,
+                None,
+            ),
+            (
+                Track::Release,
+                SelectedTrack::Dev,
+                Offered::Dev,
+                accept_dev,
+                None,
+            ),
+            // The selection and the offer disagree: refused before the
+            // preflight, whatever the mark.
+            (
+                Track::Release,
+                SelectedTrack::Release,
+                Offered::Dev,
+                never_called,
+                mismatch(SelectedTrack::Release, Track::Dev),
+            ),
+            (
+                Track::Dev,
+                SelectedTrack::Release,
+                Offered::Dev,
+                never_called,
+                mismatch(SelectedTrack::Release, Track::Dev),
+            ),
+            (
+                Track::Dev,
+                SelectedTrack::Dev,
                 release(),
                 never_called,
-                Some(Refusal::WrongTrack {
-                    host: Track::Dev,
-                    offer: Track::Release,
-                }),
+                mismatch(SelectedTrack::Dev, Track::Release),
+            ),
+            (
+                Track::Release,
+                SelectedTrack::Dev,
+                release(),
+                never_called,
+                mismatch(SelectedTrack::Dev, Track::Release),
             ),
         ];
 
         let archive = b"candidate archive bytes";
-        for (host, offer, preflight, expected) in cases {
+        for (mark, selected, offer, preflight, expected) in cases {
+            let case = format!("{mark:?} mark, {selected:?} selected, {offer:?}");
             let request = offered_request(offer.clone(), archive);
-            let verifier = ProductionVerifier::with(marked(host), offer.clone(), preflight);
-            match (verifier.verify(&request.candidate), expected) {
-                (Err(refusal), Some(expected)) => assert_eq!(refusal, expected),
+            let verifier =
+                ProductionVerifier::with(marked(mark), selected, offer.clone(), preflight);
+            let before = preflight_calls();
+            let got = verifier.verify(&request.candidate);
+            let reached = preflight_calls() - before;
+            match (got, expected) {
+                (Err(refusal), Some(expected)) => {
+                    assert_eq!(refusal, expected, "{case}");
+                    assert_eq!(reached, 0, "{case}: the preflight must not run");
+                }
                 (Ok(verified), None) => {
-                    assert_eq!(verified.source(), &offer.source());
-                    assert_eq!(verified.executable(), CHECKED_MEMBER);
-                    assert_eq!(verified.digest_hex(), sha256_hex(archive));
+                    assert_eq!(reached, 1, "{case}: the accepting preflight ran once");
+                    assert_eq!(verified.source(), &offer.source(), "{case}");
+                    assert_eq!(verified.executable(), CHECKED_MEMBER, "{case}");
+                    assert_eq!(verified.digest_hex(), sha256_hex(archive), "{case}");
                 }
-                (got, expected) => {
-                    panic!("{host:?} host, {offer:?}: got {got:?}, expected {expected:?}")
-                }
+                (got, expected) => panic!("{case}: got {got:?}, expected {expected:?}"),
             }
+        }
+    }
+
+    /// A fresh run whose selection disagrees with the offer, in either
+    /// direction, stops nothing, saves nothing and installs nothing.
+    #[test]
+    fn a_selection_mismatch_refuses_before_any_journal_mutation() {
+        let release = || Offered::Release("v0.7.0".to_owned());
+        let cases = [
+            (Track::Dev, SelectedTrack::Release, Offered::Dev),
+            (Track::Release, SelectedTrack::Dev, release()),
+        ];
+        for (mark, selected, offer) in cases {
+            let case = format!("{mark:?} mark, {selected:?} selected, {offer:?}");
+            let request = offered_request(offer.clone(), b"candidate archive bytes");
+            let verifier =
+                ProductionVerifier::with(marked(mark), selected, offer.clone(), never_called);
+            let world = World::with_running(&request.units);
+
+            let outcome = run_production(&request, &world, &verifier);
+            assert_eq!(
+                outcome,
+                Outcome::Refused(Refusal::SelectionMismatch {
+                    selected,
+                    offer: offer.track(),
+                }),
+                "{case}"
+            );
+
+            let w = world.borrow();
+            assert_eq!(w.calls, ["journal:load", "verify"], "{case}");
+            assert!(!has_any_mutation(&w.calls), "{case}");
+            assert!(w.journal.is_none(), "{case}");
+            assert!(w.saved_digests.is_empty(), "{case}");
+            assert_eq!(w.install_attempts, 0, "{case}");
+            assert!(all_running(&w, &request.units), "{case}");
         }
     }
 
@@ -2285,7 +2496,12 @@ mod tests {
         let offer = Offered::Release("v0.7.0".to_owned());
         let mut request = offered_request(offer.clone(), b"candidate archive bytes");
         request.candidate.requirements.reference = "refs/tags/v9.9.9".to_owned();
-        let verifier = ProductionVerifier::with(marked(Track::Release), offer, never_called);
+        let verifier = ProductionVerifier::with(
+            marked(Track::Release),
+            SelectedTrack::Release,
+            offer,
+            never_called,
+        );
         assert!(matches!(
             verifier.verify(&request.candidate),
             Err(Refusal::WrongSource {
@@ -2309,7 +2525,12 @@ mod tests {
         let archive = recorded().archive;
         for (case, preflight, expected) in cases {
             let request = offered_request(Offered::Dev, &archive);
-            let verifier = ProductionVerifier::with(marked(Track::Dev), Offered::Dev, preflight);
+            let verifier = ProductionVerifier::with(
+                marked(Track::Dev),
+                SelectedTrack::Dev,
+                Offered::Dev,
+                preflight,
+            );
             let world = World::with_running(&request.units);
 
             let outcome = run_production(&request, &world, &verifier);
@@ -2350,7 +2571,12 @@ mod tests {
         assert_ne!(recorded.member, recorded.archive);
 
         let request = offered_request(Offered::Dev, &recorded.archive);
-        let verifier = ProductionVerifier::with(marked(Track::Dev), Offered::Dev, replay_recorded);
+        let verifier = ProductionVerifier::with(
+            marked(Track::Dev),
+            SelectedTrack::Dev,
+            Offered::Dev,
+            replay_recorded,
+        );
         let verified = verifier
             .verify(&request.candidate)
             .expect("the recorded preflight accepts");
@@ -2389,7 +2615,12 @@ mod tests {
     fn interrupted_at_install(request: &UpdateRequest) -> Rc<RefCell<World>> {
         let world = World::with_running(&request.units);
         world.borrow_mut().abort = Some("install");
-        let working = ProductionVerifier::with(marked(Track::Dev), Offered::Dev, replay_recorded);
+        let working = ProductionVerifier::with(
+            marked(Track::Dev),
+            SelectedTrack::Dev,
+            Offered::Dev,
+            replay_recorded,
+        );
         let first = run_production(request, &world, &working);
         assert!(matches!(
             first,
@@ -2427,8 +2658,12 @@ mod tests {
         let world = interrupted_at_install(&request);
         let calls_before = world.borrow().calls.len();
 
-        let refusing =
-            ProductionVerifier::with(marked(Track::Dev), Offered::Dev, refuse_provenance);
+        let refusing = ProductionVerifier::with(
+            marked(Track::Dev),
+            SelectedTrack::Dev,
+            Offered::Dev,
+            refuse_provenance,
+        );
         let second = run_production(&request, &world, &refusing);
         assert_eq!(
             second,
@@ -2456,7 +2691,12 @@ mod tests {
         let world = World::with_running(&request.units);
         world.borrow_mut().abort = Some("restart:first");
 
-        let working = ProductionVerifier::with(marked(Track::Dev), Offered::Dev, replay_recorded);
+        let working = ProductionVerifier::with(
+            marked(Track::Dev),
+            SelectedTrack::Dev,
+            Offered::Dev,
+            replay_recorded,
+        );
         let first = run_production(&request, &world, &working);
         assert!(
             matches!(
@@ -2476,8 +2716,12 @@ mod tests {
         }
         world.borrow_mut().abort = None;
 
-        let refusing =
-            ProductionVerifier::with(marked(Track::Dev), Offered::Dev, refuse_provenance);
+        let refusing = ProductionVerifier::with(
+            marked(Track::Dev),
+            SelectedTrack::Dev,
+            Offered::Dev,
+            refuse_provenance,
+        );
         let second = run_production(&request, &world, &refusing);
         assert_eq!(second, Outcome::Updated);
 
@@ -2498,8 +2742,12 @@ mod tests {
         let world = interrupted_at_install(&request);
         world.borrow_mut().abort = Some("restart:first");
 
-        let refusing =
-            ProductionVerifier::with(marked(Track::Dev), Offered::Dev, refuse_provenance);
+        let refusing = ProductionVerifier::with(
+            marked(Track::Dev),
+            SelectedTrack::Dev,
+            Offered::Dev,
+            refuse_provenance,
+        );
         let second = run_production(&request, &world, &refusing);
         assert!(
             matches!(
@@ -2600,8 +2848,12 @@ mod tests {
         world.borrow_mut().abort = Some("restart:second");
         let calls_before = world.borrow().calls.len();
 
-        let refusing =
-            ProductionVerifier::with(marked(Track::Dev), Offered::Dev, refuse_provenance);
+        let refusing = ProductionVerifier::with(
+            marked(Track::Dev),
+            SelectedTrack::Dev,
+            Offered::Dev,
+            refuse_provenance,
+        );
         let second = run_production(&request, &world, &refusing);
         assert!(
             matches!(
@@ -2678,8 +2930,12 @@ mod tests {
         world.borrow_mut().fail_journal_save = true;
         let calls_before = world.borrow().calls.len();
 
-        let refusing =
-            ProductionVerifier::with(marked(Track::Dev), Offered::Dev, refuse_provenance);
+        let refusing = ProductionVerifier::with(
+            marked(Track::Dev),
+            SelectedTrack::Dev,
+            Offered::Dev,
+            refuse_provenance,
+        );
         let second = run_production(&request, &world, &refusing);
         let first = request.units[0].as_str();
         assert!(
@@ -2774,7 +3030,12 @@ mod tests {
         let calls_before = world.borrow().calls.len();
         let attempts_before = world.borrow().install_attempts;
 
-        let working = ProductionVerifier::with(marked(Track::Dev), Offered::Dev, replay_recorded);
+        let working = ProductionVerifier::with(
+            marked(Track::Dev),
+            SelectedTrack::Dev,
+            Offered::Dev,
+            replay_recorded,
+        );
         let outcome = run_production(request, world, &working);
         assert_eq!(outcome, Outcome::Updated);
 
@@ -2828,7 +3089,12 @@ mod tests {
         let request = offered_request(Offered::Dev, &recorded().archive);
         let world = World::with_running(&request.units);
         world.borrow_mut().fail_save_listing_stopped = Some("enclos.test.sb.second");
-        let working = ProductionVerifier::with(marked(Track::Dev), Offered::Dev, replay_recorded);
+        let working = ProductionVerifier::with(
+            marked(Track::Dev),
+            SelectedTrack::Dev,
+            Offered::Dev,
+            replay_recorded,
+        );
         assert!(matches!(
             run_production(&request, &world, &working),
             Outcome::Interrupted {
@@ -2843,8 +3109,12 @@ mod tests {
         );
         world.borrow_mut().fail_journal_save = true;
 
-        let refusing =
-            ProductionVerifier::with(marked(Track::Dev), Offered::Dev, refuse_provenance);
+        let refusing = ProductionVerifier::with(
+            marked(Track::Dev),
+            SelectedTrack::Dev,
+            Offered::Dev,
+            refuse_provenance,
+        );
         let calls_before = world.borrow().calls.len();
         let second = run_production(&request, &world, &refusing);
         assert!(
@@ -2897,11 +3167,23 @@ mod tests {
         let mut no_bytes = offered_request(Offered::Dev, &bytes_a);
         no_bytes.candidate.archive = Box::default();
 
-        let cases: [(&str, UpdateRequest, Option<Build>, Preflight, Outcome); 6] = [
+        /// A case, the request, the host mark, the selection, the preflight
+        /// double and the expected outcome.
+        type Case = (
+            &'static str,
+            UpdateRequest,
+            Option<Build>,
+            SelectedTrack,
+            Preflight,
+            Outcome,
+        );
+        let dev = SelectedTrack::Dev;
+        let cases: [Case; 6] = [
             (
                 "other Dev bytes, provenance refused",
                 offered_request(Offered::Dev, b"dev build 43 archive"),
                 marked(Track::Dev),
+                dev,
                 refuse_provenance,
                 Outcome::Refused(Refusal::ProvenanceRejected),
             ),
@@ -2909,6 +3191,7 @@ mod tests {
                 "other Dev bytes, not newer",
                 offered_request(Offered::Dev, b"dev build 43 archive"),
                 marked(Track::Dev),
+                dev,
                 refuse_not_newer,
                 Outcome::Refused(Refusal::NotNewer),
             ),
@@ -2916,16 +3199,21 @@ mod tests {
                 "no candidate bytes",
                 no_bytes,
                 marked(Track::Dev),
+                dev,
                 refuse_archive,
                 Outcome::Refused(Refusal::MalformedArchive),
             ),
+            // The selection read for this run no longer matches the Dev
+            // offer: the resume is refused, and still restores the units
+            // and drops the record.
             (
-                "same bytes, Release host",
+                "same bytes, Release selected",
                 offered_request(Offered::Dev, &bytes_a),
-                marked(Track::Release),
+                marked(Track::Dev),
+                SelectedTrack::Release,
                 never_called,
-                Outcome::Refused(Refusal::WrongTrack {
-                    host: Track::Release,
+                Outcome::Refused(Refusal::SelectionMismatch {
+                    selected: SelectedTrack::Release,
                     offer: Track::Dev,
                 }),
             ),
@@ -2933,6 +3221,7 @@ mod tests {
                 "same bytes, unmarked host",
                 offered_request(Offered::Dev, &bytes_a),
                 None,
+                dev,
                 never_called,
                 Outcome::Refused(Refusal::Unmarked),
             ),
@@ -2941,15 +3230,16 @@ mod tests {
                 "same bytes, provenance refused",
                 offered_request(Offered::Dev, &bytes_a),
                 marked(Track::Dev),
+                dev,
                 refuse_provenance,
                 Outcome::Updated,
             ),
         ];
 
-        for (case, request, host, preflight, expected) in cases {
+        for (case, request, host, selected, preflight, expected) in cases {
             let world = World::with_running(&[]);
             world.borrow_mut().journal = Some(record_a(&request.units));
-            let verifier = ProductionVerifier::with(host, Offered::Dev, preflight);
+            let verifier = ProductionVerifier::with(host, selected, Offered::Dev, preflight);
 
             let outcome = run_production(&request, &world, &verifier);
             assert_eq!(outcome, expected, "{case}");
@@ -2968,7 +3258,12 @@ mod tests {
     fn unrecorded_install(request: &UpdateRequest) -> Rc<RefCell<World>> {
         let world = World::with_running(&request.units);
         world.borrow_mut().fail_save_after_install_attempt = true;
-        let working = ProductionVerifier::with(marked(Track::Dev), Offered::Dev, replay_recorded);
+        let working = ProductionVerifier::with(
+            marked(Track::Dev),
+            SelectedTrack::Dev,
+            Offered::Dev,
+            replay_recorded,
+        );
         let first = run_production(request, &world, &working);
         assert_eq!(
             first,
@@ -3048,7 +3343,12 @@ mod tests {
             // is how the journal stores the install mark.
             let kept = world.borrow().journal.clone().expect("a record");
 
-            let refusing = ProductionVerifier::with(marked(Track::Dev), Offered::Dev, preflight);
+            let refusing = ProductionVerifier::with(
+                marked(Track::Dev),
+                SelectedTrack::Dev,
+                Offered::Dev,
+                preflight,
+            );
             for attempt in ["first", "second"] {
                 let calls_before = world.borrow().calls.len();
                 let outcome = run_production(resumed, &world, &refusing);
@@ -3075,8 +3375,12 @@ mod tests {
             // The same candidate verifies again: the same checked bytes are
             // installed once more under stopped units, and the update ends.
             let calls_before = world.borrow().calls.len();
-            let working =
-                ProductionVerifier::with(marked(Track::Dev), Offered::Dev, replay_recorded);
+            let working = ProductionVerifier::with(
+                marked(Track::Dev),
+                SelectedTrack::Dev,
+                Offered::Dev,
+                replay_recorded,
+            );
             assert_eq!(
                 run_production(&request, &world, &working),
                 Outcome::Updated,
@@ -3124,9 +3428,18 @@ mod tests {
     #[test]
     fn an_install_error_keeps_the_record_unconfirmed() {
         let request = offered_request(Offered::Dev, &recorded().archive);
-        let working = ProductionVerifier::with(marked(Track::Dev), Offered::Dev, replay_recorded);
-        let refusing =
-            ProductionVerifier::with(marked(Track::Dev), Offered::Dev, refuse_provenance);
+        let working = ProductionVerifier::with(
+            marked(Track::Dev),
+            SelectedTrack::Dev,
+            Offered::Dev,
+            replay_recorded,
+        );
+        let refusing = ProductionVerifier::with(
+            marked(Track::Dev),
+            SelectedTrack::Dev,
+            Offered::Dev,
+            refuse_provenance,
+        );
 
         // The installer fails before success; the pre-written install intent
         // remains the only durable evidence needed for a safe refused resume.
