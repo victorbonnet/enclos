@@ -31,8 +31,6 @@ const LATEST_RELEASE: &str = "https://registry.npmjs.org/openclaw/latest";
 /// enclos release (ADR 0074, proposed): `TESTED_OPENCLAW`, which CI
 /// installs, among them.
 const CHECKED_RELEASES: &[&str] = &[
-    "2026.12.13",
-    "2026.12.21",
     "2026.11.5",
     "2026.11.10",
     "2026.11.12",
@@ -44,6 +42,7 @@ const CHECKED_RELEASES: &[&str] = &[
     "2026.12.8",
     "2026.12.10",
     "2026.12.12",
+    "2026.12.13",
     "2026.12.21",
 ];
 const CONFIG: &str = ".openclaw/openclaw.json";
@@ -1180,8 +1179,8 @@ mod tests {
         for release in ["2026.12.13", "2026.12.21"] {
             assert!(CHECKED_RELEASES.contains(&release), "{release}");
         }
-        assert_eq!(CHECKED_RELEASES.first(), Some(&"2026.12.13"));
-        assert_eq!(CHECKED_RELEASES.get(1), Some(&"2026.12.21"));
+        assert!(CHECKED_RELEASES.contains(&"2026.12.13"));
+        assert!(CHECKED_RELEASES.contains(&"2026.12.21"));
     }
 
     /// The oldest OpenClaw the app channel's plugin loads in is a checked
