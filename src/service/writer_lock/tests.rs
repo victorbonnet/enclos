@@ -295,9 +295,43 @@ fn another_process_holding_it_makes_this_one_busy_until_it_exits() {
 fn a_killed_holder_releases_it() {
     let (_data, root) = folder();
     let holder = child(&root, "hold");
-    assert!(matches!(refused(&root), WriterLockError::Busy { .. }));
+    let before = snapshot(&root);
+    let err = refused(&root);
+    assert!(matches!(err, WriterLockError::Busy { .. }), "{err}");
+    assert!(
+        err.to_string()
+            .contains("; the protected operation did not run"),
+        "{err}"
+    );
     holder.kill();
+    // The kernel let go of the lock; the lock file stays, as it was.
+    assert_eq!(snapshot(&root), before);
     drop(WriterGuard::acquire(&root).unwrap());
+    assert_eq!(snapshot(&root), before);
+}
+
+#[test]
+fn the_lock_files_bytes_do_not_say_who_holds_it() {
+    let (_data, root) = folder();
+    let lock = root.join(LOCK_FILE);
+    drop(WriterGuard::acquire(&root).unwrap());
+    // Bytes naming this live process, and some that are not text: a free
+    // lock is still taken, and the bytes, inode and mode are kept.
+    let bytes = [
+        format!("{}\n", std::process::id()).into_bytes(),
+        vec![0, 0xff, 0xfe, b'\n'],
+    ]
+    .concat();
+    std::fs::write(&lock, &bytes).unwrap();
+    let before = snapshot(&root);
+    drop(after_drop(|| WriterGuard::acquire(&root)).unwrap());
+    assert_eq!(snapshot(&root), before);
+    // Held by another process, the same bytes do not make it free.
+    let holder = child(&root, "hold");
+    assert!(matches!(refused(&root), WriterLockError::Busy { .. }));
+    assert_eq!(snapshot(&root), before);
+    holder.finish();
+    assert_eq!(std::fs::read(&lock).unwrap(), bytes);
 }
 
 #[test]

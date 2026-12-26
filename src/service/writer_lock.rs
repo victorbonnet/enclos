@@ -129,7 +129,11 @@
 //! process; `Busy` comes before the protected action runs and changes no
 //! file; the lock is free again after the guard is dropped, also at once
 //! while a copy of its descriptor (as a forked child has) is still open,
-//! after a holding process exits, and after one is killed; a program
+//! after a holding process exits, and after one is killed (`SIGKILL`), the
+//! lock file then still in place with its inode, mode and bytes; a lock
+//! file this module created is empty, and bytes found in one (naming this
+//! live process, or not text) are kept exactly and change neither a free
+//! lock nor a held one into the other; a program
 //! started while it was held does not keep it; a link, a wrong mode, a
 //! second name, a folder, a FIFO or a relative, missing, linked or open
 //! folder is refused with the protected action not run, a linked folder
