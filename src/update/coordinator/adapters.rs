@@ -14,11 +14,12 @@
 //!   documentation).
 //!
 //! Nothing outside this module's tests constructs any of them: the
-//! coordinator's [`super::run`] still has no production caller and no
-//! production verifier. "Durable" here means what `fsync` of the file and of
-//! its folder gives on Linux. This module claims nothing about power loss,
-//! macOS, two processes saving at once (there is no lock), restoring the old
-//! binary, or an end-to-end update.
+//! coordinator's [`super::run`] still has no production caller. Its
+//! [`super::ProductionVerifier`] exists, but is not wired to a caller.
+//! "Durable" here means what `fsync` of the file and of its folder gives on
+//! Linux. This module claims nothing about power loss, macOS, two processes
+//! saving at once (there is no lock), restoring the old binary, or an
+//! end-to-end update.
 
 use std::fs::File;
 use std::io::{Read, Write};
@@ -45,14 +46,15 @@ pub const TEMP_FILE: &str = "host-update.json.new";
 pub const MAX_JOURNAL_BYTES: u64 = 64 * 1024;
 
 /// The only journal format this module writes and reads.
+/// [`Record::installing`] adds no field to it (see [`Envelope`]).
 const VERSION: u32 = 1;
 
-/// The halt point after the staged record is synced and before the rename.
-#[cfg(test)]
+/// The point after the staged record is synced and before the rename, where
+/// a test can halt a save or fail its rename.
 pub(crate) const HALT_BEFORE_RENAME: &str = "staged, before the rename";
 
-/// The halt point after the rename and before the folder sync.
-#[cfg(test)]
+/// The point after the rename and before the folder sync, where a test can
+/// halt a save or fail its folder sync.
 pub(crate) const HALT_BEFORE_FOLDER_SYNC: &str = "renamed, before the folder sync";
 
 fn refuse(what: impl Into<String>) -> PortError {
@@ -196,7 +198,9 @@ fn identify(path: &Path) -> Result<BinaryIdentity, PortError> {
 }
 
 /// What [`JournalFile`] writes: fields in this order, compact, nothing
-/// else.
+/// else. The record holds no [`Record::installing`] field (it is not
+/// serialized): a load infers it from the fields written, see
+/// [`Record::may_have_reached_installer`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Envelope {
@@ -228,6 +232,9 @@ impl Envelope {
     /// [`Envelope::encode`] writes: re-encoding must give the same bytes,
     /// so an unknown or repeated field, whitespace or another spelling is
     /// refused, and the version and checksum must match.
+    ///
+    /// The record comes back with [`Record::installing`] false, as nothing
+    /// in the bytes says otherwise; [`JournalFile::load`] infers it.
     fn decode(bytes: &[u8]) -> Result<Envelope, String> {
         // Not the parser's words, which can quote what the file holds.
         let envelope: Envelope = serde_json::from_slice(bytes)
@@ -273,7 +280,14 @@ pub struct JournalFile {
     binary: PathBuf,
     #[cfg(test)]
     halt: Option<&'static str>,
+    #[cfg(test)]
+    fail: Option<(&'static str, SaveFailsWhen)>,
 }
+
+/// Which records a test makes a save fail for (see
+/// [`JournalFile::fail_saves_at`]).
+#[cfg(test)]
+type SaveFailsWhen = fn(&Record) -> bool;
 
 impl JournalFile {
     /// `folder` is the install's own private folder; `binary` is the
@@ -329,6 +343,8 @@ impl JournalFile {
             binary,
             #[cfg(test)]
             halt: None,
+            #[cfg(test)]
+            fail: None,
         })
     }
 
@@ -350,6 +366,35 @@ impl JournalFile {
             Some(halt) if halt == step => Err(refuse(format!("halted {step}"))),
             _ => Ok(()),
         }
+    }
+
+    /// Makes every later save of a record for which `when` holds fail at
+    /// `step` as an I/O error would, through the save's own error handling:
+    /// at [`HALT_BEFORE_RENAME`] the rename fails, so the staged file is
+    /// removed and the previous record stays; at
+    /// [`HALT_BEFORE_FOLDER_SYNC`] the folder sync fails after the new
+    /// record replaced the old one.
+    #[cfg(test)]
+    pub(crate) fn fail_saves_at(&mut self, step: &'static str, when: SaveFailsWhen) {
+        assert!(
+            [HALT_BEFORE_RENAME, HALT_BEFORE_FOLDER_SYNC].contains(&step),
+            "no failure point named {step:?}"
+        );
+        self.fail = Some((step, when));
+    }
+
+    /// The failure a test asked for at `step` when saving `record`; always
+    /// `Ok` outside tests.
+    fn injected(&self, step: &'static str, record: &Record) -> Result<(), Errno> {
+        #[cfg(test)]
+        if let Some((at, when)) = self.fail
+            && at == step
+            && when(record)
+        {
+            return Err(Errno::IO);
+        }
+        let _ = (step, record);
+        Ok(())
     }
 
     fn unreadable(&self, why: impl std::fmt::Display) -> PortError {
@@ -443,6 +488,7 @@ impl JournalFile {
     /// in this journal: the same source, digest and units, every unit
     /// stopped, installed or not, and the binary's identity with every
     /// number at its longest. The checksum is always 64 hex digits.
+    /// [`Record::installing`] is not written, so it takes no bytes.
     ///
     /// The stopped units are those `record` already lists, kept as they are
     /// (a loaded record may list a unit outside `units`, or one twice), then
@@ -473,6 +519,7 @@ impl JournalFile {
                     digest: record.digest.clone(),
                     units: record.units.clone(),
                     stopped: stopped.clone(),
+                    installing: false,
                     installed,
                 },
                 checksum: "0".repeat(64),
@@ -516,6 +563,11 @@ impl JournalFile {
 
 impl Journal for JournalFile {
     /// The last record saved, or None.
+    ///
+    /// The file holds no [`Record::installing`]: once every check below
+    /// passes, it is set as [`Record::may_have_reached_installer`] says, so
+    /// a record that lists every unit as stopped and is not installed is
+    /// read as an install that may have started, whichever run wrote it.
     ///
     /// Refused, leaving the file as it is: a file that is not exactly what
     /// [`JournalFile`] writes (form, version or checksum), one recorded for
@@ -562,7 +614,9 @@ impl Journal for JournalFile {
                 self.binary.display()
             )));
         }
-        Ok(Some(envelope.record))
+        let mut record = envelope.record;
+        record.installing = record.may_have_reached_installer();
+        Ok(Some(record))
     }
 
     /// Returns only once `record` is durable: written to [`TEMP_FILE`] and
@@ -615,7 +669,10 @@ impl Journal for JournalFile {
 
         #[cfg(test)]
         self.halted(HALT_BEFORE_RENAME)?;
-        if let Err(e) = rustix::fs::renameat(&self.dir, TEMP_FILE, &self.dir, JOURNAL_FILE) {
+        let renamed = self
+            .injected(HALT_BEFORE_RENAME, record)
+            .and_then(|()| rustix::fs::renameat(&self.dir, TEMP_FILE, &self.dir, JOURNAL_FILE));
+        if let Err(e) = renamed {
             remove_if_same(&self.dir, TEMP_FILE, id);
             return Err(self.unwritable(format!(
                 "{TEMP_FILE} cannot replace the previous record ({e})"
@@ -624,7 +681,11 @@ impl Journal for JournalFile {
 
         #[cfg(test)]
         self.halted(HALT_BEFORE_FOLDER_SYNC)?;
-        self.dir.sync_all().map_err(|e| {
+        let synced = self
+            .injected(HALT_BEFORE_FOLDER_SYNC, record)
+            .map_err(std::io::Error::from)
+            .and_then(|()| self.dir.sync_all());
+        synced.map_err(|e| {
             self.unwritable(format!(
                 "the new record replaced the old one, but its folder cannot be synced ({e}): a crash could bring the old one back"
             ))
@@ -666,11 +727,15 @@ static STAGING: AtomicU64 = AtomicU64::new(0);
 /// folder. It never reads the archive, reopens a path for its bytes or
 /// fetches anything. Repeating the call writes the same bytes again, which
 /// the coordinator relies on: a crash between installing and recording the
-/// install makes a resumed run install once more.
+/// install makes a resumed run install once more. An error from the folder
+/// sync comes after the rename, so the checked bytes are then in place
+/// although the install reports an error.
 pub struct BinaryInstaller {
     binary: PathBuf,
     folder: PathBuf,
     name: std::ffi::OsString,
+    #[cfg(test)]
+    fail_folder_sync: bool,
 }
 
 impl BinaryInstaller {
@@ -694,7 +759,25 @@ impl BinaryInstaller {
             folder: folder.to_owned(),
             name: name.to_owned(),
             binary,
+            #[cfg(test)]
+            fail_folder_sync: false,
         })
+    }
+
+    /// Makes every later install fail its folder sync as an I/O error
+    /// would, after the checked bytes replaced the binary.
+    #[cfg(test)]
+    pub(crate) fn fail_folder_sync(&mut self) {
+        self.fail_folder_sync = true;
+    }
+
+    /// The folder-sync failure a test asked for; always `Ok` outside tests.
+    fn injected_sync_failure(&self) -> std::io::Result<()> {
+        #[cfg(test)]
+        if self.fail_folder_sync {
+            return Err(std::io::Error::from(Errno::IO));
+        }
+        Ok(())
     }
 
     fn cannot(&self, why: impl std::fmt::Display) -> PortError {
@@ -757,7 +840,8 @@ impl Installer for BinaryInstaller {
             remove_if_same(&dir, &staging, id);
             return Err(self.cannot(format!("{staging} cannot replace the binary ({e})")));
         }
-        dir.sync_all().map_err(|e| {
+        let synced = self.injected_sync_failure().and_then(|()| dir.sync_all());
+        synced.map_err(|e| {
             self.cannot(format!(
                 "the checked bytes replaced the binary, but its folder cannot be synced ({e}): a crash could bring the old binary back"
             ))
@@ -895,6 +979,7 @@ mod tests {
             digest: hex(&sha256(b"enclos 0.7.0")),
             units: names(),
             stopped: names().into_iter().take(stopped).collect(),
+            installing: false,
             installed,
         }
     }
@@ -1121,8 +1206,12 @@ mod tests {
             offer: Offered::Release("v0.7.0".to_owned()),
         };
 
-        // Every unit stopped and recorded; nothing recorded as installed.
-        let before = record(2, false);
+        // Every unit stopped and recorded, the install started; nothing
+        // recorded as installed.
+        let before = Record {
+            installing: true,
+            ..record(2, false)
+        };
         JournalFile::open(&folder, binary.clone())
             .expect("open")
             .save(&before)
@@ -1324,6 +1413,7 @@ mod tests {
             digest: hex(&sha256(b"enclos 0.7.0")),
             units: units.iter().map(|l| l.as_str().to_owned()).collect(),
             stopped: Vec::new(),
+            installing: false,
             installed: false,
         }
     }
@@ -1488,7 +1578,11 @@ mod tests {
             step.stopped = at_limit.units[..n].to_vec();
             steps.push(step);
         }
+        let mut marked = steps.last().expect("a step").clone();
+        marked.installing = true;
+        steps.push(marked);
         let mut installed = steps.last().expect("a step").clone();
+        installed.installing = false;
         installed.installed = true;
         steps.push(installed);
         for step in &steps {
@@ -1502,7 +1596,12 @@ mod tests {
                     .expect("open")
                     .load()
                     .expect("the step loads"),
-                Some(step.clone())
+                Some(Record {
+                    // Not stored: the step listing every unit reads back
+                    // as an install that may have started.
+                    installing: step.may_have_reached_installer(),
+                    ..step.clone()
+                })
             );
         }
     }
@@ -1919,9 +2018,15 @@ mod tests {
 
     #[test]
     fn a_process_killed_after_a_stop_is_recorded_goes_on_from_that_record() {
+        // The record lists both units, so it loads as an install that may
+        // have started (see `Record::may_have_reached_installer`): nothing on
+        // disk tells a kill here from one after the installer ran.
         killed_then_resumed(
             "stop:enclos.test.sb.second",
-            record(2, false),
+            Record {
+                installing: true,
+                ..record(2, false)
+            },
             &["stop:enclos.test.sb.first"],
             b"enclos 0.6.0",
         );
@@ -1931,7 +2036,10 @@ mod tests {
     fn a_process_killed_after_the_install_and_before_its_record_installs_again() {
         killed_then_resumed(
             "installed",
-            record(2, false),
+            Record {
+                installing: true,
+                ..record(2, false)
+            },
             &["stop:enclos.test.sb.first", "stop:enclos.test.sb.second"],
             b"enclos 0.7.0",
         );
@@ -2013,5 +2121,635 @@ mod tests {
             .restart(&label)
             .expect_err("the port's error is returned");
         assert_eq!(err.what, "enclos.test.sb.first would not start");
+    }
+
+    /// Test-only verifier double that refuses every candidate with its
+    /// refusal, as a preflight that finds the candidate not newer would.
+    struct RefusingVerifier(Refusal);
+
+    impl Verifier for RefusingVerifier {
+        fn verify(&self, _candidate: &Candidate) -> Result<Verified, Refusal> {
+            Err(self.0.clone())
+        }
+    }
+
+    /// Runs the update of [`labels`] to `enclos 0.7.0` once over the real
+    /// journal and `installer`, with `verifier` and the inert `units`.
+    fn run_once(
+        journal: &JournalFile,
+        installer: &dyn Installer,
+        verifier: &dyn Verifier,
+        units: &FakeUnits,
+    ) -> Outcome {
+        let services = UnitServices::new(units);
+        run_on(
+            Os::Linux,
+            &update_of(labels()),
+            Ports {
+                verifier,
+                services: &services,
+                installer,
+                journal,
+            },
+        )
+    }
+
+    fn calls(units: &FakeUnits) -> Vec<String> {
+        units.calls.borrow().clone()
+    }
+
+    fn strings(lines: &[&str]) -> Vec<String> {
+        lines.iter().map(|line| (*line).to_owned()).collect()
+    }
+
+    const STOP_BOTH: [&str; 2] = ["stop:enclos.test.sb.first", "stop:enclos.test.sb.second"];
+    const START_BOTH: [&str; 2] = ["start:enclos.test.sb.first", "start:enclos.test.sb.second"];
+
+    /// The bytes a version 1 journal written before [`Record::installing`]
+    /// existed holds for `record` (its `installing` is ignored: that code
+    /// had no such field) in `folder`, bound to `binary` as it is now. They
+    /// are spelled out here in that exact form (fields in its order,
+    /// compact), not produced by this module's encoder, and signed as that
+    /// code signed them: the SHA-256 of the same bytes with an empty
+    /// checksum.
+    fn legacy_bytes(folder: &Path, binary: &Path, record: &Record) -> Vec<u8> {
+        let id = identify(binary).expect("identify the binary");
+        let text = |value: &str| serde_json::to_string(value).expect("a JSON string");
+        let list = |value: &[String]| serde_json::to_string(value).expect("a JSON list");
+        let body = |checksum: &str| {
+            format!(
+                concat!(
+                    "{{\"version\":1,\"folder\":{folder},\"binary\":{{\"path\":{path},",
+                    "\"device\":{device},\"inode\":{inode},\"size\":{size},",
+                    "\"modified_ns\":{modified},\"sha256\":{sha}}},",
+                    "\"record\":{{\"source\":{{\"repository\":{repository},",
+                    "\"workflow\":{workflow},\"reference\":{reference}}},",
+                    "\"digest\":{digest},\"units\":{units},\"stopped\":{stopped},",
+                    "\"installed\":{installed}}},\"checksum\":{checksum}}}"
+                ),
+                folder = text(folder.to_str().expect("a UTF-8 folder")),
+                path = text(binary.to_str().expect("a UTF-8 path")),
+                device = id.device,
+                inode = id.inode,
+                size = id.size,
+                modified = id.modified_ns,
+                sha = text(&id.sha256),
+                repository = text(&record.source.repository),
+                workflow = text(&record.source.workflow),
+                reference = text(&record.source.reference),
+                digest = text(&record.digest),
+                units = list(&record.units),
+                stopped = list(&record.stopped),
+                installed = record.installed,
+                checksum = checksum,
+            )
+        };
+        let checksum = hex(&sha256(body("\"\"").as_bytes()));
+        body(&text(&checksum)).into_bytes()
+    }
+
+    /// Puts `bytes` in place as the journal in `folder`, mode 0600.
+    fn plant(folder: &Path, bytes: &[u8]) {
+        let path = folder.join(JOURNAL_FILE);
+        std::fs::write(&path, bytes).expect("write the journal");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    }
+
+    #[test]
+    fn a_version_1_journal_loads_as_the_record_it_wrote() {
+        let scratch = Scratch::new("legacy-load");
+        let folder = scratch.join("journal");
+        let binary = scratch.binary(b"enclos 0.6.0");
+        let journal = JournalFile::open(&folder, binary.clone()).expect("open");
+
+        // Only a record listing every unit as stopped, and not installed,
+        // could have reached the installer: that one loads as an
+        // unconfirmed install, the others as an install that did not start
+        // or that completed.
+        for (stopped, installed, installing) in [
+            (0, false, false),
+            (1, false, false),
+            (2, false, true),
+            (2, true, false),
+        ] {
+            let legacy = record(stopped, installed);
+            let bytes = legacy_bytes(&folder, &binary, &legacy);
+            let text = String::from_utf8(bytes.clone()).expect("utf-8");
+            assert!(text.starts_with("{\"version\":1,"), "{text}");
+            assert!(!text.contains("installing"), "{text}");
+
+            // A save today writes exactly these bytes, whatever
+            // `installing` says: the mark adds no byte.
+            for mark in [false, true] {
+                let _ = std::fs::remove_file(folder.join(JOURNAL_FILE));
+                journal
+                    .save(&Record {
+                        installing: mark,
+                        ..legacy.clone()
+                    })
+                    .expect("save");
+                assert_eq!(
+                    std::fs::read(folder.join(JOURNAL_FILE)).expect("read"),
+                    bytes,
+                    "{stopped} stopped, installed: {installed}, installing: {mark}"
+                );
+            }
+            plant(&folder, &bytes);
+
+            assert_eq!(
+                journal.load().expect("a version 1 journal loads"),
+                Some(Record {
+                    installing,
+                    ..legacy
+                }),
+                "{stopped} stopped, installed: {installed}"
+            );
+            assert_eq!(
+                std::fs::read(folder.join(JOURNAL_FILE)).expect("read"),
+                bytes,
+                "a load leaves the file as it was"
+            );
+        }
+    }
+
+    #[test]
+    fn a_version_1_journal_drives_service_recovery() {
+        let refusing = RefusingVerifier(Refusal::NotNewer);
+
+        // One unit recorded as stopped, nothing installed: a refused resume
+        // restarts it and drops the record.
+        let scratch = Scratch::new("legacy-refused");
+        let folder = scratch.join("journal");
+        let binary = scratch.binary(b"enclos 0.6.0");
+        let journal = JournalFile::open(&folder, binary.clone()).expect("open");
+        plant(&folder, &legacy_bytes(&folder, &binary, &record(1, false)));
+        let units = FakeUnits::default();
+        let installer = BinaryInstaller::new(binary.clone()).expect("installer");
+        assert_eq!(
+            run_once(&journal, &installer, &refusing, &units),
+            Outcome::Refused(Refusal::NotNewer)
+        );
+        assert_eq!(calls(&units), strings(&["start:enclos.test.sb.first"]));
+        assert!(entries(&folder).is_empty(), "the record is cleared");
+        assert_eq!(std::fs::read(&binary).expect("read"), b"enclos 0.6.0");
+
+        // The same record, resumed by a candidate that verifies: the update
+        // goes on from it.
+        plant(&folder, &legacy_bytes(&folder, &binary, &record(1, false)));
+        let units = FakeUnits::default();
+        assert_eq!(
+            run_once(&journal, &installer, &FakeVerifier, &units),
+            Outcome::Updated
+        );
+        assert_eq!(calls(&units), strings(&[STOP_BOTH, START_BOTH].concat()));
+        assert_eq!(std::fs::read(&binary).expect("read"), b"enclos 0.7.0");
+        assert!(entries(&folder).is_empty());
+
+        // Every unit stopped and nothing recorded as installed, while the
+        // old code's installer had already put the candidate in place: the
+        // candidate is now not newer. Each refused resume restores both
+        // units and keeps the record, byte for byte, as an unconfirmed
+        // install.
+        let scratch = Scratch::new("legacy-unconfirmed");
+        let folder = scratch.join("journal");
+        let binary = scratch.binary(b"enclos 0.6.0");
+        let journal = JournalFile::open(&folder, binary.clone()).expect("open");
+        let planted = legacy_bytes(&folder, &binary, &record(2, false));
+        plant(&folder, &planted);
+        let installer = BinaryInstaller::new(binary.clone()).expect("installer");
+        installer
+            .install(&verified(b"enclos 0.7.0"))
+            .expect("the old code installed before it died");
+        let kept = Record {
+            installing: true,
+            ..record(2, false)
+        };
+        for attempt in ["first", "second"] {
+            let units = FakeUnits::default();
+            assert_eq!(
+                run_once(&journal, &installer, &refusing, &units),
+                Outcome::InstallUnconfirmed(Refusal::NotNewer),
+                "{attempt}"
+            );
+            assert_eq!(calls(&units), strings(&START_BOTH), "{attempt}");
+            assert_eq!(
+                std::fs::read(folder.join(JOURNAL_FILE)).expect("read"),
+                planted,
+                "{attempt}: the record is kept as it was"
+            );
+            assert_eq!(journal.load().expect("load"), Some(kept.clone()));
+            assert_eq!(std::fs::read(&binary).expect("read"), b"enclos 0.7.0");
+        }
+
+        // A candidate verifying with the recorded digest installs the same
+        // checked bytes under stopped units and finishes.
+        let units = FakeUnits::default();
+        assert_eq!(
+            run_once(&journal, &installer, &FakeVerifier, &units),
+            Outcome::Updated
+        );
+        assert_eq!(calls(&units), strings(&[STOP_BOTH, START_BOTH].concat()));
+        assert_eq!(std::fs::read(&binary).expect("read"), b"enclos 0.7.0");
+        assert!(entries(&folder).is_empty());
+    }
+
+    #[test]
+    fn a_corrupt_version_1_journal_is_refused_before_any_effect() {
+        let scratch = Scratch::new("legacy-corrupt");
+        let folder = scratch.join("journal");
+        let binary = scratch.binary(b"enclos 0.6.0");
+        let journal = JournalFile::open(&folder, binary.clone()).expect("open");
+        let valid =
+            String::from_utf8(legacy_bytes(&folder, &binary, &record(2, false))).expect("utf-8");
+
+        // The last checksum digit changed.
+        let last = valid.len() - 3;
+        let digit = if &valid[last..=last] == "0" { "1" } else { "0" };
+        let checksum = format!("{}{digit}{}", &valid[..last], &valid[last + 1..]);
+        // The record changed under the checksum it had.
+        let record_changed = valid.replace("\"installed\":false", "\"installed\":true");
+        // The same envelope in another form.
+        let spaced = valid.replacen('{', "{ ", 1);
+        let repeated = valid.replacen(
+            "\"version\":1,\"folder\":",
+            "\"folder\":\"\",\"version\":1,\"folder\":",
+            1,
+        );
+        // `valid` changed by `change` with its checksum empty, then signed
+        // again over the changed bytes, as a writer would sign them.
+        let resigned = |change: &dyn Fn(&str) -> String| {
+            let key = "\"checksum\":\"";
+            let at = valid.rfind(key).expect("a checksum") + key.len();
+            let unsigned = change(&format!("{}\"}}", &valid[..at]));
+            let sum = hex(&sha256(unsigned.as_bytes()));
+            unsigned.replace("\"checksum\":\"\"", &format!("\"checksum\":\"{sum}\""))
+        };
+        assert_eq!(
+            resigned(&str::to_owned),
+            valid,
+            "resigning alone changes nothing"
+        );
+        // An install mark written as a field, correctly signed: no enclos
+        // journal holds one.
+        let installing_field = resigned(&|unsigned| {
+            unsigned.replace(
+                "\"installed\":false",
+                "\"installing\":true,\"installed\":false",
+            )
+        });
+        // Another version, correctly signed.
+        let version_2 =
+            resigned(&|unsigned| unsigned.replacen("\"version\":1,", "\"version\":2,", 1));
+
+        for (case, bytes) in [
+            ("checksum", checksum),
+            ("record changed", record_changed),
+            ("spaced", spaced),
+            ("repeated field", repeated),
+            ("installing field", installing_field),
+            ("version 2", version_2),
+        ] {
+            assert_ne!(bytes, valid, "{case}");
+            plant(&folder, bytes.as_bytes());
+            let err = journal.load().expect_err(case);
+            assert!(
+                err.what.contains("checksum")
+                    || err.what.contains("exact form")
+                    || err.what.contains("not a journal")
+                    || err.what.contains("version 2, not 1"),
+                "{case}: {err}"
+            );
+
+            let units = FakeUnits::default();
+            let installer = BinaryInstaller::new(binary.clone()).expect("installer");
+            let outcome = run_once(&journal, &installer, &FakeVerifier, &units);
+            assert!(
+                matches!(
+                    &outcome,
+                    Outcome::Refused(Refusal::JournalUnreadable { .. })
+                ),
+                "{case}: {outcome:?}"
+            );
+            assert!(calls(&units).is_empty(), "{case}: no unit was touched");
+            assert_eq!(
+                std::fs::read(&binary).expect("read"),
+                b"enclos 0.6.0",
+                "{case}: nothing was installed"
+            );
+            assert_eq!(
+                std::fs::read(folder.join(JOURNAL_FILE)).expect("read"),
+                bytes.as_bytes(),
+                "{case}: the refused file is left as it was"
+            );
+            assert_eq!(
+                entries(&folder),
+                BTreeSet::from([JOURNAL_FILE.to_owned()]),
+                "{case}"
+            );
+        }
+    }
+
+    /// The install succeeds and the save recording it fails at its rename:
+    /// the journal keeps the record that the install started. A resume
+    /// whose candidate is now not newer restores the units and keeps that
+    /// record, as often as it is refused; one whose candidate verifies with
+    /// the recorded digest installs the same checked bytes again.
+    #[test]
+    fn a_failed_save_of_the_install_keeps_it_unconfirmed_until_its_bytes_finish_it() {
+        let scratch = Scratch::new("record-install-rename");
+        let folder = scratch.join("journal");
+        let binary = scratch.binary(b"enclos 0.6.0");
+        let installer = BinaryInstaller::new(binary.clone()).expect("installer");
+
+        let mut failing = JournalFile::open(&folder, binary.clone()).expect("open");
+        failing.fail_saves_at(HALT_BEFORE_RENAME, |record| record.installed);
+        let units = FakeUnits::default();
+        let outcome = run_once(&failing, &installer, &FakeVerifier, &units);
+        assert!(
+            matches!(
+                &outcome,
+                Outcome::Interrupted { step: Step::RecordInstall, error } if error.contains("cannot replace")
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(calls(&units), strings(&STOP_BOTH));
+        assert_eq!(std::fs::read(&binary).expect("read"), b"enclos 0.7.0");
+        assert_eq!(entries(&folder), BTreeSet::from([JOURNAL_FILE.to_owned()]));
+        drop(failing);
+
+        let journal = JournalFile::open(&folder, binary.clone()).expect("open");
+        assert_eq!(
+            journal.load().expect("load"),
+            Some(Record {
+                installing: true,
+                ..record(2, false)
+            })
+        );
+
+        let refusing = RefusingVerifier(Refusal::NotNewer);
+        let kept = Record {
+            installing: true,
+            ..record(2, false)
+        };
+        let saved = std::fs::read(folder.join(JOURNAL_FILE)).expect("read");
+        for attempt in ["first", "second"] {
+            let units = FakeUnits::default();
+            assert_eq!(
+                run_once(&journal, &installer, &refusing, &units),
+                Outcome::InstallUnconfirmed(Refusal::NotNewer),
+                "{attempt}"
+            );
+            assert_eq!(calls(&units), strings(&START_BOTH), "{attempt}");
+            assert_eq!(
+                std::fs::read(folder.join(JOURNAL_FILE)).expect("read"),
+                saved,
+                "{attempt}: the record is kept as it was"
+            );
+            assert_eq!(
+                journal.load().expect("load"),
+                Some(kept.clone()),
+                "{attempt}"
+            );
+            assert_eq!(
+                std::fs::read(&binary).expect("read"),
+                b"enclos 0.7.0",
+                "{attempt}"
+            );
+        }
+
+        let before = std::fs::metadata(&binary).expect("binary").ino();
+        let units = FakeUnits::default();
+        assert_eq!(
+            run_once(&journal, &installer, &FakeVerifier, &units),
+            Outcome::Updated
+        );
+        assert_eq!(calls(&units), strings(&[STOP_BOTH, START_BOTH].concat()));
+        assert_eq!(std::fs::read(&binary).expect("read"), b"enclos 0.7.0");
+        assert_ne!(
+            std::fs::metadata(&binary).expect("binary").ino(),
+            before,
+            "the checked bytes were installed once more"
+        );
+        assert!(entries(&folder).is_empty());
+    }
+
+    /// The install succeeds and the save recording it replaces the old
+    /// record, then fails to sync the folder: the journal says installed,
+    /// and binds the binary now in place. A resume refused as not newer
+    /// finds the install recorded for this exact request and only
+    /// restarts.
+    #[test]
+    fn a_folder_sync_failure_after_the_install_is_saved_goes_on_from_that_record() {
+        let scratch = Scratch::new("record-install-sync");
+        let folder = scratch.join("journal");
+        let binary = scratch.binary(b"enclos 0.6.0");
+        let installer = BinaryInstaller::new(binary.clone()).expect("installer");
+
+        let mut failing = JournalFile::open(&folder, binary.clone()).expect("open");
+        failing.fail_saves_at(HALT_BEFORE_FOLDER_SYNC, |record| record.installed);
+        let units = FakeUnits::default();
+        let outcome = run_once(&failing, &installer, &FakeVerifier, &units);
+        assert!(
+            matches!(
+                &outcome,
+                Outcome::Interrupted { step: Step::RecordInstall, error } if error.contains("cannot be synced")
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(calls(&units), strings(&STOP_BOTH));
+        drop(failing);
+        let installed = std::fs::metadata(&binary).expect("binary").ino();
+
+        let journal = JournalFile::open(&folder, binary.clone()).expect("open");
+        assert_eq!(journal.load().expect("load"), Some(record(2, true)));
+        let units = FakeUnits::default();
+        assert_eq!(
+            run_once(
+                &journal,
+                &installer,
+                &RefusingVerifier(Refusal::NotNewer),
+                &units
+            ),
+            Outcome::Updated
+        );
+        assert_eq!(calls(&units), strings(&START_BOTH));
+        assert_eq!(std::fs::read(&binary).expect("read"), b"enclos 0.7.0");
+        assert_eq!(
+            std::fs::metadata(&binary).expect("binary").ino(),
+            installed,
+            "nothing was installed again"
+        );
+        assert!(entries(&folder).is_empty());
+    }
+
+    /// The installer replaces the binary and then fails to sync its folder:
+    /// the run is interrupted at the install, the record of the started
+    /// install is kept, and a resume refused as not newer keeps it while it
+    /// restores the units.
+    #[test]
+    fn an_install_whose_folder_sync_fails_stays_unconfirmed() {
+        let scratch = Scratch::new("install-sync");
+        let folder = scratch.join("journal");
+        let binary = scratch.binary(b"enclos 0.6.0");
+        let journal = JournalFile::open(&folder, binary.clone()).expect("open");
+
+        let mut failing = BinaryInstaller::new(binary.clone()).expect("installer");
+        failing.fail_folder_sync();
+        let units = FakeUnits::default();
+        let outcome = run_once(&journal, &failing, &FakeVerifier, &units);
+        assert!(
+            matches!(
+                &outcome,
+                Outcome::Interrupted { step: Step::Install, error } if error.contains("cannot be synced")
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(calls(&units), strings(&STOP_BOTH));
+        assert_eq!(std::fs::read(&binary).expect("read"), b"enclos 0.7.0");
+        assert_eq!(
+            journal.load().expect("load"),
+            Some(Record {
+                installing: true,
+                ..record(2, false)
+            })
+        );
+
+        let installer = BinaryInstaller::new(binary.clone()).expect("installer");
+        let units = FakeUnits::default();
+        assert_eq!(
+            run_once(
+                &journal,
+                &installer,
+                &RefusingVerifier(Refusal::NotNewer),
+                &units
+            ),
+            Outcome::InstallUnconfirmed(Refusal::NotNewer)
+        );
+        assert_eq!(calls(&units), strings(&START_BOTH));
+        assert_eq!(
+            journal.load().expect("load"),
+            Some(Record {
+                installing: true,
+                ..record(2, false)
+            })
+        );
+        assert_eq!(std::fs::read(&binary).expect("read"), b"enclos 0.7.0");
+    }
+
+    /// `record` with its reference padded so that the largest record of
+    /// its update takes exactly `MAX_JOURNAL_BYTES - short` bytes in
+    /// `journal`.
+    fn padded(journal: &JournalFile, record: Record, short: u64) -> Record {
+        let base = journal.largest(&record).expect("measure");
+        let pad = (MAX_JOURNAL_BYTES - short)
+            .checked_sub(base)
+            .expect("a small record");
+        let mut padded = record;
+        padded
+            .source
+            .reference
+            .push_str(&"x".repeat(usize::try_from(pad).expect("a length")));
+        assert_eq!(
+            journal.largest(&padded).expect("measure"),
+            MAX_JOURNAL_BYTES - short
+        );
+        padded
+    }
+
+    /// An old journal whose update's largest record takes exactly
+    /// [`MAX_JOURNAL_BYTES`] loads and drives recovery: the install mark
+    /// adds no byte to the measure, so no old journal at the bound is
+    /// refused. One byte more is refused before any effect, as before.
+    #[test]
+    fn a_version_1_journal_at_the_size_bound_drives_service_recovery() {
+        let refusing = RefusingVerifier(Refusal::NotNewer);
+
+        // One unit stopped, nothing installed: restarted, record cleared.
+        let scratch = Scratch::new("legacy-bound-refused");
+        let folder = scratch.join("journal");
+        let binary = scratch.binary(b"enclos 0.6.0");
+        let journal = JournalFile::open(&folder, binary.clone()).expect("open");
+        let one = padded(&journal, record(1, false), 0);
+        let bytes = legacy_bytes(&folder, &binary, &one);
+        assert!(bytes.len() as u64 <= MAX_JOURNAL_BYTES);
+        plant(&folder, &bytes);
+        assert_eq!(journal.load().expect("at the bound"), Some(one));
+        let units = FakeUnits::default();
+        let installer = BinaryInstaller::new(binary.clone()).expect("installer");
+        assert_eq!(
+            run_once(&journal, &installer, &refusing, &units),
+            Outcome::Refused(Refusal::NotNewer)
+        );
+        assert_eq!(calls(&units), strings(&["start:enclos.test.sb.first"]));
+        assert!(entries(&folder).is_empty(), "the record is cleared");
+
+        // Every unit stopped, nothing recorded as installed, and the
+        // candidate already in place: both units restored, record kept
+        // byte for byte, for each refused resume.
+        let scratch = Scratch::new("legacy-bound-unconfirmed");
+        let folder = scratch.join("journal");
+        let binary = scratch.binary(b"enclos 0.6.0");
+        let journal = JournalFile::open(&folder, binary.clone()).expect("open");
+        let both = padded(&journal, record(2, false), 0);
+        let planted = legacy_bytes(&folder, &binary, &both);
+        plant(&folder, &planted);
+        let installer = BinaryInstaller::new(binary.clone()).expect("installer");
+        installer
+            .install(&verified(b"enclos 0.7.0"))
+            .expect("the old code installed before it died");
+        assert_eq!(
+            journal.load().expect("at the bound"),
+            Some(Record {
+                installing: true,
+                ..both.clone()
+            })
+        );
+        for attempt in ["first", "second"] {
+            let units = FakeUnits::default();
+            assert_eq!(
+                run_once(&journal, &installer, &refusing, &units),
+                Outcome::InstallUnconfirmed(Refusal::NotNewer),
+                "{attempt}"
+            );
+            assert_eq!(calls(&units), strings(&START_BOTH), "{attempt}");
+            assert_eq!(
+                std::fs::read(folder.join(JOURNAL_FILE)).expect("read"),
+                planted,
+                "{attempt}"
+            );
+        }
+        // Saving the marked record at the bound is admitted and writes the
+        // same bytes.
+        journal
+            .save(&Record {
+                installing: true,
+                ..both.clone()
+            })
+            .expect("a save at the bound");
+        assert_eq!(
+            std::fs::read(folder.join(JOURNAL_FILE)).expect("read"),
+            legacy_bytes(&folder, &binary, &both)
+        );
+
+        // One byte past the bound: refused, nothing touched, file kept.
+        let over = {
+            let mut over = both;
+            over.source.reference.push('x');
+            over
+        };
+        let bytes = legacy_bytes(&folder, &binary, &over);
+        plant(&folder, &bytes);
+        let err = journal.load().expect_err("past the bound");
+        assert!(err.what.contains("could take"), "{err}");
+        let units = FakeUnits::default();
+        assert!(matches!(
+            run_once(&journal, &installer, &FakeVerifier, &units),
+            Outcome::Refused(Refusal::JournalUnreadable { .. })
+        ));
+        assert!(calls(&units).is_empty());
+        assert_eq!(
+            std::fs::read(folder.join(JOURNAL_FILE)).expect("read"),
+            bytes
+        );
     }
 }

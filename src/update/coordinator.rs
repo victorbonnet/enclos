@@ -24,7 +24,8 @@
 //!   not implemented here.
 //! - **A refused resume leaves the host as it was**: a run that refuses
 //!   after reading the journal restarts every unit the journal says it
-//!   stopped and clears its record, so services keep running on the binary
+//!   stopped and clears its record (unless its install is unconfirmed, see
+//!   below), so services keep running on the binary
 //!   that is installed (the old one unless the record says the checked bytes
 //!   were installed). The candidate bytes are not needed for that, so a
 //!   candidate deleted meanwhile neither leaves services stopped nor blocks
@@ -36,6 +37,20 @@
 //!   the record), the restart is all that was left and the run is
 //!   `Updated`. Without candidate bytes nothing proves which build the
 //!   record installed, so such a run is refused, with services restored.
+//! - **An unconfirmed install is never dropped**: a run records that the
+//!   install started ([`Record::installing`]) before it calls the installer.
+//!   When the process dies, or the save recording the install fails
+//!   (`Interrupted` at [`Step::RecordInstall`]), after the installer may
+//!   have replaced the binary, a refused resume restarts the listed units
+//!   but keeps the record unchanged and returns
+//!   [`Outcome::InstallUnconfirmed`], not `Refused`: the checked bytes may be
+//!   on the host, and the record is the only evidence of it. A later run
+//!   whose candidate verifies with the recorded digest installs the same
+//!   checked bytes again and finishes as `Updated`. The journal format is
+//!   unchanged: the mark is not stored, a load infers it from a record that
+//!   lists every unit as stopped and is not installed, so a run that died
+//!   after its last stop and before the installer is held as unconfirmed
+//!   too.
 //! - **Each stop is recorded before it runs**: a run saves a unit in the
 //!   record's stopped list before stopping it, so no unit is stopped without
 //!   the record listing it, and a refused resume that restarts every listed
@@ -56,7 +71,8 @@
 //! result of its own. A run records `installed` only after the installer
 //! returns, so an interruption between installing and recording that fact
 //! makes a resumed run install again over the same checked bytes: an
-//! installer must be safe to repeat.
+//! installer must be safe to repeat. A resume whose candidate is refused
+//! cannot do that, so it reports the install unconfirmed (see above).
 //!
 //! # One track per host (ADR 0092)
 //!
@@ -352,7 +368,9 @@ pub trait Services {
 ///
 /// `install` must be safe to repeat: a crash between installing and
 /// recording the install makes a resumed run install the same checked bytes
-/// again.
+/// again. An error does not prove that the binary was left unchanged: an
+/// implementation may report a durability failure after replacing it. The
+/// coordinator therefore keeps the install marked unconfirmed on every error.
 pub trait Installer {
     fn install(&self, verified: &Verified) -> Result<(), PortError>;
 }
@@ -382,8 +400,48 @@ pub struct Record {
     /// omits, while a listed unit may still run (its stop failed or was
     /// interrupted).
     pub stopped: Vec<String>,
+    /// Whether the installer may have run for these checked bytes. A run
+    /// sets it, and saves the record, before it calls the installer. With
+    /// `installed` still false, `true` means the install is unconfirmed:
+    /// the process died, the installer returned an error, or the save
+    /// recording success failed after the installer may have replaced the
+    /// binary.
+    ///
+    /// It is not serialized, so a saved record is byte for byte what a
+    /// record without it was: a journal reads it back as
+    /// [`Record::may_have_reached_installer`] says. That holds for every
+    /// record a run saves with `true`, and keeps holding while a refused
+    /// resume restores service (see `restore_after_refusal`), so the mark
+    /// survives a save and a load without any byte of its own.
+    #[serde(skip)]
+    pub installing: bool,
     /// Whether the checked bytes were installed.
     pub installed: bool,
+}
+
+impl Record {
+    /// Whether the checked bytes may be on the host although no durable
+    /// record says they are.
+    fn install_unconfirmed(&self) -> bool {
+        self.installing && !self.installed
+    }
+
+    /// What a journal that does not store [`Record::installing`] reads it
+    /// back as: whether a run may have called the installer for this
+    /// record. A run calls it only once every unit of the update is listed
+    /// as stopped, and sets `installed` only after it returns, so a record
+    /// that lists every unit as stopped and is not installed may stand for
+    /// a binary already replaced, and one that leaves a unit off the list
+    /// cannot. This also covers a run that died after its last stop and
+    /// before the installer: such a record is held as unconfirmed too, the
+    /// safe side, as nothing on disk tells the two apart.
+    pub(crate) fn may_have_reached_installer(&self) -> bool {
+        !self.installed
+            && self
+                .units
+                .iter()
+                .all(|unit| self.stopped.iter().any(|stopped| stopped == unit))
+    }
 }
 
 /// Reasons the coordinator refuses an update before mutating the host.
@@ -440,7 +498,18 @@ pub enum Outcome {
     /// the install of this exact request already recorded — the candidate
     /// that earlier run installed, with every unit restarted.
     Updated,
+    /// This run installed nothing. A record of an earlier attempt, if any,
+    /// said its install either never started or completed; its units were
+    /// restarted and it was cleared.
     Refused(Refusal),
+    /// A resume was refused while its record says an earlier run's install
+    /// is unconfirmed ([`Record::installing`] without [`Record::installed`]):
+    /// the checked bytes that run verified may be installed, or not. Every
+    /// unit the record listed as stopped was restarted, and the record is
+    /// kept unchanged (still listing those units) as the only evidence of
+    /// that install: it is neither `Refused`, which says nothing was
+    /// installed, nor `Updated`.
+    InstallUnconfirmed(Refusal),
     Interrupted {
         step: Step,
         error: String,
@@ -452,6 +521,12 @@ pub enum Outcome {
 pub enum Step {
     Stop,
     Install,
+    /// The installer returned success, and the save recording the install
+    /// failed: the checked bytes are installed. The journal holds the
+    /// record saying the install is unconfirmed, or, when the save failed
+    /// after replacing it (a failed folder sync), the one saying it is
+    /// installed; a resumed run goes on from whichever it loads.
+    RecordInstall,
     Restart,
     Clear,
 }
@@ -494,7 +569,11 @@ pub fn run(request: &UpdateRequest, ports: ProductionPorts<'_>) -> Outcome {
 /// A refused or impossible resume must not leave the host worse off than it
 /// was before the update started, and must not need the candidate bytes to
 /// get there: every unit the journal lists as stopped is restarted in
-/// recorded order, and the record is then cleared. The host ends at an end
+/// recorded order, and the record is then cleared, unless its install is
+/// unconfirmed ([`Record::install_unconfirmed`]): that record is kept
+/// unchanged, still listing its units as stopped although they run again,
+/// and the run is [`Outcome::InstallUnconfirmed`], whatever the refusal.
+/// The host ends at an end
 /// state — services running on the binary that is installed (the old one
 /// unless the record says the checked bytes were installed) — so a candidate
 /// deleted meanwhile neither leaves services stopped nor blocks the next
@@ -510,8 +589,8 @@ pub fn run(request: &UpdateRequest, ports: ProductionPorts<'_>) -> Outcome {
 /// candidate: a Dev offer names the same source for every Dev build, so
 /// without candidate bytes nothing proves which build the record installed.
 ///
-/// Each restarted unit is removed from the record's `stopped` list and the
-/// record is saved before the next restart, so an interruption leaves a
+/// Otherwise, each restarted unit is removed from the record's `stopped`
+/// list and the record is saved before the next restart, so an interruption leaves a
 /// record that lists exactly the units still stopped. A failed restart is an
 /// interruption at that step. When that save fails, the unit just restarted
 /// is stopped again so the host matches the durable record, and the run is
@@ -530,6 +609,33 @@ fn restore_after_refusal(
         return Outcome::Refused(refusal);
     };
     let mut record = record.clone();
+    // The checked bytes an earlier run verified may be installed, and this
+    // record is the only durable trace of that. Nothing in this run can tell
+    // whether they are: the candidate was refused, so it cannot be installed
+    // again to settle it. Restart every listed unit, and keep the record as
+    // it is, rather than drop it under a `Refused` that says nothing was
+    // installed. Its stopped list is not shortened: the journal stores the
+    // install mark only as "every unit listed as stopped, not installed"
+    // (see `Record::installing`), so a shorter list would lose it at the
+    // next load. A listed unit that runs is allowed (see `Record::stopped`):
+    // a later resume restarts it again, or stops it before it installs.
+    if record.install_unconfirmed() {
+        for label in &record.stopped {
+            let Some(unit) = ServiceLabel::parse(label) else {
+                return Outcome::Interrupted {
+                    step: Step::Restart,
+                    error: format!("the update journal lists an invalid stopped unit {label:?}"),
+                };
+            };
+            if let Err(err) = ports.services.restart(&unit) {
+                return Outcome::Interrupted {
+                    step: Step::Restart,
+                    error: err.what,
+                };
+            }
+        }
+        return Outcome::InstallUnconfirmed(refusal);
+    }
     while let Some(label) = record.stopped.first().cloned() {
         let Some(unit) = ServiceLabel::parse(&label) else {
             return Outcome::Interrupted {
@@ -687,6 +793,7 @@ fn run_on(os: Os, request: &UpdateRequest, ports: Ports<'_>) -> Outcome {
                 digest: digest_hex,
                 units,
                 stopped: Vec::new(),
+                installing: false,
                 installed: false,
             };
             if let Err(err) = ports.journal.save(&record) {
@@ -730,16 +837,40 @@ fn run_on(os: Os, request: &UpdateRequest, ports: Ports<'_>) -> Outcome {
     }
 
     if !record.installed {
+        // The install is recorded as started before the installer runs, so
+        // whatever happens after it (a crash, or a failed save of the
+        // install) leaves a record saying the checked bytes may be on the
+        // host, which a refused resume keeps (see `restore_after_refusal`).
+        // A journal that stores the mark only through the full stopped list
+        // (`Record::installing`) writes the same bytes again here; the save
+        // is kept so the port sees the mark whatever it stores.
+        let earlier_install_unconfirmed = record.installing;
+        if !earlier_install_unconfirmed {
+            record.installing = true;
+            if let Err(err) = ports.journal.save(&record) {
+                return Outcome::Interrupted {
+                    step: Step::Install,
+                    error: err.what,
+                };
+            }
+        }
         if let Err(err) = ports.installer.install(&verified) {
+            // An installer error may arrive after replacement (for example,
+            // when syncing the containing folder fails). Keep the durable
+            // install intent in either case: a refusal must not claim that
+            // nothing was installed or erase the only recovery evidence.
+            // A later matching, verified resume safely repeats these exact
+            // bytes; a different or refused candidate leaves the record held.
             return Outcome::Interrupted {
                 step: Step::Install,
                 error: err.what,
             };
         }
+        record.installing = false;
         record.installed = true;
         if let Err(err) = ports.journal.save(&record) {
             return Outcome::Interrupted {
-                step: Step::Install,
+                step: Step::RecordInstall,
                 error: err.what,
             };
         }
@@ -790,6 +921,8 @@ mod tests {
         fail_journal_save: bool,
         /// Fails only a save whose record lists this unit as stopped.
         fail_save_listing_stopped: Option<&'static str>,
+        /// Fails every save once the installer has been called.
+        fail_save_after_install_attempt: bool,
         /// What the fake verifier reports as the verified source, when a test
         /// needs a verifier that disagrees with the request.
         verified_source: Option<SourceRequirements>,
@@ -981,7 +1114,11 @@ mod tests {
                     what: "simulated journal read failure".to_owned(),
                 });
             }
-            Ok(w.journal.clone())
+            // As the real journal does, which stores no `installing`.
+            Ok(w.journal.clone().map(|mut record| {
+                record.installing = record.may_have_reached_installer();
+                record
+            }))
         }
 
         fn save(&self, record: &Record) -> Result<(), PortError> {
@@ -990,7 +1127,8 @@ mod tests {
             let listed = w
                 .fail_save_listing_stopped
                 .is_some_and(|unit| record.stopped.iter().any(|stopped| stopped == unit));
-            if w.fail_journal_save || listed {
+            let after_install = w.fail_save_after_install_attempt && w.install_attempts > 0;
+            if w.fail_journal_save || listed || after_install {
                 return Err(PortError {
                     what: "simulated journal write failure".to_owned(),
                 });
@@ -1503,7 +1641,7 @@ mod tests {
         let second = run_in_world(Os::Linux, &request, &world);
         assert!(matches!(
             second,
-            Outcome::Refused(Refusal::AlteredBytes { .. })
+            Outcome::InstallUnconfirmed(Refusal::AlteredBytes { .. })
         ));
 
         let w = world.borrow();
@@ -1513,13 +1651,13 @@ mod tests {
             "a refused resume puts the services back up"
         );
         assert!(
-            w.journal.is_none(),
-            "a refused resume leaves no record: the host is as it was"
+            w.journal.is_some(),
+            "the uncertain install record remains for the changed candidate"
         );
         assert_eq!(
             &w.calls[calls_after_first..],
-            refused_resume_calls(&request.units).as_slice(),
-            "the resume restores service and clears its record"
+            unconfirmed_resume_calls(&request.units).as_slice(),
+            "the resume restores service without discarding install evidence"
         );
     }
 
@@ -1545,7 +1683,7 @@ mod tests {
         let second = run_in_world(Os::Linux, &request_b, &world);
         assert_eq!(
             second,
-            Outcome::Refused(Refusal::JournalMismatch {
+            Outcome::InstallUnconfirmed(Refusal::JournalMismatch {
                 expected: sha256_hex(b"enclos-binary-v0.7.0"),
                 found: sha256_hex(b"enclos-binary-v0.7.1"),
             })
@@ -1553,14 +1691,13 @@ mod tests {
 
         let w = world.borrow();
         assert!(
-            w.journal.is_none(),
-            "the refused resume drops the record for bytes it never installed"
+            w.journal.is_some(),
+            "the uncertain install record is retained for these different bytes"
         );
         assert!(all_running(&w, &request_a.units));
-        // The refused resume advances nothing; it only restores service.
         assert_eq!(
             &w.calls[calls_after_first..],
-            refused_resume_calls(&request_a.units).as_slice(),
+            unconfirmed_resume_calls(&request_a.units).as_slice(),
         );
     }
 
@@ -1592,13 +1729,13 @@ mod tests {
         let outcome = run_in_world(Os::Linux, &fewer_units, &world);
         assert!(matches!(
             outcome,
-            Outcome::Refused(Refusal::JournalUnits { .. })
+            Outcome::InstallUnconfirmed(Refusal::JournalUnits { .. })
         ));
-        assert!(world.borrow().journal.is_none());
+        assert!(world.borrow().journal.is_some());
         assert!(all_running(&world.borrow(), &request.units));
         assert_eq!(
             &world.borrow().calls[calls_after_interruption..],
-            refused_resume_calls(&request.units).as_slice(),
+            unconfirmed_resume_calls(&request.units).as_slice(),
         );
 
         // Same archive, different confirmed source.
@@ -1615,13 +1752,13 @@ mod tests {
         let outcome = run_in_world(Os::Linux, &other_request, &world);
         assert!(matches!(
             outcome,
-            Outcome::Refused(Refusal::JournalSource { .. })
+            Outcome::InstallUnconfirmed(Refusal::JournalSource { .. })
         ));
-        assert!(world.borrow().journal.is_none());
+        assert!(world.borrow().journal.is_some());
         assert!(all_running(&world.borrow(), &request.units));
         assert_eq!(
             &world.borrow().calls[calls_after_interruption..],
-            refused_resume_calls(&request.units).as_slice(),
+            unconfirmed_resume_calls(&request.units).as_slice(),
         );
     }
 
@@ -1711,6 +1848,7 @@ mod tests {
                 .map(|unit| unit.as_str().to_owned())
                 .collect(),
             stopped: Vec::new(),
+            installing: false,
             installed: false,
         });
         world.borrow_mut().running.remove(request.units[0].as_str());
@@ -1751,6 +1889,7 @@ mod tests {
             digest: sha256_hex(&request.candidate.archive),
             units: unit_labels(&request.units),
             stopped: Vec::new(),
+            installing: false,
             installed: false,
         }
     }
@@ -2278,18 +2417,18 @@ mod tests {
         let refusing =
             ProductionVerifier::with(marked(Track::Dev), Offered::Dev, refuse_provenance);
         let second = run_production(&request, &world, &refusing);
-        assert_eq!(second, Outcome::Refused(Refusal::ProvenanceRejected));
+        assert_eq!(
+            second,
+            Outcome::InstallUnconfirmed(Refusal::ProvenanceRejected)
+        );
 
         let w = world.borrow();
         assert!(all_running(&w, &request.units));
         assert_eq!(
             &w.calls[calls_before..],
-            refused_resume_calls(&request.units).as_slice()
+            unconfirmed_resume_calls(&request.units).as_slice()
         );
-        assert!(
-            w.journal.is_none(),
-            "the record is dropped: nothing was installed"
-        );
+        assert!(w.journal.is_some(), "the uncertain install record is kept");
         assert_eq!(w.install_attempts, 1, "no second install");
         assert!(w.installed_bytes.is_none());
     }
@@ -2376,6 +2515,7 @@ mod tests {
             digest,
             units: unit_labels(units),
             stopped: unit_labels(units),
+            installing: false,
             installed: true,
         }
     }
@@ -2443,7 +2583,7 @@ mod tests {
     #[test]
     fn a_failed_second_recovery_restart_records_only_the_unit_still_stopped() {
         let request = offered_request(Offered::Dev, &recorded().archive);
-        let world = interrupted_at_install(&request);
+        let world = recorded_install(&request);
         world.borrow_mut().abort = Some("restart:second");
         let calls_before = world.borrow().calls.len();
 
@@ -2477,15 +2617,16 @@ mod tests {
                     "journal:save".to_owned(),
                 ]
             );
-            assert_eq!(w.install_attempts, 1, "no second install");
+            assert_eq!(w.install_attempts, 0, "no install");
         }
 
         // The record is accurate, so the next refused resume restarts only
-        // the unit still stopped and finishes the restore.
+        // the unit still stopped and finishes the restore: the install
+        // recorded for these exact bytes needed only that.
         world.borrow_mut().abort = None;
         let calls_before = world.borrow().calls.len();
         let third = run_production(&request, &world, &refusing);
-        assert_eq!(third, Outcome::Refused(Refusal::ProvenanceRejected));
+        assert_eq!(third, Outcome::Updated);
         let w = world.borrow();
         assert!(all_running(&w, &request.units));
         assert!(w.journal.is_none());
@@ -2493,7 +2634,21 @@ mod tests {
             &w.calls[calls_before..],
             refused_resume_calls(&request.units[1..]).as_slice()
         );
-        assert_eq!(w.install_attempts, 1, "no second install");
+        assert_eq!(w.install_attempts, 0, "no install");
+    }
+
+    /// A Dev update of the recorded archive whose install was recorded and
+    /// whose restarts did not run: every unit listed as stopped and stopped.
+    /// A refused resume over it restarts and saves unit by unit (it is not
+    /// an unconfirmed install, which keeps its record as it is).
+    fn recorded_install(request: &UpdateRequest) -> Rc<RefCell<World>> {
+        let world = World::with_running(&[]);
+        world.borrow_mut().journal = Some(installed_record(
+            request.offer.source(),
+            recorded().archive_sha256,
+            &request.units,
+        ));
+        world
     }
 
     /// When the record without a restarted unit cannot be saved, the durable
@@ -2502,7 +2657,7 @@ mod tests {
     #[test]
     fn a_failed_recovery_journal_save_stops_the_unit_again() {
         let request = offered_request(Offered::Dev, &recorded().archive);
-        let world = interrupted_at_install(&request);
+        let world = recorded_install(&request);
         let journal_before = world.borrow().journal.clone();
         world.borrow_mut().fail_journal_save = true;
         let calls_before = world.borrow().calls.len();
@@ -2543,16 +2698,18 @@ mod tests {
                 format!("stop:{first}"),
             ]
         );
-        assert_eq!(w.install_attempts, 1, "no second install");
+        assert_eq!(w.install_attempts, 0, "no install");
         assert!(w.installed_bytes.is_none());
     }
 
     /// Resumes `request` with a working verifier over a journal that lists
-    /// every unit as stopped while `request.units[0]` runs, and checks that
-    /// the unit is stopped before the install and that no unit runs at it.
+    /// `request.units[0]` as stopped while it runs, and checks that the unit
+    /// is stopped before the install, that no unit runs at it, and that the
+    /// resume saves `saves` records.
     fn assert_a_valid_resume_stops_the_running_unit_before_installing(
         request: &UpdateRequest,
         world: &Rc<RefCell<World>>,
+        saves: usize,
     ) {
         let first = request.units[0].as_str();
         {
@@ -2560,7 +2717,7 @@ mod tests {
             assert!(w.running.contains(first), "the precondition: first runs");
             let record = w.journal.as_ref().expect("the journal is kept");
             assert!(!record.installed);
-            assert_eq!(record.stopped, unit_labels(&request.units));
+            assert!(record.stopped.iter().any(|unit| unit == first));
         }
         let calls_before = world.borrow().calls.len();
         let attempts_before = world.borrow().install_attempts;
@@ -2595,8 +2752,8 @@ mod tests {
                 .iter()
                 .filter(|call| call.as_str() == "journal:save")
                 .count(),
-            1,
-            "a stop the record already holds saves nothing; only the install is saved: {calls:?}"
+            saves,
+            "{calls:?}"
         );
         assert_eq!(
             w.installed_bytes.as_deref(),
@@ -2609,10 +2766,29 @@ mod tests {
     /// A refused resume whose journal save fails and whose compensating stop
     /// fails too leaves the first unit running while the durable record lists
     /// it as stopped. The next valid resume must stop it before installing.
+    ///
+    /// The record lists only the first unit (the save listing the second
+    /// failed), so the restore takes the path that saves after each restart:
+    /// a record listing every unit would be an unconfirmed install, which a
+    /// restore keeps without saving.
     #[test]
     fn a_unit_left_running_by_a_failed_restore_is_stopped_before_install() {
         let request = offered_request(Offered::Dev, &recorded().archive);
-        let world = interrupted_at_install(&request);
+        let world = World::with_running(&request.units);
+        world.borrow_mut().fail_save_listing_stopped = Some("enclos.test.sb.second");
+        let working = ProductionVerifier::with(marked(Track::Dev), Offered::Dev, replay_recorded);
+        assert!(matches!(
+            run_production(&request, &world, &working),
+            Outcome::Interrupted {
+                step: Step::Stop,
+                ..
+            }
+        ));
+        world.borrow_mut().fail_save_listing_stopped = None;
+        assert_eq!(
+            world.borrow().journal.as_ref().map(|r| r.stopped.clone()),
+            Some(vec![request.units[0].as_str().to_owned()])
+        );
         world.borrow_mut().fail_journal_save = true;
         world.borrow_mut().abort = Some("stop:first");
 
@@ -2630,7 +2806,8 @@ mod tests {
 
         world.borrow_mut().fail_journal_save = false;
         world.borrow_mut().abort = None;
-        assert_a_valid_resume_stops_the_running_unit_before_installing(&request, &world);
+        // The second unit's stop, the install mark, and the install.
+        assert_a_valid_resume_stops_the_running_unit_before_installing(&request, &world, 3);
     }
 
     /// The process dies after a restore restarted the first unit and before
@@ -2645,7 +2822,8 @@ mod tests {
             .running
             .insert(request.units[0].as_str().to_owned());
 
-        assert_a_valid_resume_stops_the_running_unit_before_installing(&request, &world);
+        // The install mark is already recorded: only the install is saved.
+        assert_a_valid_resume_stops_the_running_unit_before_installing(&request, &world, 1);
     }
 
     /// A Dev offer names the same source for every Dev build, so a recorded
@@ -2725,6 +2903,252 @@ mod tests {
             assert_eq!(w.install_attempts, 0, "{case}");
             assert_eq!(w.calls, refused_resume_calls(&request.units), "{case}");
         }
+    }
+
+    /// A working Dev update whose install succeeds and whose save recording
+    /// it fails: the checked member is on the host, every unit is stopped,
+    /// and the durable record says only that the install started.
+    fn unrecorded_install(request: &UpdateRequest) -> Rc<RefCell<World>> {
+        let world = World::with_running(&request.units);
+        world.borrow_mut().fail_save_after_install_attempt = true;
+        let working = ProductionVerifier::with(marked(Track::Dev), Offered::Dev, replay_recorded);
+        let first = run_production(request, &world, &working);
+        assert_eq!(
+            first,
+            Outcome::Interrupted {
+                step: Step::RecordInstall,
+                error: "simulated journal write failure".to_owned(),
+            },
+            "a completed install whose record failed is not an install failure"
+        );
+        {
+            let w = world.borrow();
+            assert_eq!(w.install_attempts, 1);
+            assert_eq!(
+                w.installed_bytes.as_deref(),
+                Some(recorded().member.as_slice())
+            );
+            let record = w.journal.as_ref().expect("the record is kept");
+            assert!(record.installing && !record.installed, "{record:?}");
+            assert_eq!(record.digest, recorded().archive_sha256);
+            assert_eq!(record.stopped, unit_labels(&request.units));
+            assert!(
+                request
+                    .units
+                    .iter()
+                    .all(|u| !w.running.contains(u.as_str()))
+            );
+        }
+        world.borrow_mut().fail_save_after_install_attempt = false;
+        world
+    }
+
+    /// The calls of a refused resume over an unconfirmed install whose
+    /// record lists `units` as stopped: read, verify, each restart, and no
+    /// save or clear, so the record keeps every unit listed.
+    fn unconfirmed_resume_calls(units: &[ServiceLabel]) -> Vec<String> {
+        let mut calls = vec!["journal:load".to_owned(), "verify".to_owned()];
+        for unit in units {
+            calls.push(format!("restart:{}", unit.as_str()));
+        }
+        calls
+    }
+
+    /// The install succeeds, the save recording it fails, and the next
+    /// resume is refused (the installed build now makes the candidate not
+    /// newer, its provenance is refused, or another candidate is offered).
+    /// The candidate's bytes may be on the host, so the resume restores
+    /// service but keeps the only record of that install and does not
+    /// report `Refused`. Further refused resumes keep it too, and a resume
+    /// whose candidate verifies with the recorded digest finishes the
+    /// update over the same checked bytes.
+    #[test]
+    fn a_refused_resume_keeps_an_unrecorded_install_until_its_own_bytes_finish_it() {
+        let request = offered_request(Offered::Dev, &recorded().archive);
+        let other = offered_request(Offered::Dev, b"dev build 43 archive");
+        let cases: [(&str, &UpdateRequest, Preflight, Refusal); 3] = [
+            ("not newer", &request, refuse_not_newer, Refusal::NotNewer),
+            (
+                "provenance refused",
+                &request,
+                refuse_provenance,
+                Refusal::ProvenanceRejected,
+            ),
+            (
+                "another candidate",
+                &other,
+                accept_dev,
+                Refusal::JournalMismatch {
+                    expected: recorded().archive_sha256,
+                    found: sha256_hex(b"dev build 43 archive"),
+                },
+            ),
+        ];
+
+        for (case, resumed, preflight, refusal) in cases {
+            let world = unrecorded_install(&request);
+            // Kept as it is, every unit still listed as stopped: that list
+            // is how the journal stores the install mark.
+            let kept = world.borrow().journal.clone().expect("a record");
+
+            let refusing = ProductionVerifier::with(marked(Track::Dev), Offered::Dev, preflight);
+            for attempt in ["first", "second"] {
+                let calls_before = world.borrow().calls.len();
+                let outcome = run_production(resumed, &world, &refusing);
+                assert_eq!(
+                    outcome,
+                    Outcome::InstallUnconfirmed(refusal.clone()),
+                    "{case}, {attempt} refused resume"
+                );
+                let w = world.borrow();
+                assert!(all_running(&w, &request.units), "{case}, {attempt}");
+                assert_eq!(
+                    w.journal.as_ref(),
+                    Some(&kept),
+                    "{case}, {attempt}: the record of the unconfirmed install is kept"
+                );
+                assert_eq!(
+                    &w.calls[calls_before..],
+                    unconfirmed_resume_calls(&request.units).as_slice(),
+                    "{case}, {attempt}"
+                );
+                assert_eq!(w.install_attempts, 1, "{case}, {attempt}: no install");
+            }
+
+            // The same candidate verifies again: the same checked bytes are
+            // installed once more under stopped units, and the update ends.
+            let calls_before = world.borrow().calls.len();
+            let working =
+                ProductionVerifier::with(marked(Track::Dev), Offered::Dev, replay_recorded);
+            assert_eq!(
+                run_production(&request, &world, &working),
+                Outcome::Updated,
+                "{case}"
+            );
+            let w = world.borrow();
+            assert_eq!(w.install_attempts, 2, "{case}");
+            assert_eq!(
+                w.installed_bytes.as_deref(),
+                Some(recorded().member.as_slice()),
+                "{case}"
+            );
+            assert_eq!(
+                w.installed_digest.as_deref(),
+                Some(recorded().archive_sha256.as_str()),
+                "{case}"
+            );
+            let at_install = w.running_at_install.last().expect("an install ran");
+            assert!(
+                request
+                    .units
+                    .iter()
+                    .all(|unit| !at_install.contains(unit.as_str())),
+                "{case}: no unit runs at the install"
+            );
+            assert!(
+                w.saved_digests
+                    .iter()
+                    .all(|digest| digest == &recorded().archive_sha256),
+                "{case}"
+            );
+            assert!(w.journal.is_none(), "{case}");
+            assert!(all_running(&w, &request.units), "{case}");
+            assert_eq!(
+                w.calls.last().map(String::as_str),
+                Some("journal:clear"),
+                "{case}: {:?}",
+                &w.calls[calls_before..]
+            );
+        }
+    }
+
+    /// An installer error may arrive after replacement, so its pre-write
+    /// intent remains unconfirmed and a refused resume must preserve it.
+    #[test]
+    fn an_install_error_keeps_the_record_unconfirmed() {
+        let request = offered_request(Offered::Dev, &recorded().archive);
+        let working = ProductionVerifier::with(marked(Track::Dev), Offered::Dev, replay_recorded);
+        let refusing =
+            ProductionVerifier::with(marked(Track::Dev), Offered::Dev, refuse_provenance);
+
+        // The installer fails before success; the pre-written install intent
+        // remains the only durable evidence needed for a safe refused resume.
+        let world = World::with_running(&request.units);
+        world.borrow_mut().abort = Some("install");
+        let first = run_production(&request, &world, &working);
+        assert_eq!(
+            first,
+            Outcome::Interrupted {
+                step: Step::Install,
+                error: "aborted at install".to_owned(),
+            }
+        );
+        assert_eq!(
+            world
+                .borrow()
+                .calls
+                .iter()
+                .filter(|call| call.as_str() == "journal:save")
+                .count(),
+            request.units.len() + 2,
+            "initial, stop-intent, and install-intent saves only"
+        );
+        assert!(
+            world
+                .borrow()
+                .journal
+                .as_ref()
+                .is_some_and(Record::install_unconfirmed)
+        );
+        world.borrow_mut().abort = None;
+        let second = run_production(&request, &world, &refusing);
+        assert_eq!(
+            second,
+            Outcome::InstallUnconfirmed(Refusal::ProvenanceRejected)
+        );
+        assert!(world.borrow().journal.is_some());
+        assert!(all_running(&world.borrow(), &request.units));
+
+        // An earlier run's install is unconfirmed, and this run's installer
+        // fails: the earlier install may still be on the host.
+        let world = unrecorded_install(&request);
+        world.borrow_mut().abort = Some("install");
+        let calls_before = world.borrow().calls.len();
+        let resumed = run_production(&request, &world, &working);
+        assert_eq!(
+            resumed,
+            Outcome::Interrupted {
+                step: Step::Install,
+                error: "aborted at install".to_owned(),
+            }
+        );
+        assert!(
+            !world.borrow().calls[calls_before..]
+                .iter()
+                .any(|call| call == "journal:save"),
+            "nothing is saved: the record already lists every stop and the install start"
+        );
+        assert!(
+            world
+                .borrow()
+                .journal
+                .as_ref()
+                .is_some_and(Record::install_unconfirmed)
+        );
+        world.borrow_mut().abort = None;
+        let refused = run_production(&request, &world, &refusing);
+        assert_eq!(
+            refused,
+            Outcome::InstallUnconfirmed(Refusal::ProvenanceRejected)
+        );
+        let w = world.borrow();
+        assert!(w.journal.as_ref().is_some_and(Record::install_unconfirmed));
+        assert!(all_running(&w, &request.units));
+        assert_eq!(
+            w.installed_bytes.as_deref(),
+            Some(recorded().member.as_slice()),
+            "the first run's install is what the kept record stands for"
+        );
     }
 
     /// A refusal that names another source disowns a recorded install even
