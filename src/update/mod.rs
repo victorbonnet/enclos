@@ -9,3 +9,5 @@
 //! every effect, as a verification-only check.
 
 pub mod coordinator;
+#[cfg(test)]
+mod shared_target_fixture;
