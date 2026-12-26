@@ -315,8 +315,9 @@ Leave all Enclos files and running processes untouched and open an issue for hel
   fi
   if [ -n "$systemd" ]; then warn "$systemd"; fi
   if [ "$existing" -eq 1 ]; then
-    printf '\nThe installer replaced only the enclos binary; nothing else was changed.\n'
-    printf 'Follow the upgrade steps before starting sandboxes or the app bridge:\n  %s/blob/main/docs/release-notes/0.7.0.md#upgrading\n' "$repository"
+    printf '\nWarning: the installer installed or replaced the enclos binary in %s/bin while enclos services may still be running.\n' "$prefix"
+    printf "A running service, such as the app bridge or a sandbox's proxy, may keep using the previous binary until it restarts. The installer stopped nothing and changed nothing else.\n"
+    printf 'Follow the enclos 0.7.0 upgrade steps before starting sandboxes or the app bridge:\n  %s/blob/main/docs/release-notes/0.7.0.md#upgrading\n' "$repository"
   elif [ "$system" = Linux ]; then
     printf '\nNext, with the bubblewrap package installed:\n  enclos init\n  enclos doctor\n  enclos sandbox create lab --backend bubblewrap --template assistant\n'
     printf 'What Linux needs: %s/blob/main/docs/getting-started.md#linux-requirements\n' "$repository"
