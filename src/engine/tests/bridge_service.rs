@@ -101,8 +101,9 @@ fn port_claim(port: u16) -> std::path::PathBuf {
 
 /// Opens a claim file, made if missing, for [`Claim`] to lock, or fails
 /// the test saying why the claim cannot be made.
-fn open_claim(path: &std::path::Path) -> std::fs::File {
+fn open_claim(port: u16) -> std::fs::File {
     use std::os::unix::fs::MetadataExt;
+    let path = port_claim(port);
     let needs = format!(
         "these tests claim ports through files in {PORT_CLAIMS}, shared by \
          every run of this user whatever its TMPDIR; give the run a \
@@ -112,18 +113,20 @@ fn open_claim(path: &std::path::Path) -> std::fs::File {
         .create(true)
         .truncate(false)
         .write(true)
-        .open(path)
-        .unwrap_or_else(|e| panic!("cannot open {}: {e}: {needs}", path.display()));
+        .open(&path)
+        .unwrap_or_else(|e| {
+            panic!("cannot open claim file for port {port} in {PORT_CLAIMS}: {e}: {needs}")
+        });
     let owner = file
         .metadata()
-        .unwrap_or_else(|e| panic!("cannot read {}: {e}: {needs}", path.display()))
+        .unwrap_or_else(|e| {
+            panic!("cannot read claim file for port {port} in {PORT_CLAIMS}: {e}: {needs}")
+        })
         .uid();
     let me = rustix::process::geteuid().as_raw();
-    assert_eq!(
-        owner,
-        me,
-        "{} is user {owner}'s, not this user's: {needs}",
-        path.display()
+    assert!(
+        owner == me,
+        "claim file for port {port} in {PORT_CLAIMS} is owned by another user, not this user: {needs}"
     );
     file
 }
@@ -135,13 +138,12 @@ fn claim_port(first: usize) -> (u16, Claim) {
     let len = usize::from(high - low) + 1;
     for i in 0..len {
         let port = low + u16::try_from((first + i) % len).unwrap();
-        let path = port_claim(port);
-        let file = open_claim(&path);
+        let file = open_claim(port);
         match file.try_lock() {
             Ok(()) => {}
             Err(std::fs::TryLockError::WouldBlock) => continue,
             Err(std::fs::TryLockError::Error(e)) => {
-                panic!("cannot lock {}: {e}", path.display())
+                panic!("cannot lock claim file for port {port} in {PORT_CLAIMS}: {e}")
             }
         }
         let claim = Claim(file);
