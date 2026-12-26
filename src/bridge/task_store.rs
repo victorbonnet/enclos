@@ -1,6 +1,7 @@
 //! The tasks the bridge keeps and each agent's current activity
 //! (`docs/protocol.md`, Tasks and agent activity; ADR 0068).
 use super::*;
+use crate::file_lock::LockedFile;
 use enclos_protocol::task::{Activity, ENDED_RETENTION_SECS, MAX_TASKS, Task};
 use std::collections::HashMap;
 
@@ -191,9 +192,10 @@ pub fn live_path(store: &Path) -> std::path::PathBuf {
     store.with_file_name(name)
 }
 
-/// Takes the running bridge's lock ([`live_path`]), held while the
-/// returned file is open; `None`, said on stderr, when it cannot.
-pub fn hold_live(store: &Path) -> Option<std::fs::File> {
+/// Takes the running bridge's lock ([`live_path`]), held until the
+/// returned file is dropped, which unlocks it; `None`, said on stderr,
+/// when it cannot.
+pub fn hold_live(store: &Path) -> Option<LockedFile> {
     let path = live_path(store);
     let taken = std::fs::OpenOptions::new()
         .create(true)
@@ -202,7 +204,7 @@ pub fn hold_live(store: &Path) -> Option<std::fs::File> {
         .open(&path)
         .and_then(|file| {
             file.try_lock_shared().map_err(std::io::Error::from)?;
-            Ok(file)
+            Ok(LockedFile::new(file))
         });
     match taken {
         Ok(file) => Some(file),
@@ -219,8 +221,10 @@ pub fn hold_live(store: &Path) -> Option<std::fs::File> {
 /// Whether a bridge holds its lock beside the database at `store`: no lock
 /// file, or one nobody holds, is no bridge running.
 pub fn bridge_runs(store: &Path) -> std::io::Result<bool> {
+    // Unlocked when dropped, not only closed: a child forked while this
+    // looked would otherwise keep a bridge that starts from taking it.
     let file = match std::fs::File::open(live_path(store)) {
-        Ok(file) => file,
+        Ok(file) => LockedFile::new(file),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e),
     };

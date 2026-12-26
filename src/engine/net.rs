@@ -1,7 +1,7 @@
 //! The engine's network calls: the network log, denied destinations, and
 //! running a sandbox's egress proxy (design §6).
 
-use std::fs::{File, OpenOptions, TryLockError};
+use std::fs::{OpenOptions, TryLockError};
 use std::io::ErrorKind;
 use std::net::TcpListener;
 use std::os::unix::fs::OpenOptionsExt;
@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use super::Engine;
 use crate::error::{Error, Result};
+use crate::file_lock::LockedFile;
 use crate::layout::LayoutError;
 use crate::model::Timestamp;
 use crate::model::audit::Actor;
@@ -117,7 +118,7 @@ impl Engine {
     /// The lock only the sandbox's running proxy holds, for a proxy that
     /// holds no port: it keeps a second proxy off the first one's socket, as
     /// the port does for a proxy that holds one.
-    fn hold_proxy_lock(&self, name: &SandboxName) -> Result<File> {
+    fn hold_proxy_lock(&self, name: &SandboxName) -> Result<LockedFile> {
         let path = self.layout.proxy_lock(name.as_str());
         let io = |source| LayoutError::Io {
             path: path.clone(),
@@ -134,7 +135,7 @@ impl Engine {
             .open(&path)
             .map_err(io)?;
         match file.try_lock() {
-            Ok(()) => Ok(file),
+            Ok(()) => Ok(LockedFile::new(file)),
             Err(TryLockError::WouldBlock) => Err(Error::ProxyRuns {
                 sandbox: name.to_string(),
                 on: "its socket".to_owned(),

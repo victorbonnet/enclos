@@ -397,7 +397,7 @@ struct Hub {
     activity: Mutex<HashMap<String, (u64, enclos_protocol::task::Activity)>>,
     /// The lock that tells `enclos status` a bridge runs, held while the
     /// hub lives (`store::live_path`).
-    _live: Option<std::fs::File>,
+    _live: Option<crate::file_lock::LockedFile>,
     /// Each group's discussion, while one runs or since the last ended
     /// (ADR 0045); its turns are also in the database.
     groups: Mutex<HashMap<String, Discussion>>,

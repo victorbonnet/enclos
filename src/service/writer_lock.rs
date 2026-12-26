@@ -25,8 +25,10 @@
 //!   held, and releases it when `protected` returns; on any refusal,
 //!   `protected` is never called.
 //!
-//! The guard owns the open lock file; dropping it, or the process ending
-//! (also by `SIGKILL`), releases the lock. The file is never written,
+//! The guard owns the open lock file; dropping it unlocks the file before
+//! closing it ([`crate::file_lock::LockedFile`]), and the process ending
+//! (also by `SIGKILL`) closes it, which releases the lock unless a forked
+//! child still has a copy (see Limits). The file is never written,
 //! truncated, renamed or removed, and neither its contents nor a process ID
 //! are read as telling who holds it: only the kernel's lock counts. An
 //! existing file with the wrong type, owner, mode or link count is refused
@@ -53,11 +55,13 @@
 //! - Close-on-exec keeps programs started with `exec` from holding the
 //!   lock. A `fork` without `exec` would share it, and handing it to a
 //!   child on purpose has no protocol here.
-//! - A forked child keeps it until its `exec`: the descriptor is
-//!   close-on-exec, so that `exec` closes the child's copy, but between
-//!   `fork` and `exec` the copy holds the same open file description, so a
-//!   fresh acquisition right after a guard is dropped in this process can be
-//!   [`WriterLockError::Busy`] for that gap.
+//! - A child forked while the guard is held has a copy of the descriptor,
+//!   on the same open file description, until its `exec` closes it.
+//!   Dropping the guard unlocks that description, so the copy no longer
+//!   keeps the lock and a fresh acquisition right after the drop is not
+//!   [`WriterLockError::Busy`] because of it. When this process ends
+//!   without dropping the guard (`SIGKILL`, for instance), only the close
+//!   lets go, and such a child keeps the lock until its `exec`.
 //! - Releasing the lock says the holder's process let go, not that work it
 //!   asked for is over: a stop or start the service manager accepted may
 //!   still run after it.
@@ -123,12 +127,14 @@
 //!
 //! Two holders of one folder exclude each other, in threads and in another
 //! process; `Busy` comes before the protected action runs and changes no
-//! file; the lock is free again after the guard is dropped, after a holding
-//! process exits, and after one is killed; a program started while it was
-//! held does not keep it; a link, a wrong mode, a second name, a folder, a
-//! FIFO or a relative, missing, linked or open folder is refused with the
-//! protected action not run, a linked folder also when spelled with a
-//! trailing `/` or `.`, or a folder spelled ending in `..`; a lock file
+//! file; the lock is free again after the guard is dropped, also at once
+//! while a copy of its descriptor (as a forked child has) is still open,
+//! after a holding process exits, and after one is killed; a program
+//! started while it was held does not keep it; a link, a wrong mode, a
+//! second name, a folder, a FIFO or a relative, missing, linked or open
+//! folder is refused with the protected action not run, a linked folder
+//! also when spelled with a trailing `/` or `.`, or a folder spelled
+//! ending in `..`; a lock file
 //! this attempt created whose mode then cannot be set (an injected `fchmod`
 //! failure, test builds only) is refused with the protected action not run.
 //! Not run: a real `fchmod` failure, a refusal at the later checks or `Busy`
@@ -171,6 +177,8 @@ use std::path::{Component, Path, PathBuf};
 use rustix::fs::{AtFlags, FileType, Mode, OFlags, Stat};
 use rustix::io::Errno;
 
+use crate::file_lock::LockedFile;
+
 /// The proposed recovery folder's name in an install's data folder.
 pub const RECOVERY_DIR: &str = "host-update-recovery";
 /// The lock file's name in the recovery folder.
@@ -212,12 +220,13 @@ pub enum WriterLockError {
     },
 }
 
-/// The writer lock, held until dropped or the process ends.
+/// The writer lock, held until dropped or the process ends. Dropping it
+/// unlocks before it closes the lock file ([`LockedFile`]).
 #[derive(Debug)]
 #[must_use = "the lock is released as soon as the guard is dropped"]
 pub struct WriterGuard {
     lock: PathBuf,
-    _file: File,
+    _file: LockedFile,
 }
 
 impl WriterGuard {
@@ -230,7 +239,7 @@ impl WriterGuard {
             lock: lock.clone(),
             why,
         };
-        let file = open_lock(&dir).map_err(&refused)?;
+        let file = LockedFile::new(open_lock(&dir).map_err(&refused)?);
         let opened = check_file(&file).map_err(&refused)?;
         match file.try_lock() {
             Ok(()) => {}
@@ -238,7 +247,8 @@ impl WriterGuard {
             Err(TryLockError::Error(source)) => return Err(WriterLockError::Lock { lock, source }),
         }
         // Locked: the folder must still name this file, else what is locked
-        // is one no other process opens. Dropping `file` lets go.
+        // is one no other process opens. Dropping `file` unlocks it, then
+        // closes it.
         check_named(&dir, &opened).map_err(&refused)?;
         Ok(WriterGuard { lock, _file: file })
     }
