@@ -57,6 +57,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use crate::model::sandbox::is_short_name;
 use crate::service::ServiceLabel;
 use crate::update::coordinator::PortError;
 
@@ -92,8 +93,10 @@ impl fmt::Display for Database {
 }
 
 /// The channel plugin of one agent in one sandbox, whose old copy the update
-/// kept before refreshing it.
+/// kept before refreshing it. Both names follow the sandbox naming rule
+/// ([`is_short_name`]); a plan or journal naming anything else is refused.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ChannelPlugin {
     pub sandbox: String,
     pub agent: String,
@@ -146,8 +149,10 @@ impl fmt::Display for RestorePhase {
     }
 }
 
-/// The restore's durable record: its plan and the phase it reached.
+/// The restore's durable record: its plan and the phase it reached. A
+/// record with a field this executor does not know fails to deserialize.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RestoreRecord {
     pub started: Vec<String>,
     pub pre_start: Vec<String>,
@@ -302,9 +307,11 @@ fn check(plan: &RestorePlan) -> Result<(), String> {
     if let Some(p) = plan
         .channel_plugins
         .iter()
-        .find(|p| p.sandbox.is_empty() || p.agent.is_empty())
+        .find(|p| !is_short_name(&p.sandbox) || !is_short_name(&p.agent))
     {
-        return Err(format!("channel plugin {p:?} names no sandbox or agent"));
+        return Err(format!(
+            "channel plugin {p:?} does not name a valid sandbox and agent"
+        ));
     }
     if !plan.copies_complete && !plan.channel_plugins.is_empty() {
         return Err("channel plugins are named but the copies were not complete".into());
@@ -644,7 +651,14 @@ mod tests {
                     what: "journal unreadable".into(),
                 });
             }
-            Ok(self.record())
+            self.journal
+                .borrow()
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()
+                .map_err(|e| PortError {
+                    what: format!("journal does not parse: {e}"),
+                })
         }
 
         fn save(&self, record: &RestoreRecord) -> Result<(), PortError> {
@@ -1131,5 +1145,141 @@ mod tests {
         ));
         assert!(host.take_effects().is_empty());
         assert_eq!(host.phase(), Some(RestorePhase::RestoringFiles));
+    }
+
+    /// Names a channel plugin's sandbox or agent cannot have: a path,
+    /// a flag, whitespace, NUL or another control character, one letter,
+    /// nothing, uppercase, too long.
+    const UNSAFE_NAMES: [&str; 13] = [
+        "..",
+        "../etc",
+        "work/coder",
+        "/work",
+        "-rf",
+        "work coder",
+        " work",
+        "work\0",
+        "work\ncoder",
+        "w",
+        "",
+        "Work",
+        "a12345678901234567890123456789012345678901",
+    ];
+
+    /// The coder's channel plugin with its sandbox, then its agent, unsafe.
+    fn unsafe_plugins() -> Vec<ChannelPlugin> {
+        UNSAFE_NAMES
+            .iter()
+            .flat_map(|name| {
+                [
+                    ChannelPlugin {
+                        sandbox: (*name).into(),
+                        ..coder()
+                    },
+                    ChannelPlugin {
+                        agent: (*name).into(),
+                        ..coder()
+                    },
+                ]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_plan_naming_an_unsafe_sandbox_or_agent_is_refused_before_any_effect() {
+        assert!(is_short_name(&coder().sandbox) && is_short_name(&coder().agent));
+        for plugin in unsafe_plugins() {
+            let host = Host::restarting();
+            let before = host.live.borrow().clone();
+            let running = host.running();
+            let outcome = restore(&plan(vec![bridge()], vec![plugin.clone()]), host.ports());
+            assert!(
+                matches!(
+                    outcome,
+                    RestoreOutcome::Refused(RestoreRefusal::PlanInvalid { .. })
+                ),
+                "{plugin:?}: {outcome:?}"
+            );
+            assert!(host.take_effects().is_empty(), "{plugin:?}");
+            assert_eq!(host.record(), None, "{plugin:?}: nothing journaled");
+            assert_eq!(*host.live.borrow(), before, "{plugin:?}");
+            assert_eq!(host.running(), running, "{plugin:?}");
+        }
+    }
+
+    #[test]
+    fn a_journal_naming_an_unsafe_sandbox_or_agent_is_refused_before_any_effect() {
+        for plugin in unsafe_plugins() {
+            let host = Host::restarting();
+            let before = host.live.borrow().clone();
+            let running = host.running();
+            let record = RestoreRecord {
+                channel_plugins: vec![plugin.clone()],
+                ..RestoreRecord::new(&restarting_plan(), RestorePhase::RestoringFiles)
+            };
+            let journal = Some(serde_json::to_string(&record).unwrap());
+            *host.journal.borrow_mut() = journal.clone();
+
+            for outcome in [
+                resume(host.ports()),
+                restore(&restarting_plan(), host.ports()),
+            ] {
+                assert!(
+                    matches!(
+                        outcome,
+                        RestoreOutcome::Refused(RestoreRefusal::JournalInvalid { .. })
+                    ),
+                    "{plugin:?}: {outcome:?}"
+                );
+            }
+            assert!(host.take_effects().is_empty(), "{plugin:?}");
+            assert_eq!(*host.journal.borrow(), journal, "{plugin:?}: journal kept");
+            assert_eq!(*host.live.borrow(), before, "{plugin:?}");
+            assert_eq!(host.running(), running, "{plugin:?}");
+        }
+    }
+
+    #[test]
+    fn a_journal_with_an_unknown_field_is_refused_before_any_effect() {
+        let valid = serde_json::to_value(RestoreRecord::new(
+            &restarting_plan(),
+            RestorePhase::RestoringFiles,
+        ))
+        .unwrap();
+        let mut in_record = valid.clone();
+        in_record["phase_after"] = "restored".into();
+        let mut in_plugin = valid.clone();
+        in_plugin["channel_plugins"][0]["path"] = "/etc".into();
+
+        for unknown in [in_record, in_plugin] {
+            let json = unknown.to_string();
+            assert!(
+                serde_json::from_str::<RestoreRecord>(&json).is_err(),
+                "{json}"
+            );
+            let host = Host::restarting();
+            let before = host.live.borrow().clone();
+            let running = host.running();
+            *host.journal.borrow_mut() = Some(json.clone());
+
+            for outcome in [
+                resume(host.ports()),
+                restore(&restarting_plan(), host.ports()),
+            ] {
+                assert!(
+                    matches!(
+                        &outcome,
+                        RestoreOutcome::Refused(RestoreRefusal::JournalUnreadable { reason })
+                            if reason.contains("unknown field")
+                    ),
+                    "{json}: {outcome:?}"
+                );
+            }
+            assert!(host.take_effects().is_empty(), "{json}");
+            assert_eq!(*host.journal.borrow(), Some(json.clone()), "journal kept");
+            assert_eq!(*host.live.borrow(), before, "{json}");
+            assert_eq!(host.running(), running, "{json}");
+        }
+        assert!(serde_json::from_value::<RestoreRecord>(valid).is_ok());
     }
 }
