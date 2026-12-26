@@ -1,11 +1,12 @@
 //! The writer lock in temporary folders, with this test binary as the
 //! other process: no service manager, service, state or journal is touched.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::rc::Rc;
 use std::sync::{Arc, Barrier, mpsc};
 use std::time::{Duration, Instant};
 
@@ -23,6 +24,23 @@ thread_local! {
     /// Set by a test: the next `fchmod` of a just-created lock file on this
     /// thread fails with it instead of running. Taken once used.
     pub(super) static CHMOD_FAILS: Cell<Option<Errno>> = const { Cell::new(None) };
+    /// Set by a test: runs once right before `try_lock` on this thread.
+    static BEFORE_TRY_LOCK: RefCell<Option<Box<dyn FnOnce(&Path)>>> = const { RefCell::new(None) };
+    /// Set by a test: runs once right before `check_named` on this thread.
+    static BEFORE_CHECK_NAMED: RefCell<Option<Box<dyn FnOnce(&Path)>>> =
+        const { RefCell::new(None) };
+}
+
+pub(super) fn run_before_try_lock(lock: &Path) {
+    if let Some(hook) = BEFORE_TRY_LOCK.with(|slot| slot.borrow_mut().take()) {
+        hook(lock);
+    }
+}
+
+pub(super) fn run_before_check_named(lock: &Path) {
+    if let Some(hook) = BEFORE_CHECK_NAMED.with(|slot| slot.borrow_mut().take()) {
+        hook(lock);
+    }
 }
 
 /// A data folder holding the recovery folder, mode 0700.
@@ -194,7 +212,13 @@ fn a_second_holder_is_busy_before_the_action_runs_and_changes_nothing() {
     // Another acquisition in this same process: busy, never a wait.
     let err = refused(&root);
     assert!(
-        matches!(&err, WriterLockError::Busy { lock } if *lock == root.join(LOCK_FILE)),
+        matches!(
+            &err,
+            WriterLockError::Busy {
+                lock,
+                created: false
+            } if *lock == root.join(LOCK_FILE)
+        ),
         "{err}"
     );
     assert_eq!(snapshot(&root), before);
@@ -318,7 +342,10 @@ fn a_new_lock_file_whose_mode_cannot_be_set_is_refused_and_said_to_be_created() 
         None,
         "the injected failure was not reached"
     );
-    assert!(matches!(&err, WriterLockError::LockFile { .. }), "{err}");
+    assert!(
+        matches!(&err, WriterLockError::LockFile { created: true, .. }),
+        "{err}"
+    );
     assert_eq!(
         err.to_string(),
         format!(
@@ -570,4 +597,142 @@ fn an_ordinary_folder_is_taken_in_every_spelling_and_reaches_one_lock() {
         assert_eq!(snapshot(&root), before);
         drop(guard);
     }
+}
+
+#[test]
+fn a_newly_created_lock_file_removed_before_name_check_reports_creation_and_preexisting_does_not() {
+    let (_data, root) = folder();
+    let lock = root.join(LOCK_FILE);
+    assert!(snapshot(&root).is_empty());
+
+    // Post-creation refusal: this attempt created the lock file, then it was
+    // removed before the final name check.
+    BEFORE_CHECK_NAMED.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(|path| {
+            std::fs::remove_file(path).unwrap();
+        }));
+    });
+    let err = refused(&root);
+    assert!(
+        BEFORE_CHECK_NAMED.with(|slot| slot.borrow().is_none()),
+        "the check_named hook was not reached"
+    );
+    assert!(!lock.exists());
+    assert!(
+        matches!(
+            &err,
+            WriterLockError::LockFile {
+                lock: err_lock,
+                created: true,
+                why,
+            } if *err_lock == lock && why == "was removed while it was taken"
+        ),
+        "{err}"
+    );
+    assert_eq!(
+        err.to_string(),
+        format!(
+            "the host-update writer lock {} was newly created by this attempt, but was removed while it was taken; the protected operation did not run",
+            lock.display()
+        )
+    );
+
+    // Pre-existing control: an already existing lock file removed before the
+    // final name check must not claim creation by this attempt.
+    drop(WriterGuard::acquire(&root).unwrap());
+    assert!(lock.exists());
+    BEFORE_CHECK_NAMED.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(|path| {
+            std::fs::remove_file(path).unwrap();
+        }));
+    });
+    let control = refused(&root);
+    assert!(
+        BEFORE_CHECK_NAMED.with(|slot| slot.borrow().is_none()),
+        "the check_named hook was not reached for control"
+    );
+    assert!(!lock.exists());
+    assert!(
+        matches!(
+            &control,
+            WriterLockError::LockFile {
+                lock: err_lock,
+                created: false,
+                why,
+            } if *err_lock == lock && why == "was removed while it was taken"
+        ),
+        "{control}"
+    );
+    assert_eq!(
+        control.to_string(),
+        format!(
+            "the host-update writer lock {} was removed while it was taken; the protected operation did not run",
+            lock.display()
+        )
+    );
+}
+
+#[test]
+fn a_newly_created_lock_file_taken_before_flock_reports_busy_with_creation_and_preexisting_does_not()
+ {
+    let (_data, root) = folder();
+    let lock = root.join(LOCK_FILE);
+    assert!(snapshot(&root).is_empty());
+
+    // Post-creation Busy: this attempt created the lock file, then another
+    // acquisition took the lock before this attempt reached `try_lock`.
+    let holder: Rc<RefCell<Option<WriterGuard>>> = Rc::new(RefCell::new(None));
+    let holder_in_hook = Rc::clone(&holder);
+    let root_in_hook = root.clone();
+    BEFORE_TRY_LOCK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move |_| {
+            let guard = WriterGuard::acquire(&root_in_hook).expect("racing holder takes the lock");
+            *holder_in_hook.borrow_mut() = Some(guard);
+        }));
+    });
+    let err = refused(&root);
+    assert!(
+        BEFORE_TRY_LOCK.with(|slot| slot.borrow().is_none()),
+        "the try_lock hook was not reached"
+    );
+    assert!(holder.borrow().is_some());
+    assert!(
+        matches!(
+            &err,
+            WriterLockError::Busy {
+                lock: err_lock,
+                created: true,
+            } if *err_lock == lock
+        ),
+        "{err}"
+    );
+    assert_eq!(
+        err.to_string(),
+        format!(
+            "the host-update writer lock {} was newly created by this attempt, but is held, by another enclos process or by this one; the protected operation did not run (run the command again once it has ended)",
+            lock.display()
+        )
+    );
+
+    // Pre-existing control: while the same holder still owns the lock, a
+    // second attempt opens the existing file and must not claim creation.
+    let control = refused(&root);
+    assert!(
+        matches!(
+            &control,
+            WriterLockError::Busy {
+                lock: err_lock,
+                created: false,
+            } if *err_lock == lock
+        ),
+        "{control}"
+    );
+    assert_eq!(
+        control.to_string(),
+        format!(
+            "the host-update writer lock {} is held, by another enclos process or by this one; the protected operation did not run (run the command again once it has ended)",
+            lock.display()
+        )
+    );
+    drop(holder);
 }
