@@ -286,6 +286,40 @@ test('waiting for an absent correlated reply times out and releases the timer an
   assert.equal(owner.peer.closed, true);
 });
 
+test('a delayed correlated reply cancels its deadline and releases the data listener', async t => {
+  const { socket } = accountFixture(t);
+  const input = message('message.in');
+  const unrelated = message('message.out', { reply_to: 'unrelated' });
+  const expected = message('message.out', { reply_to: input.id });
+  const server = createServer(peer => {
+    peer.write(encode(unrelated));
+    peer.once('data', () => peer.write(encode(expected)));
+  });
+  server.listen(socket);
+  await once(server, 'listening');
+  t.after(() => server[Symbol.asyncDispose]());
+  const owner = await bridge(socket);
+  try {
+    await waitFor(() => owner.pending.some(event => event.id === unrelated.id));
+    const listeners = owner.peer.listenerCount('data');
+    const startTimer = t.mock.method(globalThis, 'setTimeout');
+    const cancelTimer = t.mock.method(globalThis, 'clearTimeout');
+    const reply = waitForReply(owner, input.id);
+    assert.equal(owner.peer.listenerCount('data'), listeners + 1);
+    assert.equal(startTimer.mock.callCount(), 1);
+    const timer = startTimer.mock.calls[0].result;
+    assert.equal(cancelTimer.mock.callCount(), 0);
+    owner.send(input);
+    assert.deepEqual(await reply, expected);
+    assert.equal(cancelTimer.mock.callCount(), 1);
+    assert.equal(cancelTimer.mock.calls[0].arguments[0], timer);
+    assert.equal(owner.peer.listenerCount('data'), listeners);
+    assert.deepEqual(owner.pending, [unrelated]);
+  } finally {
+    await owner.close();
+  }
+});
+
 test('an installed native resolver failure reaches the app and settles answering', { skip: !installed }, async t => {
   const load = name => import(pathToFileURL(path.join(installed, `dist/plugin-sdk/${name}.js`)));
   const [sdk, routing] = await Promise.all(['channel-inbound', 'routing'].map(load));
