@@ -279,6 +279,7 @@ fn forgetting_an_agent_drops_the_tasks_kept_for_it() {
         id: id.into(),
         title: "Fix it".into(),
         assignee: agent.into(),
+        parent_id: None,
         asked_by: None,
         conversation: None,
         state: enclos_protocol::task::TaskState::Running,

@@ -802,6 +802,37 @@ END;
 CREATE TRIGGER IF NOT EXISTS delete_policy_reminders AFTER DELETE ON approvals BEGIN
  DELETE FROM open_item_dismissals WHERE kind='policy_request' AND item=OLD.id;
 END;
+-- When the person is next pinged for each thing that needs them (ADR 0096, proposed):
+-- how many times they were told of it, when to ping next (Unix seconds),
+-- when it was last shown to a connected device alone, whether a push of it is
+-- under way, and an alert of the host's own words.
+CREATE TABLE IF NOT EXISTS needs_you_alerts (
+    person TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    agent TEXT NOT NULL,
+    item TEXT NOT NULL,
+    told INTEGER NOT NULL,
+    due INTEGER NOT NULL,
+    live INTEGER,
+    sending INTEGER NOT NULL DEFAULT 0,
+    text TEXT,
+    PRIMARY KEY (person, kind, agent, item)
+);
+CREATE TABLE IF NOT EXISTS needs_you_policy_pings (
+    person TEXT NOT NULL,
+    sandbox TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    PRIMARY KEY (person, sandbox)
+);
+CREATE TRIGGER IF NOT EXISTS delete_question_alerts AFTER DELETE ON questions BEGIN
+ DELETE FROM needs_you_alerts WHERE kind IN ('question','runtime_approval') AND item=OLD.id;
+END;
+CREATE TRIGGER IF NOT EXISTS delete_held_alerts AFTER DELETE ON held_tasks BEGIN
+ DELETE FROM needs_you_alerts WHERE kind='held_task' AND agent=OLD.agent AND item=OLD.task;
+END;
+CREATE TRIGGER IF NOT EXISTS delete_policy_alerts AFTER DELETE ON approvals BEGIN
+ DELETE FROM needs_you_alerts WHERE kind='policy_request' AND item=OLD.id;
+END;
 CREATE TABLE IF NOT EXISTS question_closures (question TEXT NOT NULL REFERENCES questions(id) ON DELETE CASCADE, person TEXT NOT NULL, request TEXT NOT NULL, PRIMARY KEY(question,person), UNIQUE(person,request));
 CREATE TABLE IF NOT EXISTS withheld_questions (
     device TEXT NOT NULL,
@@ -2837,7 +2868,17 @@ impl Store {
         if marked > 0 {
             return Ok(Acked::Delivered);
         }
-        let others = self
+        Ok(if self.is_pending(id)? {
+            Acked::NotItsOwn
+        } else {
+            Acked::Nothing
+        })
+    }
+
+    /// Includes a message whose conversation is being deleted, even though
+    /// it is no longer eligible for forwarding.
+    pub(super) fn is_pending(&self, id: &str) -> rusqlite::Result<bool> {
+        Ok(self
             .db
             .query_row(
                 "SELECT 1 FROM messages WHERE id = ?1 AND pending = 1",
@@ -2845,12 +2886,7 @@ impl Store {
                 |_| Ok(()),
             )
             .optional()?
-            .is_some();
-        Ok(if others {
-            Acked::NotItsOwn
-        } else {
-            Acked::Nothing
-        })
+            .is_some())
     }
 
     /// Settle a device operation and append its terminal notice atomically.

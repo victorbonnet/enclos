@@ -1004,25 +1004,6 @@ impl Hub {
         {
             return;
         }
-        // A question or a runtime approval waits for the person: one asked
-        // while they are away reaches them as a push only when they are
-        // currently authorized to see and answer it. Its later states do not,
-        // nor does an ask the channel sends again once it is closed; one sent
-        // again while it waits has the same `seq`, which the app shows once.
-        if shown
-            && let Some(ToDevice::Message(m)) = &message
-            && matches!(m.kind.as_str(), "question" | "runtime_approval")
-            && current.info.state == QuestionState::Pending
-        {
-            self.push_if_away(
-                store,
-                &current.owner,
-                &m.agent,
-                m.conversation.as_str(),
-                m.seq,
-                &format!("Needs you: {}", current.info.definition.text),
-            );
-        }
         let paired = store.devices().unwrap_or_default();
         let scoped = current
             .info
@@ -1055,6 +1036,7 @@ impl Hub {
             }
         }
         // Publishing the open-item snapshot takes the device routes lock again.
+        // It also pings the person, when they are away and may see it.
         drop(devices);
         self.publish_open_items(store, &current.owner);
     }

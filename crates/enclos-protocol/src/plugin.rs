@@ -172,6 +172,10 @@ pub enum FromBridge {
     /// Delete this chat through the runtime's session owner; Ack only after completion.
     #[serde(rename = "conversation.delete")]
     Delete { conversation: ConversationId },
+    /// Asks a plugin that names [`Capability::Ping`], and that has been quiet
+    /// for a while, whether it still runs: answered at once with `pong`.
+    #[serde(rename = "ping")]
+    Ping,
     #[serde(rename = "ack")]
     Ack { of: MessageId },
     #[serde(rename = "error")]
@@ -194,6 +198,7 @@ pub const FROM_BRIDGE_TYPES: &[&str] = &[
     "turn.abort",
     "conversation.rename",
     "conversation.delete",
+    "ping",
     "ack",
     "error",
 ];
@@ -361,6 +366,10 @@ pub enum FromPlugin {
         of: MessageId,
         detail: crate::task_detail::TaskDetail,
     },
+    /// The answer to the bridge's `ping` `of`, from what reads the
+    /// connection, never from a turn: a busy agent answers too.
+    #[serde(rename = "pong")]
+    Pong { of: MessageId },
     #[serde(rename = "ack")]
     Ack { of: MessageId },
     #[serde(rename = "error")]
@@ -393,6 +402,7 @@ pub const FROM_PLUGIN_TYPES: &[&str] = &[
     "task.update",
     "tasks",
     "task.detail",
+    "pong",
     "ack",
     "error",
 ];
@@ -562,6 +572,10 @@ pub enum Capability {
     HeldTasksSyncV1,
     #[serde(rename = "held_task_attachments.v1")]
     HeldTaskAttachmentsV1,
+    /// It answers `ping` with `pong` for as long as it reads the connection;
+    /// a bridge that asks names it in its own `hello`. Between the bridge and
+    /// the plugin alone: devices are not told of it.
+    Ping,
     #[serde(other)]
     Unknown,
 }
@@ -607,6 +621,7 @@ impl Capability {
         Capability::PauseSubset,
         Capability::HeldTasksSyncV1,
         Capability::HeldTaskAttachmentsV1,
+        Capability::Ping,
     ];
 }
 
@@ -716,7 +731,8 @@ mod capability_list_tests {
                 | Capability::Pause
                 | Capability::PauseSubset
                 | Capability::HeldTasksSyncV1
-                | Capability::HeldTaskAttachmentsV1 => true,
+                | Capability::HeldTaskAttachmentsV1
+                | Capability::Ping => true,
                 Capability::Unknown => false,
             }
         }

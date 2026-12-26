@@ -52,6 +52,8 @@ mod held_tasks;
 mod incoming;
 #[path = "models.rs"]
 mod models;
+#[path = "needs_you.rs"]
+mod needs_you;
 #[path = "open_items.rs"]
 mod open_items;
 #[path = "policy.rs"]
@@ -266,15 +268,40 @@ struct PluginOut {
     writer: PluginWriter,
     /// The pending messages given to it already.
     sent: HashSet<String>,
+    files: FileWindow,
+}
+
+// A ping must fit behind the files already on the wire, even when the
+// plugin is still handling an earlier message from another conversation.
+enum FileWindow {
+    Unlimited,
+    Ready,
+    Waiting(String),
+}
+
+impl PluginOut {
+    fn new(writer: PluginWriter, capabilities: &[Capability]) -> Self {
+        Self {
+            writer,
+            sent: HashSet::new(),
+            files: if capabilities.contains(&Capability::Ping) {
+                FileWindow::Ready
+            } else {
+                FileWindow::Unlimited
+            },
+        }
+    }
 }
 
 /// The capabilities the bridge knows of: one it does not (`notify`, from
-/// an older plugin) is not shown to devices as `unknown`.
+/// an older plugin) is not shown to devices as `unknown`, nor is one that
+/// is between the bridge and the plugin alone.
 fn known(capabilities: Vec<Capability>) -> Vec<Capability> {
     let files = capabilities.contains(&Capability::IncomingFiles);
     capabilities
         .into_iter()
-        .filter(|c| *c != Capability::Unknown && (*c != Capability::IncomingImages || files))
+        .filter(|c| !matches!(c, Capability::Unknown | Capability::Ping))
+        .filter(|c| *c != Capability::IncomingImages || files)
         .collect()
 }
 
@@ -370,7 +397,7 @@ struct Hub {
     activity: Mutex<HashMap<String, (u64, enclos_protocol::task::Activity)>>,
     /// The lock that tells `enclos status` a bridge runs, held while the
     /// hub lives (`store::live_path`).
-    _live: Option<std::fs::File>,
+    _live: Option<crate::file_lock::LockedFile>,
     /// Each group's discussion, while one runs or since the last ended
     /// (ADR 0045); its turns are also in the database.
     groups: Mutex<HashMap<String, Discussion>>,
@@ -387,7 +414,9 @@ struct Hub {
     generations: AtomicU64,
     /// Connected devices: who they speak for, where to send, and which
     /// connection that is (a phone that reconnects has two for a while).
-    devices: Mutex<HashMap<String, Route>>,
+    devices: Arc<Mutex<HashMap<String, Route>>>,
+    /// One pass over what the person is pinged for at a time.
+    alerting: Mutex<()>,
     /// Authenticated `(noise_key, device_key, generation)` for each connected
     /// device, kept in lockstep with `devices` under the `devices` lock.
     device_keys: Mutex<HashMap<String, DeviceKeys>>,
@@ -973,7 +1002,8 @@ impl Hub {
             groups: Mutex::new(HashMap::new()),
             stops: Mutex::new(HashSet::new()),
             generations: AtomicU64::new(0),
-            devices: Mutex::new(HashMap::new()),
+            devices: Arc::new(Mutex::new(HashMap::new())),
+            alerting: Mutex::new(()),
             device_keys: Mutex::new(HashMap::new()),
             presentation_revisions: Mutex::new(HashMap::new()),
             waiting: AtomicUsize::new(0),
@@ -1070,7 +1100,7 @@ impl Hub {
     /// device of `person` that gave a push token, when none of their
     /// devices is connected (`docs/protocol.md`, Notifications): a
     /// connected one has the message already.
-    pub(super) fn push_if_away(
+    fn push_if_away(
         &self,
         store: &Store,
         person: &str,
@@ -1079,19 +1109,6 @@ impl Hub {
         seq: i64,
         text: &str,
     ) {
-        self.push_conversation_if_away(store, person, agent, conversation, (seq, text), false);
-    }
-
-    fn push_conversation_if_away(
-        &self,
-        store: &Store,
-        person: &str,
-        agent: &str,
-        conversation: &str,
-        message: (i64, &str),
-        legacy_decisions_only: bool,
-    ) {
-        let (seq, text) = message;
         let Some((pusher, _)) = &self.push else {
             return;
         };
@@ -1105,6 +1122,7 @@ impl Hub {
             return;
         }
         let preview = serde_json::json!({
+            "kind": "message",
             "agent": agent,
             "conversation": conversation,
             "text": super::store::preview_text(text),
@@ -1120,10 +1138,6 @@ impl Hub {
         };
         for device in devices {
             if device.person != person {
-                continue;
-            }
-            if legacy_decisions_only && !store.quiet_decisions(&device.id).is_ok_and(|quiet| !quiet)
-            {
                 continue;
             }
             let Some(token) = device.push_token else {
@@ -1623,16 +1637,14 @@ impl Hub {
                     format!("{agent}'s app channel changed while it was being opened").into(),
                 );
             }
+            let out = PluginOut::new(writer, &hello.capabilities);
             plugins.insert(
                 agent.to_owned(),
                 Plugin {
                     endpoint: Some(endpoint.clone()),
                     capabilities: known(hello.capabilities),
                     generation,
-                    out: Arc::new(Mutex::new(PluginOut {
-                        writer,
-                        sent: HashSet::new(),
-                    })),
+                    out: Arc::new(Mutex::new(out)),
                     closer,
                 },
             );
@@ -2623,6 +2635,14 @@ impl Hub {
         };
         let host = store.host_person().map_err(|e| e.to_string())?;
         let mut plugin = out.lock().unwrap_or_else(crate::bridge::poisoned);
+        // The pending list predates the output lock. Another forward may
+        // have sent a file since then. Check its durable settlement under
+        // the lock, so neither a stale list nor an unrelated ack frees it.
+        if let FileWindow::Waiting(id) = &plugin.files
+            && !store.is_pending(id).map_err(|e| e.to_string())?
+        {
+            plugin.files = FileWindow::Ready;
+        }
         let mut blocked = HashSet::new();
         for message in pending {
             if blocked.contains(&message.conversation) {
@@ -2687,6 +2707,9 @@ impl Hub {
             };
             if !files.is_empty() {
                 blocked.insert(message.conversation.clone());
+                if matches!(plugin.files, FileWindow::Waiting(_)) {
+                    continue;
+                }
             }
             let from_host = host.as_deref() == Some(message.person.as_str());
             // A message with files is never signed: the signature covers its
@@ -2714,6 +2737,7 @@ impl Hub {
                 spoken,
             };
             let id = MessageId::new(message.id.clone()).map_err(|e| e.to_string())?;
+            let sending_files = !files.is_empty();
             if let Err(e) = incoming::send_with_files(&mut plugin.writer, &id, body, files) {
                 // Ended: the next try opens a new one
                 plugin.writer.shutdown();
@@ -2723,6 +2747,9 @@ impl Hub {
                     plugins.remove(agent);
                 }
                 return Err(e.into());
+            }
+            if sending_files && matches!(plugin.files, FileWindow::Ready) {
+                plugin.files = FileWindow::Waiting(message.id.clone());
             }
             plugin.sent.insert(message.id);
         }
@@ -3216,6 +3243,33 @@ fn serve_on(listener: TcpListener, hub: Arc<Hub>, retry: Duration) {
     // before any plugin connection copies more.
     if let Ok(store) = hub.store() {
         sweep_incoming(&store, &hub.media());
+    }
+    // Before an agent's channel or a phone can change what is open.
+    if let Ok(store) = hub.store()
+        && let Err(e) = hub.resume_alerts(&store)
+    {
+        eprintln!("enclos app: the pings under way cannot be read: {e}");
+    }
+    // With push off there is nobody to ping.
+    if hub.push.is_some() {
+        let hub = Arc::clone(&hub);
+        std::thread::spawn(move || {
+            std::thread::sleep(needs_you::SETTLE);
+            loop {
+                // As the agents' reading below: said, and the next one tried.
+                let pass = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if let Ok(store) = hub.store() {
+                        hub.alert_everyone(&store);
+                    }
+                }));
+                if pass.is_err() {
+                    eprintln!(
+                        "enclos app: looking for what to ping about failed; it is tried again"
+                    );
+                }
+                std::thread::sleep(needs_you::EVERY);
+            }
+        });
     }
     // Which channels answer already: a runtime restarting before the first
     // message is still a restart, and a channel that never answered in this
@@ -4062,6 +4116,15 @@ fn connection(
         "disconnected",
         ended.as_ref().err().map(String::as_str),
     );
+    // It did not say it left: what was sent since it was last heard may have
+    // reached nobody. A second more, as both times are whole seconds.
+    if let Err(why) = &ended
+        && why != CLOSED
+        && why != UNPAIRED
+    {
+        let silent = link.heard.elapsed().as_secs() as i64 + 1;
+        hub.unheard(&store, &person, now() - silent);
+    }
     ended
 }
 
@@ -8280,6 +8343,7 @@ printf '%s\n' '{"sandbox":"lab","runtime":"hermes","installed":true,"login":"enc
                     id: "t1".into(),
                     title: "Fix the login page".into(),
                     assignee: "lab/main".into(),
+                    parent_id: None,
                     asked_by: None,
                     conversation: None,
                     state: enclos_protocol::task::TaskState::Running,
@@ -9072,6 +9136,50 @@ printf '%s\n' '{"sandbox":"lab","runtime":"hermes","installed":true,"login":"enc
         assert!(eventually(|| store.log_lines(10).unwrap().iter().any(
             |l| l.event == "disconnected" && l.reason.as_deref() == Some(SILENT)
         )));
+    }
+
+    #[test]
+    fn what_a_silent_device_was_shown_is_news_again_and_not_what_one_that_left_was() {
+        for says_goodbye in [false, true] {
+            let folder = tempfile::tempdir().unwrap();
+            let bridge = bridge_with(folder.path(), Duration::from_millis(500));
+            let phone = paired(&bridge, "n-pixel");
+            let (mut device, _) = connect(&bridge, &phone);
+            let store = Store::open(&bridge.store).unwrap();
+            store
+                .db
+                .execute(
+                    "INSERT INTO needs_you_alerts (person, kind, agent, item, told, due, live)
+                     VALUES (?1, 'question', 'lab/main', 'q-1', 1, 0, ?2)",
+                    rusqlite::params![PERSON, now()],
+                )
+                .unwrap();
+            if says_goodbye {
+                device.socket.close(None).unwrap();
+                let _ = device.socket.flush();
+            } else {
+                while device.receive().is_some() {}
+            }
+            let ended = || {
+                let log = store.log_lines(10).unwrap();
+                log.into_iter().find(|line| line.event == "disconnected")
+            };
+            assert!(eventually(|| ended().is_some()));
+            let reason = if says_goodbye { CLOSED } else { SILENT };
+            assert_eq!(ended().unwrap().reason.as_deref(), Some(reason));
+            let told = || -> i64 {
+                store
+                    .db
+                    .query_row("SELECT told FROM needs_you_alerts", [], |row| row.get(0))
+                    .unwrap()
+            };
+            if says_goodbye {
+                std::thread::sleep(Duration::from_millis(200));
+                assert_eq!(told(), 1);
+            } else {
+                assert!(eventually(|| told() == 0));
+            }
+        }
     }
 
     /// A stand-in plugin at `socket` that answers the bridge's hello, then

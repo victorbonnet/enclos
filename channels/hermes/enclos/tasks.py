@@ -79,6 +79,8 @@ def writing_context(**_) -> dict[str, str]:
 # asked from, which `kanban_create` subscribes to it.
 _TASKS = """
 SELECT t.id, t.title, t.status, t.created_by, t.created_at, t.started_at, t.completed_at, t.result,
+       (SELECT e.payload FROM task_events e WHERE e.task_id = t.id AND e.kind = 'created'
+         ORDER BY e.id LIMIT 1) AS creation,
        (SELECT MAX(e.created_at) FROM task_events e WHERE e.task_id = t.id) AS changed_at,
        (SELECT MAX(e.created_at) FROM task_events e WHERE e.task_id = t.id AND e.kind = 'claimed') AS claimed_at,
        (SELECT s.chat_id FROM kanban_notify_subs s WHERE s.task_id = t.id AND s.platform = ?
@@ -194,6 +196,13 @@ def task_of(row: Any, agent: str) -> Optional[dict[str, Any]]:
     else:
         since = _epoch(row["changed_at"]) or created
     task: dict[str, Any] = {"id": task_id, "title": title, "assignee": agent, "state": state, "since": since or 0}
+    # Hermes links dependencies in both directions during decomposition.
+    # Only the creation event explicitly identifies the containing task.
+    parent = _payload(row["creation"]).get("from_decompose_of")
+    if (isinstance(parent, str) and parent.strip() and parent != task_id
+            and not visible.has_hidden(parent) and len(parent.encode("utf-8", "replace")) <= protocol.MAX_ID_BYTES
+            and parent.isprintable()):
+        task["parent_id"] = parent
     asked_by = _line(row["created_by"], protocol.MAX_ID_BYTES)
     if asked_by:
         task["asked_by"] = asked_by

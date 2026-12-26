@@ -111,7 +111,10 @@ impl Engine {
                 ));
             }
             if !state.credentials.is_empty() {
-                self.secrets.for_new()?.readable()?;
+                self.secrets
+                    .for_new()?
+                    .readable()
+                    .map_err(crate::secrets::SecretError::from)?;
             }
             if !state.history.conversations.is_empty()
                 && (!self.app_store_path().exists()

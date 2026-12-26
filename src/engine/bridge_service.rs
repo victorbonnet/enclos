@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 
 use super::Engine;
 use crate::error::{Error, Result};
+use crate::file_lock::LockedFile;
 use crate::layout::LayoutError;
+use crate::lifecycle::stop::GRACE;
 use crate::model::audit::{Actor, Intent, Outcome};
 use crate::model::secret::StoreName;
 use crate::service::{LABEL_PREFIX, Owner, ServiceLabel, ServiceStatus, ServiceUnit};
@@ -26,8 +28,9 @@ const FREE_WAIT: Duration = Duration::from_secs(5);
 const LOCK_WAIT: Duration = Duration::from_millis(500);
 /// How long the service manager waits for the bridge to end before it
 /// kills it: it ends at once when told to, or once a session it waits for
-/// has ended (`signals::end_when_free`).
-const STOP_TIMEOUT: Duration = Duration::from_secs(10);
+/// has ended (`signals::end_when_free`), which it stops itself, TERM then
+/// KILL with [`GRACE`] after each, and records.
+pub(super) const STOP_TIMEOUT: Duration = Duration::from_secs(2 * GRACE.as_secs() + 20);
 
 /// Where a bridge listens, and for which transport.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -71,12 +74,32 @@ struct NotRun {
     why: String,
 }
 
-/// This process's turn as the install's only bridge, until dropped.
+/// This process's turn as the one that starts or stops the bridge, until
+/// dropped. Let go by unlocking, not only by closing: a child forked while
+/// the turn was held keeps a copy of the descriptor, and the lock outlives
+/// the command until that child runs its own program.
+#[derive(Debug)]
+struct Turn(File);
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+/// This process's turn as the install's only bridge, until dropped. Let go
+/// by unlocking, not only by closing, as [`Turn`] is.
 #[derive(Debug)]
 pub struct BridgeTurn {
     file: File,
     path: PathBuf,
     listens: Listens,
+}
+
+impl Drop for BridgeTurn {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
 }
 
 impl BridgeTurn {
@@ -166,6 +189,17 @@ impl Engine {
         })
     }
 
+    /// Rejects port 0 for the bridge service: a background service needs a
+    /// fixed port of its own rather than an ephemeral one.
+    pub fn validate_bridge_port(port: u16) -> Result<()> {
+        if port == 0 {
+            return Err(failed(
+                "the bridge needs a port of its own: give --port a number from 1 to 65535".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Installs the bridge as a service listening on `port` through
     /// `transport`, replacing the one installed, and waits until it
     /// listens. Refused with nothing changed when something else has the
@@ -184,11 +218,7 @@ impl Engine {
         transport: &str,
         wait: Duration,
     ) -> Result<BridgeStarted> {
-        if port == 0 {
-            return Err(failed(
-                "the bridge needs a port of its own: give --port a number from 1 to 65535".into(),
-            ));
-        }
+        Self::validate_bridge_port(port)?;
         self.services.available()?;
         let label = self.bridge_label()?;
         let asked = Listens {
@@ -433,7 +463,7 @@ impl Engine {
         Ok(value)
     }
 
-    fn bridge_turn(&self) -> Result<File> {
+    fn bridge_turn(&self) -> Result<Turn> {
         let path = self.layout.run_dir().join("app-bridge.lock");
         let io = |source| LayoutError::Io {
             path: path.clone(),
@@ -447,7 +477,7 @@ impl Engine {
             .open(&path)
             .map_err(io)?;
         match file.try_lock() {
-            Ok(()) => Ok(file),
+            Ok(()) => Ok(Turn(file)),
             Err(TryLockError::WouldBlock) => Err(failed(
                 "another `enclos app start` or `enclos app stop` is under way: try again once it has ended".into(),
             )),
@@ -495,8 +525,10 @@ impl Engine {
             path: path.clone(),
             source,
         };
+        // Unlocked when dropped, not only closed: a child forked while this
+        // looked would otherwise keep a new bridge from taking it.
         let file = match File::open(&path) {
-            Ok(file) => file,
+            Ok(file) => LockedFile::new(file),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(io(e).into()),
         };
@@ -525,7 +557,10 @@ impl Engine {
     /// Clears what a bridge that ended said, which a new process with its ID
     /// would be taken to say. One that runs keeps it.
     fn forget_serving(&self) {
-        if let Ok(file) = OpenOptions::new().write(true).open(self.serving_path())
+        if let Ok(file) = OpenOptions::new()
+            .write(true)
+            .open(self.serving_path())
+            .map(LockedFile::new)
             && file.try_lock().is_ok()
         {
             let _ = file.set_len(0);

@@ -85,6 +85,9 @@ jobs:
   publish:
     needs: [archives, notes]
     if: github.event_name == 'push'
+    # Its settings on GitHub can hold a release for the owner's approval
+    # (docs/releases.md, Who can change what ships).
+    environment: release
     # One release at a time, whatever its tag, and none dropped from the
     # queue: each is compared with the latest before it takes its place.
     concurrency:

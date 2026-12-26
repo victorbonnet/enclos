@@ -146,6 +146,27 @@ existing_install() {
   return 1
 }
 
+# The checksum sits beside the archive, so whoever replaces one replaces both.
+# GitHub's signed attestation says which workflow built the archive, and from
+# which tag. Checking it needs GitHub's CLI, signed in: without it, the
+# installer says what it could not check. With it, a failed check, one that
+# could not reach GitHub included, installs nothing.
+verify_provenance() {
+  local archive="$1" tag="$2"
+  if ! command -v gh >/dev/null 2>&1 \
+    || ! gh attestation verify --help >/dev/null 2>&1 \
+    || ! gh auth token --hostname github.com >/dev/null 2>&1; then
+    printf 'Not checked: who built this archive. That needs the GitHub CLI (gh), signed in; see\n  %s/blob/main/docs/releases.md#checking-one\n' "$repository"
+    return 0
+  fi
+  gh attestation verify "$archive" --hostname github.com \
+    --repo victorbonnet/enclos \
+    --signer-workflow victorbonnet/enclos/.github/workflows/release.yml \
+    --source-ref "refs/tags/$tag" --deny-self-hosted-runners >/dev/null \
+    || fail "Could not verify that enclos's release workflow built this archive from $tag (see the error above); nothing was installed."
+  printf "Verified: enclos's release workflow built this archive from %s.\n" "$tag"
+}
+
 install_latest() {
   local prefix="$1"
   local tag digest named extra actual listing binary version
@@ -175,6 +196,7 @@ install_latest() {
   actual=$("${sha256[@]}" "$temp_dir/$asset")
   [ "${actual%% *}" = "$digest" ] \
     || fail "The release checksum does not match; nothing was installed."
+  verify_provenance "$temp_dir/$asset" "$tag"
 
   # Take only the expected executable, into a file created here: the archive's
   # paths, links, owners and modes never reach the host.
@@ -293,7 +315,9 @@ Leave all Enclos files and running processes untouched and open an issue for hel
   fi
   if [ -n "$systemd" ]; then warn "$systemd"; fi
   if [ "$existing" -eq 1 ]; then
-    printf '\nFollow the upgrade steps before starting sandboxes or the app bridge:\n  %s/blob/main/docs/release-notes/0.6.0.md#upgrading\n' "$repository"
+    printf '\nWarning: the installer installed or replaced the enclos binary in %s/bin while enclos services may still be running.\n' "$prefix"
+    printf "A running service, such as the app bridge or a sandbox's proxy, may keep using the previous binary until it restarts. The installer stopped nothing and changed nothing else.\n"
+    printf 'Follow the enclos 0.7.0 upgrade steps before starting sandboxes or the app bridge:\n  %s/blob/main/docs/release-notes/0.7.0.md#upgrading\n' "$repository"
   elif [ "$system" = Linux ]; then
     printf '\nNext, with the bubblewrap package installed:\n  enclos init\n  enclos doctor\n  enclos sandbox create lab --backend bubblewrap --template assistant\n'
     printf 'What Linux needs: %s/blob/main/docs/getting-started.md#linux-requirements\n' "$repository"

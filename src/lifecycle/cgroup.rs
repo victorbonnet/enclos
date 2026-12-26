@@ -36,6 +36,10 @@ pub const SYSTEMD_NEEDED: u32 = 254;
 /// command line, whose arguments may be secrets, to the user's manager, which
 /// shows it and logs it. The unit's name already names the sandbox.
 const DESCRIPTION: &str = "enclos session";
+/// A process the kernel kills for memory ends alone. By default systemd then
+/// stops the whole scope: one tool of one agent would take down the runtime's
+/// service, and every agent it serves. A killed program still ends its session.
+const OOM_POLICY: &str = "--property=OOMPolicy=continue";
 /// How long a program has to reach its scope. `start` waits under the state
 /// lock, and the program does not run before it is there.
 const SCOPE_WAIT: Duration = Duration::from_secs(15);
@@ -356,6 +360,7 @@ impl Scope {
             .arg(format!("--description={DESCRIPTION}"))
             .arg(format!("--slice={}", self.slice))
             .arg(format!("--unit={}", self.unit))
+            .arg(OOM_POLICY)
             .args(["--", ENV]);
         for name in MANAGER_VARIABLES.iter().chain(&SCOPE_VARIABLES) {
             scoped.args(["-u", name]);
@@ -698,6 +703,7 @@ mod tests {
                 "--description=enclos session",
                 "--slice=enclos.1f2e3d4c.home.slice",
                 "--unit=enclos.1f2e3d4c.home.session-1.scope",
+                "--property=OOMPolicy=continue",
                 "--",
                 "/usr/bin/env",
                 "-u",

@@ -581,6 +581,7 @@ class EnclosAdapter(BasePlatformAdapter):
         self._bridge_usage = "usage" in hello.get("capabilities", [])
         self._bridge_agent_usage = "agent_usage" in hello.get("capabilities", [])
         self._bridge_task_events = "task_events" in hello.get("capabilities", [])
+        ahead = lines.Ahead(reader, lambda of: self._write(protocol.pong(of)))
         try:
             # Recover uncertain submissions before advertising or reporting
             # held tasks. A busy lock or failed restore disables that feature for this
@@ -643,26 +644,29 @@ class EnclosAdapter(BasePlatformAdapter):
             # bridge that sends one, while Hermes has both set up (ADR 0085, proposed).
             if "voice" in hello.get("capabilities", []) and await asyncio.to_thread(voice.available, self):
                 capabilities.append("voice")
+            if "ping" in bridge_capabilities:
+                capabilities.append("ping")
             hello_sent = await self._write(protocol.hello("hermes", self._agent, tuple(capabilities)))
-            if listed:
-                await self._write(protocol.commands(listed))
-            for message in self._questions.prepare_replay():
-                if not self._questions.can_deliver(message):
-                    continue
-                reason = protocol.unsendable(message)
-                if reason:
-                    # Sent again after every hello, it would be refused every time
-                    logger.warning("[%s] Outbox: %s cannot be sent (%s); it was set aside",
-                                   self.name, message.get("id"), reason)
-                    self._outbox.set_aside(str(message.get("id")))
-                    continue
-                await self._write(protocol.for_bridge(message, self._bridge_task_events))
-            await self._questions.fallback_cards()
-            # The replay may have set records aside, which frees room as an ack does: an
-            # update the replay's own retry found no room for is saved and written now,
-            # then a runtime approval's notice its send saved nothing of (an outbox full)
-            # goes, beside the connection. Each is saved once (`outbox_freed`).
-            await self._questions.outbox_freed()
+            async with ahead.meanwhile():
+                if listed:
+                    await self._write(protocol.commands(listed))
+                for message in self._questions.prepare_replay():
+                    if not self._questions.can_deliver(message):
+                        continue
+                    reason = protocol.unsendable(message)
+                    if reason:
+                        # Sent again after every hello, it would be refused every time
+                        logger.warning("[%s] Outbox: %s cannot be sent (%s); it was set aside",
+                                       self.name, message.get("id"), reason)
+                        self._outbox.set_aside(str(message.get("id")))
+                        continue
+                    await self._write(protocol.for_bridge(message, self._bridge_task_events))
+                await self._questions.fallback_cards()
+                # The replay may have set records aside, which frees room as an ack does: an
+                # update the replay's own retry found no room for is saved and written now,
+                # then a runtime approval's notice its send saved nothing of (an outbox full)
+                # goes, beside the connection. Each is saved once (`outbox_freed`).
+                await self._questions.outbox_freed()
             # The board is read beside the connection, so the bridge's
             # messages are read meanwhile.
             report = asyncio.create_task(self._reporter.connected())
@@ -686,7 +690,7 @@ class EnclosAdapter(BasePlatformAdapter):
                 self._open_worker_readiness(writer)
             while True:
                 try:
-                    line = await lines.read_line(reader)
+                    line = await ahead.next()
                 except lines.TooLong as e:
                     # Said at once, naming it when its first bytes do, then
                     # the end: no message of the bridge's is this long, so
@@ -695,7 +699,11 @@ class EnclosAdapter(BasePlatformAdapter):
                     logger.warning("[%s] The bridge sent a line over 1 MiB; the connection was closed", self.name)
                     await self._write(protocol.error("bad_message", str(e), e.message_id))
                     break
-                if not line or not await self._on_line(line, sent_requests):
+                if not line:
+                    break
+                async with ahead.meanwhile():
+                    goes_on = await self._on_line(line, sent_requests)
+                if not goes_on:
                     break
         except ConnectionError:
             pass

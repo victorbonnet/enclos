@@ -90,7 +90,11 @@ impl Hub {
         Ok(frames)
     }
 
-    fn collect_open_items(&self, store: &Store, person: &str) -> Result<Vec<OpenItem>, String> {
+    pub(super) fn collect_open_items(
+        &self,
+        store: &Store,
+        person: &str,
+    ) -> Result<Vec<OpenItem>, String> {
         let snapshot = store
             .db
             .unchecked_transaction()
@@ -304,6 +308,7 @@ impl Hub {
     }
 
     pub(super) fn publish_open_items(&self, store: &Store, person: &str) {
+        self.alert_person(store, person);
         let subscribed = self
             .open_item_devices
             .lock()

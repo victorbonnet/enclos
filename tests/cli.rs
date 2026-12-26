@@ -2569,7 +2569,8 @@ fn start_and_stop_take_several_sandboxes() {
 }
 
 /// A reader that leaves before `enclos` prints, as `| head -0` does, ends
-/// it by SIGPIPE, as any Unix tool, not by a panic.
+/// it by SIGPIPE, as any Unix tool, not by a panic. A reader that stays
+/// gets the whole listing.
 #[cfg(target_os = "macos")]
 #[test]
 fn a_reader_that_left_ends_a_listing_quietly() {
@@ -2581,14 +2582,42 @@ fn a_reader_that_left_ends_a_listing_quietly() {
         home.run(&["sandbox", "create", name, "--template", "assistant"])
             .ok();
     }
-    let mut child = home
+    // The control: the same pipe with its reader kept open, so the listing
+    // completes and the reader gets what a person reads. The listing is far
+    // smaller than a pipe's buffer, so it is read once enclos has exited;
+    // the temporary `Command` holding the writer is gone by then.
+    let (mut reader, writer) = std::io::pipe().unwrap();
+    let out = home
         .command(&["sandbox", "list"])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
+        .stdout(writer)
+        .output()
         .unwrap();
-    drop(child.stdout.take());
-    let out = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("panicked"), "{stderr}");
+    assert_eq!(out.status.code(), Some(0), "{:?} {stderr}", out.status);
+    let mut listed = String::new();
+    std::io::Read::read_to_string(&mut reader, &mut listed).unwrap();
+    drop(reader);
+    assert_eq!(listed, home.run(&["sandbox", "list"]).ok().stdout());
+    let lines: Vec<&str> = listed.lines().collect();
+    assert_eq!(lines.len(), 3, "{listed}");
+    assert!(lines[0].starts_with("NAME "), "{listed}");
+    for name in ["home", "lab"] {
+        assert!(
+            lines[1..]
+                .iter()
+                .any(|l| l.starts_with(&format!("{name} ")) && l.contains(" assistant ")),
+            "{listed}"
+        );
+    }
+    // The reader is gone before enclos starts, so no write can come first.
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let out = home
+        .command(&["sandbox", "list"])
+        .stdout(writer)
+        .output()
+        .unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!stderr.contains("panicked"), "{stderr}");
     assert_eq!(out.status.signal(), Some(13), "{:?} {stderr}", out.status);
@@ -3687,6 +3716,109 @@ fn app_devices_status_and_log_print_a_document_when_piped() {
         "{}",
         out.stderr()
     );
+}
+
+/// Where the host's service manager keeps the units `app start` installs,
+/// in the test's `HOME`: none may appear after a dry run.
+fn service_unit_folders(home: &Home) -> [PathBuf; 2] {
+    [
+        home._dir.path().join("Library/LaunchAgents"),
+        home._dir.path().join(".config/systemd/user"),
+    ]
+}
+
+/// `--dry-run app start --port 0`, through the command line as a person
+/// types it, is refused for its port before the service manager is asked
+/// anything: on Linux, where the manager cannot be reached from the tests,
+/// asking it first would fail for that instead. No plan is shown, as text or
+/// as a document, and nothing is recorded or installed.
+#[test]
+fn app_start_dry_run_refuses_port_zero_with_no_plan() {
+    let home = Home::new();
+    home.init(1);
+    let audited = home.audit_lines();
+    let said = "the bridge needs a port of its own: give --port a number from 1 to 65535";
+
+    let out = home.run(&["--dry-run", "app", "start", "--port", "0"]);
+    assert_eq!(
+        out.code(),
+        1,
+        "stdout: {}\nstderr: {}",
+        out.stdout(),
+        out.stderr()
+    );
+    assert!(out.stderr().contains(said), "{}", out.stderr());
+    assert!(out.stdout().is_empty(), "{}", out.stdout());
+    assert!(!out.stderr().contains("Would "), "{}", out.stderr());
+
+    let (code, doc) = home.json(&["--dry-run", "app", "start", "--port", "0"]);
+    assert_eq!(code, 1, "{doc}");
+    let message = doc["error"]["message"].as_str().unwrap();
+    assert!(message.contains(said), "{doc}");
+    for key in ["dry_run", "changes", "create"] {
+        assert!(doc.get(key).is_none(), "{doc}");
+    }
+
+    assert_eq!(home.audit_lines(), audited);
+    for folder in service_unit_folders(&home) {
+        assert!(!folder.exists(), "{}", folder.display());
+    }
+}
+
+/// A port of its own passes the same check: on macOS, whose service manager
+/// lists the bridge from the test's `HOME` alone, the dry run shows its plan,
+/// as text and as a document, and installs nothing.
+#[cfg(target_os = "macos")]
+#[test]
+fn app_start_dry_run_with_a_port_shows_its_plan() {
+    let home = Home::new();
+    home.init(1);
+    let audited = home.audit_lines();
+    let id = enclos::layout::Layout::at(&home.root).install_id().unwrap();
+    let planned =
+        format!("install the bridge as a service, enclos.{id}.bridge, listening on 127.0.0.1:8443");
+
+    let out = home.run(&["--dry-run", "app", "start", "--port", "8443"]);
+    assert_eq!(out.ok().stdout(), format!("Would {planned}.\n"));
+
+    let (code, doc) = home.json(&["--dry-run", "app", "start", "--port", "8443"]);
+    assert_eq!(code, 0, "{doc}");
+    assert_eq!(doc["dry_run"], true, "{doc}");
+    assert_eq!(doc["changes"], serde_json::json!([planned]), "{doc}");
+    assert_eq!(doc["create"], serde_json::json!([]), "{doc}");
+
+    assert_eq!(home.audit_lines(), audited);
+    for folder in service_unit_folders(&home) {
+        assert!(!folder.exists(), "{}", folder.display());
+    }
+}
+
+/// Off macOS a port of its own passes the check too, and the dry run goes on
+/// to ask the service manager, which the tests leave unreachable: it fails
+/// for that, not for the port, and shows no plan.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn app_start_dry_run_with_a_port_goes_past_the_port_check() {
+    let home = Home::new();
+    home.init(1);
+    let audited = home.audit_lines();
+
+    let out = home.run(&["--dry-run", "app", "start", "--port", "8443"]);
+    assert_ne!(out.code(), 0, "{}", out.stdout());
+    assert!(!out.stderr().contains("--port"), "{}", out.stderr());
+    assert!(
+        ["systemd", "systemctl"]
+            .iter()
+            .any(|m| out.stderr().contains(m)),
+        "{}",
+        out.stderr()
+    );
+    assert!(out.stdout().is_empty(), "{}", out.stdout());
+
+    assert_eq!(home.audit_lines(), audited);
+    for folder in service_unit_folders(&home) {
+        assert!(!folder.exists(), "{}", folder.display());
+    }
 }
 
 /// A service-account key file for project `enclos-test`, its RSA key made

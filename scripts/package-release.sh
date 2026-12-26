@@ -30,7 +30,21 @@ trap 'rm -rf -- "$work"' EXIT
 mkdir -p -- "$out"
 install -m 755 "$binary" "$work/enclos"
 # No AppleDouble `._enclos` entry beside it.
-COPYFILE_DISABLE=1 tar -czf "$out/$asset" -C "$work" enclos
+# The original filename is inside the attested gzip bytes. Use the same
+# inputs as src/build.rs. A trial without a mark stays ineligible for update.
+if [[ -n ${ENCLOS_BUILD_NUMBER-}${ENCLOS_BUILD_TRACK-}${ENCLOS_BUILD_COMMIT-} ]]; then
+  [[ ${ENCLOS_BUILD_TRACK-} =~ ^(dev|release)$ &&
+     ${ENCLOS_BUILD_NUMBER-} =~ ^[1-9][0-9]{0,9}$ &&
+     ${ENCLOS_BUILD_COMMIT-} =~ ^[0-9a-f]{40}$ ]] || exit 1
+  (( ENCLOS_BUILD_NUMBER <= 4294967295 )) || exit 1
+  name="enclos-v1-$ENCLOS_BUILD_TRACK-$ENCLOS_BUILD_NUMBER-$ENCLOS_BUILD_COMMIT-$target.tar"
+  COPYFILE_DISABLE=1 tar -cf "$work/$name" -C "$work" enclos
+  gzip -Nc "$work/$name" > "$out/$asset"
+  # Refuse to publish if this gzip didn't store exactly that basename.
+  printf '%s\0' "$name" | cmp - <(dd if="$out/$asset" bs=1 skip=10 count=$(( ${#name} + 1 )) 2>/dev/null)
+else
+  COPYFILE_DISABLE=1 tar -czf "$out/$asset" -C "$work" enclos
+fi
 (
   cd "$out"
   sha256 "$asset" > "$asset.sha256"
