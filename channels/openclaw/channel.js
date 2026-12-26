@@ -15,7 +15,7 @@ import { registerUsage } from './usage.js';
 import { hostSender } from './host-messages.js';
 import { audioMime, ClipReceiver, heardText, SPOKEN_INSTRUCTION } from './voice.js';
 
-export const TESTED_OPENCLAW = '2026.12.13';
+export const TESTED_OPENCLAW = '2026.12.21';
 const MINIMUM_OPENCLAW = '2026.11.5';
 const release = /^v?(\d+\.\d+\.\d+)([+-].+)?$/u;
 function supportsRelease(version) {
