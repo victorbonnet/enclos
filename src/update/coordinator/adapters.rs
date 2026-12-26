@@ -14,8 +14,8 @@
 //!   documentation).
 //!
 //! Nothing outside this module's tests constructs any of them: the
-//! coordinator's [`super::run`] still has no production caller. Its
-//! [`super::ProductionVerifier`] exists, but is not wired to a caller.
+//! coordinator's [`super::run`] still has no production caller.
+//! It constructs and uses [`super::ProductionVerifier`].
 //! "Durable" here means what `fsync` of the file and of its folder gives on
 //! Linux. This module claims nothing about power loss, macOS, two processes
 //! saving at once (there is no lock), restoring the old binary, or an
