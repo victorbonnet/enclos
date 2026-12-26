@@ -22,6 +22,8 @@ struct World {
     /// [`World::deaf`]'s port, nothing does.
     listener: Rc<RefCell<Option<Serves>>>,
     deaf: Rc<RefCell<Option<u16>>>,
+    /// The claims on the ports [`World::free_port`] gave, let go last.
+    ports: RefCell<Vec<Claim>>,
 }
 
 /// What stands in for a bridge: its port, and its turn as the only one.
@@ -60,13 +62,61 @@ fn serves(layout: &crate::layout::Layout, pid: u32, port: u16, stage: &str) -> S
     (listener, Claim(file))
 }
 
-/// A port nothing listens on now.
-fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().port()
+/// The ports these tests give their bridges: below Linux's (32768-60999)
+/// and macOS's (49152-65535) ephemeral ranges, so the kernel gives none of
+/// them unasked to a socket bound to port 0 or connecting out; and apart
+/// from the sandbox proxies' 41000-41999.
+const TEST_PORTS: std::ops::RangeInclusive<u16> = 23000..=23999;
+
+/// The file a test locks to hold `port` of [`TEST_PORTS`] as its own.
+fn port_claim(port: u16) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("enclos-tests-bridge-port-{port}.lock"))
 }
 
 impl World {
+    /// A port nothing listens on now, this test's own until its world ends.
+    ///
+    /// Not one the kernel picked and this let go (`bind(0)`, then close):
+    /// until the fake bridge listens on it, the kernel may give that port
+    /// to any other socket of the host, such as another test's, and the
+    /// engine or the fake would find it taken. A port of [`TEST_PORTS`] is
+    /// given to no one unasked, and is claimed through a file lock, which
+    /// another thread or another run of these tests sees too, before it is
+    /// checked free.
+    fn free_port(&self) -> u16 {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let (low, high) = (*TEST_PORTS.start(), *TEST_PORTS.end());
+        let len = usize::from(high - low) + 1;
+        // Runs and tests start apart, so they rarely look at the same port.
+        let first = (std::process::id() as usize)
+            .wrapping_mul(97)
+            .wrapping_add(NEXT.fetch_add(1, Ordering::Relaxed));
+        for i in 0..len {
+            let port = low + u16::try_from((first + i) % len).unwrap();
+            let path = port_claim(port);
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(&path)
+                .unwrap_or_else(|e| panic!("cannot open {}: {e}", path.display()));
+            match file.try_lock() {
+                Ok(()) => {}
+                Err(std::fs::TryLockError::WouldBlock) => continue,
+                Err(std::fs::TryLockError::Error(e)) => {
+                    panic!("cannot lock {}: {e}", path.display())
+                }
+            }
+            let claim = Claim(file);
+            if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+                self.ports.borrow_mut().push(claim);
+                return port;
+            }
+        }
+        panic!("no port of {TEST_PORTS:?} is free");
+    }
+
     /// A bridge the fake starts listens on the port its unit names when
     /// `listens`, until it is stopped.
     fn new(listens: bool) -> World {
@@ -102,6 +152,7 @@ impl World {
             fake,
             listener,
             deaf,
+            ports: RefCell::default(),
         }
     }
 
@@ -118,6 +169,39 @@ impl World {
     }
 }
 
+/// A port a test is given stays its own: not one the kernel gives another
+/// socket unasked, nor one another test or run of these tests can claim.
+#[test]
+fn a_port_given_to_a_test_is_its_own_until_it_ends() {
+    let w = World::new(false);
+    let (first, second) = (w.free_port(), w.free_port());
+    assert_ne!(first, second);
+    for port in [first, second] {
+        assert!(TEST_PORTS.contains(&port), "{port}");
+        // `flock` locks each open apart, so this one stands in for
+        // another run's.
+        let other = std::fs::File::open(port_claim(port)).unwrap();
+        assert!(
+            matches!(other.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
+            "{port}"
+        );
+    }
+    // Where the host says which ports it gives out unasked, none is ours.
+    if let Ok(text) = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range") {
+        let range: Vec<u16> = text
+            .split_whitespace()
+            .map(|n| n.parse().unwrap())
+            .collect();
+        let [low, high] = range[..] else {
+            panic!("{text}")
+        };
+        assert!(
+            *TEST_PORTS.end() < low || high < *TEST_PORTS.start(),
+            "the host's ephemeral ports {low}-{high} meet {TEST_PORTS:?}"
+        );
+    }
+}
+
 #[test]
 fn app_start_installs_the_bridge_and_app_stop_removes_it() {
     let w = World::new(true);
@@ -125,7 +209,7 @@ fn app_start_installs_the_bridge_and_app_stop_removes_it() {
         w.engine.bridge_service().unwrap(),
         BridgeService::NotInstalled
     );
-    let port = free_port();
+    let port = w.free_port();
     let started = w.start(port).unwrap();
     assert!(!started.replaced);
     let install = w.engine.layout.install_id().unwrap();
@@ -172,7 +256,7 @@ fn app_start_installs_the_bridge_and_app_stop_removes_it() {
 #[test]
 fn app_start_again_replaces_the_service_on_the_same_port_or_another() {
     let w = World::new(true);
-    let (first, second) = (free_port(), free_port());
+    let (first, second) = (w.free_port(), w.free_port());
     w.start(first).unwrap();
     for port in [first, second] {
         assert!(w.start(port).unwrap().replaced);
@@ -222,14 +306,14 @@ fn app_start_rejects_port_zero_before_service_actions() {
 #[test]
 fn a_bridge_that_does_not_come_to_listen_is_removed() {
     let w = World::new(false);
-    let error = w.start(free_port()).unwrap_err().to_string();
+    let error = w.start(w.free_port()).unwrap_err().to_string();
     assert!(error.contains("did not listen"), "{error}");
     assert!(error.contains("app-bridge.log"), "{error}");
     assert!(w.fake.started.borrow().is_empty());
 
     let w = World::new(true);
     *w.fake.refuse.borrow_mut() = Some(".bridge".to_owned());
-    let error = w.start(free_port()).unwrap_err().to_string();
+    let error = w.start(w.free_port()).unwrap_err().to_string();
     assert!(error.contains("refused enclos."), "{error}");
     assert!(w.listener.borrow().is_none());
     assert_eq!(
@@ -243,7 +327,7 @@ fn a_bridge_that_does_not_come_to_listen_is_removed() {
 #[test]
 fn a_replacement_that_fails_leaves_the_bridge_that_ran() {
     let w = World::new(true);
-    let first = free_port();
+    let first = w.free_port();
     w.start(first).unwrap();
     let port_of = |w: &World| {
         let units = w.fake.started.borrow();
@@ -259,7 +343,7 @@ fn a_replacement_that_fails_leaves_the_bridge_that_ran() {
     assert_eq!(port_of(&w), first.to_string());
 
     // The new one never listens: the one before runs again.
-    let second = free_port();
+    let second = w.free_port();
     *w.deaf.borrow_mut() = Some(second);
     let error = w.start(second).unwrap_err().to_string();
     assert!(
@@ -295,7 +379,7 @@ fn the_state_lock_is_free_while_the_bridge_starts() {
         ));
         started(label);
     }));
-    w.start(free_port()).unwrap();
+    w.start(w.free_port()).unwrap();
     assert_eq!(*free.borrow(), Some((false, true)));
 }
 
@@ -304,7 +388,7 @@ fn the_state_lock_is_free_while_the_bridge_starts() {
 #[test]
 fn the_bridge_runs_with_the_persons_path() {
     let w = World::new(true);
-    w.start(free_port()).unwrap();
+    w.start(w.free_port()).unwrap();
     let path = ("PATH".to_owned(), std::env::var("PATH").unwrap());
     assert!(w.fake.started.borrow()[0].env.contains(&path));
 }
@@ -325,7 +409,7 @@ fn a_bridge_unlisted_by_a_manager_looking_elsewhere_is_not_known_to_be_absent() 
         w.engine.bridge_service().unwrap(),
         BridgeService::NotInstalled
     );
-    w.start(free_port()).unwrap();
+    w.start(w.free_port()).unwrap();
     *w.fake.refuse_list.borrow_mut() = true;
     assert_eq!(
         w.engine.bridge_service().unwrap(),
@@ -363,7 +447,7 @@ fn only_the_process_the_manager_runs_is_taken_for_ready() {
             units.pids.borrow_mut().extend([PID; 64]);
             *held.borrow_mut() = Some(serves(&layout, pid, port.unwrap(), stage));
         }));
-        let error = w.start(free_port()).unwrap_err().to_string();
+        let error = w.start(w.free_port()).unwrap_err().to_string();
         assert!(error.contains("The service was removed"), "{error}");
     }
 }
@@ -373,20 +457,23 @@ fn only_the_process_the_manager_runs_is_taken_for_ready() {
 #[test]
 fn a_bridge_in_a_terminal_refuses_the_service_and_another_bridge() {
     let w = World::new(true);
-    let port = free_port();
+    let port = w.free_port();
     let turn = w.engine.serve_alone(port, "tailscale").unwrap();
     turn.listening().unwrap();
-    let error = w.start(free_port()).unwrap_err().to_string();
+    let error = w.start(w.free_port()).unwrap_err().to_string();
     let me = std::process::id();
     let said = format!("runs already, process {me} on 127.0.0.1:{port}");
     assert!(error.contains(&said), "{error}");
     assert!(error.contains("Nothing was changed"), "{error}");
     assert!(w.fake.started.borrow().is_empty());
-    let error = w.engine.serve_alone(free_port(), "tailscale").unwrap_err();
+    let error = w
+        .engine
+        .serve_alone(w.free_port(), "tailscale")
+        .unwrap_err();
     assert!(error.to_string().contains(&said), "{error}");
     // Its turn ends with it, whatever it left written.
     drop(turn);
-    w.start(free_port()).unwrap();
+    w.start(w.free_port()).unwrap();
 }
 
 /// What the bridge was started with may be lost: one that runs still says
@@ -394,7 +481,7 @@ fn a_bridge_in_a_terminal_refuses_the_service_and_another_bridge() {
 #[test]
 fn a_lost_record_costs_no_bridge() {
     let w = World::new(true);
-    let first = free_port();
+    let first = w.free_port();
     w.start(first).unwrap();
     let record = w.engine.layout.run_dir().join("app-bridge.json");
     std::fs::remove_file(&record).unwrap();
@@ -404,7 +491,7 @@ fn a_lost_record_costs_no_bridge() {
     assert!(error.to_string().contains("Nothing was changed"), "{error}");
     assert!(w.fake.stopped.borrow().is_empty());
 
-    let second = free_port();
+    let second = w.free_port();
     *w.deaf.borrow_mut() = Some(second);
     let error = w.start(second).unwrap_err().to_string();
     let again = format!("runs again, on 127.0.0.1:{first}");
@@ -416,7 +503,7 @@ fn a_lost_record_costs_no_bridge() {
     std::fs::remove_file(&record).unwrap();
     std::fs::create_dir(&record).unwrap();
     let stops = w.fake.stopped.borrow().len();
-    w.start(free_port()).unwrap_err();
+    w.start(w.free_port()).unwrap_err();
     assert_eq!(w.fake.stopped.borrow().len(), stops);
     assert!(w.listener.borrow().is_some());
 }
@@ -426,7 +513,7 @@ fn a_lost_record_costs_no_bridge() {
 fn a_stop_that_fails_halfway_puts_the_bridge_back() {
     for change_port in [true, false] {
         let w = World::new(true);
-        let first = free_port();
+        let first = w.free_port();
         w.start(first).unwrap();
         *w.fake.remove_then_fail.borrow_mut() = Some(".bridge".to_owned());
         let (open, failing) = (Rc::clone(&w.listener), Rc::downgrade(&w.fake));
@@ -435,7 +522,7 @@ fn a_stop_that_fails_halfway_puts_the_bridge_back() {
             let fake = failing.upgrade().unwrap();
             fake.pids.borrow_mut().clear();
         }));
-        let asked = if change_port { free_port() } else { first };
+        let asked = if change_port { w.free_port() } else { first };
         let error = w.start(asked).unwrap_err().to_string();
         assert!(error.contains("could not be replaced"), "{error}");
         let units = w.fake.started.borrow();
@@ -472,7 +559,7 @@ fn a_service_the_manager_refuses_is_not_said_to_be_tried_again() {
     }
 
     let w = World::new(true);
-    let port = free_port();
+    let port = w.free_port();
     w.start(port).unwrap();
     *w.fake.refuse.borrow_mut() = Some(".bridge".to_owned());
     let error = w.start(port).unwrap_err().to_string();
