@@ -347,11 +347,12 @@ impl Hub {
                     let card = store
                         .held_task(&agent, &item.id)
                         .map_err(|e| e.to_string())?;
-                    // Only a hold the person explicitly owns is pinged. The
-                    // team's holds, those of an unknown owner (the field
-                    // absent or `unknown`) and those of a silent source stay
-                    // quiet (ADR 0080, 0095, 0096); an unknown owner's hold
-                    // stays in Needs you without a reminder (protocol.md).
+                    // Only a hold the person explicitly owns is reminded of.
+                    // The team's holds, those of an unknown owner (the field
+                    // absent or `unknown`) and those of a silent source get
+                    // no reminder (ADR 0080, 0095, 0096). An unknown owner's
+                    // hold stays in Needs you; a legacy owner-less hold may
+                    // keep its one arrival push (protocol.md).
                     let asks = item.waits_on == Some(WaitsOn::Person)
                         && matches!(item.availability, None | Some(Availability::Current));
                     let card = card.filter(|card| {
