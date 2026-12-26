@@ -86,7 +86,7 @@ The same works for each Linux archive, and for a Dev build's.
 
 ## Who can change what ships
 
-Every commit of `main` that passes CI ships as a Dev build, so whoever can merge to `main` can ship. The attestation shows where a build came from, not that a person read the change. [`CODEOWNERS`](../.github/CODEOWNERS) names an owner for the files that enforce isolation, hold keys or publish builds. It only asks for a review until these repository settings, which are not in git, enforce it:
+Every commit of `main` that passes CI ships as a Dev build, so whoever can merge to `main` can ship. The attestation shows where a build came from, not that a person read the change. [`CODEOWNERS`](../.github/CODEOWNERS) names an owner for selected paths, including paths related to isolation, keys, builds and publishing. A CODEOWNERS entry by itself does not require review; the settings described below are intended configuration, not a statement that their current state was verified:
 
 - the `main` ruleset requires a pull request approved by a code owner, dismisses an approval when new commits are pushed, and lets only the owner bypass it, for pull requests alone (GitHub does not let authors approve their own);
 - a tag ruleset lets only the owner create, move or delete `v*` tags;
