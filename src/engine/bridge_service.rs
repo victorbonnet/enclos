@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use super::Engine;
 use crate::error::{Error, Result};
+use crate::file_lock::LockedFile;
 use crate::layout::LayoutError;
 use crate::lifecycle::stop::GRACE;
 use crate::model::audit::{Actor, Intent, Outcome};
@@ -86,12 +87,19 @@ impl Drop for Turn {
     }
 }
 
-/// This process's turn as the install's only bridge, until dropped.
+/// This process's turn as the install's only bridge, until dropped. Let go
+/// by unlocking, not only by closing, as [`Turn`] is.
 #[derive(Debug)]
 pub struct BridgeTurn {
     file: File,
     path: PathBuf,
     listens: Listens,
+}
+
+impl Drop for BridgeTurn {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
 }
 
 impl BridgeTurn {
@@ -517,8 +525,10 @@ impl Engine {
             path: path.clone(),
             source,
         };
+        // Unlocked when dropped, not only closed: a child forked while this
+        // looked would otherwise keep a new bridge from taking it.
         let file = match File::open(&path) {
-            Ok(file) => file,
+            Ok(file) => LockedFile::new(file),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(io(e).into()),
         };
@@ -547,7 +557,10 @@ impl Engine {
     /// Clears what a bridge that ended said, which a new process with its ID
     /// would be taken to say. One that runs keeps it.
     fn forget_serving(&self) {
-        if let Ok(file) = OpenOptions::new().write(true).open(self.serving_path())
+        if let Ok(file) = OpenOptions::new()
+            .write(true)
+            .open(self.serving_path())
+            .map(LockedFile::new)
             && file.try_lock().is_ok()
         {
             let _ = file.set_len(0);

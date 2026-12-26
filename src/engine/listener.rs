@@ -590,12 +590,12 @@ impl Engine {
     /// The sandbox's `connect` turn: held while one `connect` decides
     /// whether to start the services and waits, so another waits for it
     /// rather than starting them again. A file lock, released when the
-    /// returned file is dropped or the process ends.
+    /// returned file is dropped, which unlocks it, or the process ends.
     fn connect_turn(
         &self,
         name: &SandboxName,
         say: &mut dyn FnMut(String),
-    ) -> Result<std::fs::File> {
+    ) -> Result<crate::file_lock::LockedFile> {
         let dir = self.layout.run_dir();
         let path = dir.join(format!("{name}.connect.lock"));
         let io = |source| LayoutError::Io {
@@ -603,12 +603,14 @@ impl Engine {
             source,
         };
         std::fs::create_dir_all(&dir).map_err(io)?;
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&path)
-            .map_err(io)?;
+        let file = crate::file_lock::LockedFile::new(
+            OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(&path)
+                .map_err(io)?,
+        );
         match file.try_lock() {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => {

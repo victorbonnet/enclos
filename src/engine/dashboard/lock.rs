@@ -32,6 +32,15 @@ pub(super) struct DashboardLock {
     file: File,
 }
 
+/// Lets go by unlocking, not only by closing: a child forked while the lock
+/// was held keeps a copy of the descriptor until it runs its own program,
+/// and `flock` holds the lock while any copy is open.
+impl Drop for DashboardLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
 impl DashboardLock {
     /// Takes the lock at `path` for `running`, or refuses, naming the run
     /// that holds it.
@@ -131,8 +140,8 @@ mod tests {
             what,
             "sandbox lab already has a dashboard: `enclos dashboard lab` (pid 4242, session 12) started at 2026-11-06 10:20:30 UTC. Use the address printed by that run, or end it with Ctrl-C where it runs"
         );
-        // Released once the first ends, whatever it left written: soon, as a
-        // program another test starts meanwhile holds a copy until it runs.
+        // Released once the first ends, whatever it left written; dropping
+        // the first unlocks even if a child meanwhile holds a copied descriptor.
         drop(first);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while DashboardLock::take(&path, &name, &running(None)).is_err() {

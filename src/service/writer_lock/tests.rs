@@ -69,21 +69,21 @@ fn mode_of(path: &Path) -> u32 {
 const READY_WAIT: Duration = Duration::from_secs(60);
 
 /// How long a fresh acquisition in an ordinary folder may keep finding the
-/// lock held by a child forked while the guard was open, before that child has
-/// exec'd and closed the inherited copy.
+/// lock held, after the guard was dropped, before [`after_drop`] gives up.
 const RELEASE_WAIT: Duration = Duration::from_secs(5);
 
 /// Runs `attempt`, which expects the lock in an ordinary folder to be free,
-/// until a child forked from another thread while this test held it has
-/// exec'd.
+/// until it is not `Busy` or [`RELEASE_WAIT`] has passed, then returns the
+/// result unchanged.
 ///
-/// Dropping a guard closes this test's descriptor, but `flock` is held by the
-/// open file description, and `fork` copies that description into the child:
-/// any thread of this test binary may spawn one while the guard is held, and
-/// the child keeps the lock until its `exec` closes the close-on-exec
-/// descriptor. That gap is milliseconds, so this waits for it and then returns
-/// the refusal unchanged; a lock held while a guard in this test is alive is
-/// still `Busy` to every caller that does not go through here.
+/// Any thread of this test binary may fork a child while a guard is held,
+/// and the child has a copy of the descriptor, on the same open file
+/// description, until its `exec`. Dropping the guard unlocks that
+/// description before closing it, so the copy no longer keeps the lock
+/// (`a_copy_of_the_descriptor_does_not_keep_it_once_the_guard_is_dropped`
+/// shows it without this wait); the bounded wait is kept unchanged. A lock
+/// held while a guard in this test is alive is still `Busy` to every caller
+/// that does not go through here.
 fn after_drop<T>(attempt: impl Fn() -> Result<T, WriterLockError>) -> Result<T, WriterLockError> {
     let deadline = Instant::now() + RELEASE_WAIT;
     loop {
@@ -214,6 +214,21 @@ fn the_lock_is_free_again_once_the_guard_is_dropped() {
     assert_eq!(ran, root.join(LOCK_FILE));
     // Released when `guarded` returned.
     drop(after_drop(|| WriterGuard::acquire(&root)).unwrap());
+}
+
+#[test]
+fn a_copy_of_the_descriptor_does_not_keep_it_once_the_guard_is_dropped() {
+    let (_data, root) = folder();
+    let guard = WriterGuard::acquire(&root).unwrap();
+    // The same open file description, as a child forked from another thread
+    // while the guard is held has until its `exec`.
+    let copy = guard._file.try_clone().unwrap();
+    drop(guard);
+    // At once, without `after_drop`: the drop unlocked, not only closed.
+    let again = WriterGuard::acquire(&root);
+    assert!(again.is_ok(), "{:?}", again.err());
+    drop(again);
+    drop(copy);
 }
 
 #[test]
