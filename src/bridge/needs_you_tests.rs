@@ -395,6 +395,10 @@ fn a_held_task_missed_by_a_stopped_bridge_pings_and_the_teams_never_does() {
 #[test]
 fn an_unknown_owners_hold_is_neither_pinged_nor_reminded() {
     // The field absent, then explicitly unknown (ADR 0096; protocol.md).
+    // `Some("unknown")` guards the store-level reminder filter: the card is
+    // reported straight to the store, not shaped like input at the plugin
+    // boundary. Its presence is not evidence that unknown-owner behavior
+    // regressed.
     for owner in [None, Some("unknown")] {
         let b = bridge();
         b.hold(WaitsOn::Person, owner);
