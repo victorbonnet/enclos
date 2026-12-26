@@ -20,15 +20,16 @@ const CHILD_ROOT: &str = "ENCLOS_TEST_WRITER_LOCK_ROOT";
 const CHILD_MODE: &str = "ENCLOS_TEST_WRITER_LOCK_MODE";
 const MARKER: &str = "writer-lock-child: ";
 
+type LockHook = Box<dyn FnOnce(&Path)>;
+
 thread_local! {
     /// Set by a test: the next `fchmod` of a just-created lock file on this
     /// thread fails with it instead of running. Taken once used.
     pub(super) static CHMOD_FAILS: Cell<Option<Errno>> = const { Cell::new(None) };
     /// Set by a test: runs once right before `try_lock` on this thread.
-    static BEFORE_TRY_LOCK: RefCell<Option<Box<dyn FnOnce(&Path)>>> = const { RefCell::new(None) };
+    static BEFORE_TRY_LOCK: RefCell<Option<LockHook>> = const { RefCell::new(None) };
     /// Set by a test: runs once right before `check_named` on this thread.
-    static BEFORE_CHECK_NAMED: RefCell<Option<Box<dyn FnOnce(&Path)>>> =
-        const { RefCell::new(None) };
+    static BEFORE_CHECK_NAMED: RefCell<Option<LockHook>> = const { RefCell::new(None) };
 }
 
 pub(super) fn run_before_try_lock(lock: &Path) {
