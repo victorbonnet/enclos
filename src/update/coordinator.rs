@@ -335,6 +335,10 @@ pub struct ProductionVerifier {
     selected: SelectedTrack,
     host: Option<Build>,
     preflight: Preflight,
+    /// Test-only simulated host facts (installed build number, platform
+    /// target) for the real preflight. Absent from standard builds.
+    #[cfg(feature = "test-simulated-host")]
+    simulated_host: Option<(u32, &'static str)>,
 }
 
 impl ProductionVerifier {
@@ -347,6 +351,8 @@ impl ProductionVerifier {
             selected,
             host: Build::this(),
             preflight: archive_preflight,
+            #[cfg(feature = "test-simulated-host")]
+            simulated_host: None,
         }
     }
 
@@ -365,7 +371,61 @@ impl ProductionVerifier {
             selected,
             host,
             preflight,
+            #[cfg(feature = "test-simulated-host")]
+            simulated_host: None,
         }
+    }
+
+    /// Test-only (`test-simulated-host` feature, never in a standard
+    /// build): a verifier over the real archive preflight and its real
+    /// signature check, for a simulated host whose build mark says
+    /// `installed` and whose platform target is `target`. Every other check
+    /// is the production verifier's own. No build mark is read or changed;
+    /// the host facts are simulated, so a result here says nothing about a
+    /// genuinely workflow-marked executable.
+    #[cfg(feature = "test-simulated-host")]
+    fn simulated_host(
+        selected: SelectedTrack,
+        offer: Offered,
+        installed: u32,
+        target: &'static str,
+    ) -> Self {
+        Self {
+            offer,
+            selected,
+            host: Some(Build {
+                track: crate::build::Track::Dev,
+                number: installed,
+                commit: "0000000000000000000000000000000000000000",
+            }),
+            preflight: archive_preflight,
+            simulated_host: Some((installed, target)),
+        }
+    }
+
+    /// The archive preflight for `candidate`: the real one, or (test-only
+    /// feature) the real checks with the simulated host's facts.
+    fn check_archive(&self, candidate: &Candidate) -> Result<Checked, Refusal> {
+        #[cfg(feature = "test-simulated-host")]
+        if let Some((installed, target)) = self.simulated_host {
+            let checked = archive::preflight_as(
+                candidate.archive.clone(),
+                &candidate.provenance,
+                self.offer.archive_offer(),
+                installed,
+                target,
+            )
+            .map_err(map_archive_refusal)?;
+            return Ok(Checked {
+                archive: checked.bytes().to_vec().into_boxed_slice(),
+                executable: checked.executable().to_vec().into_boxed_slice(),
+            });
+        }
+        (self.preflight)(
+            candidate.archive.clone(),
+            &candidate.provenance,
+            self.offer.archive_offer(),
+        )
     }
 }
 
@@ -398,11 +458,7 @@ impl Verifier for ProductionVerifier {
             });
         }
 
-        let checked = (self.preflight)(
-            candidate.archive.clone(),
-            &candidate.provenance,
-            self.offer.archive_offer(),
-        )?;
+        let checked = self.check_archive(candidate)?;
         Ok(Verified {
             source,
             digest: Sha256::digest(&checked.archive).into(),
@@ -652,6 +708,35 @@ pub fn run(
     let verifier = ProductionVerifier::new(request.offer.clone(), selected);
     run_on(
         Os::current(),
+        request,
+        Ports {
+            verifier: &verifier,
+            services: ports.services,
+            installer: ports.installer,
+            journal: ports.journal,
+        },
+    )
+}
+
+/// Test-only (`test-simulated-host` feature, never in a standard build):
+/// [`run`] for a simulated Linux host whose build mark says `installed` and
+/// whose platform target is `target`, so the real archive preflight and its
+/// real signature check can run from an unmarked test executable. Its only
+/// caller is [`inert::check_simulated_host`], with inert ports. It proves
+/// nothing about a genuinely workflow-marked executable or the production
+/// entry.
+#[cfg(feature = "test-simulated-host")]
+pub(crate) fn run_simulated_host(
+    request: &UpdateRequest,
+    selected: SelectedTrack,
+    ports: ProductionPorts<'_>,
+    installed: u32,
+    target: &'static str,
+) -> Outcome {
+    let verifier =
+        ProductionVerifier::simulated_host(selected, request.offer.clone(), installed, target);
+    run_on(
+        Os::Linux,
         request,
         Ports {
             verifier: &verifier,

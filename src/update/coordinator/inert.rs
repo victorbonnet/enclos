@@ -131,6 +131,79 @@ pub fn check(input: &Input) -> Result<Passed, Refused> {
     check_with(input, &InertPorts::default(), super::run)
 }
 
+/// **Test-only, simulated host.** The facts [`check_simulated_host`] takes
+/// in place of the running binary's: its build mark's number and its
+/// platform target. Compiled only with the `test-simulated-host` feature,
+/// which no release or Dev archive build enables.
+#[cfg(feature = "test-simulated-host")]
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SimulatedHost {
+    /// The build number the simulated host's mark reports as installed.
+    pub installed: u32,
+    /// The simulated host's platform target, such as
+    /// `x86_64-unknown-linux-musl`.
+    pub target: &'static str,
+}
+
+/// **Test-only.** How many times a [`check_simulated_host`] run called each
+/// inert port operation. Every one but `loads` was refused without effect;
+/// all zero means the coordinator was never reached.
+#[cfg(feature = "test-simulated-host")]
+#[doc(hidden)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PortAttempts {
+    pub loads: usize,
+    pub saves: usize,
+    pub clears: usize,
+    pub stops: usize,
+    pub restarts: usize,
+    pub installs: usize,
+}
+
+/// **Test-only, simulated host; not the production command path.** [`check`]
+/// with the running binary's build mark and platform target replaced by
+/// `host`: the same input checks, the same [`Passed`] or [`Refused`]
+/// reading, the coordinator's own run logic and the real archive preflight
+/// with its real signature check, over the same fixed inert ports, which no
+/// caller can replace. It also returns how often each port was called, as
+/// evidence that nothing was stopped, restarted, installed, saved or
+/// cleared.
+///
+/// It cannot show that a genuinely workflow-marked executable would pass,
+/// or that the production `verify-update` entry accepts a build: the host
+/// facts here are simulated, and no build mark is read or changed.
+#[cfg(feature = "test-simulated-host")]
+#[doc(hidden)]
+pub fn check_simulated_host(
+    input: &Input,
+    host: SimulatedHost,
+) -> (Result<Passed, Refused>, PortAttempts) {
+    let ports = InertPorts::default();
+    let result = request(input).and_then(|request| {
+        run_inert(
+            &request,
+            input.selected,
+            &ports,
+            |request, selected, ports| {
+                super::run_simulated_host(request, selected, ports, host.installed, host.target)
+            },
+        )
+    });
+    let attempts = ports.attempts();
+    (
+        result,
+        PortAttempts {
+            loads: attempts.loads,
+            saves: attempts.saves,
+            clears: attempts.clears,
+            stops: attempts.stops,
+            restarts: attempts.restarts,
+            installs: attempts.installs,
+        },
+    )
+}
+
 /// [`check`], with the coordinator entry point as a parameter: production
 /// passes [`super::run`]; only tests pass another.
 fn check_with<R>(input: &Input, ports: &InertPorts, run: R) -> Result<Passed, Refused>

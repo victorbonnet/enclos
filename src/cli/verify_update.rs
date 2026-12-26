@@ -75,8 +75,20 @@ impl VerifyUpdateArgs {
 }
 
 pub fn run(args: VerifyUpdateArgs) -> Result<u8> {
+    entry(args, inert::check)
+}
+
+/// The command's one implementation: the [`Input`] its arguments make, the
+/// check `check` runs on it, and the report and exit code of its result.
+/// Production passes [`inert::check`]; only the test-only simulated-host
+/// route passes another, and both keep the check's fixed inert ports.
+fn entry(
+    args: VerifyUpdateArgs,
+    check: impl FnOnce(&Input) -> std::result::Result<Passed, Refused>,
+) -> Result<u8> {
     let input = args.input();
-    Ok(report(&input, inert::check(&input)))
+    let result = check(&input);
+    Ok(report(&input, result))
 }
 
 /// Prints the check's result and returns the command's exit code: 0 when
@@ -218,6 +230,7 @@ mod tests {
 
     /// The recorded Dev build 483 archive and its real GitHub build
     /// provenance, as downloaded (`build::archive::tests`).
+    #[cfg(not(target_os = "macos"))]
     const SIGNED_DIR: &str = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/tests/fixtures/marked-macos-dev-483"
@@ -240,6 +253,327 @@ mod tests {
         .expect("parses")
     }
 
+    /// **Test-only simulated-host route** (`test-simulated-host` feature;
+    /// `just test` and CI enable it with `--all-features`).
+    ///
+    /// Each case runs the command's one implementation ([`entry`]) on parsed
+    /// `verify-update` arguments, with [`inert::check_simulated_host`] as its
+    /// check: the coordinator's run logic, the real archive preflight and
+    /// its real signature check on the retained genuine Linux Dev 498
+    /// archive and bundle, and the fixed inert ports, with only the build
+    /// mark's number and the platform target simulated.
+    ///
+    /// What this does not show: that a genuinely workflow-marked executable
+    /// containing this entry passes, or that the production `verify-update`
+    /// dispatch (`crate::run`, [`run`]) accepts a build. A `cargo test`
+    /// binary is unmarked, so the production path refuses every candidate
+    /// at its mark check (`the_cli_refuses_on_an_unmarked_build_before_any_effect`).
+    #[cfg(feature = "test-simulated-host")]
+    mod simulated_host {
+        use std::path::{Path, PathBuf};
+
+        use enclos::update::coordinator::Refusal;
+        use enclos::update::coordinator::inert::{PortAttempts, SimulatedHost};
+
+        use super::*;
+
+        /// Original GitHub Dev 498 x86_64 Linux-musl asset and its
+        /// independently verified provenance bundle, as downloaded (see the
+        /// fixture's README). Genuine inputs: no local signature, no
+        /// simulated build mark. Only read here, never written.
+        const LINUX_SIGNED_DIR: &str = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/marked-linux-dev-498"
+        );
+
+        /// The fixture archive's SHA-256, recorded in its README.
+        const LINUX_SHA256: &str =
+            "6612aaa38c8211eea884c4b6f40296ce73600597b24a7fbbe81485b87809b721";
+
+        /// The genuine macOS Dev 483 fixture: another build's valid bundle.
+        const MACOS_SIGNED_DIR: &str = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/marked-macos-dev-483"
+        );
+
+        /// A simulated Linux x86_64 host with `installed` in its mark.
+        fn host(installed: u32) -> SimulatedHost {
+            SimulatedHost {
+                installed,
+                target: "x86_64-unknown-linux-musl",
+            }
+        }
+
+        fn linux_archive() -> PathBuf {
+            Path::new(LINUX_SIGNED_DIR).join("enclos-x86_64-unknown-linux-musl.tar.gz")
+        }
+
+        fn linux_bundle() -> PathBuf {
+            Path::new(LINUX_SIGNED_DIR).join("attestation.jsonl")
+        }
+
+        /// What one run through [`entry`] gave: the exit code, the check's
+        /// result and the inert ports' call counts.
+        struct Run {
+            code: u8,
+            result: std::result::Result<Passed, Refused>,
+            attempts: PortAttempts,
+        }
+
+        /// Runs the command's one implementation on `cli` with the
+        /// simulated-host check.
+        fn run_entry(cli: Cli, simulated: SimulatedHost) -> Run {
+            let mut seen = None;
+            let code = entry(args(cli), |input| {
+                let (result, attempts) = inert::check_simulated_host(input, simulated);
+                seen = Some((result.clone(), attempts));
+                result
+            })
+            .expect("runs");
+            let (result, attempts) = seen.expect("the entry ran its check");
+            Run {
+                code,
+                result,
+                attempts,
+            }
+        }
+
+        /// Parses `verify-update` for a Release offer of `tag`.
+        fn verify_release(archive: &Path, provenance: &Path, tag: &str, track: &str) -> Cli {
+            parse(&[
+                "verify-update",
+                "--archive",
+                archive.to_str().expect("utf-8"),
+                "--provenance",
+                provenance.to_str().expect("utf-8"),
+                "--track",
+                track,
+                "--release",
+                tag,
+                "--unit",
+                "enclos.x.sb.first",
+            ])
+            .expect("parses")
+        }
+
+        /// Nothing was stopped, restarted, installed, saved or cleared.
+        fn assert_no_effect(run: &Run, case: &str) {
+            let PortAttempts {
+                saves,
+                clears,
+                stops,
+                restarts,
+                installs,
+                ..
+            } = run.attempts;
+            assert_eq!(
+                (saves, clears, stops, restarts, installs),
+                (0, 0, 0, 0, 0),
+                "{case}: {:?}",
+                run.attempts
+            );
+        }
+
+        /// A refusal by the coordinator, reached with an inert journal that
+        /// was loaded once and never written, and nothing else attempted.
+        fn assert_coordinator_refused(run: &Run, case: &str, expected: impl Fn(&Refusal) -> bool) {
+            assert!(
+                matches!(&run.result, Err(Refused::Coordinator(refusal)) if expected(refusal)),
+                "{case}: {:?}",
+                run.result
+            );
+            assert_eq!(run.code, exit::ERROR, "{case}");
+            assert_eq!(run.attempts.loads, 1, "{case}: the coordinator ran");
+            assert_no_effect(run, case);
+        }
+
+        /// A refusal by the entry before the coordinator: no port called.
+        fn assert_refused_before_coordinator(
+            run: &Run,
+            case: &str,
+            expected: impl Fn(&Refused) -> bool,
+        ) {
+            assert!(
+                matches!(&run.result, Err(refused) if expected(refused)),
+                "{case}: {:?}",
+                run.result
+            );
+            assert_eq!(run.code, exit::ERROR, "{case}");
+            assert_eq!(
+                run.attempts,
+                PortAttempts::default(),
+                "{case}: the coordinator was not reached"
+            );
+        }
+
+        /// The genuine archive and bundle pass the real preflight on a
+        /// simulated host with an older build. The coordinator's only port
+        /// call after that is its first journal save, which the inert
+        /// journal refuses: nothing is stopped, restarted, installed or
+        /// cleared, and the entry exits 0 with nothing applied.
+        #[test]
+        fn the_genuine_linux_build_passes_the_real_preflight_without_effect() {
+            let run = run_entry(verify(&linux_archive(), &linux_bundle(), "dev"), host(497));
+            let passed = run.result.as_ref().expect("passed");
+            assert_eq!(passed.digest, LINUX_SHA256);
+            assert_eq!(
+                (
+                    passed.source.repository.as_str(),
+                    passed.source.workflow.as_str(),
+                    passed.source.reference.as_str(),
+                ),
+                ("victorbonnet/enclos", "dev.yml", "refs/heads/main")
+            );
+            assert_eq!(run.code, exit::OK);
+            assert_eq!(
+                run.attempts,
+                PortAttempts {
+                    loads: 1,
+                    saves: 1,
+                    ..PortAttempts::default()
+                },
+                "one load, one refused save, nothing else"
+            );
+        }
+
+        /// A missing or unreadable archive or bundle is refused by the
+        /// entry before the coordinator runs.
+        #[test]
+        fn missing_or_unreadable_files_are_refused_before_the_coordinator() {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let absent = dir.path().join("absent");
+            let a_directory = dir.path().join("a-directory");
+            std::fs::create_dir(&a_directory).expect("create dir");
+            let empty = dir.path().join("empty");
+            std::fs::write(&empty, b"").expect("write");
+            let (archive, bundle) = (linux_archive(), linux_bundle());
+            let archive_refused = |path: &Path| {
+                let path = path.to_owned();
+                move |refused: &Refused| matches!(refused, Refused::Archive { path: p, .. } if *p == path)
+            };
+            let bundle_refused = |path: &Path| {
+                let path = path.to_owned();
+                move |refused: &Refused| matches!(refused, Refused::Provenance { path: p, .. } if *p == path)
+            };
+            for (case, archive_path, bundle_path, archive_side) in [
+                ("a missing archive", &absent, &bundle, true),
+                ("a missing bundle", &archive, &absent, false),
+                (
+                    "an archive that is a directory",
+                    &a_directory,
+                    &bundle,
+                    true,
+                ),
+                (
+                    "a bundle that is a directory",
+                    &archive,
+                    &a_directory,
+                    false,
+                ),
+                ("an empty archive", &empty, &bundle, true),
+                ("an empty bundle", &archive, &empty, false),
+            ] {
+                let run = run_entry(verify(archive_path, bundle_path, "dev"), host(497));
+                if archive_side {
+                    assert_refused_before_coordinator(&run, case, archive_refused(archive_path));
+                } else {
+                    assert_refused_before_coordinator(&run, case, bundle_refused(bundle_path));
+                }
+            }
+        }
+
+        /// The real signature check refuses a bundle that is not valid
+        /// provenance for these archive bytes. The tampered copies are made
+        /// in a temporary folder; the retained fixtures are only read.
+        #[test]
+        fn invalid_provenance_is_refused_by_the_real_preflight_without_effect() {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let genuine = std::fs::read(linux_bundle()).expect("read retained bundle");
+
+            let malformed = dir.path().join("malformed.jsonl");
+            let mut bytes = genuine.clone();
+            *bytes.last_mut().expect("nonempty bundle") ^= 1;
+            std::fs::write(&malformed, &bytes).expect("write test copy");
+
+            // One base64 character of the bundle's signed material changed:
+            // the bundle still parses, and its signature no longer holds.
+            let altered = dir.path().join("altered.jsonl");
+            let mut bytes = genuine.clone();
+            let at = bytes.len() - 10;
+            assert_eq!(bytes[at], b't', "the retained bundle is the one expected");
+            bytes[at] = b'u';
+            std::fs::write(&altered, &bytes).expect("write test copy");
+
+            let another_build = Path::new(MACOS_SIGNED_DIR).join("attestation.jsonl");
+
+            for (case, bundle) in [
+                ("a malformed bundle", &malformed),
+                ("a bundle with altered signed material", &altered),
+                ("another genuine build's bundle", &another_build),
+            ] {
+                let run = run_entry(verify(&linux_archive(), bundle, "dev"), host(497));
+                assert_coordinator_refused(&run, case, |refusal| {
+                    *refusal == Refusal::ProvenanceRejected
+                });
+            }
+        }
+
+        /// A Release offer is from another source than the Dev workflow
+        /// that built this archive. The real preflight refuses it before
+        /// any signature check: the archive's build mark names the Dev
+        /// track, which a Release offer never accepts.
+        #[test]
+        fn an_unsupported_source_is_refused_without_effect() {
+            for (case, tag) in [
+                ("a Release offer for a Dev build", "v0.7.0"),
+                ("a Release offer with an unsupported tag", "latest"),
+            ] {
+                let run = run_entry(
+                    verify_release(&linux_archive(), &linux_bundle(), tag, "release"),
+                    host(497),
+                );
+                assert_coordinator_refused(&run, case, |refusal| {
+                    *refusal == Refusal::MalformedArchive
+                });
+            }
+        }
+
+        /// The anti-rollback check: a build no newer than the simulated
+        /// host's is refused after its provenance is verified.
+        #[test]
+        fn a_build_not_newer_than_the_installed_one_is_refused_without_effect() {
+            for installed in [498, 499, u32::MAX] {
+                let run = run_entry(
+                    verify(&linux_archive(), &linux_bundle(), "dev"),
+                    host(installed),
+                );
+                assert_coordinator_refused(&run, &format!("installed {installed}"), |refusal| {
+                    *refusal == Refusal::NotNewer
+                });
+            }
+        }
+
+        /// An offer on another track than the selected one is refused
+        /// before the preflight, in both directions.
+        #[test]
+        fn an_offer_on_a_different_track_is_refused_without_effect() {
+            for (case, cli) in [
+                (
+                    "a Dev offer on the Release track",
+                    verify(&linux_archive(), &linux_bundle(), "release"),
+                ),
+                (
+                    "a Release offer on the Dev track",
+                    verify_release(&linux_archive(), &linux_bundle(), "v0.7.0", "dev"),
+                ),
+            ] {
+                let run = run_entry(cli, host(497));
+                assert_coordinator_refused(&run, case, |refusal| {
+                    matches!(refusal, Refusal::SelectionMismatch { .. })
+                });
+            }
+        }
+    }
     /// The command as `main` dispatches it (`crate::run`), and the check its
     /// arguments make: a missing archive or bundle is refused by the entry
     /// before the coordinator runs. Exit 1.
