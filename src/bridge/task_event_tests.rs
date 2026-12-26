@@ -116,7 +116,7 @@ fn device(hub: &Hub) -> std::sync::mpsc::Receiver<ToDevice> {
     hub.devices
         .lock()
         .unwrap()
-        .insert("phone".into(), ("alice".into(), send, 1));
+        .insert("phone".into(), ("alice".into(), send.into(), 1));
     receive
 }
 

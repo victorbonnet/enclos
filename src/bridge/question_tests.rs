@@ -124,7 +124,7 @@ fn phone(hub: &Hub, store: &Store, id: &str, person: &str) -> (Device, Receiver<
     hub.devices
         .lock()
         .unwrap()
-        .insert(id.into(), (person.into(), tx, 0));
+        .insert(id.into(), (person.into(), tx.into(), 0));
     (device, rx)
 }
 
@@ -2516,6 +2516,52 @@ fn a_message_the_bridge_composed_is_not_signed_as_the_hosts_persons_own() {
 }
 
 #[test]
+fn a_reply_the_agent_suggested_is_not_signed_as_the_hosts_persons_own() {
+    let (_dir, hub, store, _device, _rx) = fixture();
+    let signed = |conversation: &str, text: &str| {
+        let message = crate::bridge::store::Pending {
+            spoken: false,
+            id: "m-1".into(),
+            conversation: conversation.into(),
+            person: OWNER.into(),
+            text: text.into(),
+            composed: false,
+        };
+        hub.host_signature(&store, AGENT, &message, true).is_some()
+    };
+    let suggestion = "Yes, add the nightly job";
+    assert!(signed("owned", suggestion));
+    store
+        .add_pieces_with_replies(
+            &[("r-1".to_owned(), "Shall I?".to_owned())],
+            "owned",
+            &crate::bridge::store::From::Agent,
+            "reply",
+            &[],
+            &[suggestion.to_owned(), "Not now".to_owned()],
+        )
+        .unwrap()
+        .unwrap();
+    // Later messages do not take it off the person's screen.
+    store
+        .add_pieces_with_replies(
+            &[("r-2".to_owned(), "Or this?".to_owned())],
+            "owned",
+            &crate::bridge::store::From::Agent,
+            "reply",
+            &[],
+            &["Later".to_owned()],
+        )
+        .unwrap()
+        .unwrap();
+    for text in [suggestion, "yes,  add the nightly job ", "Not now", "Later"] {
+        assert!(!signed("owned", text), "{text}");
+    }
+    // The person's own words keep the signature.
+    assert!(signed("owned", "Yes, add the nightly job at 3"));
+}
+
+#[test]
 fn a_held_task_answer_pending_across_an_upgrade_is_not_signed() {
     let (_dir, hub, store, _device, _rx) = fixture();
     drop(store);
@@ -4891,7 +4937,7 @@ fn pending_ordinary_question_visibility_enforces_audience_across_live_publish_pu
     let (guest_tx, guest_rx) = std::sync::mpsc::channel();
     hub.devices.lock().unwrap().insert(
         guest_device.id.clone(),
-        ("guest@example.com".into(), guest_tx, 1),
+        ("guest@example.com".into(), guest_tx.into(), 1),
     );
     hub.open_item_devices
         .lock()
@@ -5180,7 +5226,7 @@ fn pending_ordinary_question_visibility_enforces_audience_across_live_publish_pu
     hub.devices
         .lock()
         .unwrap()
-        .insert(host_device.id.clone(), (OWNER.into(), broken_tx, 99));
+        .insert(host_device.id.clone(), (OWNER.into(), broken_tx.into(), 99));
     let stored_broken = broken_store.question(&broken_q.id).unwrap().unwrap();
     let broken_msg = broken_store.since(OWNER, 0).unwrap().pop();
     assert!(broken_msg.is_some());
@@ -5494,7 +5540,7 @@ fn withheld_pending_question_does_not_replay_later_history_on_each_live_message(
     hub.devices
         .lock()
         .unwrap()
-        .insert(guest_device.id.clone(), (guest.into(), outbox_tx, 1));
+        .insert(guest_device.id.clone(), (guest.into(), outbox_tx.into(), 1));
     let bridge_key = generate_keypair().unwrap();
     let device_key = generate_keypair().unwrap();
     let mut initiator = Initiator::new(&device_key.private, &bridge_key.public).unwrap();

@@ -453,7 +453,7 @@ mod tests {
         hub.devices
             .lock()
             .unwrap()
-            .insert(phone.id.clone(), (OWNER.into(), tx, 1));
+            .insert(phone.id.clone(), (OWNER.into(), tx.into(), 1));
         (dir, hub, store, phone, rx)
     }
 
