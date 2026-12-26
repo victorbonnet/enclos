@@ -40,13 +40,13 @@ pub struct LatestRelease {
 
 /// What a lookup found, as kept.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct Lookup {
+pub(crate) struct Lookup {
     /// When, in seconds since the epoch.
-    at: i64,
+    pub(crate) at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    version: Option<String>,
+    pub(crate) version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    failed: Option<String>,
+    pub(crate) failed: Option<String>,
 }
 
 impl Lookup {
@@ -291,7 +291,7 @@ impl Engine {
 }
 
 /// What a lookup, kept or made now, says of `runtime`'s latest release.
-fn found(lookup: Lookup, runtime: &dyn RuntimeAdapter) -> Fact<LatestRelease> {
+pub(crate) fn found(lookup: Lookup, runtime: &dyn RuntimeAdapter) -> Fact<LatestRelease> {
     match (
         lookup.version.as_deref().and_then(RuntimeVersion::new),
         lookup.failed,
