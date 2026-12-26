@@ -28,7 +28,10 @@
 //!   [`UpdateOwner::publish_closed`] then asks for the two closure records,
 //!   and only a matching acknowledgment of both gives `Closed`.
 //! - [`UpdateOwner::stop_services`] needs `Closed`. A stop is recorded before
-//!   it is asked for, and never asked for twice.
+//!   it is asked for, and never asked for twice. None is asked for once the
+//!   deadline is reached or the update cancelled. After a call for the closed
+//!   closure that did not get through its units, no drain is given until a
+//!   later one does.
 //! - [`UpdateOwner::drain`] gives a [`Drained`] once no lease is left *and*
 //!   every recorded job is seen [`JobObservation::Terminal`], before the
 //!   deadline. [`UpdateOwner::run_protected`] needs that proof.
@@ -60,6 +63,11 @@
 //!   terminal, is not caught until the next check.
 //! - **The deadline bounds the model**: a port must return. A real port that
 //!   blocks is not interrupted, and wakes are a port here, not a real wait.
+//!   The deadline is looked at between two stops, not during one, and does
+//!   not cover the publication or the reopening.
+//! - **Not tested**: a crash or a lost authority during a reopening, and a
+//!   state lock that an update and a shutdown really share. The one in the
+//!   tests is touched by a single thread and shows nothing of a lock order.
 //! - Republishing a record that recovery finds missing, starting services
 //!   while closed, and restoring from copies are not modeled.
 //!
@@ -167,6 +175,10 @@ enum Refusal {
     LeaseOutstanding,
     JobUnsettled,
     EvidenceIncomplete,
+    /// The deadline was reached before the call asked for anything.
+    Deadline,
+    /// As [`Refusal::Deadline`], for a cancellation.
+    Cancelled,
     Indeterminate(Attempt),
 }
 
@@ -726,17 +738,23 @@ impl UpdateOwner {
         Ok(())
     }
 
-    /// Asks each unit to stop that was not asked before. That `units` is all
-    /// of them is the caller's word.
+    /// Asks each unit to stop that was not asked before, while there is time
+    /// and nobody cancelled. What was asked for stays recorded, so a later
+    /// call goes on with the rest. That `units` is all of them, and that the
+    /// drain gets the same `deadline`, is the caller's word.
     fn stop_services(
         &mut self,
         closure: &Closure,
         units: &[&'static str],
         port: &mut impl SupervisionPort,
+        deadline: u64,
     ) -> Result<(), Refusal> {
         {
             let mut state = self.authority.gate()?;
             state.check_closed(self.id, closure)?;
+            state.drained = None;
+            // Until this call is through, also when an earlier one was.
+            state.stops_requested = false;
             let new = units
                 .iter()
                 .filter(|unit| state.jobs.iter().all(|job| job.unit != **unit))
@@ -744,12 +762,11 @@ impl UpdateOwner {
             if state.jobs.len() + new.len() > MAX_JOBS {
                 return Err(Refusal::AtCapacity);
             }
-            state.drained = None;
-            // Until this call is through, also when an earlier one was.
-            state.stops_requested = false;
         }
         let mut asked = None;
         for unit in units.iter().copied() {
+            // Also the look after the stop before this one.
+            in_time(port, deadline).map_err(|why| unless_asked(why, asked))?;
             {
                 let mut state = self.still_closed(closure, asked)?;
                 if state.jobs.iter().any(|job| job.unit == unit) {
@@ -764,12 +781,13 @@ impl UpdateOwner {
                 job.reply = Some(reply);
             }
         }
+        // The last answer may have come too late as well.
+        in_time(port, deadline).map_err(|why| unless_asked(why, asked))?;
         self.still_closed(closure, asked)?.stops_requested = true;
         Ok(())
     }
 
-    /// The gate, with `closure` still closed. Once a stop was `asked` for, no
-    /// refusal hides it.
+    /// The gate, with `closure` still closed.
     fn still_closed(
         &self,
         closure: &Closure,
@@ -779,10 +797,7 @@ impl UpdateOwner {
             state.check_closed(self.id, closure)?;
             Ok(state)
         });
-        gate.map_err(|why| match asked {
-            Some(unit) => Refusal::Indeterminate(Attempt::Stop(unit)),
-            None => why,
-        })
+        gate.map_err(|why| unless_asked(why, asked))
     }
 
     /// Looks until nothing is left or `deadline` is reached. Ends any earlier
@@ -943,6 +958,23 @@ impl UpdateOwner {
     }
 }
 
+/// Never called with the gate held. The clock is read last, so that a slow
+/// answer before it counts.
+fn in_time(port: &mut impl SupervisionPort, deadline: u64) -> Result<(), Refusal> {
+    if port.cancelled() {
+        Err(Refusal::Cancelled)
+    } else if port.now() >= deadline {
+        Err(Refusal::Deadline)
+    } else {
+        Ok(())
+    }
+}
+
+/// Once a stop was `asked` for, no refusal hides it.
+fn unless_asked(why: Refusal, asked: Option<&'static str>) -> Refusal {
+    asked.map_or(why, |unit| Refusal::Indeterminate(Attempt::Stop(unit)))
+}
+
 /// Never called with the gate held.
 fn observe(jobs: Vec<Job>, port: &mut impl SupervisionPort) -> Vec<(Job, JobObservation)> {
     jobs.into_iter()
@@ -994,7 +1026,10 @@ mod tests {
         clean: SyntheticClean::Clean(SCOPE, SECOND),
     };
     const UNITS: [&str; 2] = ["bridge", "agent"];
+    const TOO_MANY_UNITS: [&str; MAX_JOBS + 1] = ["a", "b", "c", "d", "e"];
     const DEADLINE: u64 = 100;
+    /// Of a later call, after `DEADLINE` was reached.
+    const NEXT_DEADLINE: u64 = 200;
     const UNSETTLED: [JobObservation; 4] = [
         JobObservation::Running,
         JobObservation::PendingRestart,
@@ -1047,6 +1082,8 @@ mod tests {
         Ends(Lease),
         Done(Holding),
         Job(&'static str, JobObservation),
+        /// The clock reaches `DEADLINE`.
+        Late,
         Cancel,
         Crash,
         AuthorityLost,
@@ -1111,6 +1148,7 @@ mod tests {
                 Meanwhile::Job(unit, found) => {
                     self.found.insert(unit, found);
                 }
+                Meanwhile::Late => self.now = DEADLINE,
                 Meanwhile::Cancel => self.cancelled = true,
                 Meanwhile::Crash => self.authority.crash_supervisor(),
                 Meanwhile::AuthorityLost => self.authority.lose_authority(),
@@ -1206,8 +1244,29 @@ mod tests {
     /// As [`close`], with every stop asked for.
     fn close_and_stop(authority: &SyntheticAuthority, host: &mut FakeHost) -> UpdateOwner {
         let mut owner = close(authority, host);
-        owner.stop_services(&CLOSURE, &UNITS, host).unwrap();
         owner
+            .stop_services(&CLOSURE, &UNITS, host, DEADLINE)
+            .unwrap();
+        owner
+    }
+
+    /// That the closure stands and nothing goes on from it, with the time and
+    /// the leave for it: the stops are what is missing.
+    fn assert_stops_missing(
+        authority: &SyntheticAuthority,
+        owner: &mut UpdateOwner,
+        host: &mut FakeHost,
+    ) {
+        host.cancelled = false;
+        let state = snapshot(authority);
+        assert_eq!(state.phase, CLOSED);
+        assert!(!state.stops_requested);
+        assert_eq!(state.drained, None);
+        assert_eq!(authority.try_admit(&REQUEST).unwrap_err(), Refusal::NotOpen);
+        assert_eq!(
+            owner.drain(&CLOSURE, host, NEXT_DEADLINE).unwrap_err().why,
+            Undrained::Refused(Refusal::StopsNotRequested)
+        );
     }
 
     /// That nothing is admitted, stopped, drained or closed again.
@@ -1217,7 +1276,11 @@ mod tests {
         assert!(authority.try_admit(&REQUEST).is_err());
         assert!(owner.begin_close(&CLOSURE).is_err());
         assert!(owner.publish_closed(&CLOSURE, host).is_err());
-        assert!(owner.stop_services(&CLOSURE, &UNITS, host).is_err());
+        assert!(
+            owner
+                .stop_services(&CLOSURE, &UNITS, host, DEADLINE)
+                .is_err()
+        );
         assert!(owner.drain(&CLOSURE, host, DEADLINE).is_err());
         assert_eq!(snapshot(authority), before);
         assert_eq!(host.log, log);
@@ -1395,12 +1458,14 @@ mod tests {
         let mut host = FakeHost::new(&authority);
         let mut owner = close(&authority, &mut host);
         assert_eq!(
-            owner.stop_services(&CLOSURE, &["a", "b", "c", "d", "e"], &mut host),
+            owner.stop_services(&CLOSURE, &TOO_MANY_UNITS, &mut host, DEADLINE),
             Err(Refusal::AtCapacity)
         );
         assert_eq!(host.stops(), 0);
         // No proof can be numbered, so there is none.
-        owner.stop_services(&CLOSURE, &UNITS, &mut host).unwrap();
+        owner
+            .stop_services(&CLOSURE, &UNITS, &mut host, DEADLINE)
+            .unwrap();
         authority.gate().unwrap().last_id = u64::MAX;
         assert_eq!(
             owner.drain(&CLOSURE, &mut host, DEADLINE).unwrap_err().why,
@@ -1430,7 +1495,9 @@ mod tests {
 
         let mut host = FakeHost::new(&authority);
         owner.publish_closed(&CLOSURE, &mut host).unwrap();
-        owner.stop_services(&CLOSURE, &UNITS, &mut host).unwrap();
+        owner
+            .stop_services(&CLOSURE, &UNITS, &mut host, DEADLINE)
+            .unwrap();
         let refusal = owner.drain(&CLOSURE, &mut host, DEADLINE).unwrap_err();
         assert_eq!(refusal.why, Undrained::Deadline);
         assert_eq!(refusal.leases, Some(1));
@@ -1571,7 +1638,10 @@ mod tests {
         owner.publish_closed(&CLOSURE, &mut host).unwrap();
         let log = host.log.clone();
         for (closure, why) in &MISMATCHES {
-            assert_eq!(owner.stop_services(closure, &UNITS, &mut host), Err(*why));
+            assert_eq!(
+                owner.stop_services(closure, &UNITS, &mut host, DEADLINE),
+                Err(*why)
+            );
             assert_eq!(
                 owner.drain(closure, &mut host, DEADLINE).unwrap_err().why,
                 Undrained::Refused(*why)
@@ -1587,7 +1657,7 @@ mod tests {
         let mut owner = authority.try_own_update().unwrap();
         for _ in 0..2 {
             assert_eq!(
-                owner.stop_services(&CLOSURE, &UNITS, &mut host),
+                owner.stop_services(&CLOSURE, &UNITS, &mut host, DEADLINE),
                 Err(Refusal::NotClosed)
             );
             assert_eq!(
@@ -1783,7 +1853,10 @@ mod tests {
                             ],
                         }
                     );
-                    owner.stop_services(&CLOSURE, &UNITS, &mut host).unwrap();
+                    host.now = 0;
+                    owner
+                        .stop_services(&CLOSURE, &UNITS, &mut host, DEADLINE)
+                        .unwrap();
                 }
                 assert_eq!(host.stops(), UNITS.len());
                 assert_eq!(phase(&authority), CLOSED);
@@ -1906,7 +1979,7 @@ mod tests {
         let mut stale = close(&authority, &mut host);
         host.during = Some((Event::Stop("bridge"), Meanwhile::Crash));
         assert_eq!(
-            stale.stop_services(&CLOSURE, &UNITS, &mut host),
+            stale.stop_services(&CLOSURE, &UNITS, &mut host, DEADLINE),
             Err(Refusal::Indeterminate(Attempt::Stop("bridge")))
         );
         assert_eq!(phase(&authority), RECOVERY);
@@ -1918,10 +1991,12 @@ mod tests {
             Undrained::Refused(Refusal::StopsNotRequested)
         );
         assert_eq!(
-            stale.stop_services(&CLOSURE, &UNITS, &mut host),
+            stale.stop_services(&CLOSURE, &UNITS, &mut host, DEADLINE),
             Err(Refusal::NotOwner)
         );
-        owner.stop_services(&CLOSURE, &UNITS, &mut host).unwrap();
+        owner
+            .stop_services(&CLOSURE, &UNITS, &mut host, DEADLINE)
+            .unwrap();
         assert_eq!(host.log[2..], [Event::Stop("bridge"), Event::Stop("agent")]);
         // No answer to the first stop was recorded; seeing it over is enough.
         assert_eq!(snapshot(&authority).jobs[0].reply, None);
@@ -1936,7 +2011,7 @@ mod tests {
         let mut stale = close_and_stop(&authority, &mut host);
         host.during = Some((Event::Stop("helper"), Meanwhile::Crash));
         assert_eq!(
-            stale.stop_services(&CLOSURE, &more, &mut host),
+            stale.stop_services(&CLOSURE, &more, &mut host, DEADLINE),
             Err(Refusal::Indeterminate(Attempt::Stop("helper")))
         );
         let mut owner = authority.try_own_update().unwrap();
@@ -1946,9 +2021,124 @@ mod tests {
             owner.drain(&CLOSURE, &mut host, DEADLINE).unwrap_err().why,
             Undrained::Refused(Refusal::StopsNotRequested)
         );
-        owner.stop_services(&CLOSURE, &more, &mut host).unwrap();
+        owner
+            .stop_services(&CLOSURE, &more, &mut host, DEADLINE)
+            .unwrap();
         assert_eq!(host.stops(), more.len());
         owner.drain(&CLOSURE, &mut host, DEADLINE).unwrap();
+    }
+
+    #[test]
+    fn a_stop_that_is_late_or_cancelled_from_the_start_asks_no_unit() {
+        for (meanwhile, why) in [
+            (Meanwhile::Late, Refusal::Deadline),
+            (Meanwhile::Cancel, Refusal::Cancelled),
+        ] {
+            let authority = open_authority();
+            let mut host = FakeHost::new(&authority);
+            let mut owner = close(&authority, &mut host);
+            host.happen(meanwhile);
+            // No unit to ask is no way around it.
+            for units in [&UNITS[..], &[]] {
+                assert_eq!(
+                    owner.stop_services(&CLOSURE, units, &mut host, DEADLINE),
+                    Err(why)
+                );
+            }
+            assert_eq!(host.stops(), 0);
+            assert_eq!(snapshot(&authority).jobs, []);
+            assert_stops_missing(&authority, &mut owner, &mut host);
+
+            owner
+                .stop_services(&CLOSURE, &UNITS, &mut host, NEXT_DEADLINE)
+                .unwrap();
+            assert_eq!(host.log[2..], UNITS.map(Event::Stop));
+            owner.drain(&CLOSURE, &mut host, NEXT_DEADLINE).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_deadline_or_cancellation_during_a_stop_asks_no_further_unit() {
+        for (at, unit) in UNITS.into_iter().enumerate() {
+            for meanwhile in [Meanwhile::Late, Meanwhile::Cancel] {
+                let authority = open_authority();
+                let mut host = FakeHost::new(&authority);
+                let mut owner = close(&authority, &mut host);
+                host.during = Some((Event::Stop(unit), meanwhile));
+                assert_eq!(
+                    owner.stop_services(&CLOSURE, &UNITS, &mut host, DEADLINE),
+                    Err(Refusal::Indeterminate(Attempt::Stop(unit)))
+                );
+                // What was asked for is kept, with its answer.
+                let asked = &UNITS[..=at];
+                assert_eq!(host.stops(), asked.len());
+                let jobs: Vec<_> = asked
+                    .iter()
+                    .map(|unit| Job {
+                        unit,
+                        reply: Some(StopReply::Accepted),
+                    })
+                    .collect();
+                assert_eq!(snapshot(&authority).jobs, jobs);
+                // Not even when the last answer was the late one.
+                assert_stops_missing(&authority, &mut owner, &mut host);
+
+                // A later call asks only the units that are left.
+                owner
+                    .stop_services(&CLOSURE, &UNITS, &mut host, NEXT_DEADLINE)
+                    .unwrap();
+                assert_eq!(host.log[2..], UNITS.map(Event::Stop));
+                owner.drain(&CLOSURE, &mut host, NEXT_DEADLINE).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn a_refused_stop_of_more_units_ends_the_proof_before_it() {
+        let more = &["bridge", "agent", "helper", "timer"][..];
+        let during = Some(Event::Stop("helper"));
+        let unclear = Refusal::Indeterminate(Attempt::Stop("helper"));
+        for (units, during, meanwhile, why) in [
+            (more, None, Meanwhile::Late, Refusal::Deadline),
+            (more, None, Meanwhile::Cancel, Refusal::Cancelled),
+            (more, during, Meanwhile::Late, unclear),
+            (more, during, Meanwhile::Cancel, unclear),
+            (
+                &TOO_MANY_UNITS[..],
+                None,
+                Meanwhile::Nothing,
+                Refusal::AtCapacity,
+            ),
+        ] {
+            let authority = open_authority();
+            let mut host = FakeHost::new(&authority);
+            let mut owner = close_and_stop(&authority, &mut host);
+            let earlier = owner.drain(&CLOSURE, &mut host, DEADLINE).unwrap();
+            match during {
+                Some(event) => host.during = Some((event, meanwhile)),
+                None => host.happen(meanwhile),
+            }
+            assert_eq!(
+                owner.stop_services(&CLOSURE, units, &mut host, DEADLINE),
+                Err(why)
+            );
+            assert_eq!(
+                host.stops(),
+                UNITS.len() + usize::from(during.is_some()),
+                "{why:?}"
+            );
+            assert_eq!(
+                owner.run_protected(&earlier, || host.log.push(Event::Install)),
+                Err(Refusal::ProofNotCurrent)
+            );
+            assert!(!host.log.contains(&Event::Install));
+            assert_stops_missing(&authority, &mut owner, &mut host);
+            assert_eq!(
+                owner.reopen(earlier, &REOPENING, &mut host),
+                Err(Refusal::ProofNotCurrent)
+            );
+            assert_eq!(phase(&authority), CLOSED);
+        }
     }
 
     #[test]
@@ -2062,7 +2252,7 @@ mod tests {
         assert!(!authority.end_request(key));
         assert_eq!(owner.begin_close(&CLOSURE), Err(unknown));
         assert_eq!(
-            owner.stop_services(&CLOSURE, &UNITS, &mut host),
+            owner.stop_services(&CLOSURE, &UNITS, &mut host, DEADLINE),
             Err(unknown)
         );
         assert_eq!(
