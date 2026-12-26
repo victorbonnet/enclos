@@ -8,6 +8,8 @@
 //! hidden `enclos verify-update`, runs the coordinator with ports that refuse
 //! every effect, as a verification-only check.
 
+#[cfg(test)]
+mod admission_drain_model;
 pub mod coordinator;
 #[cfg(test)]
 mod shared_target_fixture;
