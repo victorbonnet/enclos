@@ -36,10 +36,17 @@
 //!   the record), the restart is all that was left and the run is
 //!   `Updated`. Without candidate bytes nothing proves which build the
 //!   record installed, so such a run is refused, with services restored.
-//! - **No install while a unit runs**: a restore can leave a unit running
-//!   that the record still lists as stopped (its save and the stop that
-//!   follows both failed, or the process died between the restart and the
-//!   save). A run that still has to install therefore stops every unit of
+//! - **Each stop is recorded before it runs**: a run saves a unit in the
+//!   record's stopped list before stopping it, so no unit is stopped without
+//!   the record listing it, and a refused resume that restarts every listed
+//!   unit cannot drop the record while a unit stays stopped. If that save
+//!   fails, the unit is not stopped.
+//! - **No install while a unit runs**: a unit can run while the record lists
+//!   it as stopped: its recorded stop failed or the process died before
+//!   that stop ran,
+//!   or a restore's save and the stop that follows both failed, or the
+//!   process died between a restore's restart and its save. A run that still
+//!   has to install therefore stops every unit of
 //!   the request before installing, whatever the record says, so a
 //!   [`Services`] stop must be safe to repeat.
 //!
@@ -370,7 +377,10 @@ pub struct Record {
     pub digest: String,
     /// Every unit the update will stop and restart, in order.
     pub units: Vec<String>,
-    /// Units already stopped, in order.
+    /// Units that may be stopped, in order. A run saves a unit here before it
+    /// stops it, so the update never leaves a unit stopped that this list
+    /// omits, while a listed unit may still run (its stop failed or was
+    /// interrupted).
     pub stopped: Vec<String>,
     /// Whether the checked bytes were installed.
     pub installed: bool,
@@ -691,21 +701,26 @@ fn run_on(os: Os, request: &UpdateRequest, ports: Ports<'_>) -> Outcome {
     // (see `restore_after_refusal`), and nothing may be installed under a
     // running unit. Once the install is recorded, no install is left, so a
     // resume only needs to finish restarting and clearing the record.
+    //
+    // Each stop is recorded durably before it runs, so no unit is ever
+    // stopped without the record listing it: a refused resume restarts every
+    // listed unit before it drops the record. When that save fails, the unit
+    // is not stopped. When the stop fails, or the process dies, after the
+    // save, the record lists a unit that may still run; a refused resume
+    // restarts it, which `Services::restart` allows on a running unit.
     if !record.installed {
         for unit in &request.units {
             let label = unit.as_str();
-            let recorded = record.stopped.iter().any(|stopped| stopped == label);
+            if !record.stopped.iter().any(|stopped| stopped == label) {
+                record.stopped.push(label.to_owned());
+                if let Err(err) = ports.journal.save(&record) {
+                    return Outcome::Interrupted {
+                        step: Step::Stop,
+                        error: err.what,
+                    };
+                }
+            }
             if let Err(err) = ports.services.stop(unit) {
-                return Outcome::Interrupted {
-                    step: Step::Stop,
-                    error: err.what,
-                };
-            }
-            if recorded {
-                continue;
-            }
-            record.stopped.push(label.to_owned());
-            if let Err(err) = ports.journal.save(&record) {
                 return Outcome::Interrupted {
                     step: Step::Stop,
                     error: err.what,
@@ -773,6 +788,8 @@ mod tests {
         abort: Option<&'static str>,
         fail_journal_load: bool,
         fail_journal_save: bool,
+        /// Fails only a save whose record lists this unit as stopped.
+        fail_save_listing_stopped: Option<&'static str>,
         /// What the fake verifier reports as the verified source, when a test
         /// needs a verifier that disagrees with the request.
         verified_source: Option<SourceRequirements>,
@@ -970,7 +987,10 @@ mod tests {
         fn save(&self, record: &Record) -> Result<(), PortError> {
             let mut w = self.world.borrow_mut();
             w.calls.push("journal:save".to_owned());
-            if w.fail_journal_save {
+            let listed = w
+                .fail_save_listing_stopped
+                .is_some_and(|unit| record.stopped.iter().any(|stopped| stopped == unit));
+            if w.fail_journal_save || listed {
                 return Err(PortError {
                     what: "simulated journal write failure".to_owned(),
                 });
@@ -1679,8 +1699,9 @@ mod tests {
         let request = valid_request(archive);
         let world = World::with_running(&request.units);
 
-        // A crash after stopping the first unit left no record of that stop,
-        // so the journal the fresh run reads still says nothing was stopped.
+        // The first unit is stopped but the journal the fresh run reads says
+        // nothing was stopped. A run records each stop before it, so this
+        // run cannot leave that state; the resume must still cope with it.
         world.borrow_mut().journal = Some(Record {
             source: request.candidate.requirements.clone(),
             digest: sha256_hex(archive),
@@ -1719,6 +1740,152 @@ mod tests {
             1,
             "the unrecorded stop is repeated once: {:?}",
             w.calls
+        );
+    }
+
+    /// A valid record of `request` that lists no unit as stopped and no
+    /// install: what a run leaves after its first save, before any stop.
+    fn record_before_any_stop(request: &UpdateRequest) -> Record {
+        Record {
+            source: request.candidate.requirements.clone(),
+            digest: sha256_hex(&request.candidate.archive),
+            units: unit_labels(&request.units),
+            stopped: Vec::new(),
+            installed: false,
+        }
+    }
+
+    /// With a valid record on disk, the save that records the stop of the
+    /// first unit fails, and the next invocation is refused by verification.
+    /// No unit may be stopped without the durable record listing it, or the
+    /// refusal would drop the record and leave that unit stopped.
+    #[test]
+    fn a_failed_save_for_a_stop_then_a_refused_resume_leaves_no_unit_stopped() {
+        let archive = b"enclos-binary-v0.7.0";
+        let request = valid_request(archive);
+        let world = World::with_running(&request.units);
+        let existing = record_before_any_stop(&request);
+        world.borrow_mut().journal = Some(existing.clone());
+        world.borrow_mut().fail_save_listing_stopped = Some("enclos.test.sb.first");
+
+        let first = run_in_world(Os::Linux, &request, &world);
+        assert_eq!(
+            first,
+            Outcome::Interrupted {
+                step: Step::Stop,
+                error: "simulated journal write failure".to_owned(),
+            }
+        );
+        {
+            let w = world.borrow();
+            assert_eq!(
+                w.journal.as_ref(),
+                Some(&existing),
+                "the durable record is kept"
+            );
+            let record = w.journal.as_ref().expect("the journal is kept");
+            for unit in &request.units {
+                let label = unit.as_str();
+                assert!(
+                    w.running.contains(label) || record.stopped.iter().any(|s| s == label),
+                    "{label} is stopped but the durable record does not list it: \
+                     running {:?}, record {record:?}, calls {:?}",
+                    w.running,
+                    w.calls
+                );
+            }
+            assert_eq!(w.install_attempts, 0);
+            assert_eq!(
+                w.calls,
+                [
+                    "journal:load".to_owned(),
+                    "verify".to_owned(),
+                    "journal:save".to_owned(),
+                ],
+                "the failed write-ahead save must happen before any service stop"
+            );
+        }
+
+        // The next invocation is refused by verification.
+        world.borrow_mut().fail_save_listing_stopped = None;
+        let mut refused = request.clone();
+        refused.candidate.archive[0] ^= 0xff;
+        let calls_before = world.borrow().calls.len();
+        let second = run_in_world(Os::Linux, &refused, &world);
+        assert_eq!(
+            second,
+            Outcome::Refused(Refusal::AlteredBytes {
+                expected: sha256_hex(archive),
+                actual: sha256_hex(&refused.candidate.archive),
+            })
+        );
+
+        let w = world.borrow();
+        assert!(
+            all_running(&w, &request.units),
+            "every unit that ran before the update runs again: {:?}",
+            w.running
+        );
+        assert!(
+            w.journal.is_none(),
+            "the restore finished, so it is dropped"
+        );
+        assert_eq!(w.install_attempts, 0);
+        assert_eq!(
+            &w.calls[calls_before..],
+            [
+                "journal:load".to_owned(),
+                "verify".to_owned(),
+                "journal:clear".to_owned(),
+            ]
+        );
+    }
+
+    /// Each stop is recorded before it runs, so a stop that fails after its
+    /// record was saved (as a process that dies right after that save) leaves
+    /// a record listing a unit that may still run. A refused resume restarts
+    /// it, which is harmless on a running unit, before it drops the record.
+    #[test]
+    fn a_stop_recorded_before_it_failed_is_restored_by_a_refused_resume() {
+        let archive = b"enclos-binary-v0.7.0";
+        let request = valid_request(archive);
+        let world = World::with_running(&request.units);
+        world.borrow_mut().journal = Some(record_before_any_stop(&request));
+        world.borrow_mut().abort = Some("stop:first");
+        let first_unit = request.units[0].as_str();
+
+        let first = run_in_world(Os::Linux, &request, &world);
+        assert_eq!(
+            first,
+            Outcome::Interrupted {
+                step: Step::Stop,
+                error: "aborted at stop:first".to_owned(),
+            }
+        );
+        {
+            let w = world.borrow();
+            let record = w.journal.as_ref().expect("the journal is kept");
+            assert_eq!(record.stopped, [first_unit], "the stop was recorded first");
+            assert!(w.running.contains(first_unit));
+        }
+
+        world.borrow_mut().abort = None;
+        let mut refused = request.clone();
+        refused.candidate.archive[0] ^= 0xff;
+        let calls_before = world.borrow().calls.len();
+        let second = run_in_world(Os::Linux, &refused, &world);
+        assert!(
+            matches!(second, Outcome::Refused(Refusal::AlteredBytes { .. })),
+            "got {second:?}"
+        );
+
+        let w = world.borrow();
+        assert!(all_running(&w, &request.units));
+        assert!(w.journal.is_none());
+        assert_eq!(w.install_attempts, 0);
+        assert_eq!(
+            &w.calls[calls_before..],
+            refused_resume_calls(&request.units[..1]).as_slice()
         );
     }
 

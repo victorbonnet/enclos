@@ -1921,7 +1921,7 @@ mod tests {
     fn a_process_killed_after_a_stop_is_recorded_goes_on_from_that_record() {
         killed_then_resumed(
             "stop:enclos.test.sb.second",
-            record(1, false),
+            record(2, false),
             &["stop:enclos.test.sb.first"],
             b"enclos 0.6.0",
         );
