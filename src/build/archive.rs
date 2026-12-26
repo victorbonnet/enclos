@@ -123,6 +123,25 @@ pub fn preflight(
     })
 }
 
+/// Test seam: [`preflight`]'s checks and its real signature check on
+/// `bundle`, with the two facts it reads from the running binary given
+/// instead: the installed build number (from the build mark, absent in a
+/// test binary) and the platform target. It lets tests run real checks on
+/// retained signed macOS and Linux fixtures from an unmarked test binary.
+/// The test-only feature is opt-in and does not change production dispatch.
+#[cfg(any(test, feature = "test-simulated-host"))]
+pub(crate) fn preflight_as(
+    archive: Box<[u8]>,
+    bundle: &[u8],
+    offer: Offer<'_>,
+    installed: u32,
+    target: &str,
+) -> Result<CheckedArchive, Refusal> {
+    check(archive, offer, installed, target, |digest, policy| {
+        authenticate(digest, policy, bundle)
+    })
+}
+
 fn authenticate(digest: Subject, policy: GithubPolicy, bundle: &[u8]) -> Result<(), Refusal> {
     let bundle = Bundle::from_json(bundle).map_err(|_| Refusal::Provenance)?;
     let verifier = Verifier::github_public_good(policy).map_err(|_| Refusal::Provenance)?;

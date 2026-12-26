@@ -10,9 +10,11 @@
 //!   `crate::build::archive::preflight`. Its policy comes from this module's
 //!   constants and the [`Offered`] discovery named; it installs only the
 //!   `enclos` member an accepted preflight decoded from the exact archive
-//!   bytes it checked. [`run`] still has no production caller. The production
-//!   journal, installer and services adapters now exist in [`adapters`], and
-//!   are still reached by no caller.
+//!   bytes it checked. [`run`]'s only production caller is [`inert::check`]
+//!   (the hidden `enclos verify-update`), which runs it with ports that
+//!   refuse every effect: it verifies, and cannot apply an update. The
+//!   production journal, installer and services adapters exist in
+//!   [`adapters`], and are still reached by no caller.
 //! - **Linux only**: macOS is refused immediately before any journal read,
 //!   verification, or host mutation.
 //! - **Scoped journal**: [`Record`] is this coordinator's own durable
@@ -103,8 +105,9 @@
 //!
 //! The selection only narrows what is taken. It does not authorize an
 //! install or authenticate a candidate, which stays the preflight's job.
-//! No production caller supplies one and no selection is persisted yet;
-//! [`SelectedTrack`] says what the integration that does must guarantee.
+//! Only [`inert::check`], which applies nothing, supplies one, from its
+//! command line, and no selection is persisted yet; [`SelectedTrack`] says
+//! what an integration that applies updates must guarantee.
 //! The tests pass fixture selections, which stand for no stored state.
 //!
 //! A refused selection on a resume goes through the same recovery as any
@@ -129,6 +132,7 @@ use crate::layout::Os;
 use crate::service::ServiceLabel;
 
 pub mod adapters;
+pub mod inert;
 
 /// The repository both tracks are published from. It must stay equal to
 /// `build::archive`'s constant; the preflight enforces its own pinned copy of
@@ -185,8 +189,9 @@ impl Offered {
 ///
 /// A value of this type is not authority. It neither authorizes an install
 /// nor says anything about a candidate's provenance; it only lets
-/// [`ProductionVerifier`] refuse an offer on another track. No production
-/// caller supplies one yet, and no selection is persisted. A future caller
+/// [`ProductionVerifier`] refuse an offer on another track. Only
+/// [`inert::check`], which applies nothing, supplies one, from its command
+/// line, and no selection is persisted. A future caller that applies updates
 /// must source the current selection from host-owned authoritative state and
 /// synchronize selection changes with a fresh update's stop/install interval.
 /// Recovery must continue to follow its journaled request and conservative
@@ -330,6 +335,10 @@ pub struct ProductionVerifier {
     selected: SelectedTrack,
     host: Option<Build>,
     preflight: Preflight,
+    /// Test-only simulated host facts (installed build number, platform
+    /// target) for the real preflight. Absent from standard builds.
+    #[cfg(feature = "test-simulated-host")]
+    simulated_host: Option<(u32, &'static str)>,
 }
 
 impl ProductionVerifier {
@@ -342,6 +351,8 @@ impl ProductionVerifier {
             selected,
             host: Build::this(),
             preflight: archive_preflight,
+            #[cfg(feature = "test-simulated-host")]
+            simulated_host: None,
         }
     }
 
@@ -360,7 +371,61 @@ impl ProductionVerifier {
             selected,
             host,
             preflight,
+            #[cfg(feature = "test-simulated-host")]
+            simulated_host: None,
         }
+    }
+
+    /// Test-only (`test-simulated-host` feature, never in a standard
+    /// build): a verifier over the real archive preflight and its real
+    /// signature check, for a simulated host whose build mark says
+    /// `installed` and whose platform target is `target`. Every other check
+    /// is the production verifier's own. No build mark is read or changed;
+    /// the host facts are simulated, so a result here says nothing about a
+    /// genuinely workflow-marked executable.
+    #[cfg(feature = "test-simulated-host")]
+    fn simulated_host(
+        selected: SelectedTrack,
+        offer: Offered,
+        installed: u32,
+        target: &'static str,
+    ) -> Self {
+        Self {
+            offer,
+            selected,
+            host: Some(Build {
+                track: crate::build::Track::Dev,
+                number: installed,
+                commit: "0000000000000000000000000000000000000000",
+            }),
+            preflight: archive_preflight,
+            simulated_host: Some((installed, target)),
+        }
+    }
+
+    /// The archive preflight for `candidate`: the real one, or (test-only
+    /// feature) the real checks with the simulated host's facts.
+    fn check_archive(&self, candidate: &Candidate) -> Result<Checked, Refusal> {
+        #[cfg(feature = "test-simulated-host")]
+        if let Some((installed, target)) = self.simulated_host {
+            let checked = archive::preflight_as(
+                candidate.archive.clone(),
+                &candidate.provenance,
+                self.offer.archive_offer(),
+                installed,
+                target,
+            )
+            .map_err(map_archive_refusal)?;
+            return Ok(Checked {
+                archive: checked.bytes().to_vec().into_boxed_slice(),
+                executable: checked.executable().to_vec().into_boxed_slice(),
+            });
+        }
+        (self.preflight)(
+            candidate.archive.clone(),
+            &candidate.provenance,
+            self.offer.archive_offer(),
+        )
     }
 }
 
@@ -393,11 +458,7 @@ impl Verifier for ProductionVerifier {
             });
         }
 
-        let checked = (self.preflight)(
-            candidate.archive.clone(),
-            &candidate.provenance,
-            self.offer.archive_offer(),
-        )?;
+        let checked = self.check_archive(candidate)?;
         Ok(Verified {
             source,
             digest: Sha256::digest(&checked.archive).into(),
@@ -628,8 +689,9 @@ pub struct ProductionPorts<'a> {
     pub journal: &'a dyn Journal,
 }
 
-/// The single host-update entry point. Linux only. Unwired at this base:
-/// no production caller exists yet.
+/// The single host-update entry point. Linux only. Its only production
+/// caller is [`inert::check`], with inert ports: no caller passes live
+/// ones yet.
 ///
 /// `selected` is the host's current update track, supplied apart from
 /// `request.offer`. An offer on another track is refused before the
@@ -646,6 +708,35 @@ pub fn run(
     let verifier = ProductionVerifier::new(request.offer.clone(), selected);
     run_on(
         Os::current(),
+        request,
+        Ports {
+            verifier: &verifier,
+            services: ports.services,
+            installer: ports.installer,
+            journal: ports.journal,
+        },
+    )
+}
+
+/// Test-only (`test-simulated-host` feature, never in a standard build):
+/// [`run`] for a simulated Linux host whose build mark says `installed` and
+/// whose platform target is `target`, so the real archive preflight and its
+/// real signature check can run from an unmarked test executable. Its only
+/// caller is [`inert::check_simulated_host`], with inert ports. It proves
+/// nothing about a genuinely workflow-marked executable or the production
+/// entry.
+#[cfg(feature = "test-simulated-host")]
+pub(crate) fn run_simulated_host(
+    request: &UpdateRequest,
+    selected: SelectedTrack,
+    ports: ProductionPorts<'_>,
+    installed: u32,
+    target: &'static str,
+) -> Outcome {
+    let verifier =
+        ProductionVerifier::simulated_host(selected, request.offer.clone(), installed, target);
+    run_on(
+        Os::Linux,
         request,
         Ports {
             verifier: &verifier,

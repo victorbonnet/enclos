@@ -25,6 +25,12 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# Test-only: compiles a simulated-host route to the inert update check
+# (`update::coordinator::inert::check_simulated_host`) with fixed inert ports.
+# `just test` and CI enable it through `--all-features`; archive builds never do.
+test-simulated-host = []
+
 [dependencies]
 attestation-verify = "0.1.2"
 base64 = "0.23.1"

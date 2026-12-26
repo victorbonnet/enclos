@@ -13,9 +13,11 @@
 //!   manager. No implementation of [`UpdateUnits`] is provided here (see its
 //!   documentation).
 //!
-//! Nothing outside this module's tests constructs any of them: the
-//! coordinator's [`super::run`] still has no production caller.
-//! It constructs and uses [`super::ProductionVerifier`].
+//! Nothing outside this module's tests constructs any of them, so no
+//! production caller passes them to the coordinator's [`super::run`]. `run`
+//! constructs and uses [`super::ProductionVerifier`]; its one production
+//! caller, [`super::inert::check`], passes its own inert ports, none of
+//! these.
 //! "Durable" here means what `fsync` of the file and of its folder gives on
 //! Linux. This module claims nothing about power loss, macOS, two processes
 //! saving at once (there is no lock), restoring the old binary, or an
