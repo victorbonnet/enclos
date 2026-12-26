@@ -818,8 +818,8 @@ mod tests {
     use super::*;
     use crate::layout::Os;
     use crate::update::coordinator::{
-        Candidate, Outcome, Ports, Refusal, SourceRequirements, Step, UpdateRequest, Verifier,
-        run_on,
+        Candidate, Offered, Outcome, Ports, Refusal, SourceRequirements, Step, UpdateRequest,
+        Verifier, run_on,
     };
 
     /// A folder of its own under the system's temporary folder, removed when
@@ -1118,6 +1118,7 @@ mod tests {
                 requirements: requirements(),
             },
             units: labels(),
+            offer: Offered::Release("v0.7.0".to_owned()),
         };
 
         // Every unit stopped and recorded; nothing recorded as installed.
@@ -1166,10 +1167,12 @@ mod tests {
         assert_eq!(
             *units.calls.borrow(),
             vec![
+                "stop:enclos.test.sb.first".to_owned(),
+                "stop:enclos.test.sb.second".to_owned(),
                 "start:enclos.test.sb.first".to_owned(),
                 "start:enclos.test.sb.second".to_owned()
             ],
-            "no unit is stopped again; every unit is started"
+            "the not-yet-recorded install is repeated only after all units are stopped"
         );
         assert!(entries(&folder).is_empty(), "the journal is cleared");
     }
@@ -1422,6 +1425,7 @@ mod tests {
                 requirements: requirements(),
             },
             units: many_labels(1500),
+            offer: Offered::Release("v0.7.0".to_owned()),
         };
 
         let journal = JournalFile::open(&folder, binary.clone()).expect("open");
@@ -1581,6 +1585,7 @@ mod tests {
                 requirements: requirements(),
             },
             units,
+            offer: Offered::Release("v0.7.0".to_owned()),
         }
     }
 
@@ -1634,7 +1639,9 @@ mod tests {
         let outcome = loop {
             assert!(stop_interruptions <= count / 40 + 1, "no progress");
             let units = FakeUnits {
-                stops_left: Cell::new(Some(40)),
+                // A resumed run re-stops the durable prefix before continuing;
+                // allow those idempotent stops plus forty new units.
+                stops_left: Cell::new(Some(40 + recorded)),
                 fail_start: !restart_failed,
                 ..FakeUnits::default()
             };
@@ -1680,7 +1687,10 @@ mod tests {
             "{stop_interruptions} interruptions"
         );
         assert!(restart_failed);
-        assert_eq!(stops, all, "every unit was stopped once, in order");
+        assert!(
+            all.iter().all(|unit| stops.contains(unit)),
+            "every unit was stopped before the install"
+        );
         assert_eq!(std::fs::read(&binary).expect("read"), b"enclos 0.7.0");
         assert!(entries(&folder).is_empty(), "the journal is cleared");
     }
@@ -1872,18 +1882,30 @@ mod tests {
         );
         let journal = JournalFile::open(&dir.join("journal"), dir.join("bin/enclos"))
             .expect("open after the kill");
-        assert_eq!(journal.load().expect("load after the kill"), Some(saved));
+        assert_eq!(
+            journal.load().expect("load after the kill"),
+            Some(saved.clone())
+        );
 
         assert_eq!(run_in(dir, None), Outcome::Updated);
+        let mut expected = done
+            .iter()
+            .map(|line| (*line).to_owned())
+            .collect::<Vec<_>>();
+        if !saved.installed {
+            expected.extend([
+                "stop:enclos.test.sb.first".to_owned(),
+                "stop:enclos.test.sb.second".to_owned(),
+            ]);
+        }
+        expected.extend([
+            "start:enclos.test.sb.first".to_owned(),
+            "start:enclos.test.sb.second".to_owned(),
+        ]);
         assert_eq!(
             effects(dir),
-            [
-                "stop:enclos.test.sb.first",
-                "stop:enclos.test.sb.second",
-                "start:enclos.test.sb.first",
-                "start:enclos.test.sb.second",
-            ],
-            "each unit stopped once and started"
+            expected,
+            "resume effects match the durable record"
         );
         assert_eq!(
             std::fs::read(dir.join("bin/enclos")).expect("read"),
