@@ -26,7 +26,7 @@ LINUX_ASSETS = {
     "aarch64": "enclos-aarch64-unknown-linux-musl.tar.gz",
 }
 RELEASES = "https://github.com/victorbonnet/enclos/releases"
-UPGRADE_GUIDE = "https://github.com/victorbonnet/enclos/blob/main/docs/release-notes/0.6.0.md#upgrading"
+UPGRADE_GUIDE = "https://github.com/victorbonnet/enclos/blob/main/docs/release-notes/0.7.0.md#upgrading"
 ISSUES_NEW = "https://github.com/victorbonnet/enclos/issues/new"
 # A Linux host the installer supports: Ubuntu 24.04's systemd.
 SYSTEMD_255 = "systemd 255 (255.4-1ubuntu8)\n+PAM +AUDIT +SELINUX\n"

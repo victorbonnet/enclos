@@ -176,6 +176,16 @@ exit 2 with the refusal code and no fake service call recorded.
   remain as the fake left them until a later recovery.
 - Run on Linux only; macOS behavior is not checked.
 
+## Rust service recovery
+
+`src/service/recovery.rs` (Linux only) is a Rust building block for the
+service side of this ordering: a bounded inventory of the services that ran
+under a label prefix, a durable journal of exactly those, their stop, and
+their restore after an interruption. Its module documentation gives the API,
+journal format, phases and limits. It is tested against the fake service
+manager only; it takes no writer lock, is not wired into any command, and is
+no evidence of native systemd or launchd behavior.
+
 ## Runtimes
 
 Generic: a sandbox home's files and its services, as an update and its
