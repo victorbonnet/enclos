@@ -296,6 +296,23 @@ fn entry_on_an_unmarked_build_refuses_every_candidate_before_any_effect() {
     }
 }
 
+/// The actual entry on the system the tests run on. macOS is refused before
+/// any port is called, the journal's load included; an unmarked Linux build
+/// after that load.
+#[test]
+fn entry_refuses_a_readable_candidate_for_its_platform_before_any_effect() {
+    let (refusal, expected) = match Os::current() {
+        Os::MacOs => (
+            Refusal::UnsupportedPlatform { os: "macOS" },
+            NO_EFFECT_BEFORE_RUN,
+        ),
+        Os::Linux => (Refusal::Unmarked, REFUSED_BY_THE_COORDINATOR),
+    };
+    let (got, attempts) = entry(&signed_input(Offered::Dev, SelectedTrack::Dev));
+    assert_eq!(got, Err(Refused::Coordinator(refusal)));
+    assert_eq!(attempts, expected);
+}
+
 // ---------------------------------------------------------------------------
 // 2. Real checks, substituted host facts
 // ---------------------------------------------------------------------------
@@ -348,6 +365,14 @@ fn real_checks_at(
 fn seam(
     preflight: Preflight,
 ) -> impl FnOnce(&UpdateRequest, SelectedTrack, ProductionPorts<'_>) -> Outcome {
+    seam_on(Os::Linux, preflight)
+}
+
+/// [`seam`] on `os`.
+fn seam_on(
+    os: Os,
+    preflight: Preflight,
+) -> impl FnOnce(&UpdateRequest, SelectedTrack, ProductionPorts<'_>) -> Outcome {
     move |request: &UpdateRequest, selected: SelectedTrack, ports: ProductionPorts<'_>| {
         let host = Some(Build {
             track: Track::Dev,
@@ -356,7 +381,7 @@ fn seam(
         });
         let verifier = ProductionVerifier::with(host, selected, request.offer.clone(), preflight);
         run_on(
-            Os::Linux,
+            os,
             request,
             Ports {
                 verifier: &verifier,
@@ -509,6 +534,23 @@ fn real_checks_refuse_an_unsupported_release_tag_before_any_effect() {
 
 fn never_called(_: Box<[u8]>, _: &[u8], _: archive::Offer<'_>) -> Result<Checked, Refusal> {
     panic!("the preflight must not run")
+}
+
+/// The check on macOS, from any system: the coordinator refuses the platform
+/// before the preflight and before any port is called, the journal's load
+/// included, though the host is marked and the candidate is signed for it.
+#[test]
+fn seam_macos_is_refused_before_any_port_is_called() {
+    let input = signed_input(Offered::Dev, SelectedTrack::Dev);
+    let ports = InertPorts::default();
+    let got = check_with(&input, &ports, seam_on(Os::MacOs, never_called));
+    assert_eq!(
+        got,
+        Err(Refused::Coordinator(Refusal::UnsupportedPlatform {
+            os: "macOS"
+        }))
+    );
+    assert_eq!(ports.attempts(), NO_EFFECT_BEFORE_RUN);
 }
 
 /// The selected track refuses an offer on the other one in the verifier,

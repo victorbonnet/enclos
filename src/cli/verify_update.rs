@@ -253,6 +253,121 @@ mod tests {
         .expect("parses")
     }
 
+    /// Set, to `text` or `json`, only in the child [`assert_prints`] starts.
+    const CHILD: &str = "ENCLOS_VERIFY_UPDATE_PRINTS";
+
+    /// Ends what the test harness prints in the child before the command.
+    const MARK: &str = "--- the command's own output ---";
+
+    /// A readable file, for a refusal that never looks at its bytes.
+    const READABLE: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/marked-linux-dev-498/attestation.jsonl"
+    );
+
+    /// Asserts all that `command` prints, and its exit code: with `--text`,
+    /// exactly `stdout` and `stderr`; with `--json`, `document` alone on
+    /// stdout and nothing on stderr.
+    ///
+    /// The output is chosen once for a process and printed on its own
+    /// stdout and stderr, so each form runs in a child: this test binary
+    /// running only `test`, the calling test, which comes back here and runs
+    /// `command` as `main` does.
+    fn assert_prints(
+        test: &str,
+        command: impl FnOnce() -> Result<u8>,
+        code: u8,
+        (stdout, stderr): (&str, &str),
+        document: &serde_json::Value,
+    ) {
+        if let Some(form) = std::env::var_os(CHILD) {
+            println!("\n{MARK}");
+            eprintln!("\n{MARK}");
+            crate::cli::output::choose("verify-update", form == "json", form == "text");
+            let code = command().expect("runs");
+            std::process::exit(crate::written(code, false).into());
+        }
+        for form in ["text", "json"] {
+            let child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args(["--exact", test, "--nocapture", "--test-threads=1"])
+                .env(CHILD, form)
+                .output()
+                .expect("runs");
+            let own = |bytes: &[u8]| {
+                let all = String::from_utf8(bytes.to_vec()).expect("utf-8");
+                match all.split_once(&format!("\n{MARK}\n")) {
+                    Some((_, own)) => own.to_owned(),
+                    None => panic!("{test} did not reach the command: {child:?}"),
+                }
+            };
+            let (out, err) = (own(&child.stdout), own(&child.stderr));
+            assert_eq!(child.status.code(), Some(code.into()), "{form}: {child:?}");
+            if form == "text" {
+                assert_eq!((out.as_str(), err.as_str()), (stdout, stderr));
+            } else {
+                let printed: serde_json::Value =
+                    serde_json::from_str(&out).expect("one JSON document on stdout");
+                assert_eq!(&printed, document);
+                assert_eq!(err, "", "stderr beside the document");
+            }
+        }
+    }
+
+    /// [`assert_prints`] for `cli`, refused for `why`, dispatched as `main`
+    /// does it (`crate::run`).
+    fn assert_prints_refusal(test: &str, cli: Cli, why: &str) {
+        assert_prints(
+            test,
+            || crate::run(cli),
+            exit::ERROR,
+            (
+                "",
+                &format!("error: refused: {why}; nothing was stopped or installed. {INERT}\n"),
+            ),
+            &serde_json::json!({
+                "schema_version": crate::cli::output::SCHEMA_VERSION,
+                "verified": false,
+                "applied": false,
+                "error": {
+                    "message": format!("refused: {why}; nothing was stopped or installed"),
+                    "kind": "error",
+                    "exit_code": 1,
+                },
+            }),
+        );
+    }
+
+    /// A refusal by the entry, before the coordinator runs.
+    #[test]
+    fn a_missing_archive_is_printed_as_text_and_json() {
+        let absent = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/absent.tar.gz");
+        let why = format!(
+            "the archive {absent}: cannot be read ({})",
+            std::fs::read(absent).expect_err("archive is absent")
+        );
+        assert_prints_refusal(
+            "cli::verify_update::tests::a_missing_archive_is_printed_as_text_and_json",
+            verify(absent.as_ref(), READABLE.as_ref(), "dev"),
+            &why,
+        );
+    }
+
+    /// A refusal by the real coordinator, for the host's own reason: macOS
+    /// is not supported, and on Linux a `cargo test` binary is unmarked.
+    #[test]
+    fn a_coordinator_refusal_is_printed_as_text_and_json() {
+        let why = if cfg!(target_os = "macos") {
+            "host update is not supported on macOS"
+        } else {
+            "the installed build has no workflow mark, so it is offered no update"
+        };
+        assert_prints_refusal(
+            "cli::verify_update::tests::a_coordinator_refusal_is_printed_as_text_and_json",
+            verify(READABLE.as_ref(), READABLE.as_ref(), "dev"),
+            why,
+        );
+    }
+
     /// **Test-only simulated-host route** (`test-simulated-host` feature;
     /// `just test` and CI enable it with `--all-features`).
     ///
@@ -433,6 +548,40 @@ mod tests {
                     ..PortAttempts::default()
                 },
                 "one load, one refused save, nothing else"
+            );
+        }
+
+        /// What the command prints for a build that passed: what was
+        /// verified, and that nothing was applied.
+        #[test]
+        fn a_verified_build_is_printed_as_text_and_json() {
+            let archive = linux_archive();
+            assert_prints(
+                "cli::verify_update::tests::simulated_host::a_verified_build_is_printed_as_text_and_json",
+                || {
+                    entry(args(verify(&archive, &linux_bundle(), "dev")), |input| {
+                        inert::check_simulated_host(input, host(497)).0
+                    })
+                },
+                exit::OK,
+                (
+                    &format!(
+                        "Verified: {} is a build of victorbonnet/enclos by dev.yml on refs/heads/main, sha256 {LINUX_SHA256}.\nNothing was stopped or installed. {INERT}\n",
+                        archive.display()
+                    ),
+                    "",
+                ),
+                &serde_json::json!({
+                    "schema_version": crate::cli::output::SCHEMA_VERSION,
+                    "verified": true,
+                    "applied": false,
+                    "sha256": LINUX_SHA256,
+                    "source": {
+                        "repository": "victorbonnet/enclos",
+                        "workflow": "dev.yml",
+                        "reference": "refs/heads/main",
+                    },
+                }),
             );
         }
 
