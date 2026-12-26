@@ -388,8 +388,9 @@ OpenClaw is not recorded.
 It also keeps any value you set, `true` included, through `agent add`, imports
 and upgrades. An upgrade runs `openclaw doctor --fix --non-interactive`, which
 may rewrite `openclaw.json`; a probe against OpenClaw 2026.12.4 confirmed that
-release kept `allowLegacyAuth: false` through the rewrite. Live verification of
-this behavior remains outstanding for OpenClaw 2026.12.8 and 2026.12.10.
+release kept `allowLegacyAuth: false` through the rewrite. This behavior remains
+unverified live for OpenClaw 2026.12.8, 2026.12.10, 2026.12.12, 2026.12.13 and
+the current tested release, 2026.12.21.
 An export never carries the `browser` section, and one whose shared settings
 do is refused as host-owned configuration. OpenClaw 2026.11.6
 documents `true` as its default for a migration window, to be set to `false`

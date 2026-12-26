@@ -126,6 +126,50 @@ requested release. For a manual SDK run against the retained minimum, set
 `ENCLOS_OPENCLAW_EXPECTED_VERSION=2026.11.5` and point
 `ENCLOS_OPENCLAW_PACKAGE` at that release. The override applies only to tests.
 
+### Historical OpenClaw 2026.12.13 checked-release record
+
+On 2026-12-17, `org-runtime-check openclaw latest --enclos <worktree>` passed
+against OpenClaw 2026.12.13 on Linux with enclos candidate
+`41221dd88f01f670654e6e76794426b29595b128`, the head of
+#555. Of 198 tests, 197
+passed, none failed and one Darwin-only launcher test was skipped: 149/149
+channel tests, 30 launcher tests and all 18 transfer tests passed. Local log:
+`~/org/runtimes/runs/openclaw-2026.12.13-41221dd88f01-20261217T063951Z/check.log`.
+Channel files changed after that candidate, so this result does not cover the
+current channel code.
+
+No scoped upstream comparison is recorded for 2026.12.13. Live VM installation,
+service behavior, plugin loading and approvals remain unverified for this
+release. Hosted CI and macOS results are separate from this Linux run.
+
+### Historical OpenClaw 2026.12.12 checked-release record
+
+On 2026-12-16, `org-runtime-check openclaw latest --enclos <worktree>` passed
+against OpenClaw 2026.12.12 on Linux with enclos candidate
+`b10f046db606b31d4c6aff4edd812dceaab9c2f7`. Of 198 tests, 197 passed, none
+failed and one Darwin-only launcher test was skipped: 149/149 channel tests, 30
+launcher tests and all 18 transfer tests passed. Local log:
+`~/org/runtimes/runs/openclaw-2026.12.12-b10f046db606-20261216T070645Z/check.log`.
+This checker run is not a live check.
+
+The upstream comparison recorded in
+#532 uses exact release tags:
+`v2026.12.10` (`8b0a634486928a2d88520cac13863a00286a8ef0`) to `v2026.12.12`
+(`6eeab6a9d44c6b6f671ac2514e32d4d0b3670ba2`). It reviewed plugin approval
+timeout and evidence handling, trusted plugin gateway request validation and
+completion ownership, channel lifecycle async-context binding, and CLI
+approval-display semantics. It is a targeted contract review, not an exhaustive
+audit of the tag range.
+
+A separate live check on 2026-12-16 ran OpenClaw 2026.12.12 in a disposable
+Ubuntu VM with enclos candidate `f4eceb632cff3db95604589e39e1f66599814f89`.
+After allowing `nodejs.org` and `registry.npmjs.org`, installation, Gateway
+start, stop and restart, and enclos plugin loading passed.
+A message sent through the app channel received a reply, but that reply was
+OpenClaw's "No model is configured" notice. A model-produced response and a
+native approval remain unverified for 2026.12.12. Neither run covered macOS;
+hosted CI results are separate.
+
 ### Historical OpenClaw 2026.12.10 checked-release record
 
 On 2026-12-12, `org-runtime-check openclaw latest --enclos <worktree>` passed
