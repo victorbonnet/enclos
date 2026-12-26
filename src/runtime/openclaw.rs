@@ -31,6 +31,8 @@ const LATEST_RELEASE: &str = "https://registry.npmjs.org/openclaw/latest";
 /// enclos release (ADR 0074, proposed): `TESTED_OPENCLAW`, which CI
 /// installs, among them.
 const CHECKED_RELEASES: &[&str] = &[
+    "2026.12.13",
+    "2026.12.21",
     "2026.11.5",
     "2026.11.10",
     "2026.11.12",
@@ -1169,6 +1171,17 @@ mod tests {
             .and_then(|rest| rest.strip_suffix("';"))
             .expect("channel.js names TESTED_OPENCLAW");
         assert!(CHECKED_RELEASES.contains(&tested), "{tested}");
+    }
+
+    #[test]
+    fn current_and_previous_openclaw_ci_releases_remain_checked() {
+        // Latest-release advisory lookup must still recognize retained prior
+        // checked releases as well as today's CI target.
+        for release in ["2026.12.13", "2026.12.21"] {
+            assert!(CHECKED_RELEASES.contains(&release), "{release}");
+        }
+        assert_eq!(CHECKED_RELEASES.first(), Some(&"2026.12.13"));
+        assert_eq!(CHECKED_RELEASES.get(1), Some(&"2026.12.21"));
     }
 
     /// The oldest OpenClaw the app channel's plugin loads in is a checked
