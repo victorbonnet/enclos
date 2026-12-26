@@ -376,7 +376,8 @@ mod tests {
     /// check: the coordinator's run logic, the real archive preflight and
     /// its real signature check on the retained genuine Linux Dev 498
     /// archive and bundle, and the fixed inert ports, with only the build
-    /// mark's number and the platform target simulated.
+    /// mark's number and the platform target simulated. Cases that need
+    /// other files make them in a temporary folder, and sign nothing.
     ///
     /// What this does not show: that a genuinely workflow-marked executable
     /// containing this entry passes, or that the production `verify-update`
@@ -670,7 +671,9 @@ mod tests {
         /// A Release offer is from another source than the Dev workflow
         /// that built this archive. The real preflight refuses it before
         /// any signature check: the archive's build mark names the Dev
-        /// track, which a Release offer never accepts.
+        /// track, which a Release offer never accepts. That comes before the
+        /// tag check, so the unsupported tag here is never looked at; see
+        /// [`an_unsupported_release_tag_is_refused_before_provenance_without_effect`].
         #[test]
         fn an_unsupported_source_is_refused_without_effect() {
             for (case, tag) in [
@@ -684,6 +687,43 @@ mod tests {
                 assert_coordinator_refused(&run, case, |refusal| {
                     *refusal == Refusal::MalformedArchive
                 });
+            }
+        }
+
+        /// The tag check on its own. The archive is synthetic and unsigned:
+        /// one gzip stream whose header names a Release build for the
+        /// simulated host, so the track and target match and the tag is
+        /// looked at. With the same archive, bundle and host, an unsupported
+        /// tag is refused as such, and a supported one gets past the tag
+        /// check to the provenance check, which refuses it: the genuine Dev
+        /// 498 bundle does not cover these bytes. No Release build is shown
+        /// to pass.
+        #[test]
+        fn an_unsupported_release_tag_is_refused_before_provenance_without_effect() {
+            use std::io::Write as _;
+
+            let host = host(497);
+            let mut gzip = flate2::GzBuilder::new()
+                .filename(format!(
+                    "enclos-v1-release-498-{}-{}.tar",
+                    "a".repeat(40),
+                    host.target
+                ))
+                .write(Vec::new(), flate2::Compression::default());
+            gzip.write_all(&[0; 1024]).expect("compress");
+            let dir = tempfile::tempdir().expect("temp dir");
+            let archive = dir.path().join("release.tar.gz");
+            std::fs::write(&archive, gzip.finish().expect("compress")).expect("write");
+
+            for (tag, expected) in [
+                ("latest", Refusal::UnsupportedArchive),
+                ("v0.7.0", Refusal::ProvenanceRejected),
+            ] {
+                let run = run_entry(
+                    verify_release(&archive, &linux_bundle(), tag, "release"),
+                    host,
+                );
+                assert_coordinator_refused(&run, tag, |refusal| *refusal == expected);
             }
         }
 
