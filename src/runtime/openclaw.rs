@@ -1162,6 +1162,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn current_and_previous_openclaw_ci_releases_remain_checked() {
+        let runtime = OpenClaw;
+        let advisory = |version: &str| {
+            crate::engine::releases::found(
+                crate::engine::releases::Lookup {
+                    at: 0,
+                    version: Some(version.into()),
+                    failed: None,
+                },
+                &runtime,
+            )
+        };
+        assert!(matches!(advisory("2026.12.13"), crate::engine::Fact::Known(ref r) if r.checked));
+        assert!(matches!(advisory("2026.12.21"), crate::engine::Fact::Known(ref r) if r.checked));
+        assert!(matches!(advisory("2026.12.20"), crate::engine::Fact::Known(ref r) if !r.checked));
+    }
+
+    #[test]
     fn the_checked_releases_include_the_openclaw_ci_installs() {
         let channel = include_str!("../../channels/openclaw/channel.js");
         let tested = channel
@@ -1170,17 +1188,6 @@ mod tests {
             .and_then(|rest| rest.strip_suffix("';"))
             .expect("channel.js names TESTED_OPENCLAW");
         assert!(CHECKED_RELEASES.contains(&tested), "{tested}");
-    }
-
-    #[test]
-    fn current_and_previous_openclaw_ci_releases_remain_checked() {
-        // Latest-release advisory lookup must still recognize retained prior
-        // checked releases as well as today's CI target.
-        for release in ["2026.12.13", "2026.12.21"] {
-            assert!(CHECKED_RELEASES.contains(&release), "{release}");
-        }
-        assert!(CHECKED_RELEASES.contains(&"2026.12.13"));
-        assert!(CHECKED_RELEASES.contains(&"2026.12.21"));
     }
 
     /// The oldest OpenClaw the app channel's plugin loads in is a checked
