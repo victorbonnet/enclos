@@ -136,10 +136,13 @@
 //! also when spelled with a trailing `/` or `.`, or a folder spelled
 //! ending in `..`; a lock file
 //! this attempt created whose mode then cannot be set (an injected `fchmod`
-//! failure, test builds only) is refused with the protected action not run.
-//! Not run: a real `fchmod` failure, a refusal at the later checks or `Busy`
-//! after this attempt created the file, a wrong owner (needs another user),
-//! power loss, a network file system, any service manager.
+//! failure, test builds only), or that is held by another acquisition before
+//! `flock` or removed before the final name check (test-build hooks only),
+//! is refused with creation provenance reported and the protected action not
+//! run, while the same refusals on a pre-existing file do not claim creation.
+//! Not run: a real `fchmod` failure, a `flock` OS error, a wrong owner
+//! (needs another user), power loss, a network file system, any service
+//! manager.
 //!
 //! ## Proposed, for the integrating slice
 //!
@@ -194,30 +197,49 @@ pub fn candidate_dir(data: &Path) -> PathBuf {
 
 /// Refusals report the protected operation did not run, except a refusal of
 /// the folder: that one happens before any lock file is opened or created and
-/// says nothing was done. One that comes after a lock file was opened or
-/// created does not promise that file is still in place: this implementation
-/// never writes, truncates, renames or removes a lock file it opened or
-/// created, but a later check can find another process removed or replaced
-/// the name.
+/// says nothing was done. When this exact acquisition created the lock file,
+/// a later refusal reports that fact (`created: true`); one that comes after
+/// a lock file was opened or created does not promise that file is still in
+/// place: this implementation never writes, truncates, renames or removes a
+/// lock file it opened or created, but a later check can find another process
+/// removed or replaced the name.
 #[derive(Debug, thiserror::Error)]
 pub enum WriterLockError {
     /// Held elsewhere, by another process or another acquisition in this
     /// one: the protected action did not run.
     #[error(
-        "the host-update writer lock {lock} is held, by another enclos process or by this one; the protected operation did not run (run the command again once it has ended)"
+        "the host-update writer lock {lock} {}is held, by another enclos process or by this one; the protected operation did not run (run the command again once it has ended)",
+        provenance(.created)
     )]
-    Busy { lock: PathBuf },
+    Busy { lock: PathBuf, created: bool },
     #[error("the host-update recovery folder {root} {why}; nothing was done")]
     Root { root: PathBuf, why: String },
-    #[error("the host-update writer lock {lock} {why}; the protected operation did not run")]
-    LockFile { lock: PathBuf, why: String },
     #[error(
-        "the host-update writer lock {lock} cannot be taken ({source}); the protected operation did not run"
+        "the host-update writer lock {lock} {}{why}; the protected operation did not run",
+        provenance(.created)
+    )]
+    LockFile {
+        lock: PathBuf,
+        created: bool,
+        why: String,
+    },
+    #[error(
+        "the host-update writer lock {lock} {}cannot be taken ({source}); the protected operation did not run",
+        provenance(.created)
     )]
     Lock {
         lock: PathBuf,
+        created: bool,
         source: std::io::Error,
     },
+}
+
+fn provenance(created: &bool) -> &'static str {
+    if *created {
+        "was newly created by this attempt, but "
+    } else {
+        ""
+    }
 }
 
 /// The writer lock, held until dropped or the process ends. Dropping it
@@ -235,20 +257,39 @@ impl WriterGuard {
     pub fn acquire(root: &Path) -> Result<WriterGuard, WriterLockError> {
         let lock = root.join(LOCK_FILE);
         let dir = open_root(root)?;
+        let OpenedLock { file, created } =
+            open_lock(&dir).map_err(|(created, why)| WriterLockError::LockFile {
+                lock: lock.clone(),
+                created,
+                why,
+            })?;
         let refused = |why: String| WriterLockError::LockFile {
             lock: lock.clone(),
+            created,
             why,
         };
-        let file = LockedFile::new(open_lock(&dir).map_err(&refused)?);
+        let file = LockedFile::new(file);
         let opened = check_file(&file).map_err(&refused)?;
+        #[cfg(test)]
+        tests::run_before_try_lock(&lock);
         match file.try_lock() {
             Ok(()) => {}
-            Err(TryLockError::WouldBlock) => return Err(WriterLockError::Busy { lock }),
-            Err(TryLockError::Error(source)) => return Err(WriterLockError::Lock { lock, source }),
+            Err(TryLockError::WouldBlock) => {
+                return Err(WriterLockError::Busy { lock, created });
+            }
+            Err(TryLockError::Error(source)) => {
+                return Err(WriterLockError::Lock {
+                    lock,
+                    created,
+                    source,
+                });
+            }
         }
         // Locked: the folder must still name this file, else what is locked
         // is one no other process opens. Dropping `file` unlocks it, then
         // closes it.
+        #[cfg(test)]
+        tests::run_before_check_named(&lock);
         check_named(&dir, &opened).map_err(&refused)?;
         Ok(WriterGuard { lock, _file: file })
     }
@@ -306,15 +347,25 @@ fn open_root(root: &Path) -> Result<OwnedFd, WriterLockError> {
     Ok(dir)
 }
 
+struct OpenedLock {
+    file: File,
+    created: bool,
+}
+
 /// The lock file, opened read-only; created, mode 0600, only when missing.
-fn open_lock(dir: &OwnedFd) -> Result<File, String> {
+fn open_lock(dir: &OwnedFd) -> Result<OpenedLock, (bool, String)> {
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
     let opened = |e: Errno| match e {
-        Errno::LOOP => "is a symbolic link".to_owned(),
-        e => format!("cannot be opened ({e})"),
+        Errno::LOOP => (false, "is a symbolic link".to_owned()),
+        e => (false, format!("cannot be opened ({e})")),
     };
     match rustix::fs::openat(dir, LOCK_FILE, flags, Mode::empty()) {
-        Ok(fd) => return Ok(File::from(fd)),
+        Ok(fd) => {
+            return Ok(OpenedLock {
+                file: File::from(fd),
+                created: false,
+            });
+        }
         Err(Errno::NOENT) => {}
         Err(e) => return Err(opened(e)),
     }
@@ -323,16 +374,20 @@ fn open_lock(dir: &OwnedFd) -> Result<File, String> {
         Ok(fd) => {
             // Created here: the mode is set past the umask. An existing
             // file is never changed.
-            set_private(&fd).map_err(|e| {
-                format!("was newly created by this attempt, but its mode cannot be set ({e})")
-            })?;
-            Ok(File::from(fd))
+            set_private(&fd).map_err(|e| (true, format!("its mode cannot be set ({e})")))?;
+            Ok(OpenedLock {
+                file: File::from(fd),
+                created: true,
+            })
         }
         // Made meanwhile by another process, or a link: opened as found.
         Err(Errno::EXIST) => rustix::fs::openat(dir, LOCK_FILE, flags, Mode::empty())
-            .map(File::from)
+            .map(|fd| OpenedLock {
+                file: File::from(fd),
+                created: false,
+            })
             .map_err(opened),
-        Err(e) => Err(format!("cannot be created ({e})")),
+        Err(e) => Err((false, format!("cannot be created ({e})"))),
     }
 }
 
