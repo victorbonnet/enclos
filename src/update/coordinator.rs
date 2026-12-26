@@ -59,7 +59,8 @@
 //! - **No install while a unit runs**: a unit can run while the record lists
 //!   it as stopped: its recorded stop failed or the process died before
 //!   that stop ran,
-//!   or a restore's save and the stop that follows both failed, or the
+//!   or a restore's save after a restart failed (the restarted unit is left
+//!   running, whichever record the journal holds), or the
 //!   process died between a restore's restart and its save. A run that still
 //!   has to install therefore stops every unit of
 //!   the request before installing, whatever the record says, so a
@@ -377,10 +378,16 @@ pub trait Installer {
 
 /// Persists the coordinator's progress record across interruptions.
 ///
-/// `save` returns only once the record is durable (written, flushed,
+/// `save` returns `Ok` only once the record is durable (written, flushed,
 /// atomically replacing the previous one, and its folder synced), because a
 /// resumed run depends on finding the record saved before each effect.
 /// `load` returns the last record saved, and `clear` removes it.
+///
+/// An error from `save` does not say that the previous record remains: a
+/// save can fail after the new record replaced it (for example when the
+/// folder sync fails), so a later `load` may return either record, and after
+/// a crash either may be the one found. The coordinator therefore only acts
+/// on a failed save in ways that are safe with either record.
 pub trait Journal {
     fn load(&self) -> Result<Option<Record>, PortError>;
     fn save(&self, record: &Record) -> Result<(), PortError>;
@@ -592,13 +599,19 @@ pub fn run(request: &UpdateRequest, ports: ProductionPorts<'_>) -> Outcome {
 /// Otherwise, each restarted unit is removed from the record's `stopped`
 /// list and the record is saved before the next restart, so an interruption leaves a
 /// record that lists exactly the units still stopped. A failed restart is an
-/// interruption at that step. When that save fails, the unit just restarted
-/// is stopped again so the host matches the durable record, and the run is
-/// an interruption at that step. Nothing is installed on these paths.
+/// interruption at that step. When that save fails, the run is an
+/// interruption at that step and the unit just restarted is left running:
+/// the save may have failed before or after the new record replaced the
+/// previous one (see [`Journal::save`]), so the journal may hold either, and
+/// a running unit is safe with both. It is never stopped again, which could
+/// leave it stopped under a record that omits it. Nothing is installed on
+/// these paths.
 ///
-/// If that stop fails too, or the process dies between a restart and its
-/// save, a unit runs that the durable record lists as stopped. That is safe
-/// only because [`run_on`] stops every unit again before it installs.
+/// After such a failed save, or when the process dies between a restart and
+/// its save, a unit may run that the journal lists as stopped. That is safe
+/// only because a refused resume restarts it again ([`Services::restart`]
+/// allows a running unit) and [`run_on`] stops every unit again before it
+/// installs.
 fn restore_after_refusal(
     existing: Option<&Record>,
     request: &UpdateRequest,
@@ -654,18 +667,18 @@ fn restore_after_refusal(
         // even one the journal already lists as stopped.
         record.stopped.remove(0);
         if let Err(err) = ports.journal.save(&record) {
-            // The durable record still lists this unit as stopped, so put the
-            // host back in that state rather than leave it running.
-            let error = match ports.services.stop(&unit) {
-                Ok(()) => err.what,
-                Err(stop_err) => format!(
-                    "{}; stopping {label} again to match the update journal also failed: {}",
-                    err.what, stop_err.what
-                ),
-            };
+            // A failed save does not say which record the journal now holds:
+            // it may have failed before replacing the previous record (which
+            // lists this unit) or after (a failed folder sync, and the new
+            // record omits it). The unit is left running, which is safe with
+            // either: a listed unit may run (see `Record::stopped`), and a
+            // record that omits a running unit is accurate. Stopping it again
+            // would leave a unit stopped that the visible record may omit, so
+            // a later refused resume would drop that record and never restart
+            // it. The units after this one are still listed in both records.
             return Outcome::Interrupted {
                 step: Step::Restart,
-                error,
+                error: format!("{}; {label} was restarted and is left running", err.what),
             };
         }
     }
@@ -2651,11 +2664,14 @@ mod tests {
         world
     }
 
-    /// When the record without a restarted unit cannot be saved, the durable
-    /// record still says that unit is stopped, so the unit is stopped again
-    /// rather than left running.
+    /// When the record without a restarted unit cannot be saved, the unit
+    /// is left running and never stopped again: a failed save may already
+    /// have replaced the record (see `Journal::save`), and a running unit is
+    /// safe under either record. Here the journal keeps the previous record,
+    /// which still lists the unit; the next refused resume restarts it again
+    /// and finishes.
     #[test]
-    fn a_failed_recovery_journal_save_stops_the_unit_again() {
+    fn a_failed_recovery_journal_save_leaves_the_restarted_unit_running() {
         let request = offered_request(Offered::Dev, &recorded().archive);
         let world = recorded_install(&request);
         let journal_before = world.borrow().journal.clone();
@@ -2665,41 +2681,77 @@ mod tests {
         let refusing =
             ProductionVerifier::with(marked(Track::Dev), Offered::Dev, refuse_provenance);
         let second = run_production(&request, &world, &refusing);
+        let first = request.units[0].as_str();
         assert!(
             matches!(
-                second,
+                &second,
+                Outcome::Interrupted {
+                    step: Step::Restart,
+                    error,
+                } if error.contains(&format!("{first} was restarted and is left running"))
+            ),
+            "got {second:?}"
+        );
+
+        {
+            let w = world.borrow();
+            assert_eq!(w.journal, journal_before, "the journal is unchanged");
+            let record = w.journal.as_ref().expect("the journal is kept");
+            assert!(record.stopped.iter().any(|unit| unit == first));
+            assert!(w.running.contains(first), "the restarted unit runs");
+            assert!(
+                !w.running.contains(request.units[1].as_str()),
+                "the unit not yet restarted is still stopped, and still listed"
+            );
+            assert_eq!(
+                &w.calls[calls_before..],
+                [
+                    "journal:load".to_owned(),
+                    "verify".to_owned(),
+                    format!("restart:{first}"),
+                    "journal:save".to_owned(),
+                ],
+                "no compensating stop"
+            );
+            assert_eq!(w.install_attempts, 0, "no install");
+            assert!(w.installed_bytes.is_none());
+        }
+
+        // The same failure again: the unit is restarted again (harmless on a
+        // running unit) and still not stopped.
+        let calls_before = world.borrow().calls.len();
+        let third = run_production(&request, &world, &refusing);
+        assert!(
+            matches!(
+                third,
                 Outcome::Interrupted {
                     step: Step::Restart,
                     ..
                 }
             ),
-            "got {second:?}"
+            "got {third:?}"
         );
+        {
+            let w = world.borrow();
+            assert!(w.running.contains(first));
+            assert!(
+                !w.calls[calls_before..]
+                    .iter()
+                    .any(|call| call.starts_with("stop:")),
+                "{:?}",
+                w.calls
+            );
+        }
 
+        // Once saves work, the refused resume restarts every listed unit and
+        // finishes the recorded install.
+        world.borrow_mut().fail_journal_save = false;
+        let fourth = run_production(&request, &world, &refusing);
+        assert_eq!(fourth, Outcome::Updated);
         let w = world.borrow();
-        let first = request.units[0].as_str();
-        assert_eq!(w.journal, journal_before, "the durable record is unchanged");
-        let record = w.journal.as_ref().expect("the journal is kept");
-        assert!(record.stopped.iter().any(|unit| unit == first));
-        assert!(
-            request
-                .units
-                .iter()
-                .all(|unit| !w.running.contains(unit.as_str())),
-            "no unit runs while the durable record says it is stopped"
-        );
-        assert_eq!(
-            &w.calls[calls_before..],
-            [
-                "journal:load".to_owned(),
-                "verify".to_owned(),
-                format!("restart:{first}"),
-                "journal:save".to_owned(),
-                format!("stop:{first}"),
-            ]
-        );
+        assert!(all_running(&w, &request.units));
+        assert!(w.journal.is_none());
         assert_eq!(w.install_attempts, 0, "no install");
-        assert!(w.installed_bytes.is_none());
     }
 
     /// Resumes `request` with a working verifier over a journal that lists
@@ -2763,9 +2815,9 @@ mod tests {
         assert!(all_running(&w, &request.units));
     }
 
-    /// A refused resume whose journal save fails and whose compensating stop
-    /// fails too leaves the first unit running while the durable record lists
-    /// it as stopped. The next valid resume must stop it before installing.
+    /// A refused resume whose journal save fails leaves the first unit
+    /// running while the journal still lists it as stopped. The next valid
+    /// resume must stop it before installing.
     ///
     /// The record lists only the first unit (the save listing the second
     /// failed), so the restore takes the path that saves after each restart:
@@ -2790,22 +2842,27 @@ mod tests {
             Some(vec![request.units[0].as_str().to_owned()])
         );
         world.borrow_mut().fail_journal_save = true;
-        world.borrow_mut().abort = Some("stop:first");
 
         let refusing =
             ProductionVerifier::with(marked(Track::Dev), Offered::Dev, refuse_provenance);
+        let calls_before = world.borrow().calls.len();
         let second = run_production(&request, &world, &refusing);
         assert!(
             matches!(
                 &second,
                 Outcome::Interrupted { step: Step::Restart, error }
-                    if error.contains("also failed")
+                    if error.contains("is left running")
             ),
             "got {second:?}"
         );
+        assert!(
+            !world.borrow().calls[calls_before..]
+                .iter()
+                .any(|call| call.starts_with("stop:")),
+            "the restore stops nothing"
+        );
 
         world.borrow_mut().fail_journal_save = false;
-        world.borrow_mut().abort = None;
         // The second unit's stop, the install mark, and the install.
         assert_a_valid_resume_stops_the_running_unit_before_installing(&request, &world, 3);
     }

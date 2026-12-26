@@ -264,10 +264,12 @@ impl Envelope {
 /// is no longer the one in place is refused rather than obeyed.
 ///
 /// A save writes the record to [`TEMP_FILE`] with `O_EXCL`, syncs it,
-/// renames it over [`JOURNAL_FILE`] and syncs the folder, and returns only
-/// then: the file is the old record or the new one, never a mixture, and a
-/// record the coordinator saved before an effect is the one a resumed run
-/// loads. A refused load leaves the file exactly as it was.
+/// renames it over [`JOURNAL_FILE`] and syncs the folder, and returns `Ok`
+/// only then: the file is the old record or the new one, never a mixture, and
+/// a record the coordinator saved before an effect is the one a resumed run
+/// loads. A save that fails after the rename may leave either record as the
+/// one found later (see [`JournalFile::save`]). A refused load leaves the
+/// file exactly as it was.
 ///
 /// A file holds at most [`MAX_JOURNAL_BYTES`]. A save refuses, before it
 /// touches the folder, a record it could not load back and a record whose
@@ -619,10 +621,20 @@ impl Journal for JournalFile {
         Ok(Some(record))
     }
 
-    /// Returns only once `record` is durable: written to [`TEMP_FILE`] and
-    /// synced, renamed over [`JOURNAL_FILE`], and the folder synced. On an
-    /// error the staged file is removed while it is still the one written,
-    /// and the previous record stays as it was.
+    /// Returns `Ok` only once `record` is durable: written to [`TEMP_FILE`]
+    /// and synced, renamed over [`JOURNAL_FILE`], and the folder synced.
+    ///
+    /// An error does not always leave the previous record in place:
+    ///
+    /// - Before the rename (staging, writing, syncing the staged file, or
+    ///   the rename itself), [`JOURNAL_FILE`] is still the previous record.
+    ///   The staged file is removed while it is still the one written (one
+    ///   that cannot be looked at is left, and no load reads it).
+    /// - After the rename, when the folder sync fails, [`JOURNAL_FILE`]
+    ///   already holds the new record and a load in this state returns it,
+    ///   but the rename is not known to be durable: after a crash either the
+    ///   previous or the new record may be found. The caller must treat
+    ///   either as possible.
     ///
     /// Before it touches the folder, the save refuses a record the journal
     /// could not load back (see [`JournalFile::admit`]), or one whose update
@@ -2634,6 +2646,248 @@ mod tests {
             })
         );
         assert_eq!(std::fs::read(&binary).expect("read"), b"enclos 0.7.0");
+    }
+
+    /// Whether `outcome` is an interruption of a restore whose save failed
+    /// with an error containing `error`, the restarted unit left running.
+    fn restore_save_failed(outcome: &Outcome, error: &str) -> bool {
+        matches!(
+            outcome,
+            Outcome::Interrupted { step: Step::Restart, error: got }
+                if got.contains(error) && got.contains("is left running")
+        )
+    }
+
+    /// A refused resume restarts the one unit its record lists and saves
+    /// the record without it; that save fails after the rename, at the
+    /// folder sync. In this fixture the journal then holds the new record,
+    /// and the unit is started and never stopped again. The next refused
+    /// resume, with the failure still injected, has nothing left to restart
+    /// and clears the record.
+    #[test]
+    fn a_restore_whose_save_fails_after_the_rename_leaves_the_unit_running() {
+        let scratch = Scratch::new("restore-sync");
+        let folder = scratch.join("journal");
+        let binary = scratch.binary(b"enclos 0.6.0");
+        let installer = BinaryInstaller::new(binary.clone()).expect("installer");
+        let refusing = RefusingVerifier(Refusal::NotNewer);
+        let mut failing = JournalFile::open(&folder, binary.clone()).expect("open");
+        plant(&folder, &legacy_bytes(&folder, &binary, &record(1, false)));
+        failing.fail_saves_at(HALT_BEFORE_FOLDER_SYNC, |record| record.stopped.is_empty());
+        let units = FakeUnits::default();
+        let outcome = run_once(&failing, &installer, &refusing, &units);
+        assert!(
+            restore_save_failed(&outcome, "cannot be synced"),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            calls(&units),
+            strings(&START_BOTH[..1]),
+            "started, and not stopped again"
+        );
+        assert_eq!(
+            failing.load().expect("load"),
+            Some(record(0, false)),
+            "the new record, which omits the running unit"
+        );
+
+        let units = FakeUnits::default();
+        assert_eq!(
+            run_once(&failing, &installer, &refusing, &units),
+            Outcome::Refused(Refusal::NotNewer)
+        );
+        assert!(calls(&units).is_empty(), "nothing is stopped or started");
+        assert!(entries(&folder).is_empty(), "the record is cleared");
+        assert_eq!(std::fs::read(&binary).expect("read"), b"enclos 0.6.0");
+    }
+
+    /// The same restore over a record of a completed install that lists
+    /// both units, with every save failing at the folder sync. Each refused
+    /// resume restarts the first unit the visible record lists, and the
+    /// renamed record omits it while still listing the unit after it and
+    /// still saying the install completed. No unit is stopped, and the run
+    /// that finds nothing left to restart finishes the recorded install.
+    #[test]
+    fn repeated_restore_saves_failing_after_the_rename_restart_each_unit_once() {
+        let scratch = Scratch::new("restore-sync-repeated");
+        let folder = scratch.join("journal");
+        let binary = scratch.binary(b"enclos 0.6.0");
+        let installer = BinaryInstaller::new(binary.clone()).expect("installer");
+        let refusing = RefusingVerifier(Refusal::NotNewer);
+        let mut failing = JournalFile::open(&folder, binary.clone()).expect("open");
+        plant(&folder, &legacy_bytes(&folder, &binary, &record(2, true)));
+        failing.fail_saves_at(HALT_BEFORE_FOLDER_SYNC, |_| true);
+
+        let units = FakeUnits::default();
+        let outcome = run_once(&failing, &installer, &refusing, &units);
+        assert!(
+            restore_save_failed(&outcome, "cannot be synced"),
+            "{outcome:?}"
+        );
+        assert_eq!(calls(&units), strings(&START_BOTH[..1]));
+        assert_eq!(
+            failing.load().expect("load"),
+            Some(Record {
+                stopped: names()[1..].to_vec(),
+                ..record(2, true)
+            }),
+            "the unit not yet restarted is still listed, and the install still recorded"
+        );
+
+        let units = FakeUnits::default();
+        let outcome = run_once(&failing, &installer, &refusing, &units);
+        assert!(
+            restore_save_failed(&outcome, "cannot be synced"),
+            "{outcome:?}"
+        );
+        assert_eq!(calls(&units), strings(&START_BOTH[1..]));
+        assert_eq!(failing.load().expect("load"), Some(record(0, true)));
+
+        let units = FakeUnits::default();
+        assert_eq!(
+            run_once(&failing, &installer, &refusing, &units),
+            Outcome::Updated
+        );
+        assert!(calls(&units).is_empty());
+        assert!(entries(&folder).is_empty());
+    }
+
+    /// The restore's save fails at the rename, every time: the journal
+    /// keeps the previous record, which lists the restarted unit, and the
+    /// unit is not stopped again. A retry restarts it again, which a
+    /// restart allows on a running unit; once a save works, the refused
+    /// resume restarts it once more and clears the record.
+    #[test]
+    fn a_restore_whose_save_fails_before_the_rename_leaves_the_unit_running() {
+        let scratch = Scratch::new("restore-rename");
+        let folder = scratch.join("journal");
+        let binary = scratch.binary(b"enclos 0.6.0");
+        let installer = BinaryInstaller::new(binary.clone()).expect("installer");
+        let refusing = RefusingVerifier(Refusal::NotNewer);
+        let mut failing = JournalFile::open(&folder, binary.clone()).expect("open");
+        let planted = legacy_bytes(&folder, &binary, &record(1, false));
+        plant(&folder, &planted);
+        failing.fail_saves_at(HALT_BEFORE_RENAME, |record| record.stopped.is_empty());
+        for attempt in ["first", "second"] {
+            let units = FakeUnits::default();
+            let outcome = run_once(&failing, &installer, &refusing, &units);
+            assert!(
+                restore_save_failed(&outcome, "cannot replace"),
+                "{attempt}: {outcome:?}"
+            );
+            assert_eq!(calls(&units), strings(&START_BOTH[..1]), "{attempt}");
+            assert_eq!(
+                std::fs::read(folder.join(JOURNAL_FILE)).expect("read"),
+                planted,
+                "{attempt}: the previous record, which lists the running unit"
+            );
+            assert_eq!(
+                entries(&folder),
+                BTreeSet::from([JOURNAL_FILE.to_owned()]),
+                "{attempt}"
+            );
+        }
+        drop(failing);
+
+        let journal = JournalFile::open(&folder, binary.clone()).expect("open");
+        let units = FakeUnits::default();
+        assert_eq!(
+            run_once(&journal, &installer, &refusing, &units),
+            Outcome::Refused(Refusal::NotNewer)
+        );
+        assert_eq!(calls(&units), strings(&START_BOTH[..1]));
+        assert!(entries(&folder).is_empty());
+        assert_eq!(std::fs::read(&binary).expect("read"), b"enclos 0.6.0");
+    }
+
+    /// A restore is interrupted in its save, as a killed process would be
+    /// (no cleanup), before or after the rename. A fresh journal then loads
+    /// the previous record (which lists the restarted unit) or the new one
+    /// (which omits it). The fake units saw the start and no stop, and a
+    /// refused resume over either record ends with nothing listed and the
+    /// record cleared.
+    #[test]
+    fn a_restore_interrupted_in_its_save_resumes_from_either_record() {
+        for (step, found, restarted) in [
+            (HALT_BEFORE_RENAME, record(1, false), &START_BOTH[..1]),
+            (HALT_BEFORE_FOLDER_SYNC, record(0, false), &[][..]),
+        ] {
+            let scratch = Scratch::new("restore-halt");
+            let folder = scratch.join("journal");
+            let binary = scratch.binary(b"enclos 0.6.0");
+            let installer = BinaryInstaller::new(binary.clone()).expect("installer");
+            let refusing = RefusingVerifier(Refusal::NotNewer);
+            let mut halting = JournalFile::open(&folder, binary.clone()).expect("open");
+            plant(&folder, &legacy_bytes(&folder, &binary, &record(1, false)));
+            halting.halt_at(step);
+            let units = FakeUnits::default();
+            let outcome = run_once(&halting, &installer, &refusing, &units);
+            assert!(
+                restore_save_failed(&outcome, "halted"),
+                "{step}: {outcome:?}"
+            );
+            assert_eq!(calls(&units), strings(&START_BOTH[..1]), "{step}");
+            drop(halting);
+
+            let journal = JournalFile::open(&folder, binary.clone()).expect("open");
+            assert_eq!(journal.load().expect("load"), Some(found), "{step}");
+            let units = FakeUnits::default();
+            assert_eq!(
+                run_once(&journal, &installer, &refusing, &units),
+                Outcome::Refused(Refusal::NotNewer),
+                "{step}"
+            );
+            assert_eq!(calls(&units), strings(restarted), "{step}");
+            assert!(entries(&folder).is_empty(), "{step}");
+        }
+    }
+
+    /// A refused resume over an unconfirmed install saves nothing, so a
+    /// journal whose every save would fail, before or after the rename,
+    /// changes nothing: both units are restarted, and the same file (same
+    /// inode, same bytes) still holds the record of the install.
+    #[test]
+    fn an_unconfirmed_install_is_kept_when_every_save_would_fail() {
+        for step in [HALT_BEFORE_RENAME, HALT_BEFORE_FOLDER_SYNC] {
+            let scratch = Scratch::new("unconfirmed-failing");
+            let folder = scratch.join("journal");
+            let binary = scratch.binary(b"enclos 0.6.0");
+            let installer = BinaryInstaller::new(binary.clone()).expect("installer");
+            let mut failing = JournalFile::open(&folder, binary.clone()).expect("open");
+            let planted = legacy_bytes(&folder, &binary, &record(2, false));
+            plant(&folder, &planted);
+            let inode = std::fs::metadata(folder.join(JOURNAL_FILE))
+                .expect("journal")
+                .ino();
+            failing.fail_saves_at(step, |_| true);
+            let units = FakeUnits::default();
+            assert_eq!(
+                run_once(
+                    &failing,
+                    &installer,
+                    &RefusingVerifier(Refusal::NotNewer),
+                    &units
+                ),
+                Outcome::InstallUnconfirmed(Refusal::NotNewer),
+                "{step}"
+            );
+            assert_eq!(calls(&units), strings(&START_BOTH), "{step}");
+            let path = folder.join(JOURNAL_FILE);
+            assert_eq!(std::fs::read(&path).expect("read"), planted, "{step}");
+            assert_eq!(
+                std::fs::metadata(&path).expect("journal").ino(),
+                inode,
+                "{step}: no save replaced the file"
+            );
+            assert_eq!(
+                failing.load().expect("load"),
+                Some(Record {
+                    installing: true,
+                    ..record(2, false)
+                }),
+                "{step}"
+            );
+        }
     }
 
     /// `record` with its reference padded so that the largest record of
