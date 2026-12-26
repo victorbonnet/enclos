@@ -1171,6 +1171,14 @@ mod tests {
         assert!(CHECKED_RELEASES.contains(&tested), "{tested}");
     }
 
+    /// The oldest OpenClaw the app channel's plugin loads in is a checked
+    /// release too (#650).
+    #[test]
+    fn the_checked_releases_include_the_plugins_minimum_openclaw() {
+        let minimum = minimum_openclaw().expect("channel.js names MINIMUM_OPENCLAW");
+        assert!(CHECKED_RELEASES.contains(&minimum), "{minimum}");
+    }
+
     #[test]
     fn the_latest_release_and_the_installed_version_are_read() {
         let latest = OpenClaw.release_version(r#"{"name": "openclaw", "version": "2026.11.5"}"#);
