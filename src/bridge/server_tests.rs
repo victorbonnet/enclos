@@ -1742,6 +1742,11 @@ fn diagnostic_probe_requests_are_matched_against_one_read_of_the_log() {
         vec![denied("10.0.0.1", Reason::PrivateAddress)],
     );
     assert!(!approvals::only_probe_events(&a, &both));
+    // A run after the request, whose own refusal the log no longer holds.
+    let mut later = probe_only.clone();
+    later.0[0].first = jiff::Timestamp::from_second(a.time + 1).unwrap();
+    later.0[0].last = later.0[0].first;
+    assert!(!approvals::only_probe_events(&a, &later));
     // Another destination, or an agent's explicit request, is not the probe's.
     assert!(!approvals::only_probe_events(
         &a,
