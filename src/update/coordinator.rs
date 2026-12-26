@@ -10,9 +10,11 @@
 //!   `crate::build::archive::preflight`. Its policy comes from this module's
 //!   constants and the [`Offered`] discovery named; it installs only the
 //!   `enclos` member an accepted preflight decoded from the exact archive
-//!   bytes it checked. [`run`] still has no production caller. The production
-//!   journal, installer and services adapters now exist in [`adapters`], and
-//!   are still reached by no caller.
+//!   bytes it checked. [`run`]'s only production caller is [`inert::check`]
+//!   (the hidden `enclos verify-update`), which runs it with ports that
+//!   refuse every effect: it verifies, and cannot apply an update. The
+//!   production journal, installer and services adapters exist in
+//!   [`adapters`], and are still reached by no caller.
 //! - **Linux only**: macOS is refused immediately before any journal read,
 //!   verification, or host mutation.
 //! - **Scoped journal**: [`Record`] is this coordinator's own durable
@@ -103,8 +105,9 @@
 //!
 //! The selection only narrows what is taken. It does not authorize an
 //! install or authenticate a candidate, which stays the preflight's job.
-//! No production caller supplies one and no selection is persisted yet;
-//! [`SelectedTrack`] says what the integration that does must guarantee.
+//! Only [`inert::check`], which applies nothing, supplies one, from its
+//! command line, and no selection is persisted yet; [`SelectedTrack`] says
+//! what an integration that applies updates must guarantee.
 //! The tests pass fixture selections, which stand for no stored state.
 //!
 //! A refused selection on a resume goes through the same recovery as any
@@ -129,6 +132,7 @@ use crate::layout::Os;
 use crate::service::ServiceLabel;
 
 pub mod adapters;
+pub mod inert;
 
 /// The repository both tracks are published from. It must stay equal to
 /// `build::archive`'s constant; the preflight enforces its own pinned copy of
@@ -185,8 +189,9 @@ impl Offered {
 ///
 /// A value of this type is not authority. It neither authorizes an install
 /// nor says anything about a candidate's provenance; it only lets
-/// [`ProductionVerifier`] refuse an offer on another track. No production
-/// caller supplies one yet, and no selection is persisted. A future caller
+/// [`ProductionVerifier`] refuse an offer on another track. Only
+/// [`inert::check`], which applies nothing, supplies one, from its command
+/// line, and no selection is persisted. A future caller that applies updates
 /// must source the current selection from host-owned authoritative state and
 /// synchronize selection changes with a fresh update's stop/install interval.
 /// Recovery must continue to follow its journaled request and conservative
@@ -628,8 +633,9 @@ pub struct ProductionPorts<'a> {
     pub journal: &'a dyn Journal,
 }
 
-/// The single host-update entry point. Linux only. Unwired at this base:
-/// no production caller exists yet.
+/// The single host-update entry point. Linux only. Its only production
+/// caller is [`inert::check`], with inert ports: no caller passes live
+/// ones yet.
 ///
 /// `selected` is the host's current update track, supplied apart from
 /// `request.offer`. An offer on another track is refused before the
