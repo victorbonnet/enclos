@@ -405,6 +405,41 @@ fn a_failed_record_save_ends_on_one_complete_build() {
 }
 
 #[test]
+fn a_failed_record_removal_is_incomplete_with_nothing_left_to_recover() {
+    for (end, build) in [(Phase::Updated, NEW), (Phase::Restored, OLD)] {
+        let lab = Lab::new();
+        FAIL.set(Some((Fault::RemoveSync, end)));
+        let outcome = lab.update(NEW, || match end {
+            Phase::Updated => Ok(()),
+            _ => failed("the migration failed"),
+        });
+        assert_eq!(FAIL.get(), None, "the failure was reached");
+        let HostOutcome::Incomplete { error, .. } = &outcome else {
+            panic!("{outcome:?}");
+        };
+        assert!(error.contains("RemoveSync"), "{error}");
+        // The record and copies are gone, so no recovery can confirm the end.
+        assert_eq!(lab.phase(), None);
+        assert_eq!(lab.binary(), build);
+        lab.assert_settled();
+        assert_eq!(lab.recover(), HostOutcome::NothingToRecover);
+    }
+}
+
+#[test]
+fn a_journal_that_cannot_be_looked_for_is_not_absent() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(present(dir.path(), ACTIVE), Ok(false));
+    let file = dir.path().join(ACTIVE);
+    std::fs::write(&file, "journal").unwrap();
+    assert_eq!(present(dir.path(), ACTIVE), Ok(true));
+    // Looking inside a file fails, and not because nothing is found.
+    let error = present(&file, ACTIVE).unwrap_err();
+    assert!(error.what.contains("cannot look for"), "{}", error.what);
+    assert!(journaled(&file).is_err());
+}
+
+#[test]
 fn a_record_that_cannot_be_confirmed_answers_closed() {
     let lab = Lab::new();
     lab.services.refuse.replace(Some("home.proxy".to_owned()));
@@ -592,6 +627,6 @@ fn the_record_answers_closed_or_open_by_phase() {
     }
     std::fs::write(root.join("host-update-attempt.json"), "torn").unwrap();
     assert!(closed(dir.path()).is_some());
-    file.remove().unwrap();
+    file.remove(Phase::Restored).unwrap();
     assert_eq!(closed(dir.path()), None);
 }

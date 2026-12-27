@@ -111,8 +111,9 @@ enum HostOutcome {
     /// The update ended for `cause`; the old build is in place with its
     /// databases, and each service that ran was started again.
     Restored { cause: String },
-    /// Neither end was reached. The attempt's record and copies are kept:
-    /// [`HostUpdate::recover`] goes on from them.
+    /// That the attempt ended and was cleaned up cannot be confirmed. Its
+    /// record, its copies or both may already be gone, so what
+    /// [`HostUpdate::recover`] can do depends on whatever state remains.
     Incomplete { cause: String, error: String },
     /// No attempt is recorded.
     NothingToRecover,
@@ -134,16 +135,19 @@ fn not_ready(e: PortError) -> HostRefusal {
     HostRefusal::NotReady(e.what)
 }
 
+/// Whether `name` is in `root`. Only a file that is not found is absent: any
+/// other error is returned.
+fn present(root: &Path, name: &str) -> Result<bool, PortError> {
+    match root.join(name).symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(refuse(format!("cannot look for {name}: {e}"))),
+    }
+}
+
 /// Whether an update or a restore journal is there.
 fn journaled(root: &Path) -> Result<bool, PortError> {
-    for name in [JOURNAL_FILE, ACTIVE] {
-        match root.join(name).symlink_metadata() {
-            Ok(_) => return Ok(true),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(refuse(format!("cannot look for {name}: {e}"))),
-        }
-    }
-    Ok(false)
+    Ok(present(root, JOURNAL_FILE)? || present(root, ACTIVE)?)
 }
 
 impl HostUpdate<'_> {
@@ -467,11 +471,11 @@ impl HostUpdate<'_> {
 
         // The attempt ended: clear what it left, its record last.
         JournalFile::open(root, self.binary.to_owned())?.clear()?;
-        if root.join(ACTIVE).symlink_metadata().is_ok() {
+        if present(root, ACTIVE)? {
             journal.rotate()?;
         }
         files.remove_copies()?;
-        attempts.remove()?;
+        attempts.remove(end)?;
         Ok(end)
     }
 }

@@ -232,9 +232,11 @@ impl AttemptFile {
         sync_folder(&self.dir, Fault::SaveSync, attempt.phase)
     }
 
-    pub fn remove(&self) -> Result<(), PortError> {
+    /// Removes the record of an attempt that ended in `end`. After an error
+    /// the record may be gone or still there.
+    pub fn remove(&self, end: Phase) -> Result<(), PortError> {
         match rustix::fs::unlinkat(&self.dir, FILE, AtFlags::empty()) {
-            Ok(()) | Err(Errno::NOENT) => self.dir.sync_all().map_err(io),
+            Ok(()) | Err(Errno::NOENT) => sync_folder(&self.dir, Fault::RemoveSync, end),
             Err(e) => Err(io(e)),
         }
     }
@@ -268,12 +270,14 @@ pub(super) fn closed(data: &Path) -> Option<String> {
     }
 }
 
-/// Where a test can fail a record's save or load.
+/// Where a test can fail a record's save, load or removal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Fault {
     BeforeRename,
     SaveSync,
     LoadSync,
+    /// The record is already unlinked.
+    RemoveSync,
 }
 
 thread_local! {
