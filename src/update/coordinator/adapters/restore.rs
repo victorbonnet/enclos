@@ -38,8 +38,9 @@
 //!
 //! # Boundary
 //!
-//! Production entry is disabled. Integration must hold the same-user update
-//! lock, exclude cooperating writers continuously across interruptions until
+//! The public generic entries remain disabled outside tests. Linux snapshot
+//! recovery enters the executor with validated, locked evidence. Integration must
+//! hold the same-user update lock, exclude cooperating writers until
 //! FilesRestored is durable, and supply durable file restores. A snapshot of
 //! running services cannot establish that no writer ran during a gap.
 //! Tests model these conditions with fake files and services. The file-backed
@@ -52,8 +53,7 @@
 //!
 //! This executor does not remove restore copies or journal records, verify
 //! that started services remain healthy, or report a failure to a person.
-//! No production file/database or service-manager adapters are wired here, and
-//! no macOS implementation or behavior is claimed.
+//! No CLI entry is wired here. No macOS behavior is claimed.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -216,6 +216,10 @@ pub trait RestoreJournal {
 /// left the installed file half written. A database restore also removes
 /// the log beside the file, which belongs to the newer database.
 pub trait RestoreFiles {
+    /// Hold the state lock over all replacements, never over service calls.
+    fn begin(&self) -> Result<Option<crate::state::StateLock>, PortError> {
+        Ok(None)
+    }
     fn restore_binary(&self) -> Result<(), PortError>;
     fn restore_database(&self, database: Database) -> Result<(), PortError>;
     fn restore_channel_plugin(&self, plugin: &ChannelPlugin) -> Result<(), PortError>;
@@ -225,6 +229,9 @@ pub trait RestoreFiles {
 ///
 /// `stop` must be harmless on a service that does not run.
 pub trait RestoreServices {
+    fn confirm_running(&self) -> Result<(), PortError> {
+        Ok(())
+    }
     fn stop(&self, service: &ServiceLabel) -> Result<(), PortError>;
     fn is_running(&self, service: &ServiceLabel) -> Result<bool, PortError>;
     fn start(&self, service: &ServiceLabel) -> Result<(), PortError>;
@@ -283,6 +290,7 @@ pub enum RestoreStep {
     /// Reading whether a pre-start service runs.
     CheckPreStart(ServiceLabel),
     StartPreStart(ServiceLabel),
+    ConfirmRunning,
 }
 
 impl fmt::Display for RestoreStep {
@@ -294,6 +302,7 @@ impl fmt::Display for RestoreStep {
             RestoreStep::Database(d) => write!(f, "restore database {d}"),
             RestoreStep::ChannelPlugin(p) => write!(f, "restore channel plugin {p}"),
             RestoreStep::CheckPreStart(s) => write!(f, "check pre-start service {s}"),
+            RestoreStep::ConfirmRunning => f.write_str("confirm restored services"),
             RestoreStep::StartPreStart(s) => write!(f, "start pre-start service {s}"),
         }
     }
@@ -421,8 +430,10 @@ impl Run<'_, '_> {
     }
 
     fn restore_files(&mut self) -> Result<(), RestoreOutcome> {
+        let _lock;
         if self.plan.copies_complete {
             let files = self.ports.files;
+            _lock = self.effect(|| RestoreStep::Binary, files.begin())?;
             self.effect(|| RestoreStep::Binary, files.restore_binary())?;
             for d in Database::ALL {
                 self.effect(|| RestoreStep::Database(d), files.restore_database(d))?;
@@ -448,11 +459,16 @@ impl Run<'_, '_> {
                 self.effect(|| RestoreStep::StartPreStart(s.clone()), services.start(s))?;
             }
         }
+        self.effect(|| RestoreStep::ConfirmRunning, services.confirm_running())?;
         self.advance(RestorePhase::Restored)
     }
 }
 
-fn go_on(plan: &RestorePlan, phase: RestorePhase, ports: &RestorePorts<'_>) -> RestoreOutcome {
+pub(super) fn go_on(
+    plan: &RestorePlan,
+    phase: RestorePhase,
+    ports: &RestorePorts<'_>,
+) -> RestoreOutcome {
     let mut run = Run { plan, phase, ports };
     let steps = (|| {
         if run.phase == RestorePhase::Stopping {

@@ -38,6 +38,7 @@ use crate::service::systemd::UpdateUnit;
 
 mod install;
 pub use install::{Started, install_and_start};
+pub mod recovery;
 
 type Inventory = BTreeMap<String, UpdateUnit>;
 
@@ -112,7 +113,7 @@ enum Phase {
     // The candidate is in place and synced, and nothing was started. Saved
     // before it migrates `state.db`, which may be at either schema.
     Installed { present: [bool; 3] },
-    // The migration did not complete. Nothing was started.
+    // Migration success is unconfirmed. It may have committed. Nothing started.
     MigrationFailed { present: [bool; 3] },
     // The candidate said it migrated `state.db`, or there was none. SQLite
     // does not flush that commit, so a power cut may take it back. Saved
@@ -166,6 +167,9 @@ struct Transaction {
     units: BTreeMap<String, bool>,
     // SHA-256 by label, stored beside this journal in definitions-<id>/<label>.service.
     definitions: BTreeMap<String, String>,
+    // A sorted map alone cannot reconstruct engine stop order.
+    stop_order: Vec<String>,
+    restoring: bool,
     phase: Phase,
 }
 
@@ -179,6 +183,10 @@ enum Point {
     DefinitionsDirectory,
     Copy,
     BackupDirectory,
+    LoadJournal,
+    LoadDirectory,
+    RestoreFile,
+    RestoreDirectory,
 }
 type SyncFile<'a> = dyn Fn(&File, Point) -> io::Result<()> + 'a;
 
@@ -204,9 +212,17 @@ fn private_open(path: &Path) -> io::Result<File> {
 // Use the active update name so a v1 coordinator also refuses this
 // transaction. Neither an old update nor an active restore may be replaced.
 fn read_record(root: &Path) -> Result<Option<Transaction>, PortError> {
+    load_record(root, &[ACTIVE, JOURNAL_FILE], &|file, _| file.sync_all())
+}
+
+fn load_record(
+    root: &Path,
+    names: &[&str],
+    sync: &SyncFile<'_>,
+) -> Result<Option<Transaction>, PortError> {
     let dir = open_folder(root).map_err(refuse)?;
     private_directory(&dir)?;
-    for name in [ACTIVE, JOURNAL_FILE] {
+    for &name in names {
         let file = match private_open(&root.join(name)) {
             Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
@@ -218,8 +234,8 @@ fn read_record(root: &Path) -> Result<Option<Transaction>, PortError> {
             .take(MAX_JOURNAL_BYTES + 1)
             .read_to_end(&mut bytes)
             .map_err(error)?;
-        file.sync_all().map_err(error)?;
-        dir.sync_all().map_err(error)?;
+        sync(&file, Point::LoadJournal).map_err(error)?;
+        sync(&dir, Point::LoadDirectory).map_err(error)?;
         if name == ACTIVE || bytes.len() as u64 > MAX_JOURNAL_BYTES {
             return Err(refuse("active restore or oversized update journal"));
         }
@@ -234,9 +250,8 @@ fn read_record(root: &Path) -> Result<Option<Transaction>, PortError> {
 }
 
 fn encode(record: &Transaction) -> Result<Vec<u8>, PortError> {
-    // v1 had neither the executable's digest nor the build numbers, and
-    // no phase after Complete. Nothing resumes one.
-    let version = "enclos-snapshot-v2";
+    // Earlier snapshots lack the order needed to resume safely.
+    let version = "enclos-snapshot-v3";
     let checksum = hex(&Sha256::digest(
         serde_json::to_vec(&(version, record)).map_err(error)?,
     ));
@@ -303,7 +318,9 @@ fn journal_bytes(record: &Transaction) -> Result<Vec<u8>, PortError> {
     // Before stopping, reserve room for the longest later phase: a
     // StartFailed naming the longest label.
     let room = 64 + record.units.keys().map(String::len).max().unwrap_or(0) as u64;
-    if bytes.len() as u64 + room > MAX_JOURNAL_BYTES && record.phase == Phase::Stopping
+    if bytes.len() as u64 + room > MAX_JOURNAL_BYTES
+        && record.phase == Phase::Stopping
+        && !record.restoring
         || bytes.len() as u64 > MAX_JOURNAL_BYTES
     {
         return Err(refuse("host update journal too large"));
@@ -442,6 +459,12 @@ fn prepare(
                 )
             })
             .collect(),
+        stop_order: labels
+            .iter()
+            .filter(|l| units.contains_key(l.as_str()))
+            .map(ToString::to_string)
+            .collect(),
+        restoring: false,
         phase: Phase::Stopping,
     };
     save_definitions(&root, &dir, &record, &units, &sync)?;

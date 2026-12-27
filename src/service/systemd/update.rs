@@ -147,6 +147,20 @@ impl Systemd {
         Ok(units)
     }
 
+    /// Recovery must validate even definitions currently absent from disk.
+    pub(crate) fn validate_saved_unit(
+        layout: &Layout,
+        binary: &Path,
+        label: &ServiceLabel,
+        text: &str,
+    ) -> Result<(), ServiceError> {
+        let prefix = format!("enclos.{}.", layout.install_id().map_err(failed)?);
+        if !matches_install(text, layout, binary, label, &prefix) {
+            return Err(failed(label));
+        }
+        Ok(())
+    }
+
     /// Puts back the exact definition that `stop` removed, and starts it now
     /// and at each login. `start` would render it again instead, and replace
     /// what is there; here anything already under the name is refused.
