@@ -730,7 +730,7 @@ mod tests {
 
         /// With the same archive, bundle and host, a supported tag gets
         /// as far as provenance. The genuine Dev 498 bundle cannot cover
-        /// these synthetic bytes.
+        /// these synthetic bytes; no signed Release build is shown to pass.
         #[test]
         fn an_unsupported_release_tag_is_refused_before_provenance_without_effect() {
             let dir = tempfile::tempdir().expect("temp dir");
