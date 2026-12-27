@@ -48,6 +48,18 @@ fn seed(dir: &tempfile::TempDir, phase: RestorePhase) -> RestoreJournalFile {
     journal
 }
 
+#[test]
+fn first_publication_requires_a_durable_reread() {
+    for fault in [LoadFile, LoadDirectory] {
+        let dir = folder();
+        let journal = open(&dir);
+        let record = RestoreRecord::new(&plan(), Stopping);
+        journal.fail.set(Some(fault));
+        assert!(journal.save(&record).is_err());
+        assert_eq!(open(&dir).load().unwrap(), Some(record));
+    }
+}
+
 #[derive(Default)]
 struct Host {
     copies: Cell<usize>,

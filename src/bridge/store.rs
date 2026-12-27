@@ -5266,6 +5266,51 @@ mod tests {
     }
 
     #[test]
+    fn opening_rejects_duplicate_origins_and_keeps_both_messages() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("app.db");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(SCHEMA).unwrap();
+        db.execute_batch(
+            "ALTER TABLE messages ADD COLUMN origin TEXT;
+             INSERT INTO conversations (id, sandbox, agent, owner, created)
+                 VALUES ('c-1', 'lab', 'main', 'owner', 1);
+             INSERT INTO messages (id, conversation, text, kind, at, origin)
+                 VALUES ('b-1', 'c-1', 'first', 'message', 2, 'd-1/m-1'),
+                        ('b-2', 'c-1', 'second', 'message', 3, 'd-1/m-1');",
+        )
+        .unwrap();
+        drop(db);
+
+        let err = Store::open(&path)
+            .err()
+            .expect("duplicate origins must fail");
+        assert_eq!(
+            err.sqlite_error().unwrap().extended_code.get(),
+            rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
+        );
+        assert!(err.to_string().contains("messages.origin"), "{err}");
+
+        let db = Connection::open(&path).unwrap();
+        let messages = db
+            .prepare("SELECT id, text FROM messages WHERE origin = 'd-1/m-1' ORDER BY seq")
+            .unwrap()
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(
+            messages,
+            [
+                ("b-1".to_owned(), "first".to_owned()),
+                ("b-2".to_owned(), "second".to_owned())
+            ]
+        );
+    }
+
+    #[test]
     fn a_message_pending_before_the_composed_flag_is_not_taken_as_the_persons_own() {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("app.db");

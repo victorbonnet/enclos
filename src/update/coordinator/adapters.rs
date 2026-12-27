@@ -13,8 +13,9 @@
 //!   manager. No implementation of [`UpdateUnits`] is provided here (see its
 //!   documentation).
 //!
-//! Nothing outside this module's tests constructs any of them, so no
-//! production caller passes them to the coordinator's [`super::run`]. `run`
+//! No production caller passes any of them to the coordinator's
+//! [`super::run`]; outside tests only the Linux `snapshot` module, itself
+//! without a caller, constructs one ([`BinaryInstaller`]). `run`
 //! constructs and uses [`super::ProductionVerifier`]; its one production
 //! caller, [`super::inert::check`], passes its own inert ports, none of
 //! these.
@@ -22,6 +23,12 @@
 //! Linux. This module claims nothing about power loss, macOS, two processes
 //! saving at once (there is no lock), restoring the old binary, or an
 //! end-to-end update.
+//!
+//! The separate Linux `snapshot` module takes the per-install writer lock,
+//! prepares durably, and can install, start and recover an interrupted
+//! transaction. No command calls it. Its journal uses the same active
+//! name with a distinct encoding. Neither coordinator resumes the
+//! other's transaction. The verification-only CLI still uses inert ports.
 
 use std::fs::File;
 use std::io::{Read, Write};
@@ -39,6 +46,8 @@ use crate::service::ServiceLabel;
 
 pub mod restore;
 pub mod restore_journal;
+#[cfg(target_os = "linux")]
+pub mod snapshot;
 
 /// The journal's name in the install's private folder.
 pub const JOURNAL_FILE: &str = "host-update.json";
@@ -919,8 +928,8 @@ mod tests {
     use super::*;
     use crate::layout::Os;
     use crate::update::coordinator::{
-        Candidate, Offered, Outcome, Ports, Refusal, SourceRequirements, Step, UpdateRequest,
-        Verifier, run_on,
+        Candidate, NEWER, Offered, Outcome, Ports, Refusal, SourceRequirements, Step,
+        UpdateRequest, Verifier, run_on,
     };
 
     /// A folder of its own under the system's temporary folder, removed when
@@ -976,6 +985,7 @@ mod tests {
             source: requirements(),
             digest: sha256(bytes),
             executable: bytes.to_vec().into_boxed_slice(),
+            builds: NEWER,
         }
     }
 
@@ -1027,6 +1037,7 @@ mod tests {
                 source: candidate.requirements.clone(),
                 digest: sha256(&candidate.archive),
                 executable: candidate.archive.clone(),
+                builds: NEWER,
             })
         }
     }

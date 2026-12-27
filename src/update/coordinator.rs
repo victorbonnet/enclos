@@ -14,7 +14,7 @@
 //!   (the hidden `enclos verify-update`), which runs it with ports that
 //!   refuse every effect: it verifies, and cannot apply an update. The
 //!   production journal, installer and services adapters exist in
-//!   [`adapters`], and are still reached by no caller.
+//!   [`adapters`], and are still reached by no command.
 //! - **Linux only**: macOS is refused immediately before any journal read,
 //!   verification, or host mutation.
 //! - **Scoped journal**: [`Record`] is this coordinator's own durable
@@ -251,9 +251,39 @@ pub struct Verified {
     source: SourceRequirements,
     digest: [u8; 32],
     executable: Box<[u8]>,
+    builds: Builds,
 }
 
+/// The two build numbers the preflight compared to refuse a downgrade.
+/// `installed` is what the running binary says of itself (see the module's
+/// anti-rollback limit).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Builds {
+    pub installed: u32,
+    pub candidate: u32,
+}
+
+impl Builds {
+    /// Whether the candidate is strictly newer, the only accepted case.
+    pub fn newer(self) -> bool {
+        self.candidate > self.installed
+    }
+}
+
+/// What a test's own [`Verified`] says was compared.
+#[cfg(test)]
+const NEWER: Builds = Builds {
+    installed: 1,
+    candidate: 2,
+};
+
 impl Verified {
+    /// The build numbers that were compared.
+    pub fn builds(&self) -> Builds {
+        self.builds
+    }
+
     /// The verified source metadata.
     pub fn source(&self) -> &SourceRequirements {
         &self.source
@@ -291,6 +321,20 @@ fn hex(digest: &[u8; 32]) -> String {
 struct Checked {
     archive: Box<[u8]>,
     executable: Box<[u8]>,
+    builds: Builds,
+}
+
+impl From<archive::CheckedArchive> for Checked {
+    fn from(checked: archive::CheckedArchive) -> Self {
+        Checked {
+            archive: checked.bytes().into(),
+            executable: checked.executable().into(),
+            builds: Builds {
+                installed: checked.installed(),
+                candidate: checked.number(),
+            },
+        }
+    }
 }
 
 /// The preflight seam: the real one is [`archive_preflight`]; only tests
@@ -302,11 +346,9 @@ fn archive_preflight(
     bundle: &[u8],
     offer: archive::Offer<'_>,
 ) -> Result<Checked, Refusal> {
-    let checked = archive::preflight(archive, bundle, offer).map_err(map_archive_refusal)?;
-    Ok(Checked {
-        archive: checked.bytes().to_vec().into_boxed_slice(),
-        executable: checked.executable().to_vec().into_boxed_slice(),
-    })
+    archive::preflight(archive, bundle, offer)
+        .map(Checked::from)
+        .map_err(map_archive_refusal)
 }
 
 /// Each preflight refusal keeps its own coordinator refusal.
@@ -408,18 +450,15 @@ impl ProductionVerifier {
     fn check_archive(&self, candidate: &Candidate) -> Result<Checked, Refusal> {
         #[cfg(feature = "test-simulated-host")]
         if let Some((installed, target)) = self.simulated_host {
-            let checked = archive::preflight_as(
+            return archive::preflight_as(
                 candidate.archive.clone(),
                 &candidate.provenance,
                 self.offer.archive_offer(),
                 installed,
                 target,
             )
-            .map_err(map_archive_refusal)?;
-            return Ok(Checked {
-                archive: checked.bytes().to_vec().into_boxed_slice(),
-                executable: checked.executable().to_vec().into_boxed_slice(),
-            });
+            .map(Checked::from)
+            .map_err(map_archive_refusal);
         }
         (self.preflight)(
             candidate.archive.clone(),
@@ -463,6 +502,7 @@ impl Verifier for ProductionVerifier {
             source,
             digest: Sha256::digest(&checked.archive).into(),
             executable: checked.executable,
+            builds: checked.builds,
         })
     }
 }
@@ -1232,6 +1272,7 @@ mod tests {
                 source,
                 digest,
                 executable: candidate.archive.clone(),
+                builds: NEWER,
             })
         }
     }
@@ -2298,6 +2339,7 @@ mod tests {
         Ok(Checked {
             archive,
             executable: recorded.member.into_boxed_slice(),
+            builds: NEWER,
         })
     }
 
@@ -2323,6 +2365,7 @@ mod tests {
         Ok(Checked {
             archive,
             executable: CHECKED_MEMBER.into(),
+            builds: NEWER,
         })
     }
 
@@ -2338,6 +2381,7 @@ mod tests {
         Ok(Checked {
             archive,
             executable: CHECKED_MEMBER.into(),
+            builds: NEWER,
         })
     }
 
