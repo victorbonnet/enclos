@@ -1,0 +1,546 @@
+//! Linux preparation only, under the cooperative per-install writer lock.
+//! Ordinary commands don't all take it. A manager restart or manual writer
+//! can still race us. Neither host rollback nor hostile writers are covered.
+//! No CLI calls this until installation and recovery are wired together.
+//! This implements part of proposed ADR 0093. It deliberately leaves
+//! initially inactive definitions alone, so login may start them later.
+//! No plugin refresh, replacement, migration or restart takes place.
+
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+
+use rusqlite::{Connection, OpenFlags};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use super::restore::Database;
+use super::restore_journal::{ACTIVE, private_directory, private_file};
+use super::{
+    BinaryIdentity, JOURNAL_FILE, MAX_JOURNAL_BYTES, hex, identify, open_binary, open_folder,
+    refuse,
+};
+use crate::engine::Engine;
+use crate::layout::Layout;
+use crate::service::writer_lock::{WriterGuard, candidate_dir};
+use crate::service::{ServiceLabel, ServiceManager, systemd::Systemd};
+use crate::state::{StateStore, Wait, sqlite::SqliteStateStore};
+use crate::update::coordinator::{
+    Candidate, Offered, PortError, ProductionVerifier, SelectedTrack, SourceRequirements, Verified,
+    Verifier,
+};
+
+use crate::service::systemd::UpdateUnit;
+
+type Inventory = BTreeMap<String, UpdateUnit>;
+
+trait Manager {
+    fn inventory(
+        &self,
+        layout: &Layout,
+        binary: &Path,
+        allowed: &[ServiceLabel],
+    ) -> Result<Inventory, PortError>;
+    fn stop(&self, label: &ServiceLabel) -> Result<(), PortError>;
+}
+
+impl Manager for Systemd {
+    fn inventory(
+        &self,
+        layout: &Layout,
+        binary: &Path,
+        allowed: &[ServiceLabel],
+    ) -> Result<Inventory, PortError> {
+        self.update_inventory(layout, binary, allowed)
+            .map_err(error)
+    }
+    fn stop(&self, label: &ServiceLabel) -> Result<(), PortError> {
+        ServiceManager::stop(self, label).map_err(error)
+    }
+}
+
+fn error(e: impl std::fmt::Display) -> PortError {
+    refuse(format!("host update preparation failed: {e}"))
+}
+
+fn state(layout: &Layout) -> SqliteStateStore {
+    SqliteStateStore::new(layout.state_db(), layout.state_lock(), Wait::Command)
+}
+
+// Only the engine determines membership. A manager listing may narrow
+// this set to installed units, never extend it. Reverse startup order
+// within each sandbox, with the bridge first to stop accepting new work.
+fn scope(layout: &Layout, store: &SqliteStateStore) -> Result<Vec<ServiceLabel>, PortError> {
+    let engine = Engine::open(layout.clone(), Wait::Command);
+    let mut labels = vec![engine.bridge_label().map_err(error)?];
+    if database_present(&layout.state_db())? {
+        for sandbox in store.list().map_err(error)? {
+            labels.extend(
+                engine
+                    .service_labels(&sandbox.name)
+                    .map_err(error)?
+                    .into_iter()
+                    .rev(),
+            );
+        }
+    }
+    Ok(labels)
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+enum Phase {
+    // All running units may have been stopped, even on a manager error.
+    Stopping,
+    Copying,
+    // Database::ALL order. A false bit denotes a confirmed absence.
+    Complete { present: [bool; 3] },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Transaction {
+    id: String,
+    data: PathBuf,
+    binary: BinaryIdentity,
+    binary_mode: u32,
+    source: SourceRequirements,
+    digest: String,
+    backup: PathBuf,
+    units: BTreeMap<String, bool>,
+    // SHA-256 by label, stored beside this journal in definitions-<id>/<label>.service.
+    definitions: BTreeMap<String, String>,
+    phase: Phase,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Point {
+    Root,
+    Parent,
+    Journal,
+    Published,
+    Definition,
+    DefinitionsDirectory,
+    Copy,
+    BackupDirectory,
+}
+type SyncFile<'a> = dyn Fn(&File, Point) -> io::Result<()> + 'a;
+
+fn private_new(path: &Path) -> Result<File, PortError> {
+    let file = File::options()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(error)?;
+    private_file(&file)?;
+    Ok(file)
+}
+
+fn private_open(path: &Path) -> io::Result<File> {
+    use rustix::fs::OFlags;
+    File::options()
+        .read(true)
+        .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
+        .open(path)
+}
+
+// Use the active update name so a v1 coordinator also refuses this
+// transaction. Neither an old update nor an active restore may be replaced.
+fn read_record(root: &Path) -> Result<Option<Transaction>, PortError> {
+    let dir = open_folder(root).map_err(refuse)?;
+    private_directory(&dir)?;
+    for name in [ACTIVE, JOURNAL_FILE] {
+        let file = match private_open(&root.join(name)) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(error(e)),
+        };
+        private_file(&file)?;
+        let mut bytes = Vec::new();
+        (&file)
+            .take(MAX_JOURNAL_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(error)?;
+        file.sync_all().map_err(error)?;
+        dir.sync_all().map_err(error)?;
+        if name == ACTIVE || bytes.len() as u64 > MAX_JOURNAL_BYTES {
+            return Err(refuse("active restore or oversized update journal"));
+        }
+        let (_, record, _): (String, Transaction, String) =
+            serde_json::from_slice(&bytes).map_err(error)?;
+        if encode(&record)? != bytes {
+            return Err(refuse("invalid host update journal"));
+        }
+        return Ok(Some(record));
+    }
+    Ok(None)
+}
+
+fn encode(record: &Transaction) -> Result<Vec<u8>, PortError> {
+    let version = "enclos-snapshot-v1";
+    let checksum = hex(&Sha256::digest(
+        serde_json::to_vec(&(version, record)).map_err(error)?,
+    ));
+    serde_json::to_vec(&(version, record, checksum)).map_err(error)
+}
+
+fn still_named(path: &Path, dir: &File) -> Result<(), PortError> {
+    if private_directory(dir)? != private_directory(&open_folder(path).map_err(refuse)?)? {
+        return Err(refuse("update directory changed during preparation"));
+    }
+    Ok(())
+}
+
+// Keep the bytes out of the bounded journal. Reopen each synced name
+// after publication, before allowing stop to unlink the originals.
+fn save_definitions(
+    root: &Path,
+    dir: &File,
+    record: &Transaction,
+    units: &Inventory,
+    sync: &SyncFile<'_>,
+) -> Result<(), PortError> {
+    let intent = journal_bytes(record)?;
+    let folder = root.join(format!("definitions-{}", record.id));
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&folder)
+        .map_err(error)?;
+    let copies = open_folder(&folder).map_err(refuse)?;
+    private_directory(&copies)?;
+    let mut identities = Vec::new();
+    for (label, unit) in units {
+        let path = folder.join(format!("{label}.service"));
+        let mut file = private_new(&path)?;
+        file.write_all(unit.definition.as_bytes()).map_err(error)?;
+        sync(&file, Point::Definition).map_err(error)?;
+        let meta = file.metadata().map_err(error)?;
+        identities.push((path, label, meta.dev(), meta.ino()));
+    }
+    sync(&copies, Point::DefinitionsDirectory).map_err(error)?;
+    sync(dir, Point::Root).map_err(error)?;
+    still_named(&folder, &copies)?;
+    publish(root, dir, &record.id, &intent, sync)?;
+    still_named(&folder, &copies)?;
+    for (path, label, dev, ino) in identities {
+        let file = private_open(&path).map_err(error)?;
+        private_file(&file)?;
+        let meta = file.metadata().map_err(error)?;
+        let mut bytes = Vec::new();
+        file.take(units[label].definition.len() as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(error)?;
+        if (meta.dev(), meta.ino()) != (dev, ino)
+            || hex(&Sha256::digest(&bytes)) != record.definitions[label]
+        {
+            return Err(refuse("service definition backup changed"));
+        }
+    }
+    Ok(())
+}
+
+fn journal_bytes(record: &Transaction) -> Result<Vec<u8>, PortError> {
+    let bytes = encode(record)?;
+    // Reserve room for the longest completion marker before stopping.
+    if bytes.len() as u64 + 64 > MAX_JOURNAL_BYTES && record.phase == Phase::Stopping
+        || bytes.len() as u64 > MAX_JOURNAL_BYTES
+    {
+        return Err(refuse("host update journal too large"));
+    }
+    Ok(bytes)
+}
+
+fn publish(
+    root: &Path,
+    dir: &File,
+    id: &str,
+    bytes: &[u8],
+    sync: &SyncFile<'_>,
+) -> Result<(), PortError> {
+    still_named(root, dir)?;
+    let stage = root.join(format!(".snapshot-{id}.new"));
+    let mut file = private_new(&stage)?;
+    file.write_all(bytes).map_err(error)?;
+    sync(&file, Point::Journal).map_err(error)?;
+    still_named(root, dir)?;
+    fs::rename(stage, root.join(JOURNAL_FILE)).map_err(error)?;
+    sync(dir, Point::Published).map_err(error)?;
+    still_named(root, dir)
+}
+
+/// Holds the update turn and the exact verified bytes for the next step.
+/// Dropping it leaves the transaction on disk and blocks another attempt.
+#[must_use]
+pub struct Prepared {
+    _guard: WriterGuard,
+    verified: Verified,
+}
+
+impl Prepared {
+    pub fn verified(&self) -> &Verified {
+        &self.verified
+    }
+}
+
+/// For the installed executable, before replacement. The caller supplies
+/// the person's track and offer, never a service list or a backup path.
+pub fn stop_and_snapshot(
+    layout: &Layout,
+    candidate: &Candidate,
+    offer: Offered,
+    selected: SelectedTrack,
+) -> Result<Prepared, PortError> {
+    let binary = std::env::current_exe().map_err(error)?;
+    prepare(
+        layout,
+        &binary,
+        &Systemd::for_user(layout.units_dir()),
+        || {
+            ProductionVerifier::new(offer, selected)
+                .verify(candidate)
+                .map_err(error)
+        },
+        |file, _| file.sync_all(),
+    )
+}
+
+fn prepare(
+    layout: &Layout,
+    binary: &Path,
+    manager: &dyn Manager,
+    verify: impl FnOnce() -> Result<Verified, PortError>,
+    sync: impl Fn(&File, Point) -> io::Result<()>,
+) -> Result<Prepared, PortError> {
+    let data = layout.data().canonicalize().map_err(error)?;
+    let root = candidate_dir(&data);
+    match fs::DirBuilder::new().mode(0o700).create(&root) {
+        Ok(()) => (),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+        Err(e) => return Err(error(e)),
+    }
+    let guard = WriterGuard::acquire(&root).map_err(error)?;
+    let dir = open_folder(&root).map_err(refuse)?;
+    private_directory(&dir)?;
+    sync(&dir, Point::Root).map_err(error)?;
+    sync(&open_folder(&data).map_err(refuse)?, Point::Parent).map_err(error)?;
+    if read_record(&root)?.is_some() {
+        return Err(refuse("host update requires recovery"));
+    }
+    let verified = verify()?;
+    let identity = identify(binary)?;
+    let binary_mode = fs::metadata(binary).map_err(error)?.permissions().mode() & 0o7777;
+    if !binary.is_absolute()
+        || identity.size == 0
+        || binary_mode & 0o100 == 0
+        || binary_mode & 0o7022 != 0
+    {
+        return Err(refuse("invalid installed executable"));
+    }
+    let store = state(layout);
+    let (labels, units) = {
+        let _lock = store.lock().map_err(error)?;
+        let labels = scope(layout, &store)?;
+        let units = manager.inventory(layout, binary, &labels)?;
+        if units.is_empty()
+            || units
+                .keys()
+                .any(|name| !labels.iter().any(|l| l.as_str() == name))
+        {
+            return Err(refuse("empty or unknown service inventory"));
+        }
+        (labels, units)
+    };
+    let mut nonce = [0; 32];
+    getrandom::fill(&mut nonce).map_err(error)?;
+    let id = hex(&nonce);
+    let mut record = Transaction {
+        backup: root.join(format!("backup-{id}")),
+        id,
+        data,
+        binary: identity,
+        binary_mode,
+        digest: verified.digest_hex(),
+        source: verified.source().clone(),
+        units: units
+            .iter()
+            .map(|(label, unit)| (label.clone(), unit.running))
+            .collect(),
+        definitions: units
+            .iter()
+            .map(|(label, unit)| {
+                (
+                    label.clone(),
+                    hex(&Sha256::digest(unit.definition.as_bytes())),
+                )
+            })
+            .collect(),
+        phase: Phase::Stopping,
+    };
+    save_definitions(&root, &dir, &record, &units, &sync)?;
+    // Shutdown may itself take the state lock.
+    let mut expected = units;
+    let confirm = |expected: &Inventory| -> Result<(), PortError> {
+        if manager.inventory(layout, binary, &labels)? != *expected {
+            return Err(refuse("service inventory changed or stop unconfirmed"));
+        }
+        Ok(())
+    };
+    for label in &labels {
+        if expected
+            .get(label.as_str())
+            .is_some_and(|unit| unit.running)
+        {
+            confirm(&expected)?;
+            manager.stop(label)?;
+            expected.remove(label.as_str());
+            confirm(&expected)?;
+        }
+    }
+    let _lock = store.lock().map_err(error)?;
+    confirm(&expected)?;
+    if scope(layout, &store)? != labels {
+        return Err(refuse("sandbox inventory changed"));
+    }
+    record.phase = Phase::Copying;
+    publish(&root, &dir, &record.id, &journal_bytes(&record)?, &sync)?;
+    let present = copy_all(&record, &sync)?;
+    sync(&dir, Point::Root).map_err(error)?;
+    confirm(&expected)?;
+    record.phase = Phase::Complete { present };
+    publish(&root, &dir, &record.id, &journal_bytes(&record)?, &sync)?;
+    Ok(Prepared {
+        _guard: guard,
+        verified,
+    })
+}
+
+fn present(path: &Path) -> Result<bool, PortError> {
+    match fs::symlink_metadata(path) {
+        Ok(m)
+            if m.is_file() && m.nlink() == 1 && m.uid() == rustix::process::geteuid().as_raw() =>
+        {
+            Ok(true)
+        }
+        Ok(_) => Err(refuse(format!("unsafe database file {}", path.display()))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(error(e)),
+    }
+}
+
+// rusqlite's optional backup feature is not enabled. Get a self-contained
+// main file through SQLite itself. TRUNCATE must finish, then BEGIN IMMEDIATE
+// excludes writers (including checkpoints with new frames). Check again
+// under that reservation for commits in the gap. In rollback mode SQLite
+// recovers any hot journal on open and reserves the only writer as well.
+// Keep every reservation and raw descriptor until all copies are complete:
+// closing a second descriptor can release SQLite's POSIX locks.
+struct Reserved {
+    _db: Connection,
+    source: File,
+}
+
+fn database_present(path: &Path) -> Result<bool, PortError> {
+    let exists = present(path)?;
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let side = PathBuf::from(format!("{}{suffix}", path.display()));
+        if present(&side)? && !exists {
+            return Err(refuse("database missing beside SQLite sidecar"));
+        }
+    }
+    Ok(exists)
+}
+
+fn reserve(path: &Path) -> Result<Option<Reserved>, PortError> {
+    if !database_present(path)? {
+        return Ok(None);
+    }
+    let source = private_open(path).map_err(error)?;
+    if source.metadata().map_err(error)?.len() == 0 {
+        return Err(refuse("empty SQLite database"));
+    }
+    let db = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(error)?;
+    let result = db
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })
+        .map_err(error)?;
+    if !matches!(result, (0, 0, 0) | (0, -1, -1)) {
+        return Err(refuse("SQLite checkpoint incomplete"));
+    }
+    db.execute_batch("BEGIN IMMEDIATE").map_err(error)?;
+    let wal = PathBuf::from(format!("{}-wal", path.display()));
+    if present(&wal)? && fs::metadata(wal).map_err(error)?.len() != 0 {
+        return Err(refuse("SQLite log changed during checkpoint"));
+    }
+    Ok(Some(Reserved { _db: db, source }))
+}
+
+fn copy_all(record: &Transaction, sync: &SyncFile<'_>) -> Result<[bool; 3], PortError> {
+    let folder = &record.backup;
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(folder)
+        .map_err(error)?;
+    let dir = open_folder(folder).map_err(refuse)?;
+    private_directory(&dir)?;
+    let exe = folder.join("enclos");
+    let mut target = private_new(&exe)?;
+    let (mut binary, _) = open_binary(&record.binary.path)?;
+    io::copy(&mut binary, &mut target).map_err(error)?;
+    sync(&target, Point::Copy).map_err(error)?;
+    if identify(&exe)?.sha256 != record.binary.sha256
+        || identify(&record.binary.path)? != record.binary
+    {
+        return Err(refuse("installed executable changed during snapshot"));
+    }
+    let mut reserved = Vec::new();
+    for db in Database::ALL {
+        reserved.push(reserve(&record.data.join(db.file_name()))?);
+    }
+    let mut presence = [false; 3];
+    for (i, db) in Database::ALL.into_iter().enumerate() {
+        let path = folder.join(db.file_name());
+        if let Some(reservation) = &mut reserved[i] {
+            let mut out = private_new(&path)?;
+            io::copy(&mut reservation.source, &mut out).map_err(error)?;
+            // Close the checker before syncing. A WAL-mode open can
+            // create temporary sidecars even for an integrity check.
+            let check = Connection::open_with_flags(
+                &path,
+                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            )
+            .map_err(error)?;
+            let result: String = check
+                .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+                .map_err(error)?;
+            check.close().map_err(|(_, e)| error(e))?;
+            if result != "ok"
+                || present(&path.with_extension("db-wal"))?
+                || present(&path.with_extension("db-shm"))?
+                || present(&path.with_extension("db-journal"))?
+            {
+                return Err(refuse("SQLite snapshot failed integrity check"));
+            }
+            sync(&out, Point::Copy).map_err(error)?;
+            presence[i] = true;
+        } else if database_present(&record.data.join(db.file_name()))? {
+            return Err(refuse("database appeared during snapshot"));
+        }
+    }
+    sync(&dir, Point::BackupDirectory).map_err(error)?;
+    still_named(folder, &dir)?;
+    Ok(presence)
+}
+
+#[cfg(test)]
+mod tests;

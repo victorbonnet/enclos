@@ -45,7 +45,7 @@ use sha2::{Digest, Sha256};
 use super::restore::{RestoreJournal, RestorePhase, RestorePlan, RestoreRecord, check};
 use super::{MAX_JOURNAL_BYTES, PortError, file_id, hex, open_folder, refuse, remove_if_same};
 
-const ACTIVE: &str = "host-restore.json";
+pub(in crate::update::coordinator) const ACTIVE: &str = "host-restore.json";
 const PHASES: [RestorePhase; 4] = [
     RestorePhase::Stopping,
     RestorePhase::RestoringFiles,
@@ -240,7 +240,7 @@ impl RestoreJournalFile {
     }
 }
 
-fn private_directory(dir: &File) -> Result<super::FileId, PortError> {
+pub(super) fn private_directory(dir: &File) -> Result<super::FileId, PortError> {
     let stat = fs::fstat(dir).map_err(io)?;
     // Match the update journal's private mode and allow its special bits.
     // Requiring full owner access ensures later phases can be recorded before
@@ -253,7 +253,7 @@ fn private_directory(dir: &File) -> Result<super::FileId, PortError> {
     Ok(file_id(&stat))
 }
 
-fn private_file(file: &File) -> Result<(), PortError> {
+pub(super) fn private_file(file: &File) -> Result<(), PortError> {
     let stat = fs::fstat(file).map_err(io)?;
     if !FileType::from_raw_mode(stat.st_mode).is_file()
         || stat.st_nlink != 1
