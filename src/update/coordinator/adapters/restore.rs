@@ -426,7 +426,10 @@ impl Run<'_, '_> {
                 self.ports.services.stop(s),
             )?;
         }
-        self.advance(RestorePhase::RestoringFiles)
+        if self.phase == RestorePhase::Stopping {
+            self.advance(RestorePhase::RestoringFiles)?;
+        }
+        Ok(())
     }
 
     fn restore_files(&mut self) -> Result<(), RestoreOutcome> {
@@ -471,7 +474,10 @@ pub(super) fn go_on(
 ) -> RestoreOutcome {
     let mut run = Run { plan, phase, ports };
     let steps = (|| {
-        if run.phase == RestorePhase::Stopping {
+        if run.phase <= RestorePhase::RestoringFiles {
+            // A crash can leave unit definitions available to login, or a
+            // cooperative manager may start one again before recovery resumes.
+            // Re-stop the saved running set before every file-restore attempt.
             run.stop_started()?;
         }
         if run.phase == RestorePhase::RestoringFiles {
@@ -972,7 +978,8 @@ mod tests {
         host.take_effects();
 
         assert_eq!(resume(host.ports()), RestoreOutcome::Restored);
-        let mut expected = strings(&FILE_RESTORES);
+        let mut expected = strings(&["stop enclos.home.bridge", "stop enclos.home.work.proxy"]);
+        expected.extend(strings(&FILE_RESTORES));
         expected.push("restore channel plugin work/coder".into());
         expected.push("save files_restored".into());
         expected.extend(strings(&STARTS));
@@ -980,7 +987,7 @@ mod tests {
         assert_eq!(
             host.take_effects(),
             expected,
-            "no stop again, every file again"
+            "re-stop before repeating file restoration"
         );
         assert_restored(&host);
     }
@@ -1064,9 +1071,16 @@ mod tests {
         assert_eq!(resume(host.ports()), RestoreOutcome::Restored);
         let effects = host.take_effects();
         assert_eq!(
-            effects[..4],
-            strings(&FILE_RESTORES),
-            "files again from the copies"
+            effects[..6],
+            strings(&[
+                "stop enclos.home.bridge",
+                "stop enclos.home.work.proxy",
+                "restore binary",
+                "restore state.db",
+                "restore probe-sources.db",
+                "restore app.db",
+            ]),
+            "re-stop then restore all files from the copies"
         );
         assert_restored(&host);
     }

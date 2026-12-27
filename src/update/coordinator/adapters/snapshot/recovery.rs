@@ -85,10 +85,11 @@ fn validate(
     }
     let live = identify(installed)?;
     let mode = fs::symlink_metadata(installed).map_err(error)?.mode() & 0o7777;
-    let original = live == t.binary && mode == t.binary_mode;
+    let same_original = live.size == t.binary.size && live.sha256 == t.binary.sha256;
+    let original = same_original && mode == t.binary_mode;
     let restored = live.sha256 == t.binary.sha256 && mode == t.binary_mode;
     let candidate = live.sha256 == t.candidate.executable;
-    // A replacement during recovery changes the inode even for identical bytes.
+    // only the saved content and mode identify the expected old executable.
     let expected = match t.phase {
         Phase::Stopping | Phase::Copying => original,
         Phase::Complete { .. } => original || t.restoring && restored,
@@ -370,7 +371,7 @@ fn recover_with(
         // Refresh only after confirming both journals and saved definitions.
         // Still reject any missing fragment the manager continues to list.
         manager.reload()?;
-        if phase == RestorePhase::Stopping && !plan.started.is_empty() {
+        if phase <= RestorePhase::RestoringFiles && !plan.started.is_empty() {
             services.stop_inventory()?;
         } else {
             services.inventory()?;
@@ -464,6 +465,13 @@ impl Files<'_> {
                 }
             }
             (self.sync)(&out, Point::RestoreFile).map_err(error)?;
+            // Keep the live database and its logs together until the
+            // replacement has passed integrity checking and file sync.
+            if !binary {
+                for side in sidecars(target) {
+                    remove(&side)?;
+                }
+            }
             fs::rename(&stage, target).map_err(error)
         })();
         if result.is_err() {
@@ -524,9 +532,6 @@ impl RestoreFiles for Files<'_> {
     fn restore_database(&self, db: Database) -> Result<(), PortError> {
         let t = self.services.transaction;
         let path = t.data.join(db.file_name());
-        for side in sidecars(&path) {
-            remove(&side)?;
-        }
         let index = Database::ALL
             .iter()
             .position(|d| *d == db)
@@ -534,6 +539,9 @@ impl RestoreFiles for Files<'_> {
         if self.presence.ok_or_else(|| refuse("copies incomplete"))?[index] {
             self.replace(&t.backup.join(db.file_name()), &path, 0o600, false)
         } else {
+            for side in sidecars(&path) {
+                remove(&side)?;
+            }
             remove(&path)?;
             (self.sync)(
                 &open_folder(&t.data).map_err(refuse)?,

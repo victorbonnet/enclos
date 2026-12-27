@@ -299,7 +299,13 @@ impl RestoreJournal for RestoreJournalFile {
                 Step::Rename
             }));
         }
-        self.publish(ACTIVE, &self.encodings[next])
+        self.publish(ACTIVE, &self.encodings[next])?;
+        // Confirm the named record through the same barriers as a resume
+        // before allowing the next effect or reporting terminal success.
+        if self.load()?.as_ref() != Some(record) {
+            return Err(refuse("restore publication not confirmed"));
+        }
+        Ok(())
     }
 }
 

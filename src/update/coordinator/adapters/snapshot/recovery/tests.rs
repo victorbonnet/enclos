@@ -188,6 +188,8 @@ impl RecoveryManager for Host {
         _: &Path,
         _: &[ServiceLabel],
     ) -> Result<Inventory, PortError> {
+        // A tolerant inventory includes units in the activating/no-PID state;
+        // stopping the proxy settles that state before strict inventory.
         if self.stale.get() {
             return Err(refuse("loaded unit with missing file"));
         }
@@ -275,12 +277,27 @@ fn restores_wal_snapshots_and_removes_newer_sidecars_and_absent_databases() {
     for app in [false, true] {
         let h = Host::new();
         let mut writers = Vec::new();
-        for path in [h.layout.probe_sources(), h.layout.app_store()] {
+        for path in [
+            h.layout.state_db(),
+            h.layout.probe_sources(),
+            h.layout.app_store(),
+        ] {
             if path == h.layout.app_store() && !app {
                 continue;
             }
-            let db = Connection::open(path).unwrap();
-            db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE work(n); INSERT INTO work VALUES(42);").unwrap();
+            let db = Connection::open(&path).unwrap();
+            db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")
+                .unwrap();
+            if path == h.layout.state_db() {
+                db.execute_batch(
+                    "UPDATE sandboxes SET instance_id = 'wal-work' WHERE name = 'work'",
+                )
+                .unwrap();
+            } else {
+                db.execute_batch("CREATE TABLE work(n); INSERT INTO work VALUES(42);")
+                    .unwrap();
+            }
+            assert!(fs::metadata(&sidecars(&path)[0]).unwrap().len() > 0);
             writers.push(db);
         }
         h.trial();
@@ -308,17 +325,58 @@ fn restores_wal_snapshots_and_removes_newer_sidecars_and_absent_databases() {
                 fs::read(backup.join(db.file_name())).unwrap()
             );
             let conn = Connection::open(path).unwrap();
-            let query = if db == Database::State {
-                "SELECT count(*) FROM sandboxes"
+            if db == Database::State {
+                assert_eq!(
+                    conn.query_row(
+                        "SELECT instance_id FROM sandboxes WHERE name = 'work'",
+                        [],
+                        |r| r.get::<_, String>(0)
+                    )
+                    .unwrap(),
+                    "wal-work"
+                );
+                assert_eq!(
+                    conn.query_row("SELECT count(*) FROM sandboxes", [], |r| r.get::<_, i64>(0))
+                        .unwrap(),
+                    2
+                );
             } else {
-                "SELECT n FROM work"
-            };
-            assert_eq!(
-                conn.query_row(query, [], |r| r.get::<_, i64>(0)).unwrap(),
-                if db == Database::State { 2 } else { 42 }
-            );
+                assert_eq!(
+                    conn.query_row("SELECT n FROM work", [], |r| r.get::<_, i64>(0))
+                        .unwrap(),
+                    42
+                );
+            }
         }
     }
+}
+
+#[test]
+fn failed_database_stage_sync_keeps_live_logs_until_retry() {
+    let h = Host::new();
+    h.trial();
+    let path = h.layout.state_db();
+    for side in sidecars(&path) {
+        fs::write(side, b"trial log").unwrap();
+    }
+    let binary_synced = Cell::new(false);
+    let result = run(&h.layout, &h.exe, &h, &|file, point| {
+        if point == Point::RestoreFile && binary_synced.replace(true) {
+            return Err(io::Error::other("database file sync failed"));
+        }
+        file.sync_all()
+    });
+    assert!(matches!(
+        result,
+        Ok(RestoreOutcome::Incomplete {
+            phase: RestorePhase::RestoringFiles,
+            ..
+        })
+    ));
+    for side in sidecars(&path) {
+        assert_eq!(fs::read(side).unwrap(), b"trial log");
+    }
+    h.done();
 }
 
 #[test]
@@ -561,7 +619,7 @@ fn missing_or_unexpected_copy_and_unsafe_sidecar_fail_closed() {
 }
 
 #[test]
-fn resume_rechecks_quiescence_before_recopy_and_requires_the_original_progress_record() {
+fn resume_re_stops_a_service_that_reappears_before_file_restore() {
     let h = Host::new();
     h.trial();
     let interrupted = recover_with(&h.layout, &h.exe, &h, &sync, |journal| {
@@ -570,6 +628,7 @@ fn resume_rechecks_quiescence_before_recopy_and_requires_the_original_progress_r
             .set(Some((RestorePhase::RestoringFiles, true)));
     });
     assert!(matches!(interrupted, Ok(RestoreOutcome::Incomplete { .. })));
+    h.effects.borrow_mut().clear();
     h.seed(
         "bridge",
         Owner::Install,
@@ -577,36 +636,74 @@ fn resume_rechecks_quiescence_before_recopy_and_requires_the_original_progress_r
         h.layout.app_bridge_log(),
         true,
     );
-    assert!(matches!(
-        h.recover(),
-        Ok(RestoreOutcome::Incomplete {
-            phase: RestorePhase::RestoringFiles,
-            ..
-        })
-    ));
-    assert_eq!(fs::read(&h.exe).unwrap(), b"new");
-    h.units.borrow_mut().remove(&h.label("bridge"));
-    h.fault.set("started");
-    assert!(matches!(
-        h.recover(),
-        Ok(RestoreOutcome::Incomplete {
-            phase: RestorePhase::FilesRestored,
-            ..
-        })
-    ));
+    assert_eq!(h.recover().unwrap(), RestoreOutcome::Restored);
+    assert!(
+        h.effects
+            .borrow()
+            .iter()
+            .any(|e| e == &format!("stop {}", h.label("bridge")))
+    );
+    assert_eq!(fs::read(&h.exe).unwrap(), b"old");
+    h.effects.borrow_mut().clear();
+    assert_eq!(h.recover().unwrap(), RestoreOutcome::Restored);
+    assert!(h.effects.borrow().is_empty());
+}
+
+#[test]
+fn resume_re_stops_a_restarting_service_before_file_restore() {
+    let h = Host::new();
+    h.trial();
+    let interrupted = recover_with(&h.layout, &h.exe, &h, &sync, |journal| {
+        journal
+            .interrupt
+            .set(Some((RestorePhase::RestoringFiles, true)));
+    });
+    assert!(matches!(interrupted, Ok(RestoreOutcome::Incomplete { .. })));
+    h.effects.borrow_mut().clear();
+    h.seed(
+        "work.proxy",
+        Owner::Sandbox,
+        &["proxy", "run", "work", "--record", "--port", "41000"],
+        h.layout.sandbox_dir("work").join("logs/proxy.log"),
+        true,
+    );
+    h.restarting.set(true);
+    h.effects.borrow_mut().clear();
+    assert_eq!(h.recover().unwrap(), RestoreOutcome::Restored);
+    assert_eq!(fs::read(&h.exe).unwrap(), b"old");
+    assert!(
+        h.effects
+            .borrow()
+            .iter()
+            .any(|effect| effect == &format!("stop {}", h.label("work.proxy")))
+    );
+    h.done();
+}
+
+#[test]
+fn resume_refuses_missing_progress_or_changed_transaction_without_recopying() {
+    let h = Host::new();
+    h.trial();
+    let interrupted = recover_with(&h.layout, &h.exe, &h, &sync, |journal| {
+        journal
+            .interrupt
+            .set(Some((RestorePhase::FilesRestored, true)));
+    });
+    assert!(matches!(interrupted, Ok(RestoreOutcome::Incomplete { .. })));
+    fs::write(h.layout.app_store(), b"accepted").unwrap();
     let progress = h.root().join(ACTIVE);
     let held = h.root().join("held");
     fs::rename(&progress, &held).unwrap();
-    fs::write(h.layout.app_store(), b"accepted").unwrap();
-    assert!(h.recover().is_err());
+    assert!(h.recover().is_err(), "missing progress is ambiguous");
     fs::rename(held, progress).unwrap();
     let mut t = h.record();
     let original = encode(&t).unwrap();
-    t.phase = Phase::Complete {
-        present: [true, true, true],
+    t.phase = Phase::StartFailed {
+        present: [true, true, false],
+        unit: h.label("bridge"),
     };
     fs::write(h.root().join(JOURNAL_FILE), encode(&t).unwrap()).unwrap();
-    assert!(h.recover().is_err());
+    assert!(h.recover().is_err(), "presence bits are bound to progress");
     fs::write(h.root().join(JOURNAL_FILE), original).unwrap();
     h.done();
     assert_eq!(fs::read(h.layout.app_store()).unwrap(), b"accepted");
@@ -729,6 +826,28 @@ fn migration_error_after_commit_restores_the_original_database() {
     h.done();
     let db = Connection::open(h.layout.state_db()).unwrap();
     assert!(!db.table_exists(None, "trial").unwrap());
+}
+
+#[test]
+fn old_binary_identity_may_change_when_recovery_reenters() {
+    let h = Host::new();
+    let prepared = h.prepare().unwrap();
+    let old = fs::read(&h.exe).unwrap();
+    let mode = fs::metadata(&h.exe).unwrap().mode() & 0o7777;
+    fs::remove_file(&h.exe).unwrap();
+    fs::write(&h.exe, old).unwrap();
+    fs::set_permissions(&h.exe, fs::Permissions::from_mode(mode)).unwrap();
+    drop(prepared);
+    assert_eq!(h.recover().unwrap(), RestoreOutcome::Restored);
+    assert_eq!(fs::read(&h.exe).unwrap(), b"old");
+    assert_eq!(
+        h.effects
+            .borrow()
+            .iter()
+            .filter(|e| e.starts_with("start"))
+            .count(),
+        2
+    );
 }
 
 #[test]
