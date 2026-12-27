@@ -112,9 +112,12 @@ fn port_claim_in(claims: &std::path::Path, port: u16) -> std::path::PathBuf {
 /// `None` only for a regular file that is there and that this user may not
 /// write: that port cannot be claimed, but another can. A folder that takes
 /// no new file is no such case, nor is a link (wherever it leads) or any
-/// other entry that is denied, nor any other error: those fail the test.
+/// other entry that is no regular file, denied or not, nor any other error:
+/// those fail the test. A link is never followed, and what was opened is
+/// checked through its descriptor, so an entry swapped meanwhile is not taken.
 fn open_claim(claims: &std::path::Path, port: u16) -> Option<std::fs::File> {
-    use std::os::unix::fs::MetadataExt;
+    use rustix::fs::OFlags;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     let path = port_claim_in(claims, port);
     let claims = claims.display();
     let needs = format!(
@@ -122,10 +125,13 @@ fn open_claim(claims: &std::path::Path, port: u16) -> Option<std::fs::File> {
          every run of this user whatever its TMPDIR; give the run a \
          {claims} it may write"
     );
+    // `NONBLOCK` so that a FIFO there fails the test rather than hanging it.
+    let flags = (OFlags::NOFOLLOW | OFlags::NONBLOCK).bits();
     let file = match std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
+        .custom_flags(flags as i32)
         .open(&path)
     {
         Ok(file) => file,
@@ -137,15 +143,16 @@ fn open_claim(claims: &std::path::Path, port: u16) -> Option<std::fs::File> {
         }
         Err(e) => panic!("cannot open claim file for port {port} in {claims}: {e}: {needs}"),
     };
-    let owner = file
-        .metadata()
-        .unwrap_or_else(|e| {
-            panic!("cannot read claim file for port {port} in {claims}: {e}: {needs}")
-        })
-        .uid();
+    let meta = file.metadata().unwrap_or_else(|e| {
+        panic!("cannot read claim file for port {port} in {claims}: {e}: {needs}")
+    });
+    assert!(
+        meta.is_file(),
+        "claim file for port {port} in {claims} is not a regular file: {needs}"
+    );
     let me = rustix::process::geteuid().as_raw();
     assert!(
-        owner == me,
+        meta.uid() == me,
         "claim file for port {port} in {claims} is owned by another user, not this user: {needs}"
     );
     Some(file)
@@ -430,6 +437,59 @@ fn a_denied_claim_that_is_no_regular_file_fails_the_test() {
     read_only(&entry);
     let why = claim_failure(dir.path(), &[one, two]);
     assert!(why.contains("cannot open claim file"), "{why}");
+}
+
+/// A link fails the test even when it leads to a regular file this user owns
+/// and may write, or to nothing yet: it is never followed, so neither is
+/// locked or made in its place.
+#[test]
+fn a_claim_that_is_a_link_this_user_may_write_through_fails_the_test() {
+    let [one, two] = MADE_UP_PORTS;
+    let dir = TempDir::new().unwrap();
+    let entry = port_claim_in(dir.path(), one);
+    let file = dir.path().join("file");
+    std::os::unix::fs::symlink(&file, &entry).unwrap();
+
+    let why = claim_failure(dir.path(), &[one, two]);
+    assert!(why.contains("cannot open claim file"), "{why}");
+    assert!(!file.exists());
+
+    std::fs::write(&file, "").unwrap();
+    // Followed, the link would open: only its being a link is wrong.
+    drop(
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&entry)
+            .unwrap(),
+    );
+    let why = claim_failure(dir.path(), &[one, two]);
+    assert!(why.contains("cannot open claim file"), "{why}");
+
+    // The same file, there by its own name, is claimed.
+    std::fs::rename(&file, &entry).unwrap();
+    assert_eq!(claim_made_up(dir.path(), &[one, two]).0, one);
+}
+
+/// An entry that opens for writing but is no regular file fails the test: a
+/// FIFO this user owns, which opens as something reads it.
+#[test]
+fn a_claim_that_opens_but_is_no_regular_file_fails_the_test() {
+    use std::os::unix::fs::OpenOptionsExt;
+    let [one, two] = MADE_UP_PORTS;
+    let dir = TempDir::new().unwrap();
+    let entry = port_claim_in(dir.path(), one);
+    let made = std::process::Command::new("/usr/bin/mkfifo")
+        .arg(&entry)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let _reader = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
+        .open(&entry)
+        .unwrap();
+    let why = claim_failure(dir.path(), &[one, two]);
+    assert!(why.contains("is not a regular file"), "{why}");
 }
 
 /// Only a file that is there and denied is passed over: any other failure to
