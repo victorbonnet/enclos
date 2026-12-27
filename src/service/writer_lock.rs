@@ -273,7 +273,7 @@ impl WriterGuard {
             why,
         };
         let file = LockedFile::new(file);
-        let opened = check_file(&file).map_err(&refused)?;
+        let opened = check_file(&file).map_err(refused)?;
         #[cfg(test)]
         tests::run_before_try_lock(&lock);
         match file.try_lock() {
@@ -294,7 +294,7 @@ impl WriterGuard {
         // closes it.
         #[cfg(test)]
         tests::run_before_check_named(&lock);
-        check_named(&dir, &opened).map_err(&refused)?;
+        check_named(&dir, &opened).map_err(refused)?;
         Ok(WriterGuard { lock, _file: file })
     }
 

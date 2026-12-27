@@ -692,7 +692,7 @@ impl Hub {
         };
         let current = self
             .question_authority(store, device, person, &request.question, true)
-            .map_err(&map_authority_error)?;
+            .map_err(map_authority_error)?;
         if !scoped_approvals
             && current
                 .info
@@ -868,7 +868,7 @@ impl Hub {
         // the plugin socket.
         if let Err(error) = self
             .question_authority(store, device, person, &request.question, true)
-            .map_err(&map_authority_error)
+            .map_err(map_authority_error)
         {
             drop(out);
             self.questions
