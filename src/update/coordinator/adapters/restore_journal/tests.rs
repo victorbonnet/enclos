@@ -226,6 +226,25 @@ fn resume_refuses_missing_invalid_or_mismatched_evidence() {
 }
 
 #[test]
+fn resume_refuses_before_copy_when_directory_cannot_record_progress() {
+    if rustix::process::geteuid().is_root() {
+        return; // Root can create the next journal entry despite mode 0500.
+    }
+    let dir = folder();
+    let journal = seed(&dir, RestoringFiles);
+    fs::set_permissions(dir.path(), Permissions::from_mode(0o500)).unwrap();
+    let host = Host::default();
+
+    assert!(matches!(host.run(&journal), RestoreOutcome::Refused(_)));
+    assert_eq!(
+        host.copies.get(),
+        0,
+        "no binary copy before progress can be journaled"
+    );
+    assert!(!host.started.get(), "no writer starts");
+}
+
+#[test]
 fn permissions_and_aliases_fail_closed() {
     let dir = folder();
     let journal = seed(&dir, Stopping);
@@ -276,30 +295,26 @@ fn admits_the_folder_modes_the_update_journal_can_work_in() {
     let parent = folder();
     let binary = parent.path().join("enclos");
     fs::write(&binary, b"old").unwrap();
-    for (mode, admitted) in [
-        (0o700, true),
-        (0o2700, true),
-        (0o1700, true),
-        (0o3700, true),
-        (0o500, true),
-        (0o710, false),
-        (0o701, false),
-        (0o2750, false),
-    ] {
+    for mode in [0o700, 0o2700, 0o1700, 0o3700, 0o500, 0o710, 0o701, 0o2750] {
         let dir = tempfile::tempdir_in(parent.path()).unwrap();
         fs::set_permissions(dir.path(), Permissions::from_mode(mode)).unwrap();
         let set = fs::metadata(dir.path()).unwrap().permissions().mode() & 0o7777;
         assert_eq!(set, mode, "the test folder did not keep its mode");
 
         let update = update_journal(dir.path(), &binary);
-        assert_eq!(update.is_ok(), admitted, "update journal, mode {mode:04o}");
+        assert_eq!(
+            update.is_ok(),
+            mode & 0o077 == 0,
+            "update journal, mode {mode:04o}"
+        );
+        let admitted = mode & 0o777 == 0o700;
         let restore = RestoreJournalFile::open(dir.path(), [1; 32], &plan());
         assert_eq!(
             restore.is_ok(),
             admitted,
             "restore journal, mode {mode:04o}"
         );
-        if admitted && (mode & 0o200 != 0 || rustix::process::geteuid().is_root()) {
+        if admitted {
             update.unwrap().save(&update_record()).unwrap();
             seed(&dir, Restored).rotate().unwrap();
             assert_eq!(open(&dir).load().unwrap().unwrap().phase, Restored);
@@ -308,10 +323,9 @@ fn admits_the_folder_modes_the_update_journal_can_work_in() {
 }
 
 /// The update journal opens a folder its owner cannot write, but its first
-/// save, made before any effect, fails. Restore's admission matches that
-/// journal; it does not pretend the folder is writable by the owner.
+/// save, made before any effect, fails. Restore rejects it before recovery.
 #[test]
-fn a_folder_its_owner_cannot_write_fails_the_update_save_before_effects() {
+fn a_folder_its_owner_cannot_write_fails_before_any_recovery_effect() {
     if rustix::process::geteuid().is_root() {
         return; // Root writes there whatever the mode.
     }
@@ -322,7 +336,7 @@ fn a_folder_its_owner_cannot_write_fails_the_update_save_before_effects() {
     fs::set_permissions(dir.path(), Permissions::from_mode(0o500)).unwrap();
     let update = update_journal(dir.path(), &binary).unwrap();
     assert!(update.save(&update_record()).is_err());
-    assert!(RestoreJournalFile::open(dir.path(), [1; 32], &plan()).is_ok());
+    assert!(RestoreJournalFile::open(dir.path(), [1; 32], &plan()).is_err());
 }
 
 /// Both journals bind their record to the folder's path. A spelling the

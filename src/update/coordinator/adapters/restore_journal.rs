@@ -11,12 +11,13 @@
 //! in, so that a restore does not refuse, after an update's effects, a folder
 //! that update was admitted with:
 //!
-//! - It belongs to this user and group and others have no access. Special
-//!   permission bits are accepted, as they give nobody else access: a folder
-//!   made under a setgid parent inherits that bit. The update journal uses
-//!   the same group/other admission rule; its first save, before any effect,
-//!   determines whether the current user can write there (root can write
-//!   despite an owner's mode that denies it).
+//! - It belongs to this user, the owner has full access, and group and others
+//!   have none. Special permission bits are accepted: a folder made under a
+//!   setgid parent inherits that bit. The update journal admits the same
+//!   special bits, and its first save, before any effect, checks whether the
+//!   owner can use the folder (root can write despite a restrictive owner
+//!   mode). Requiring owner access here also makes every recovery refusal
+//!   happen before file effects when progress cannot be recorded.
 //! - Spellings that are equal as a [`Path`] (a trailing or doubled `/`, a
 //!   `.`) name the same record. A record written through one path is refused
 //!   through another that differs by `..` or a symbolic link, by both
@@ -241,11 +242,12 @@ impl RestoreJournalFile {
 
 fn private_directory(dir: &File) -> Result<super::FileId, PortError> {
     let stat = fs::fstat(dir).map_err(io)?;
-    // Match the update journal: group and others must have no access. Its
-    // first save, before any effect, determines whether this user can write.
-    if stat.st_uid != rustix::process::geteuid().as_raw() || stat.st_mode & 0o077 != 0 {
+    // Match the update journal's private mode and allow its special bits.
+    // Requiring full owner access ensures later phases can be recorded before
+    // any recovery file effect begins.
+    if stat.st_uid != rustix::process::geteuid().as_raw() || stat.st_mode & 0o777 != 0o700 {
         return Err(refuse(
-            "restore directory must belong to this user, with no group or other access",
+            "restore directory must belong to this user with mode 0700 (special bits allowed)",
         ));
     }
     Ok(file_id(&stat))
