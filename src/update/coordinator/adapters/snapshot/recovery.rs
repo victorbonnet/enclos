@@ -105,10 +105,36 @@ fn validate(
     Ok(live)
 }
 
+trait RecoveryManager: Manager {
+    fn reload(&self) -> Result<(), PortError>;
+    fn stop_inventory(
+        &self,
+        layout: &Layout,
+        binary: &Path,
+        allowed: &[ServiceLabel],
+    ) -> Result<Inventory, PortError>;
+}
+
+impl RecoveryManager for Systemd {
+    fn reload(&self) -> Result<(), PortError> {
+        self.update_reload().map_err(error)
+    }
+
+    fn stop_inventory(
+        &self,
+        layout: &Layout,
+        binary: &Path,
+        allowed: &[ServiceLabel],
+    ) -> Result<Inventory, PortError> {
+        self.update_stop_inventory(layout, binary, allowed)
+            .map_err(error)
+    }
+}
+
 struct Services<'a> {
     layout: &'a Layout,
     transaction: &'a Transaction,
-    manager: &'a dyn Manager,
+    manager: &'a dyn RecoveryManager,
     labels: Vec<ServiceLabel>,
     saved: BTreeMap<String, String>,
 }
@@ -117,7 +143,7 @@ impl<'a> Services<'a> {
     fn open(
         layout: &'a Layout,
         transaction: &'a Transaction,
-        manager: &'a dyn Manager,
+        manager: &'a dyn RecoveryManager,
         root: &Path,
     ) -> Result<Self, PortError> {
         let t = transaction;
@@ -165,10 +191,23 @@ impl<'a> Services<'a> {
     }
 
     fn inventory(&self) -> Result<Inventory, PortError> {
+        self.checked(self.manager.inventory(
+            self.layout,
+            &self.transaction.binary.path,
+            &self.labels,
+        )?)
+    }
+
+    fn stop_inventory(&self) -> Result<Inventory, PortError> {
+        self.checked(self.manager.stop_inventory(
+            self.layout,
+            &self.transaction.binary.path,
+            &self.labels,
+        )?)
+    }
+
+    fn checked(&self, units: Inventory) -> Result<Inventory, PortError> {
         let t = self.transaction;
-        let units = self
-            .manager
-            .inventory(self.layout, &t.binary.path, &self.labels)?;
         if units.iter().any(|(name, u)| {
             t.definitions.get(name) != Some(&hex(&Sha256::digest(u.definition.as_bytes())))
         }) || t
@@ -199,9 +238,9 @@ impl RestoreServices for Services<'_> {
     }
 
     fn stop(&self, label: &ServiceLabel) -> Result<(), PortError> {
-        if self.inventory()?.contains_key(label.as_str()) {
+        if self.stop_inventory()?.contains_key(label.as_str()) {
             self.manager.stop(label)?;
-            if self.inventory()?.contains_key(label.as_str()) {
+            if self.stop_inventory()?.contains_key(label.as_str()) {
                 return Err(refuse("service removal unconfirmed"));
             }
         }
@@ -236,7 +275,7 @@ impl RestoreServices for Services<'_> {
 fn run(
     layout: &Layout,
     installed: &Path,
-    manager: &dyn Manager,
+    manager: &dyn RecoveryManager,
     sync: &SyncFile<'_>,
 ) -> Result<RestoreOutcome, PortError> {
     recover_with(layout, installed, manager, sync, |_| {})
@@ -245,7 +284,7 @@ fn run(
 fn recover_with(
     layout: &Layout,
     installed: &Path,
-    manager: &dyn Manager,
+    manager: &dyn RecoveryManager,
     sync: &SyncFile<'_>,
     configure: impl FnOnce(&RestoreJournalFile),
 ) -> Result<RestoreOutcome, PortError> {
@@ -327,7 +366,15 @@ fn recover_with(
         }
     }
     if phase < RestorePhase::Restored {
-        services.inventory()?;
+        // A previous stop may have removed the file but missed its reload.
+        // Refresh only after confirming both journals and saved definitions.
+        // Still reject any missing fragment the manager continues to list.
+        manager.reload()?;
+        if phase == RestorePhase::Stopping && !plan.started.is_empty() {
+            services.stop_inventory()?;
+        } else {
+            services.inventory()?;
+        }
     }
     let files = Files {
         services: &services,

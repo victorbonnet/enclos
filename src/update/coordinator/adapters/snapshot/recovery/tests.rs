@@ -12,6 +12,9 @@ struct Host {
     layout: Layout,
     exe: PathBuf,
     units: RefCell<Inventory>,
+    stale: Cell<bool>,
+    restarting: Cell<bool>,
+    reloads: Cell<usize>,
     fault: Cell<&'static str>,
     effects: RefCell<Vec<String>>,
 }
@@ -28,6 +31,9 @@ impl Host {
             layout,
             exe,
             units: Default::default(),
+            stale: Cell::new(false),
+            restarting: Cell::new(false),
+            reloads: Cell::new(0),
             fault: Cell::new(""),
             effects: Default::default(),
         };
@@ -162,8 +168,29 @@ fn sync(f: &File, _: Point) -> io::Result<()> {
     f.sync_all()
 }
 
-impl Manager for Host {
-    fn inventory(&self, _: &Layout, _: &Path, _: &[ServiceLabel]) -> Result<Inventory, PortError> {
+impl RecoveryManager for Host {
+    fn reload(&self) -> Result<(), PortError> {
+        assert!(WriterGuard::acquire(&self.root()).is_err());
+        assert!(self.record().restoring);
+        self.reloads.set(self.reloads.get() + 1);
+        if self.fault.get() == "reload" {
+            return Err(refuse("reload failed"));
+        }
+        if self.fault.get() != "still loaded" {
+            self.stale.set(false);
+        }
+        Ok(())
+    }
+
+    fn stop_inventory(
+        &self,
+        _: &Layout,
+        _: &Path,
+        _: &[ServiceLabel],
+    ) -> Result<Inventory, PortError> {
+        if self.stale.get() {
+            return Err(refuse("loaded unit with missing file"));
+        }
         Ok(self
             .units
             .borrow()
@@ -180,6 +207,21 @@ impl Manager for Host {
             })
             .collect())
     }
+}
+
+impl Manager for Host {
+    fn inventory(
+        &self,
+        layout: &Layout,
+        binary: &Path,
+        allowed: &[ServiceLabel],
+    ) -> Result<Inventory, PortError> {
+        if self.restarting.get() {
+            return Err(refuse("proxy activating without a PID"));
+        }
+        self.stop_inventory(layout, binary, allowed)
+    }
+
     fn stop(&self, label: &ServiceLabel) -> Result<(), PortError> {
         assert!(WriterGuard::acquire(&self.root()).is_err());
         assert!(state(&self.layout).try_lock().unwrap().is_some());
@@ -188,7 +230,11 @@ impl Manager for Host {
             return Err(refuse("stop failed"));
         }
         self.units.borrow_mut().remove(label.as_str());
+        if label.as_str() == self.label("work.proxy") {
+            self.restarting.set(false);
+        }
         if self.fault.get() == "stopped" {
+            self.stale.set(true);
             return Err(refuse("lost stop reply"));
         }
         Ok(())
@@ -305,6 +351,43 @@ fn simulated_interruption_at_every_restore_publication() {
             }
         }
     }
+}
+
+#[test]
+fn restarting_proxy_does_not_block_stopping_the_bridge_or_itself() {
+    let h = Host::new();
+    h.trial();
+    h.restarting.set(true);
+    assert_eq!(h.recover().unwrap(), RestoreOutcome::Restored);
+    assert_eq!(
+        &h.effects.borrow()[..2],
+        [
+            format!("stop {}", h.label("bridge")),
+            format!("stop {}", h.label("work.proxy")),
+        ]
+    );
+    h.done();
+}
+
+#[test]
+fn retry_reloads_after_file_removal_and_refuses_failed_or_ineffective_reload() {
+    let h = Host::new();
+    h.trial();
+    h.fault.set("stopped");
+    assert!(matches!(
+        h.recover().unwrap(),
+        RestoreOutcome::Incomplete { .. }
+    ));
+    assert!(h.stale.get());
+    h.effects.borrow_mut().clear();
+    for fault in ["reload", "still loaded"] {
+        h.fault.set(fault);
+        assert!(h.recover().is_err());
+        assert!(h.effects.borrow().is_empty());
+        assert_eq!(fs::read(&h.exe).unwrap(), b"new");
+    }
+    h.done();
+    assert_eq!(h.reloads.get(), 4);
 }
 
 #[test]
@@ -545,6 +628,7 @@ fn wrong_live_binary_and_damaged_saved_definition_refuse_before_stop() {
     fs::write(&path, b"damaged").unwrap();
     assert!(h.recover().is_err());
     assert!(h.effects.borrow().is_empty());
+    assert_eq!(h.reloads.get(), 0);
     fs::write(&path, original).unwrap();
     h.done();
 }

@@ -13,11 +13,10 @@
 //!
 //! Not an updater, and no command or bridge request may call it yet:
 //!
-//! - **No recovery.** Any failure leaves services stopped, or some started,
-//!   with the journal and the copies in place and nothing to act on them.
-//!   The recovery slice must land first, then the slice that wires the
-//!   command. [`Started`] is neither success nor permission to remove the
-//!   copies: health and the final record belong to those slices.
+//! - **No automatic recovery.** Failure can leave some services stopped.
+//!   The journal and copies remain for [`super::recovery`]. No command
+//!   invokes it yet. [`Started`] does not authorize removing the copies.
+//!   Health checks and a final success record are still needed.
 //! - **Writers are not guaranteed quiescent.** A database that no longer
 //!   equals its copy refuses the install, but nothing here guarantees that
 //!   every writer is quiescent throughout. Restoring the copies, or letting

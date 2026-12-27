@@ -74,6 +74,32 @@ impl Systemd {
         binary: &Path,
         allowed: &[ServiceLabel],
     ) -> Result<BTreeMap<String, UpdateUnit>, ServiceError> {
+        self.checked_inventory(layout, binary, allowed, false)
+    }
+
+    pub(crate) fn update_reload(&self) -> Result<(), ServiceError> {
+        self.available()?;
+        self.must("read its unit files again", &["daemon-reload"])
+    }
+
+    /// Only for stopping trial services. A pending restart counts as running
+    /// so it cannot pass as an initially inactive unit.
+    pub(crate) fn update_stop_inventory(
+        &self,
+        layout: &Layout,
+        binary: &Path,
+        allowed: &[ServiceLabel],
+    ) -> Result<BTreeMap<String, UpdateUnit>, ServiceError> {
+        self.checked_inventory(layout, binary, allowed, true)
+    }
+
+    fn checked_inventory(
+        &self,
+        layout: &Layout,
+        binary: &Path,
+        allowed: &[ServiceLabel],
+        stopping: bool,
+    ) -> Result<BTreeMap<String, UpdateUnit>, ServiceError> {
         self.can_list()?;
         let prefix = format!("enclos.{}.", layout.install_id().map_err(failed)?);
         let mut units = BTreeMap::new();
@@ -106,7 +132,7 @@ impl Systemd {
             units.insert(
                 label.to_string(),
                 UpdateUnit {
-                    running: running(&shown, name, &entry.path())?,
+                    running: running(&shown, name, &entry.path(), stopping)?,
                     definition,
                     identity,
                 },
@@ -180,8 +206,13 @@ impl Systemd {
     fn put_back(&self, name: &str, definition: &str) -> std::io::Result<()> {
         use rustix::fs::{CWD, RenameFlags, renameat_with};
         use std::io::Write;
-        // A name systemd and `update_inventory` both ignore.
-        let stage = self.units_dir.join(format!(".{name}.update"));
+        // Ignore leftovers from interrupted starts. Only clean up a stage
+        // this call created, never a pre-existing file in the unit directory.
+        let mut nonce = [0; 16];
+        getrandom::fill(&mut nonce).map_err(std::io::Error::other)?;
+        let stage = self
+            .units_dir
+            .join(format!(".update-{:032x}", u128::from_le_bytes(nonce)));
         let mut file = std::fs::File::options()
             .write(true)
             .create_new(true)
@@ -208,7 +239,7 @@ impl Systemd {
     }
 }
 
-fn running(shown: &str, name: &str, path: &Path) -> Result<bool, ServiceError> {
+fn running(shown: &str, name: &str, path: &Path, stopping: bool) -> Result<bool, ServiceError> {
     let mut fields = BTreeMap::new();
     for line in shown.lines() {
         let (key, value) = line.split_once('=').ok_or_else(|| failed(name))?;
@@ -230,6 +261,7 @@ fn running(shown: &str, name: &str, path: &Path) -> Result<bool, ServiceError> {
         get("ActiveState")?,
         get("MainPID")?.parse::<u32>().map_err(failed)?,
     ) {
+        ("activating", 0) if stopping => Ok(true),
         ("active", 1..) => Ok(true),
         ("inactive" | "failed", 0) => Ok(false),
         _ => Err(failed(name)),
@@ -372,9 +404,40 @@ mod tests {
         assert!(!valid(&unit, &text.replace("\"home\"", "\"other\"")));
     }
     #[test]
+    fn interrupted_stage_does_not_block_or_get_reused_by_a_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = Systemd::for_user(dir.path());
+        let leftover = dir.path().join(".a.service.update");
+        std::fs::write(&leftover, "partial").unwrap();
+        manager.put_back("a.service", "saved").unwrap();
+        assert!(manager.put_back("a.service", "other").is_err());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.service")).unwrap(),
+            "saved"
+        );
+        assert_eq!(std::fs::read_to_string(leftover).unwrap(), "partial");
+        assert_eq!(dir.path().read_dir().unwrap().count(), 2);
+    }
+
+    #[test]
+    fn pending_restart_only_counts_as_running_for_stop() {
+        let shown = "Id=a.service\nLoadState=loaded\nFragmentPath=/a\nNeedDaemonReload=no\nDropInPaths=\nActiveState=activating\nMainPID=0\nJob=\n";
+        let check = |s: &str, stopping| running(s, "a.service", Path::new("/a"), stopping);
+        assert!(check(shown, true).unwrap());
+        assert!(check(shown, false).is_err());
+        for bad in [
+            shown.replace("Job=", "Job=27"),
+            shown.replace("DropInPaths=", "DropInPaths=/extra"),
+            shown.replace("PID=0", "PID=42"),
+        ] {
+            assert!(check(&bad, true).is_err());
+        }
+    }
+
+    #[test]
     fn update_status_rejects_pending_jobs_missing_fields_and_transitions() {
         let shown = "Id=a.service\nLoadState=loaded\nFragmentPath=/a\nNeedDaemonReload=no\nDropInPaths=\nActiveState=inactive\nMainPID=0\nJob=\n";
-        let check = |s: &str| running(s, "a.service", Path::new("/a"));
+        let check = |s: &str| running(s, "a.service", Path::new("/a"), false);
         assert!(!check(shown).unwrap());
         for bad in ["Job=27", "", "Job=\nJob="] {
             assert!(check(&shown.replace("Job=", bad)).is_err());
