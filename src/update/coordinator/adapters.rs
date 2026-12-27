@@ -25,9 +25,9 @@
 //! end-to-end update.
 //!
 //! The separate Linux `snapshot` module takes the per-install writer lock,
-//! prepares durably, and can then install and start. No command calls it:
-//! it has no recovery (see its documentation). Its journal uses the same
-//! active name with a distinct encoding. Neither coordinator resumes the
+//! prepares durably, and can install, start and recover an interrupted
+//! transaction. No command calls it. Its journal uses the same active
+//! name with a distinct encoding. Neither coordinator resumes the
 //! other's transaction. The verification-only CLI still uses inert ports.
 
 use std::fs::File;

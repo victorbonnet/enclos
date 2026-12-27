@@ -87,6 +87,8 @@ pub struct RestoreJournalFile {
     synced_files: std::cell::RefCell<Vec<super::FileId>>,
     #[cfg(test)]
     fail: std::cell::Cell<Option<Step>>,
+    #[cfg(test)]
+    pub(super) interrupt: std::cell::Cell<Option<(RestorePhase, bool)>>,
 }
 
 impl RestoreJournalFile {
@@ -126,6 +128,8 @@ impl RestoreJournalFile {
             synced_files: Default::default(),
             #[cfg(test)]
             fail: Default::default(),
+            #[cfg(test)]
+            interrupt: Default::default(),
         })
     }
 
@@ -285,7 +289,23 @@ impl RestoreJournal for RestoreJournalFile {
         {
             return Err(refuse("invalid restore plan or phase transition"));
         }
-        self.publish(ACTIVE, &self.encodings[next])
+        #[cfg(test)]
+        if let Some((phase, after_rename)) = self.interrupt.get()
+            && phase == record.phase
+        {
+            self.fail.set(Some(if after_rename {
+                Step::PublishSync
+            } else {
+                Step::Rename
+            }));
+        }
+        self.publish(ACTIVE, &self.encodings[next])?;
+        // Confirm the named record through the same barriers as a resume
+        // before allowing the next effect or reporting terminal success.
+        if self.load()?.as_ref() != Some(record) {
+            return Err(refuse("restore publication not confirmed"));
+        }
+        Ok(())
     }
 }
 
