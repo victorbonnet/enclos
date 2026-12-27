@@ -78,8 +78,10 @@ const TEST_PORTS: std::ops::RangeInclusive<u16> = 23000..=23999;
 ///   these; nothing here coordinates with other users or keeps a process
 ///   that ignores the claims from binding a port.
 /// - Ownership: `/tmp` is sticky on Linux and macOS, so only its owner
-///   removes or renames a claim file. [`open_claim`] fails when a file of
-///   that name is another user's.
+///   removes or renames a claim file. A file of that name that this user
+///   may not write, as another user's may be, is left alone and its port
+///   passed over; [`open_claim`] fails when it can write one that is
+///   another user's.
 /// - Cleanup: the files (empty, at most one per port of [`TEST_PORTS`])
 ///   are left in place. A claim file removed while held would let another
 ///   run make it anew and claim the same port; one removed while free,
@@ -95,40 +97,57 @@ const PORT_CLAIMS: &str = "/tmp";
 
 /// The file a test locks to hold `port` of [`TEST_PORTS`] as its own.
 fn port_claim(port: u16) -> std::path::PathBuf {
+    port_claim_in(std::path::Path::new(PORT_CLAIMS), port)
+}
+
+/// [`port_claim`], in the folder `claims`.
+fn port_claim_in(claims: &std::path::Path, port: u16) -> std::path::PathBuf {
     let me = rustix::process::geteuid().as_raw();
-    std::path::Path::new(PORT_CLAIMS).join(format!("enclos-tests-bridge-port-{me}-{port}.lock"))
+    claims.join(format!("enclos-tests-bridge-port-{me}-{port}.lock"))
 }
 
 /// Opens a claim file, made if missing, for [`Claim`] to lock, or fails
 /// the test saying why the claim cannot be made.
-fn open_claim(port: u16) -> std::fs::File {
+///
+/// `None` only for a file that is there and that this user may not write:
+/// that port cannot be claimed, but another can. A folder that takes no new
+/// file is no such case, nor is any other error: those fail the test.
+fn open_claim(claims: &std::path::Path, port: u16) -> Option<std::fs::File> {
     use std::os::unix::fs::MetadataExt;
-    let path = port_claim(port);
+    let path = port_claim_in(claims, port);
+    let claims = claims.display();
     let needs = format!(
-        "these tests claim ports through files in {PORT_CLAIMS}, shared by \
+        "these tests claim ports through files in {claims}, shared by \
          every run of this user whatever its TMPDIR; give the run a \
-         {PORT_CLAIMS} it may write"
+         {claims} it may write"
     );
-    let file = std::fs::OpenOptions::new()
+    let file = match std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
         .open(&path)
-        .unwrap_or_else(|e| {
-            panic!("cannot open claim file for port {port} in {PORT_CLAIMS}: {e}: {needs}")
-        });
+    {
+        Ok(file) => file,
+        Err(e)
+            if e.kind() == std::io::ErrorKind::PermissionDenied
+                && path.symlink_metadata().is_ok() =>
+        {
+            return None;
+        }
+        Err(e) => panic!("cannot open claim file for port {port} in {claims}: {e}: {needs}"),
+    };
     let owner = file
         .metadata()
         .unwrap_or_else(|e| {
-            panic!("cannot read claim file for port {port} in {PORT_CLAIMS}: {e}: {needs}")
+            panic!("cannot read claim file for port {port} in {claims}: {e}: {needs}")
         })
         .uid();
     let me = rustix::process::geteuid().as_raw();
     assert!(
         owner == me,
-        "claim file for port {port} in {PORT_CLAIMS} is owned by another user, not this user: {needs}"
+        "claim file for port {port} in {claims} is owned by another user, not this user: {needs}"
     );
-    file
+    Some(file)
 }
 
 /// The first port of [`TEST_PORTS`], looking from the `first`th on, that is
@@ -136,14 +155,28 @@ fn open_claim(port: u16) -> std::fs::File {
 fn claim_port(first: usize) -> (u16, Claim) {
     let (low, high) = (*TEST_PORTS.start(), *TEST_PORTS.end());
     let len = usize::from(high - low) + 1;
-    for i in 0..len {
-        let port = low + u16::try_from((first + i) % len).unwrap();
-        let file = open_claim(port);
+    let ports = (0..len).map(|i| low + u16::try_from((first + i) % len).unwrap());
+    claim_port_in(std::path::Path::new(PORT_CLAIMS), ports)
+}
+
+/// The first of `ports` that is claimed for no one in the folder `claims`
+/// and that nothing listens on, with its claim. Fails the test when there is
+/// none, saying how many this user could not claim.
+fn claim_port_in(claims: &std::path::Path, ports: impl Iterator<Item = u16>) -> (u16, Claim) {
+    let mut denied = 0;
+    for port in ports {
+        let Some(file) = open_claim(claims, port) else {
+            denied += 1;
+            continue;
+        };
         match file.try_lock() {
             Ok(()) => {}
             Err(std::fs::TryLockError::WouldBlock) => continue,
             Err(std::fs::TryLockError::Error(e)) => {
-                panic!("cannot lock claim file for port {port} in {PORT_CLAIMS}: {e}")
+                panic!(
+                    "cannot lock claim file for port {port} in {}: {e}",
+                    claims.display()
+                )
             }
         }
         let claim = Claim(file);
@@ -151,7 +184,11 @@ fn claim_port(first: usize) -> (u16, Claim) {
             return (port, claim);
         }
     }
-    panic!("no port of {TEST_PORTS:?} is free");
+    panic!(
+        "no port of {TEST_PORTS:?} is free; {denied} have a claim file in {} \
+         that this user may not write",
+        claims.display()
+    );
 }
 
 impl World {
@@ -259,6 +296,73 @@ fn a_port_given_to_a_test_is_its_own_until_it_ends() {
             "the host's ephemeral ports {low}-{high} meet {TEST_PORTS:?}"
         );
     }
+}
+
+/// Why [`claim_port_in`] fails the test, given `claims` and `ports`.
+fn claim_failure(claims: &std::path::Path, ports: &[u16]) -> String {
+    let failed = std::panic::catch_unwind(|| claim_port_in(claims, ports.iter().copied()));
+    *failed.unwrap_err().downcast::<String>().unwrap()
+}
+
+/// A claim file this user may not write costs its port, not the test. The
+/// claim files here are in a folder of the test's own; the two ports are
+/// also claimed as every test's are, so looking at them disturbs no other.
+#[test]
+fn a_claim_file_this_user_may_not_write_is_passed_over() {
+    let ((one, _one), (two, _two)) = (claim_port(0), claim_port(0));
+    let dir = TempDir::new().unwrap();
+    let file = port_claim_in(dir.path(), one);
+    let is_held = |port: u16| {
+        // A claim too, so that a lock it gets is let go at once.
+        let other = Claim(std::fs::File::open(port_claim_in(dir.path(), port)).unwrap());
+        matches!(other.0.try_lock(), Err(std::fs::TryLockError::WouldBlock))
+    };
+
+    // One it may write is claimed, and stays so until it is let go.
+    std::fs::write(&file, "").unwrap();
+    let (got, claim) = claim_port_in(dir.path(), [one, two].into_iter());
+    assert_eq!(got, one);
+    assert!(is_held(one));
+    drop(claim);
+    assert!(!is_held(one));
+
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o400)).unwrap();
+    // Root writes it all the same.
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let (got, claim) = claim_port_in(dir.path(), [one, two].into_iter());
+    assert_eq!(got, two);
+    assert!(is_held(two));
+    assert!(!is_held(one));
+    drop(claim);
+
+    // With no other port to go to, there is none to give.
+    let why = claim_failure(dir.path(), &[one]);
+    assert!(why.contains("is free; 1 have a claim file"), "{why}");
+}
+
+/// Only a file that is there and denied is passed over: any other failure to
+/// open one fails the test, though the next port could be claimed.
+#[test]
+fn a_claim_file_that_cannot_be_opened_otherwise_fails_the_test() {
+    let ((one, _one), (two, _two)) = (claim_port(0), claim_port(0));
+    let dir = TempDir::new().unwrap();
+    let not_a_file = port_claim_in(dir.path(), one);
+    std::fs::create_dir(&not_a_file).unwrap();
+    let why = claim_failure(dir.path(), &[one, two]);
+    assert!(why.contains("cannot open claim file"), "{why}");
+    std::fs::remove_dir(&not_a_file).unwrap();
+
+    // Root makes files in the folder all the same.
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let mode = |mode| std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(mode));
+    mode(0o500).unwrap();
+    let why = claim_failure(dir.path(), &[one, two]);
+    mode(0o700).unwrap();
+    assert!(why.contains("cannot open claim file"), "{why}");
 }
 
 /// Set for [`holds_a_port_as_another_run`] when the test below runs it.
