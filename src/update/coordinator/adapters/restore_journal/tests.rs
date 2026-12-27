@@ -6,11 +6,13 @@ use std::cell::Cell;
 use std::fs::{self, Permissions};
 use std::os::unix::fs::{PermissionsExt, symlink};
 
+use super::super::JournalFile;
 use super::super::restore::{
     ChannelPlugin, Database, RestoreFiles, RestoreOutcome, RestorePorts, RestoreServices, resume,
 };
 use super::*;
 use crate::service::ServiceLabel;
+use crate::update::coordinator::{Journal, Record, SourceRequirements};
 use RestorePhase::*;
 use Step::*;
 
@@ -245,6 +247,132 @@ fn permissions_and_aliases_fail_closed() {
     assert!(RestoreJournalFile::open(dir.path(), [1; 32], &plan()).is_err());
 }
 
+/// The update's own journal in `folder`, which a host passes before any effect
+/// of the update whose failure this restore journal then follows.
+fn update_journal(folder: &Path, binary: &Path) -> Result<JournalFile, PortError> {
+    JournalFile::open(folder, binary.to_owned())
+}
+
+fn update_record() -> Record {
+    Record {
+        source: SourceRequirements {
+            repository: "victorbonnet/enclos".to_owned(),
+            workflow: "release.yml".to_owned(),
+            reference: "refs/tags/v0.7.0".to_owned(),
+        },
+        digest: "0".repeat(64),
+        units: vec!["enclos.home.bridge".to_owned()],
+        stopped: vec![],
+        installing: false,
+        installed: false,
+    }
+}
+
+/// A folder the update journal works in must not first be refused by the
+/// restore, after the update's effects. A folder made under a setgid parent
+/// inherits that bit on Linux, also when the update journal creates it.
+#[test]
+fn admits_the_folder_modes_the_update_journal_can_work_in() {
+    let parent = folder();
+    let binary = parent.path().join("enclos");
+    fs::write(&binary, b"old").unwrap();
+    for (mode, admitted) in [
+        (0o700, true),
+        (0o2700, true),
+        (0o1700, true),
+        (0o3700, true),
+        (0o500, true),
+        (0o710, false),
+        (0o701, false),
+        (0o2750, false),
+    ] {
+        let dir = tempfile::tempdir_in(parent.path()).unwrap();
+        fs::set_permissions(dir.path(), Permissions::from_mode(mode)).unwrap();
+        let set = fs::metadata(dir.path()).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(set, mode, "the test folder did not keep its mode");
+
+        let update = update_journal(dir.path(), &binary);
+        assert_eq!(update.is_ok(), admitted, "update journal, mode {mode:04o}");
+        let restore = RestoreJournalFile::open(dir.path(), [1; 32], &plan());
+        assert_eq!(
+            restore.is_ok(),
+            admitted,
+            "restore journal, mode {mode:04o}"
+        );
+        if admitted && (mode & 0o200 != 0 || rustix::process::geteuid().is_root()) {
+            update.unwrap().save(&update_record()).unwrap();
+            seed(&dir, Restored).rotate().unwrap();
+            assert_eq!(open(&dir).load().unwrap().unwrap().phase, Restored);
+        }
+    }
+}
+
+/// The update journal opens a folder its owner cannot write, but its first
+/// save, made before any effect, fails. Restore's admission matches that
+/// journal; it does not pretend the folder is writable by the owner.
+#[test]
+fn a_folder_its_owner_cannot_write_fails_the_update_save_before_effects() {
+    if rustix::process::geteuid().is_root() {
+        return; // Root writes there whatever the mode.
+    }
+    let parent = folder();
+    let binary = parent.path().join("enclos");
+    fs::write(&binary, b"old").unwrap();
+    let dir = tempfile::tempdir_in(parent.path()).unwrap();
+    fs::set_permissions(dir.path(), Permissions::from_mode(0o500)).unwrap();
+    let update = update_journal(dir.path(), &binary).unwrap();
+    assert!(update.save(&update_record()).is_err());
+    assert!(RestoreJournalFile::open(dir.path(), [1; 32], &plan()).is_ok());
+}
+
+/// Both journals bind their record to the folder's path. A spelling the
+/// update journal reads its record back through must work for the restore.
+#[test]
+fn accepts_the_folder_spellings_the_update_journal_treats_as_equal() {
+    let parent = folder();
+    let binary = parent.path().join("enclos");
+    fs::write(&binary, b"old").unwrap();
+    let real = parent.path().join("journal");
+    symlink(parent.path(), parent.path().join("up")).unwrap();
+    symlink(&real, parent.path().join("link")).unwrap();
+    for (spelling, equal) in [
+        ("journal", true),
+        ("journal/", true),
+        ("journal/.", true),
+        ("./journal", true),
+        ("/journal", true), // `spelled` doubles the separator.
+        ("journal/../journal", false),
+        ("up/journal", false),
+        ("link", false),
+        ("link/", false),
+    ] {
+        let spelled = PathBuf::from(format!("{}/{spelling}", parent.path().display()));
+        for (writer, reader) in [(&real, &spelled), (&spelled, &real)] {
+            let _ = fs::remove_dir_all(&real);
+            fs::create_dir(&real).unwrap();
+            fs::set_permissions(&real, Permissions::from_mode(0o700)).unwrap();
+
+            let update = update_journal(writer, &binary)
+                .and_then(|j| j.save(&update_record()))
+                .and_then(|()| update_journal(reader, &binary)?.load());
+            assert_eq!(
+                matches!(update, Ok(Some(_))),
+                equal,
+                "update journal, {writer:?} then {reader:?}: {update:?}"
+            );
+            let begun = RestoreRecord::new(&plan(), Stopping);
+            let restore = RestoreJournalFile::open(writer, [1; 32], &plan())
+                .and_then(|j| j.save(&begun))
+                .and_then(|()| RestoreJournalFile::open(reader, [1; 32], &plan())?.load());
+            assert_eq!(
+                matches!(restore, Ok(Some(_))),
+                equal,
+                "restore journal, {writer:?} then {reader:?}: {restore:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn replacing_the_private_directory_invalidates_an_open_handle() {
     let parent = folder();
@@ -297,6 +425,55 @@ fn rotation_keeps_terminal_evidence_through_every_failure() {
         assert!(fresh.rotate().is_err());
         assert!(fresh.load().is_err());
     }
+}
+
+/// The archive's rename is visible but its directory sync failed, so both
+/// names survive with nothing known durable. The retry must sync each of them
+/// and the directory, by inode, before it removes the active name.
+#[test]
+fn rotation_retry_after_failed_publish_sync_syncs_surviving_names_before_unlink() {
+    let dir = folder();
+    let journal = seed(&dir, Restored);
+    let active = dir.path().join(ACTIVE);
+    let archive = dir.path().join(&journal.archive);
+    journal.fail.set(Some(PublishSync));
+    assert!(journal.rotate().is_err());
+    assert_eq!(
+        *journal.synced.borrow(),
+        [LoadFile, LoadDirectory, StageSync]
+    );
+    drop(journal);
+
+    let id = |path: &Path| file_id(&rustix::fs::lstat(path).unwrap());
+    let survivors = [id(&active), id(&archive), id(dir.path())];
+    assert_ne!(survivors[0], survivors[1]);
+
+    // A retry that stops anywhere up to the unlink keeps both names.
+    for (fault, reached) in [(LoadFile, 0), (LoadDirectory, 2), (Remove, 3)] {
+        let retry = open(&dir);
+        retry.fail.set(Some(fault));
+        assert!(retry.rotate().is_err());
+        assert_eq!(*retry.synced_files.borrow(), survivors[..reached]);
+        assert_eq!([id(&active), id(&archive)], survivors[..2]);
+    }
+
+    let retry = open(&dir);
+    retry.rotate().unwrap();
+    assert_eq!(
+        *retry.trace.borrow(),
+        [LoadFile, LoadFile, LoadDirectory, Remove, RemoveSync]
+    );
+    assert_eq!(
+        *retry.synced.borrow(),
+        [LoadFile, LoadFile, LoadDirectory, RemoveSync]
+    );
+    let [first, second, directory] = survivors;
+    assert_eq!(
+        *retry.synced_files.borrow(),
+        [first, second, directory, directory]
+    );
+    assert!(!active.exists());
+    assert_eq!(id(&archive), second);
 }
 
 #[test]

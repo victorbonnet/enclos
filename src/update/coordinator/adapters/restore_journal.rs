@@ -1,8 +1,26 @@
-//! Linux restore journal for a single cooperating updater under the install
+//! Linux restore journal for a single cooperating updater under the install's
+//! same-user update lock. Integration must hold that lock from before
+//! [`RestoreJournalFile::open`] until its last use of the journal; nothing
+//! here takes or checks it.
 //! Integration must supply an already durable private directory and a fresh,
 //! per-restore-attempt update ID (never the candidate digest) plus the
 //! validated plan from independent update evidence.
 //! The binary changes during restore, so its current inode cannot identify it.
+//!
+//! The directory is the one the update journal ([`super::JournalFile`]) works
+//! in, so that a restore does not refuse, after an update's effects, a folder
+//! that update was admitted with:
+//!
+//! - It belongs to this user and group and others have no access. Special
+//!   permission bits are accepted, as they give nobody else access: a folder
+//!   made under a setgid parent inherits that bit. The update journal uses
+//!   the same group/other admission rule; its first save, before any effect,
+//!   determines whether the current user can write there (root can write
+//!   despite an owner's mode that denies it).
+//! - Spellings that are equal as a [`Path`] (a trailing or doubled `/`, a
+//!   `.`) name the same record. A record written through one path is refused
+//!   through another that differs by `..` or a symbolic link, by both
+//!   journals. Integration should pass both the same path.
 //!
 //! Every successful sync is treated as a durability barrier, subject to the
 //! filesystem and device honoring it. A later successful sync cannot detect
@@ -63,6 +81,9 @@ pub struct RestoreJournalFile {
     trace: std::cell::RefCell<Vec<Step>>,
     #[cfg(test)]
     synced: std::cell::RefCell<Vec<Step>>,
+    /// Which file each entry of `synced` reached.
+    #[cfg(test)]
+    synced_files: std::cell::RefCell<Vec<super::FileId>>,
     #[cfg(test)]
     fail: std::cell::Cell<Option<Step>>,
 }
@@ -76,10 +97,13 @@ impl RestoreJournalFile {
         let dir = open_folder(folder).map_err(io)?;
         private_directory(&dir)?;
         let id = hex(&update);
+        // One spelling for all equal paths, as the update journal compares
+        // them. Only the record uses it: the folder is opened as it was given.
+        let identity: PathBuf = folder.components().collect();
         let mut encodings = Vec::new();
         for phase in PHASES {
             let record = RestoreRecord::new(plan, phase);
-            let payload = ("enclos-restore-v1", folder, &id, record);
+            let payload = ("enclos-restore-v1", &identity, &id, record);
             let checksum = hex(&Sha256::digest(serde_json::to_vec(&payload).map_err(io)?));
             let bytes = serde_json::to_vec(&(payload, checksum)).map_err(io)?;
             if bytes.len() as u64 > MAX_JOURNAL_BYTES {
@@ -97,6 +121,8 @@ impl RestoreJournalFile {
             trace: Default::default(),
             #[cfg(test)]
             synced: Default::default(),
+            #[cfg(test)]
+            synced_files: Default::default(),
             #[cfg(test)]
             fail: Default::default(),
         })
@@ -118,7 +144,11 @@ impl RestoreJournalFile {
         self.before(step)?;
         file.sync_all().map_err(io)?;
         #[cfg(test)]
-        self.synced.borrow_mut().push(step);
+        {
+            self.synced.borrow_mut().push(step);
+            let id = file_id(&fs::fstat(file).map_err(io)?);
+            self.synced_files.borrow_mut().push(id);
+        }
         Ok(())
     }
 
@@ -211,9 +241,11 @@ impl RestoreJournalFile {
 
 fn private_directory(dir: &File) -> Result<super::FileId, PortError> {
     let stat = fs::fstat(dir).map_err(io)?;
-    if stat.st_uid != rustix::process::geteuid().as_raw() || stat.st_mode & 0o7777 != 0o700 {
+    // Match the update journal: group and others must have no access. Its
+    // first save, before any effect, determines whether this user can write.
+    if stat.st_uid != rustix::process::geteuid().as_raw() || stat.st_mode & 0o077 != 0 {
         return Err(refuse(
-            "restore directory must belong to this user with mode 0700",
+            "restore directory must belong to this user, with no group or other access",
         ));
     }
     Ok(file_id(&stat))
