@@ -1,5 +1,6 @@
 use super::*;
 use crate::model::sandbox::{BackendKind, SandboxRecord, SandboxState};
+use crate::service::{Owner, ServiceUnit, systemd::unit_file};
 use crate::update::coordinator::{NEWER, Offered};
 use std::cell::RefCell;
 
@@ -33,6 +34,9 @@ impl Host {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let layout = Layout::at(dir.path());
+        Self::with_layout(dir, layout)
+    }
+    fn with_layout(dir: tempfile::TempDir, layout: Layout) -> Self {
         let exe = dir.path().join("enclos");
         fs::write(&exe, b"old executable").unwrap();
         fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
@@ -96,7 +100,20 @@ impl Host {
         &self,
         sync: impl Fn(&File, Point) -> io::Result<()>,
     ) -> Result<Prepared, PortError> {
-        prepare(&self.layout, &self.exe, self, || Ok(self.verified()), sync)
+        self.with_manager(self, sync)
+    }
+    fn with_manager(
+        &self,
+        manager: &dyn Manager,
+        sync: impl Fn(&File, Point) -> io::Result<()>,
+    ) -> Result<Prepared, PortError> {
+        prepare(
+            &self.layout,
+            &self.exe,
+            manager,
+            || Ok(self.verified()),
+            sync,
+        )
     }
 }
 
@@ -558,5 +575,434 @@ fn complete_publication_follows_all_file_and_directory_syncs() {
             }
             assert!(h.run().is_err());
         }
+    }
+}
+
+/// Stands in for `systemctl`: logs its arguments, keeps each unit's "load
+/// active pid" in a file, and exits 64 on any command not listed here and
+/// any unit without such a file. `got` compares the arguments one by one:
+/// joined with spaces, `stop a` and `'stop a'` would be the same.
+const FAKE_SYSTEMCTL: &str = r#"
+units='UNITS' loaded='LOADED' prefix='PREFIX' failing='FAILING'
+# The number of arguments, then each of them, all ended by NUL.
+printf '%s\0' "$#" "$@" >>'CALLS'
+n=$# a1=${1-} a2=${2-} a3=${3-} a4=${4-} a5=${5-} a6=${6-} a7=${7-} a8=${8-} a9=${9-}
+got() {
+  [ "$#" = "$n" ] && [ "${1-}" = "$a1" ] && [ "${2-}" = "$a2" ] && [ "${3-}" = "$a3" ] &&
+    [ "${4-}" = "$a4" ] && [ "${5-}" = "$a5" ] && [ "${6-}" = "$a6" ] &&
+    [ "${7-}" = "$a7" ] && [ "${8-}" = "$a8" ] && [ "${9-}" = "$a9" ]
+}
+answer() {
+  case "$1" in */*) exit 64 ;; esac
+  [ -f "$loaded/$1" ] || exit 64
+  read -r load active pid <"$loaded/$1" || exit 64
+}
+must_be_loaded() { answer "$1"; [ "$load" = loaded ] || exit 64; }
+if got --user show --property=UnitPath; then
+  echo "UnitPath=$units"
+elif got --user show --all --property=Id,LoadState,ActiveState,MainPID,Job,FragmentPath,DropInPaths,NeedDaemonReload "$a5"; then
+  answer "$a5"
+  printf '%s\n' "Id=$a5" "LoadState=$load" "ActiveState=$active" "MainPID=$pid" \
+    "Job=" "FragmentPath=$units/$a5" "DropInPaths=" "NeedDaemonReload=no"
+elif got --user show "$a3" --property=LoadState,ActiveState,MainPID; then
+  answer "$a3"
+  printf '%s\n' "LoadState=$load" "ActiveState=$active" "MainPID=$pid"
+elif got --user list-units --all --plain --full --no-legend --no-pager --type=service "$prefix*.service"; then
+  for file in "$loaded"/*; do
+    answer "${file##*/}"
+    if [ "$load" = loaded ]; then echo "${file##*/} loaded $active scripted"; fi
+  done
+elif got --user list-jobs --no-legend --no-pager --full "$prefix*.service"; then
+  :
+elif got --user stop "$a3"; then
+  must_be_loaded "$a3"
+  if [ "$a3" = "$failing" ]; then echo 'scripted refusal' >&2; exit 1; fi
+  echo 'loaded inactive 0' >"$loaded/$a3"
+elif got --user reset-failed "$a3"; then
+  must_be_loaded "$a3"
+elif got --user disable --no-reload "$a4"; then
+  must_be_loaded "$a4"
+elif got --user daemon-reload; then
+  for file in "$loaded"/*; do
+    if [ ! -e "$units/${file##*/}" ]; then echo 'not-found inactive 0' >"$file"; fi
+  done
+else
+  exit 64
+fi"#;
+
+const SHOW_FOR_UPDATE: [&str; 4] = [
+    "--user",
+    "show",
+    "--all",
+    "--property=Id,LoadState,ActiveState,MainPID,Job,FragmentPath,DropInPaths,NeedDaemonReload",
+];
+
+/// The arguments of one call, or a published journal.
+type Entry = Vec<String>;
+
+fn call(args: &[&str]) -> Entry {
+    args.iter().map(|&arg| arg.to_owned()).collect()
+}
+
+/// Scripted manager evidence only: `prepare` drives the real [`Systemd`]
+/// adapter, which runs `FAKE_SYSTEMCTL` on an install in a temporary folder.
+/// It shows what enclos asks of the manager and when, not how systemd
+/// answers, and nothing of a real host or VM.
+struct Scripted {
+    host: Host,
+    systemd: Systemd,
+    script: PathBuf,
+    loaded: PathBuf,
+    calls: PathBuf,
+}
+
+impl Scripted {
+    /// The bridge and a sandbox's proxy run; its holder is installed but
+    /// stopped. Stopping the unit `failing` is refused.
+    fn new(failing: Option<&str>) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        // One level down, so that the layout's own units folder, beside
+        // its root, is in the temporary folder too.
+        let layout = Layout::at(dir.path().join("install"));
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(layout.data())
+            .unwrap();
+        let script = dir.path().join("systemctl");
+        let calls = dir.path().join("calls");
+        let loaded = dir.path().join("loaded");
+        let host = Host::with_layout(dir, layout);
+        host.sandbox();
+        host.seed("home.holder", false);
+
+        let units_dir = host.layout.units_dir();
+        fs::create_dir_all(units_dir).unwrap();
+        fs::create_dir(&loaded).unwrap();
+        for (suffix, args) in [
+            ("bridge", "app serve --port 1234 --transport tailscale"),
+            ("home.proxy", "proxy run home --record --port 41000"),
+            ("home.holder", "holder run home"),
+        ] {
+            let label = host.label(suffix);
+            let (owner, log) = match suffix.split_once('.') {
+                None => (Owner::Install, host.layout.app_bridge_log()),
+                Some((sandbox, service)) => (
+                    Owner::Sandbox,
+                    host.layout
+                        .sandbox_dir(sandbox)
+                        .join(format!("logs/{service}.log")),
+                ),
+            };
+            let text = unit_file(&ServiceUnit {
+                label: ServiceLabel::parse(&label).unwrap(),
+                program: host.exe.clone(),
+                args: args.split(' ').map(Into::into).collect(),
+                log,
+                env: host.layout.env(),
+                stop_timeout: std::time::Duration::from_secs(90),
+                owner,
+            })
+            .unwrap();
+            let name = format!("{label}.service");
+            let path = units_dir.join(&name);
+            fs::write(&path, text).unwrap();
+            // Whatever the umask, a mode the adapter accepts.
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            let state = if host.units.borrow()[&label] {
+                "loaded active 42\n"
+            } else {
+                "loaded inactive 0\n"
+            };
+            fs::write(loaded.join(name), state).unwrap();
+        }
+        let failing = failing.map(|f| format!("{}.service", host.label(f)));
+        let body = FAKE_SYSTEMCTL
+            .replace("UNITS", units_dir.to_str().unwrap())
+            .replace("LOADED", loaded.to_str().unwrap())
+            .replace("PREFIX", &host.label(""))
+            .replace("FAILING", &failing.unwrap_or_default())
+            .replace("CALLS", calls.to_str().unwrap());
+        crate::test_scripts::write_script(&script, &body);
+        let systemd = Systemd::scripted(units_dir, &script);
+        Self {
+            host,
+            systemd,
+            script,
+            loaded,
+            calls,
+        }
+    }
+
+    /// Runs `prepare`, logging each published journal among the calls.
+    fn run(&self) -> Result<Prepared, PortError> {
+        self.host.with_manager(&self.systemd, |file, point| {
+            file.sync_all()?;
+            if point == Point::Published {
+                let mut log = File::options().append(true).open(&self.calls)?;
+                write!(log, "2\0journal\0{:?}\0", self.host.record().phase)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Every call and published journal, as logged.
+    fn entries(&self) -> Vec<Entry> {
+        let text = fs::read_to_string(&self.calls).unwrap();
+        let mut fields = text.split_terminator('\0').map(str::to_owned);
+        let mut entries = Vec::new();
+        while let Some(count) = fields.next() {
+            let count = count.parse().unwrap();
+            let entry: Entry = fields.by_ref().take(count).collect();
+            assert_eq!(entry.len(), count);
+            entries.push(entry);
+        }
+        entries
+    }
+
+    /// Every call and published journal, in order. The `show`s of one
+    /// inventory follow the folder's listing, which has no order: sorted.
+    fn trace(&self) -> Vec<Entry> {
+        let mut entries = self.entries();
+        let show = |entry: &Entry| entry.get(..4).is_some_and(|args| args == SHOW_FOR_UPDATE);
+        for shows in entries.chunk_by_mut(|a, b| show(a) && show(b)) {
+            shows.sort();
+        }
+        entries
+    }
+
+    fn unit_name(&self, suffix: &str) -> String {
+        format!("{}.service", self.host.label(suffix))
+    }
+
+    /// The calls of one inventory of these units, given sorted.
+    fn inventory(&self, installed: &[&str]) -> Vec<Entry> {
+        let all = self.unit_name("*");
+        let mut calls = vec![call(&["--user", "show", "--property=UnitPath"])];
+        calls.extend(installed.iter().map(|suffix| {
+            let mut show = call(&SHOW_FOR_UPDATE);
+            show.push(self.unit_name(suffix));
+            show
+        }));
+        calls.push(call(&[
+            "--user",
+            "list-units",
+            "--all",
+            "--plain",
+            "--full",
+            "--no-legend",
+            "--no-pager",
+            "--type=service",
+            &all,
+        ]));
+        calls.push(call(&[
+            "--user",
+            "list-jobs",
+            "--no-legend",
+            "--no-pager",
+            "--full",
+            &all,
+        ]));
+        calls
+    }
+
+    /// The calls of a stop the manager refuses.
+    fn refused_stop(&self, suffix: &str) -> Vec<Entry> {
+        let name = self.unit_name(suffix);
+        vec![
+            call(&[
+                "--user",
+                "show",
+                &name,
+                "--property=LoadState,ActiveState,MainPID",
+            ]),
+            call(&["--user", "stop", &name]),
+        ]
+    }
+
+    /// The calls of a stop that succeeds.
+    fn stop(&self, suffix: &str) -> Vec<Entry> {
+        let name = self.unit_name(suffix);
+        let mut calls = self.refused_stop(suffix);
+        calls.extend([
+            call(&["--user", "reset-failed", &name]),
+            call(&["--user", "disable", "--no-reload", &name]),
+            call(&["--user", "daemon-reload"]),
+        ]);
+        calls
+    }
+
+    /// A control on the stand-in itself: it accepts each command the adapter
+    /// uses, and refuses it, changing nothing, with an argument missing,
+    /// added or joined to the next one, or for a unit it does not have.
+    fn check_stand_in(&self) {
+        let run = |args: &Entry| {
+            std::process::Command::new(&self.script)
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        let name = self.unit_name("bridge");
+        let unknown = [
+            String::new(),
+            "enclos.deadbeef.bridge.service".to_owned(),
+            self.unit_name("other.proxy"),
+            self.unit_name("*"),
+            self.host.label("bridge"),
+            format!("../loaded/{name}"),
+        ];
+        let accepted = [self.inventory(&["bridge"]), self.stop("bridge")].concat();
+        let mut refused = Vec::new();
+        for args in &accepted {
+            refused.push(args[..args.len() - 1].to_vec());
+            refused.push([&args[..], &[String::new()]].concat());
+            for i in 1..args.len() {
+                let mut joined = args.clone();
+                let next = joined.remove(i);
+                joined[i - 1] = format!("{} {next}", joined[i - 1]);
+                refused.push(joined);
+            }
+            if let Some(at) = args.iter().position(|arg| *arg == name) {
+                for other in &unknown {
+                    let mut args = args.clone();
+                    args[at] = other.clone();
+                    refused.push(args);
+                }
+            }
+        }
+
+        let before = Self::definitions(&self.loaded);
+        for args in &refused {
+            let out = run(args);
+            assert_eq!(out.status.code(), Some(64), "{args:?}");
+            assert!(out.stdout.is_empty(), "{args:?}");
+        }
+        assert_eq!(Self::definitions(&self.loaded), before);
+        for args in &accepted {
+            assert!(run(args).status.success(), "{args:?}");
+        }
+        assert_eq!(self.entries(), [refused, accepted].concat());
+    }
+
+    /// The files in `folder`, by name.
+    fn definitions(folder: &Path) -> BTreeMap<String, String> {
+        fs::read_dir(folder)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                (
+                    entry.file_name().into_string().unwrap(),
+                    fs::read_to_string(entry.path()).unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    fn installed(&self) -> BTreeMap<String, String> {
+        Self::definitions(self.host.layout.units_dir())
+    }
+
+    fn saved(&self) -> BTreeMap<String, String> {
+        let folder = format!("definitions-{}", self.host.record().id);
+        Self::definitions(&self.host.root().join(folder))
+    }
+}
+
+fn journal(phase: Phase) -> Vec<Entry> {
+    vec![call(&["journal", &format!("{phase:?}")])]
+}
+
+#[test]
+fn scripted_systemctl_stops_running_units_in_order_then_snapshots() {
+    Scripted::new(None).check_stand_in();
+
+    let s = Scripted::new(None);
+    let before = s.installed();
+    let _prepared = s.run().unwrap();
+
+    let all = s.inventory(&["bridge", "home.holder", "home.proxy"]);
+    let no_bridge = s.inventory(&["home.holder", "home.proxy"]);
+    let holder = s.inventory(&["home.holder"]);
+    let complete = Phase::Complete {
+        present: [true, false, false],
+    };
+    assert_eq!(
+        s.trace(),
+        [
+            all.clone(),
+            journal(Phase::Stopping),
+            all,
+            s.stop("bridge"),
+            no_bridge.clone(),
+            no_bridge,
+            s.stop("home.proxy"),
+            holder.clone(),
+            // Again under the state lock, then after the copies.
+            holder.clone(),
+            journal(Phase::Copying),
+            holder,
+            journal(complete),
+        ]
+        .concat()
+    );
+
+    let record = s.host.record();
+    assert_eq!(record.units, *s.host.units.borrow());
+    assert_eq!(s.saved(), before);
+    let mut left = before;
+    let holder = format!("{}.service", s.host.label("home.holder"));
+    left.retain(|name, _| *name == holder);
+    assert_eq!(s.installed(), left);
+    assert_eq!(
+        fs::read(record.backup.join("enclos")).unwrap(),
+        b"old executable"
+    );
+    assert_eq!(fs::read(&s.host.exe).unwrap(), b"old executable");
+    let copy = Connection::open(record.backup.join("state.db")).unwrap();
+    assert_eq!(
+        copy.query_row("SELECT proxy_port FROM sandboxes", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        41000
+    );
+}
+
+#[test]
+fn scripted_systemctl_refusing_a_stop_ends_the_update_without_a_snapshot() {
+    for failing in ["bridge", "home.proxy"] {
+        let s = Scripted::new(Some(failing));
+        let before = s.installed();
+        let error = s.run().err().unwrap();
+        assert_eq!(
+            error.what,
+            format!(
+                "host update preparation failed: systemd did not stop {}: scripted refusal",
+                s.host.label(failing)
+            )
+        );
+
+        let all = s.inventory(&["bridge", "home.holder", "home.proxy"]);
+        let mut expected = [all.clone(), journal(Phase::Stopping), all].concat();
+        let mut left = before.clone();
+        if failing == "home.proxy" {
+            let no_bridge = s.inventory(&["home.holder", "home.proxy"]);
+            expected.extend([s.stop("bridge"), no_bridge.clone(), no_bridge].concat());
+            left.remove(&format!("{}.service", s.host.label("bridge")));
+        }
+        expected.extend(s.refused_stop(failing));
+        assert_eq!(s.trace(), expected);
+
+        // The refused unit stays installed, and the journal keeps what ran.
+        assert_eq!(s.installed(), left);
+        assert_eq!(s.saved(), before);
+        let record = s.host.record();
+        assert_eq!(record.phase, Phase::Stopping);
+        assert_eq!(record.units, *s.host.units.borrow());
+        assert!(!record.backup.exists());
+        assert_eq!(fs::read(&s.host.exe).unwrap(), b"old executable");
+
+        // Another attempt needs recovery first and asks the manager nothing.
+        let again = s.run().err().unwrap();
+        assert_eq!(again.what, "host update requires recovery");
+        assert_eq!(s.trace(), expected);
     }
 }
