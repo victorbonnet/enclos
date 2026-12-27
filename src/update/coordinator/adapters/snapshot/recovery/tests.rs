@@ -80,6 +80,34 @@ impl Host {
         );
         h
     }
+    fn with_all_databases() -> Self {
+        let h = Self::new();
+        for path in [h.layout.probe_sources(), h.layout.app_store()] {
+            Connection::open(path)
+                .unwrap()
+                .execute_batch("CREATE TABLE work(n); INSERT INTO work VALUES(42);")
+                .unwrap();
+        }
+        h
+    }
+    fn saved_files(&self) -> Vec<(PathBuf, Vec<u8>)> {
+        let record = self.record();
+        let folder = self.root().join(format!("definitions-{}", record.id));
+        let mut paths = vec![record.backup.join("enclos")];
+        for db in Database::ALL {
+            paths.push(record.backup.join(db.file_name()));
+        }
+        for name in record.definitions.keys() {
+            paths.push(folder.join(format!("{name}.service")));
+        }
+        paths
+            .into_iter()
+            .map(|path| {
+                let bytes = fs::read(&path).unwrap();
+                (path, bytes)
+            })
+            .collect()
+    }
     fn label(&self, suffix: &str) -> String {
         format!("enclos.{}.{suffix}", self.layout.install_id().unwrap())
     }
@@ -144,9 +172,7 @@ impl Host {
     fn recover(&self) -> Result<RestoreOutcome, PortError> {
         run(&self.layout, &self.exe, self, &sync)
     }
-    fn done(&self) {
-        self.fault.set("");
-        assert_eq!(self.recover().unwrap(), RestoreOutcome::Restored);
+    fn assert_restored(&self) {
         assert_eq!(fs::read(&self.exe).unwrap(), b"old");
         assert_eq!(fs::metadata(&self.exe).unwrap().mode() & 0o7777, 0o751);
         let units = self.units.borrow();
@@ -154,9 +180,24 @@ impl Host {
         assert!(units[&self.label("bridge")].running);
         assert!(units[&self.label("work.proxy")].running);
         assert!(!units[&self.label("idle.proxy")].running);
+    }
+    fn done(&self) {
+        self.fault.set("");
+        assert_eq!(self.recover().unwrap(), RestoreOutcome::Restored);
+        self.assert_restored();
         self.effects.borrow_mut().clear();
         assert_eq!(self.recover().unwrap(), RestoreOutcome::Restored);
         assert!(self.effects.borrow().is_empty());
+    }
+}
+
+fn assert_unchanged(files: &[(PathBuf, Vec<u8>)]) {
+    for (path, bytes) in files {
+        assert!(
+            fs::read(path).unwrap() == *bytes,
+            "changed {}",
+            path.display()
+        );
     }
 }
 
@@ -388,13 +429,14 @@ fn simulated_interruption_at_every_restore_publication() {
         RestorePhase::Restored,
     ] {
         for after in [false, true] {
-            let h = Host::new();
+            let h = Host::with_all_databases();
             h.trial();
+            let saved = h.saved_files();
             let result = recover_with(&h.layout, &h.exe, &h, &sync, |journal| {
                 journal.interrupt.set(Some((phase, after)))
             });
             assert!(!matches!(result, Ok(RestoreOutcome::Restored)));
-            assert!(h.record().backup.join("enclos").exists());
+            assert_unchanged(&saved);
             if phase <= RestorePhase::FilesRestored {
                 assert!(!h.effects.borrow().iter().any(|e| e.starts_with("start")));
             }
@@ -531,10 +573,35 @@ fn incomplete_preparation_restarts_only_missing_units_without_copying() {
 
 #[test]
 fn lock_and_ambiguous_evidence_refuse_before_effects() {
-    let h = Host::new();
+    let h = Host::with_all_databases();
     let prepared = h.prepare().unwrap();
+    let effects = h.effects.borrow().clone();
+    let reloads = h.reloads.get();
+    let mut saved = h.saved_files();
+    for path in [h.root().join(JOURNAL_FILE), h.exe.clone()] {
+        let bytes = fs::read(&path).unwrap();
+        saved.push((path, bytes));
+    }
     assert!(h.recover().is_err());
+    assert_eq!(*h.effects.borrow(), effects);
+    assert_eq!(h.reloads.get(), reloads);
+    assert_unchanged(&saved);
+    assert!(!h.root().join(ACTIVE).exists());
+
     drop(prepared);
+    assert_eq!(h.recover().unwrap(), RestoreOutcome::Restored);
+    assert_eq!(
+        &h.effects.borrow()[effects.len()..],
+        [
+            format!("start {}", h.label("work.proxy")),
+            format!("start {}", h.label("bridge")),
+        ]
+    );
+    assert_eq!(h.reloads.get(), reloads + 1);
+    h.assert_restored();
+
+    let h = Host::new();
+    drop(h.prepare().unwrap());
     let mut t = h.record();
     let original = encode(&t).unwrap();
     let path = h.root().join(JOURNAL_FILE);
