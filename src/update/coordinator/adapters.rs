@@ -38,6 +38,7 @@ use crate::runtime::home::wide;
 use crate::service::ServiceLabel;
 
 pub mod restore;
+pub mod restore_journal;
 
 /// The journal's name in the install's private folder.
 pub const JOURNAL_FILE: &str = "host-update.json";

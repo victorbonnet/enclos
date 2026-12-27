@@ -32,25 +32,28 @@
 //! resumed run only starts the pre-start services that do not run.
 //!
 //! A port or journal write that fails ends the run with
-//! [`RestoreOutcome::Incomplete`], naming the phase the journal still holds
-//! and the step that failed. The journal and the copies are left as they
-//! were, and the next [`resume`] goes on from that phase. A journal that
-//! cannot be read, or that names something this executor cannot act on,
-//! refuses the run before any effect.
+//! [`RestoreOutcome::Incomplete`], naming the last confirmed phase.
+//! After a failed save either phase may be visible. Only a fresh validated,
+//! re-synced load decides where to resume.
 //!
 //! # Boundary
 //!
-//! This executor is not connected to the host. Its three ports
-//! ([`RestoreJournal`], [`RestoreFiles`], [`RestoreServices`]) are injected,
-//! and this module ships no implementation of them: nothing here opens a
-//! file, a database or the service manager, and nothing outside its tests
-//! calls it. Its tests use an in-memory fake host only. It claims nothing
-//! about how a production port copies a database through SQLite, flushes a
-//! file, removes the log beside a database, or what "durable" means for a
-//! journal: those are each port's contract, stated on its trait and still
-//! to build and verify (ADR 0093, slice 3). It does not remove the copies or
-//! the journal after a restore, check that started services keep running,
-//! say what failed to the person, or apply to macOS.
+//! Production entry is disabled. Integration must hold the same-user update
+//! lock, exclude cooperating writers continuously across interruptions until
+//! FilesRestored is durable, and supply durable file restores. A snapshot of
+//! running services cannot establish that no writer ran during a gap.
+//! Tests model these conditions with fake files and services. The file-backed
+//! journal lives in [`super::restore_journal`]. The first call to [`restore`]
+//! may create a new restore record, so integration must use [`resume`] whenever
+//! its independent update evidence says a restore has already begun; a missing
+//! record on that recovery path is a refusal, never permission to start over.
+//! A new restore attempt needs a fresh identity, independent of the candidate
+//! digest.
+//!
+//! This executor does not remove restore copies or journal records, verify
+//! that started services remain healthy, or report a failure to a person.
+//! No production file/database or service-manager adapters are wired here, and
+//! no macOS implementation or behavior is claimed.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -162,7 +165,7 @@ pub struct RestoreRecord {
 }
 
 impl RestoreRecord {
-    fn new(plan: &RestorePlan, phase: RestorePhase) -> RestoreRecord {
+    pub(super) fn new(plan: &RestorePlan, phase: RestorePhase) -> RestoreRecord {
         let names =
             |labels: &[ServiceLabel]| labels.iter().map(|l| l.as_str().to_owned()).collect();
         RestoreRecord {
@@ -196,8 +199,9 @@ impl RestoreRecord {
 
 /// Keeps the restore's [`RestoreRecord`] across interruptions.
 ///
-/// `save` returns only once the record is durable and has replaced the
-/// previous one at once: a failed save leaves the previous record loadable.
+/// Save must sync the complete file, atomically replace and sync the directory.
+/// A failure may leave either record visible. Load must validate identity and
+/// bytes and sync the opened file and directory before returning a record.
 pub trait RestoreJournal {
     fn load(&self) -> Result<Option<RestoreRecord>, PortError>;
     fn save(&self, record: &RestoreRecord) -> Result<(), PortError>;
@@ -206,7 +210,8 @@ pub trait RestoreJournal {
 /// Puts the install's files back from the copies the update made.
 ///
 /// Each restore copies from its copy, never moves or changes it, replaces
-/// the installed file whole, and returns only once the file is flushed. Each
+/// the installed file whole, and returns only after syncing the data
+/// and all affected directories, including log removals. Each
 /// must be safe to repeat any number of times, also after an interruption
 /// left the installed file half written. A database restore also removes
 /// the log beside the file, which belongs to the newer database.
@@ -237,10 +242,9 @@ pub struct RestorePorts<'a> {
 pub enum RestoreOutcome {
     /// Every file is back and every pre-start service runs.
     Restored,
-    /// Nothing was changed.
+    /// No file restore or service operation was attempted.
     Refused(RestoreRefusal),
-    /// The run stopped at `step`; the journal still holds `phase`, the
-    /// copies are kept, and [`resume`] goes on from there.
+    /// The run stopped at `step`. `phase` is the last confirmed phase.
     Incomplete {
         phase: RestorePhase,
         step: RestoreStep,
@@ -248,9 +252,11 @@ pub enum RestoreOutcome {
     },
 }
 
-/// Why a run changed nothing.
+/// Why a run refused to proceed.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RestoreRefusal {
+    #[error("restore requires continuous writer exclusion")]
+    WritersNotExcluded,
     #[error("restore journal could not be read: {reason}")]
     JournalUnreadable { reason: String },
     #[error("restore journal could not be written: {reason}")]
@@ -293,7 +299,7 @@ impl fmt::Display for RestoreStep {
     }
 }
 
-fn check(plan: &RestorePlan) -> Result<(), String> {
+pub(super) fn check(plan: &RestorePlan) -> Result<(), String> {
     fn unique<T: Ord + fmt::Display>(what: &str, items: &[T]) -> Result<(), String> {
         let mut seen = BTreeSet::new();
         match items.iter().find(|i| !seen.insert(*i)) {
@@ -319,8 +325,10 @@ fn check(plan: &RestorePlan) -> Result<(), String> {
     Ok(())
 }
 
-/// Begins the restore of `plan`, or goes on with it when the journal already
-/// holds it. Refuses, with nothing changed, a plan the journal does not hold
+/// Begins a new restore attempt of `plan`, or goes on with it when a journal
+/// holds that plan. Integration must use [`resume`] when independent update
+/// evidence says this restore attempt already began; `restore` treats a
+/// missing journal as a new attempt. Refuses a plan the journal does not hold
 /// when it holds another, and an unreadable journal.
 pub fn restore(plan: &RestorePlan, ports: RestorePorts<'_>) -> RestoreOutcome {
     if let Err(reason) = check(plan) {
@@ -355,6 +363,10 @@ pub fn resume(ports: RestorePorts<'_>) -> RestoreOutcome {
 fn journaled(
     ports: &RestorePorts<'_>,
 ) -> Result<Option<(RestorePlan, RestorePhase)>, RestoreRefusal> {
+    // Only the simulated host currently provides continuous writer exclusion.
+    if !cfg!(test) {
+        return Err(RestoreRefusal::WritersNotExcluded);
+    }
     let record = ports
         .journal
         .load()
