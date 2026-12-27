@@ -45,7 +45,7 @@ use sha2::{Digest, Sha256};
 use super::restore::{RestoreJournal, RestorePhase, RestorePlan, RestoreRecord, check};
 use super::{MAX_JOURNAL_BYTES, PortError, file_id, hex, open_folder, refuse, remove_if_same};
 
-const ACTIVE: &str = "host-restore.json";
+pub(in crate::update::coordinator) const ACTIVE: &str = "host-restore.json";
 const PHASES: [RestorePhase; 4] = [
     RestorePhase::Stopping,
     RestorePhase::RestoringFiles,
