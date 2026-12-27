@@ -13,8 +13,9 @@
 //!   manager. No implementation of [`UpdateUnits`] is provided here (see its
 //!   documentation).
 //!
-//! Nothing outside this module's tests constructs any of them, so no
-//! production caller passes them to the coordinator's [`super::run`]. `run`
+//! Nothing outside tests constructs any of them (this module's own, and the
+//! fixture `super::host`), so no production caller passes them to the
+//! coordinator's [`super::run`]. `run`
 //! constructs and uses [`super::ProductionVerifier`]; its one production
 //! caller, [`super::inert::check`], passes its own inert ports, none of
 //! these.
@@ -62,19 +63,19 @@ pub(crate) const HALT_BEFORE_RENAME: &str = "staged, before the rename";
 /// halt a save or fail its folder sync.
 pub(crate) const HALT_BEFORE_FOLDER_SYNC: &str = "renamed, before the folder sync";
 
-fn refuse(what: impl Into<String>) -> PortError {
+pub(super) fn refuse(what: impl Into<String>) -> PortError {
     PortError { what: what.into() }
 }
 
 /// The device and inode of a file, compared to tell whether an entry is
 /// still the one written.
-type FileId = (i128, i128);
+pub(super) type FileId = (i128, i128);
 
-fn file_id(stat: &Stat) -> FileId {
+pub(super) fn file_id(stat: &Stat) -> FileId {
     (wide(stat.st_dev), wide(stat.st_ino))
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(super) fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
     let mut out = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
@@ -97,7 +98,7 @@ fn not_a_folder(path: &Path, e: Errno) -> String {
 }
 
 /// Opens the folder `path` without following a link at its name.
-fn open_folder(path: &Path) -> Result<File, String> {
+pub(super) fn open_folder(path: &Path) -> Result<File, String> {
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     rustix::fs::openat(CWD, path, flags, Mode::empty())
         .map(File::from)
@@ -105,7 +106,7 @@ fn open_folder(path: &Path) -> Result<File, String> {
 }
 
 /// Removes `name` from `dir` only while it is still the entry `id`.
-fn remove_if_same(dir: &File, name: &str, id: FileId) {
+pub(super) fn remove_if_same(dir: &File, name: &str, id: FileId) {
     if let Ok(stat) = rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)
         && file_id(&stat) == id
     {
@@ -866,18 +867,10 @@ impl Installer for BinaryInstaller {
     }
 }
 
-/// The two operations an update needs from the host's services, kept narrow so
-/// that the service-recovery primitive (`enclos#637`) can provide them.
-///
-/// No implementation is provided here. `enclos#637` (durable Linux service
-/// recovery, `src/service/recovery.rs`) is the slice that lands a journaled
-/// stop and start of a unit, and it is not on `main` at this base. The
-/// service manager's own `ServiceManager::stop` also removes the unit, so a
-/// unit stopped that way cannot be started again from its label alone, and
-/// building a stop and start here would duplicate #637's journaled stop and
-/// restore. When #637 lands, an adapter of about twenty lines implements
-/// this trait over `ServiceRecovery::begin` and `restore`, without this
-/// module changing.
+/// The two operations an update needs from the host's services, kept narrow.
+/// `ServiceManager::stop` also removes the unit, so a unit cannot be started
+/// again from its label alone: `super::manager_units`, compiled for tests
+/// only, implements this over the definitions its caller gives.
 pub trait UpdateUnits {
     /// Stops `label` when it runs; harmless when it does not.
     fn stop(&self, label: &ServiceLabel) -> Result<(), PortError>;

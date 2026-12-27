@@ -6,7 +6,10 @@
 //! `coordinator::adapters` holds the production journal, installer and
 //! services adapters, which no caller constructs; `coordinator::inert`, the
 //! hidden `enclos verify-update`, runs the coordinator with ports that refuse
-//! every effect, as a verification-only check.
+//! every effect, as a verification-only check. `coordinator::host` is a
+//! test-only host fixture that tracks the modeled update/restore attempt with
+//! one attempt record; it is no production update, and its documentation
+//! lists what an integration still owes.
 
 #[cfg(test)]
 mod admission_drain_model;

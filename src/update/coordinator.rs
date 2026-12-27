@@ -23,7 +23,8 @@
 //! - **Forward recovery only**: this slice finishes an interrupted update
 //!   from the journal (stop, install, restart). ADR 0093's restore of the old
 //!   binary and databases on failure belongs to the executor slice and is
-//!   not implemented here.
+//!   not implemented here. `host`, compiled for tests only, is a fixture of
+//!   the two together.
 //! - **A refused resume leaves the host as it was**: a run that refuses
 //!   after reading the journal restarts every unit the journal says it
 //!   stopped and clears its record (unless its install is unconfirmed, see
@@ -132,7 +133,11 @@ use crate::layout::Os;
 use crate::service::ServiceLabel;
 
 pub mod adapters;
+#[cfg(all(test, target_os = "linux"))]
+mod host;
 pub mod inert;
+#[cfg(all(test, target_os = "linux"))]
+mod manager_units;
 
 /// The repository both tracks are published from. It must stay equal to
 /// `build::archive`'s constant; the preflight enforces its own pinned copy of
