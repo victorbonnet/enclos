@@ -1,10 +1,12 @@
-//! Linux preparation only, under the cooperative per-install writer lock.
+//! Linux preparation, under the cooperative per-install writer lock.
 //! Ordinary commands don't all take it. A manager restart or manual writer
 //! can still race us. Neither host rollback nor hostile writers are covered.
 //! No CLI calls this until installation and recovery are wired together.
 //! This implements part of proposed ADR 0093. It deliberately leaves
 //! initially inactive definitions alone, so login may start them later.
-//! No plugin refresh, replacement, migration or restart takes place.
+//! No plugin refresh, replacement, migration or restart takes place here;
+//! `install` has the next step and what is still missing before a command
+//! may call either.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -28,11 +30,14 @@ use crate::service::writer_lock::{WriterGuard, candidate_dir};
 use crate::service::{ServiceLabel, ServiceManager, systemd::Systemd};
 use crate::state::{StateStore, Wait, sqlite::SqliteStateStore};
 use crate::update::coordinator::{
-    Candidate, Offered, PortError, ProductionVerifier, SelectedTrack, SourceRequirements, Verified,
-    Verifier,
+    Builds, Candidate, Offered, PortError, ProductionVerifier, SelectedTrack, SourceRequirements,
+    Verified, Verifier,
 };
 
 use crate::service::systemd::UpdateUnit;
+
+mod install;
+pub use install::{Started, install_and_start};
 
 type Inventory = BTreeMap<String, UpdateUnit>;
 
@@ -44,6 +49,8 @@ trait Manager {
         allowed: &[ServiceLabel],
     ) -> Result<Inventory, PortError>;
     fn stop(&self, label: &ServiceLabel) -> Result<(), PortError>;
+    /// Puts back the definition the stop removed, exactly, and starts it.
+    fn start(&self, label: &ServiceLabel, definition: &str) -> Result<(), PortError>;
 }
 
 impl Manager for Systemd {
@@ -58,6 +65,9 @@ impl Manager for Systemd {
     }
     fn stop(&self, label: &ServiceLabel) -> Result<(), PortError> {
         ServiceManager::stop(self, label).map_err(error)
+    }
+    fn start(&self, label: &ServiceLabel, definition: &str) -> Result<(), PortError> {
+        self.update_start(label, definition).map_err(error)
     }
 }
 
@@ -96,6 +106,52 @@ enum Phase {
     Copying,
     // Database::ALL order. A false bit denotes a confirmed absence.
     Complete { present: [bool; 3] },
+    // Saved before the replacement. Either executable may be in place:
+    // compare its SHA-256 with `binary` and `candidate`.
+    Installing { present: [bool; 3] },
+    // The candidate is in place and synced, and nothing was started. Saved
+    // before it migrates `state.db`, which may be at either schema.
+    Installed { present: [bool; 3] },
+    // The migration did not complete. Nothing was started.
+    MigrationFailed { present: [bool; 3] },
+    // The candidate said it migrated `state.db`, or there was none. SQLite
+    // does not flush that commit, so a power cut may take it back. Saved
+    // before the first start, and not again until the starts end: any unit
+    // may have been started, and may have written to the databases.
+    Migrated { present: [bool; 3] },
+    // Starting stopped at `unit`, which may run, as those before it may.
+    StartFailed { present: [bool; 3], unit: String },
+    // Each unit that ran was seen running once. Not a health check, not a
+    // finished update: the copies are still needed.
+    Started { present: [bool; 3] },
+}
+
+/// What the verifier accepted, as journaled before the first stop.
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Binding {
+    source: SourceRequirements,
+    // SHA-256 of the archive the provenance names, then of its executable.
+    digest: String,
+    executable: String,
+    builds: Builds,
+}
+
+impl Binding {
+    fn of(verified: &Verified) -> Result<Self, PortError> {
+        if !verified.builds().newer() {
+            return Err(refuse("the update is not newer than the installed build"));
+        }
+        if verified.executable().is_empty() {
+            return Err(refuse("the update's executable is empty"));
+        }
+        Ok(Self {
+            source: verified.source().clone(),
+            digest: verified.digest_hex(),
+            executable: hex(&Sha256::digest(verified.executable())),
+            builds: verified.builds(),
+        })
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -105,8 +161,7 @@ struct Transaction {
     data: PathBuf,
     binary: BinaryIdentity,
     binary_mode: u32,
-    source: SourceRequirements,
-    digest: String,
+    candidate: Binding,
     backup: PathBuf,
     units: BTreeMap<String, bool>,
     // SHA-256 by label, stored beside this journal in definitions-<id>/<label>.service.
@@ -179,7 +234,9 @@ fn read_record(root: &Path) -> Result<Option<Transaction>, PortError> {
 }
 
 fn encode(record: &Transaction) -> Result<Vec<u8>, PortError> {
-    let version = "enclos-snapshot-v1";
+    // v1 had neither the executable's digest nor the build numbers, and
+    // no phase after Complete. Nothing resumes one.
+    let version = "enclos-snapshot-v2";
     let checksum = hex(&Sha256::digest(
         serde_json::to_vec(&(version, record)).map_err(error)?,
     ));
@@ -243,8 +300,10 @@ fn save_definitions(
 
 fn journal_bytes(record: &Transaction) -> Result<Vec<u8>, PortError> {
     let bytes = encode(record)?;
-    // Reserve room for the longest completion marker before stopping.
-    if bytes.len() as u64 + 64 > MAX_JOURNAL_BYTES && record.phase == Phase::Stopping
+    // Before stopping, reserve room for the longest later phase: a
+    // StartFailed naming the longest label.
+    let room = 64 + record.units.keys().map(String::len).max().unwrap_or(0) as u64;
+    if bytes.len() as u64 + room > MAX_JOURNAL_BYTES && record.phase == Phase::Stopping
         || bytes.len() as u64 > MAX_JOURNAL_BYTES
     {
         return Err(refuse("host update journal too large"));
@@ -270,12 +329,19 @@ fn publish(
     still_named(root, dir)
 }
 
-/// Holds the update turn and the exact verified bytes for the next step.
+/// Holds the update turn and the exact verified bytes for the next step,
+/// [`install_and_start`], with the transaction as it was last saved.
 /// Dropping it leaves the transaction on disk and blocks another attempt.
 #[must_use]
 pub struct Prepared {
-    _guard: WriterGuard,
+    guard: WriterGuard,
     verified: Verified,
+    layout: Layout,
+    root: PathBuf,
+    dir: File,
+    // In the order they were stopped.
+    labels: Vec<ServiceLabel>,
+    record: Transaction,
 }
 
 impl Prepared {
@@ -329,6 +395,7 @@ fn prepare(
         return Err(refuse("host update requires recovery"));
     }
     let verified = verify()?;
+    let candidate = Binding::of(&verified)?;
     let identity = identify(binary)?;
     let binary_mode = fs::metadata(binary).map_err(error)?.permissions().mode() & 0o7777;
     if !binary.is_absolute()
@@ -361,8 +428,7 @@ fn prepare(
         data,
         binary: identity,
         binary_mode,
-        digest: verified.digest_hex(),
-        source: verified.source().clone(),
+        candidate,
         units: units
             .iter()
             .map(|(label, unit)| (label.clone(), unit.running))
@@ -411,8 +477,13 @@ fn prepare(
     record.phase = Phase::Complete { present };
     publish(&root, &dir, &record.id, &journal_bytes(&record)?, &sync)?;
     Ok(Prepared {
-        _guard: guard,
+        guard,
         verified,
+        layout: layout.clone(),
+        root,
+        dir,
+        labels,
+        record,
     })
 }
 

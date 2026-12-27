@@ -146,6 +146,52 @@ impl Systemd {
         }
         Ok(units)
     }
+
+    /// Puts back the exact definition that `stop` removed, and starts it now
+    /// and at each login. `start` would render it again instead, and replace
+    /// what is there; here anything already under the name is refused.
+    pub(crate) fn update_start(
+        &self,
+        label: &ServiceLabel,
+        definition: &str,
+    ) -> Result<(), ServiceError> {
+        self.available()?;
+        let name = unit_name(label);
+        self.put_back(&name, definition)
+            .map_err(|e| failed(format!("{name} cannot be put back: {e}")))?;
+        self.must("read its unit files again", &["daemon-reload"])?;
+        self.must(&format!("start {label}"), &["enable", "--now", &name])
+    }
+
+    fn put_back(&self, name: &str, definition: &str) -> std::io::Result<()> {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        use std::io::Write;
+        // A name systemd and `update_inventory` both ignore.
+        let stage = self.units_dir.join(format!(".{name}.update"));
+        let mut file = std::fs::File::options()
+            .write(true)
+            .create_new(true)
+            .mode(0o644)
+            .open(&stage)?;
+        let placed = file
+            .write_all(definition.as_bytes())
+            .and_then(|()| file.sync_all())
+            .and_then(|()| {
+                let path = self.units_dir.join(name);
+                Ok(renameat_with(
+                    CWD,
+                    &stage,
+                    CWD,
+                    &path,
+                    RenameFlags::NOREPLACE,
+                )?)
+            });
+        if placed.is_err() {
+            let _ = std::fs::remove_file(&stage);
+        }
+        placed?;
+        std::fs::File::open(&self.units_dir)?.sync_all()
+    }
 }
 
 fn running(shown: &str, name: &str, path: &Path) -> Result<bool, ServiceError> {

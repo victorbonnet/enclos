@@ -88,6 +88,7 @@ pub struct CheckedArchive {
     archive: Box<[u8]>,
     executable: Box<[u8]>,
     number: u32,
+    installed: u32,
 }
 
 impl CheckedArchive {
@@ -101,6 +102,11 @@ impl CheckedArchive {
 
     pub fn number(&self) -> u32 {
         self.number
+    }
+
+    /// The installed build number that [`Self::number`] was compared with.
+    pub fn installed(&self) -> u32 {
+        self.installed
     }
 }
 
@@ -254,6 +260,7 @@ fn check(
         archive,
         executable: tar.into_boxed_slice(),
         number,
+        installed,
     })
 }
 

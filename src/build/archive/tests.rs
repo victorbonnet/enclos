@@ -118,6 +118,7 @@ fn synthetic_signed_fact_set_passes_policy_check() {
         assert_eq!(checked.bytes(), &bytes[..]);
         assert_eq!(checked.executable(), PAYLOAD);
         assert_eq!(checked.number(), HOST + 1);
+        assert_eq!(checked.installed(), HOST);
     }
 }
 
