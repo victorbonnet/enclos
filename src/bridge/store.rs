@@ -5289,6 +5289,7 @@ mod tests {
             err.sqlite_error().unwrap().extended_code.get(),
             rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
         );
+        assert!(err.to_string().contains("messages.origin"), "{err}");
 
         let db = Connection::open(&path).unwrap();
         let messages = db
