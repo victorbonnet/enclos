@@ -313,12 +313,11 @@ mod tests {
         }
     }
 
-    /// [`assert_prints`] for `cli`, refused for `why`, dispatched as `main`
-    /// does it (`crate::run`).
-    fn assert_prints_refusal(test: &str, cli: Cli, why: &str) {
+    /// [`assert_prints`] for a command refused for `why`.
+    fn assert_prints_refusal(test: &str, command: impl FnOnce() -> Result<u8>, why: &str) {
         assert_prints(
             test,
-            || crate::run(cli),
+            command,
             exit::ERROR,
             (
                 "",
@@ -347,7 +346,7 @@ mod tests {
         );
         assert_prints_refusal(
             "cli::verify_update::tests::a_missing_archive_is_printed_as_text_and_json",
-            verify(absent.as_ref(), READABLE.as_ref(), "dev"),
+            || crate::run(verify(absent.as_ref(), READABLE.as_ref(), "dev")),
             &why,
         );
     }
@@ -363,7 +362,7 @@ mod tests {
         };
         assert_prints_refusal(
             "cli::verify_update::tests::a_coordinator_refusal_is_printed_as_text_and_json",
-            verify(READABLE.as_ref(), READABLE.as_ref(), "dev"),
+            || crate::run(verify(READABLE.as_ref(), READABLE.as_ref(), "dev")),
             why,
         );
     }
@@ -382,8 +381,8 @@ mod tests {
     /// What this does not show: that a genuinely workflow-marked executable
     /// containing this entry passes, or that the production `verify-update`
     /// dispatch (`crate::run`, [`run`]) accepts a build. A `cargo test`
-    /// binary is unmarked, so the production path refuses every candidate
-    /// at its mark check (`the_cli_refuses_on_an_unmarked_build_before_any_effect`).
+    /// binary is unmarked, so Linux refuses it at the mark check. macOS
+    /// refuses the platform before the mark check.
     #[cfg(feature = "test-simulated-host")]
     mod simulated_host {
         use std::path::{Path, PathBuf};
@@ -522,14 +521,7 @@ mod tests {
             );
         }
 
-        /// The genuine archive and bundle pass the real preflight on a
-        /// simulated host with an older build. The coordinator's only port
-        /// call after that is its first journal save, which the inert
-        /// journal refuses: nothing is stopped, restarted, installed or
-        /// cleared, and the entry exits 0 with nothing applied.
-        #[test]
-        fn the_genuine_linux_build_passes_the_real_preflight_without_effect() {
-            let run = run_entry(verify(&linux_archive(), &linux_bundle(), "dev"), host(497));
+        fn assert_verified_without_effect(run: &Run) {
             let passed = run.result.as_ref().expect("passed");
             assert_eq!(passed.digest, LINUX_SHA256);
             assert_eq!(
@@ -552,6 +544,15 @@ mod tests {
             );
         }
 
+        /// The genuine archive and bundle pass the real preflight on a
+        /// simulated host with an older build. The inert journal refuses
+        /// the first save before anything can be stopped or installed.
+        #[test]
+        fn the_genuine_linux_build_passes_the_real_preflight_without_effect() {
+            let run = run_entry(verify(&linux_archive(), &linux_bundle(), "dev"), host(497));
+            assert_verified_without_effect(&run);
+        }
+
         /// What the command prints for a build that passed: what was
         /// verified, and that nothing was applied.
         #[test]
@@ -560,9 +561,9 @@ mod tests {
             assert_prints(
                 "cli::verify_update::tests::simulated_host::a_verified_build_is_printed_as_text_and_json",
                 || {
-                    entry(args(verify(&archive, &linux_bundle(), "dev")), |input| {
-                        inert::check_simulated_host(input, host(497)).0
-                    })
+                    let run = run_entry(verify(&archive, &linux_bundle(), "dev"), host(497));
+                    assert_verified_without_effect(&run);
+                    Ok(run.code)
                 },
                 exit::OK,
                 (
@@ -690,19 +691,11 @@ mod tests {
             }
         }
 
-        /// The tag check on its own. The archive is synthetic and unsigned:
-        /// one gzip stream whose header names a Release build for the
-        /// simulated host, so the track and target match and the tag is
-        /// looked at. With the same archive, bundle and host, an unsupported
-        /// tag is refused as such, and a supported one gets past the tag
-        /// check to the provenance check, which refuses it: the genuine Dev
-        /// 498 bundle does not cover these bytes. No Release build is shown
-        /// to pass.
-        #[test]
-        fn an_unsupported_release_tag_is_refused_before_provenance_without_effect() {
+        /// An unsigned gzip stream whose header matches the Release track
+        /// and simulated target, so the preflight reaches the tag check.
+        fn release_archive(dir: &Path, host: SimulatedHost) -> PathBuf {
             use std::io::Write as _;
 
-            let host = host(497);
             let mut gzip = flate2::GzBuilder::new()
                 .filename(format!(
                     "enclos-v1-release-498-{}-{}.tar",
@@ -711,9 +704,38 @@ mod tests {
                 ))
                 .write(Vec::new(), flate2::Compression::default());
             gzip.write_all(&[0; 1024]).expect("compress");
-            let dir = tempfile::tempdir().expect("temp dir");
-            let archive = dir.path().join("release.tar.gz");
+            let archive = dir.join("release.tar.gz");
             std::fs::write(&archive, gzip.finish().expect("compress")).expect("write");
+            archive
+        }
+
+        #[test]
+        fn an_unsupported_release_tag_is_printed_as_text_and_json() {
+            assert_prints_refusal(
+                "cli::verify_update::tests::simulated_host::an_unsupported_release_tag_is_printed_as_text_and_json",
+                || {
+                    let dir = tempfile::tempdir().expect("temp dir");
+                    let host = host(497);
+                    let archive = release_archive(dir.path(), host);
+                    let cli = verify_release(&archive, &linux_bundle(), "latest", "release");
+                    let run = run_entry(cli, host);
+                    assert_coordinator_refused(&run, "latest", |refusal| {
+                        *refusal == Refusal::UnsupportedArchive
+                    });
+                    Ok(run.code)
+                },
+                "unsupported update track, tag or platform",
+            );
+        }
+
+        /// With the same archive, bundle and host, a supported tag gets
+        /// as far as provenance. The genuine Dev 498 bundle cannot cover
+        /// these synthetic bytes.
+        #[test]
+        fn an_unsupported_release_tag_is_refused_before_provenance_without_effect() {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let host = host(497);
+            let archive = release_archive(dir.path(), host);
 
             for (tag, expected) in [
                 ("latest", Refusal::UnsupportedArchive),
