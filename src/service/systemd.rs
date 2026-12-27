@@ -5,6 +5,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "linux")]
+mod update;
+#[cfg(target_os = "linux")]
+pub(crate) use update::UpdateUnit;
+
 use super::{
     HandStop, Owner, RunState, ServiceError, ServiceLabel, ServiceManager, ServiceStatus,
     ServiceUnit,
@@ -632,6 +637,7 @@ WantedBy=default.target
             let text = format!(
                 "echo \"$*\" >>'{log}'\ncase \"$*\" in\n*UnitPath*) {unit_path} ;;\n*show*) printf '%s\\n' '{shown}' ;;\n{fails}esac",
                 log = log.display(),
+                shown = shown.replace("UNITS", &units_dir.display().to_string()),
                 unit_path = answer(unit_path, &units_dir),
             );
             crate::test_scripts::write_script(&script, &text);
@@ -659,6 +665,92 @@ WantedBy=default.target
     }
 
     const LOADED: &str = "LoadState=loaded\nActiveState=inactive\nMainPID=0";
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn update_inventory_under_umask_0002() {
+        use crate::layout::Layout;
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+
+        // Only the child inherits this mask. Other tests may create files concurrently.
+        if std::env::var_os("ENCLOS_TEST_UMASK_CHILD").is_none() {
+            assert!(
+                Command::new("sh")
+                    .args(["-c", "umask 0002 && exec \"$@\"", "sh"])
+                    .arg(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "service::systemd::tests::update_inventory_under_umask_0002"
+                    ])
+                    .env("ENCLOS_TEST_UMASK_CHILD", "1")
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::at(dir.path());
+        let label = ServiceLabel::parse(&format!("enclos.{}.bridge", layout.install_id().unwrap()))
+            .unwrap();
+        let name = unit_name(&label);
+        let shown = format!(
+            "{LOADED}\nId={name}\nFragmentPath=UNITS/{name}\nNeedDaemonReload=no\nDropInPaths=\nJob="
+        );
+        let stub = Stub::new("UnitPath=UNITS", &shown);
+        let manager = &stub.systemd;
+        let mut unit = ServiceUnit {
+            label,
+            program: dir.path().join("enclos"),
+            owner: Owner::Install,
+            args: ["app", "serve", "--port", "1234", "--transport", "tailscale"]
+                .map(Into::into)
+                .to_vec(),
+            log: layout.app_bridge_log(),
+            env: layout.env(),
+            stop_timeout: Duration::from_secs(90),
+        };
+        unit.env.push(("PATH".into(), "/login/bin:/bin".into()));
+        manager.start(&unit).unwrap();
+        let path = manager.unit_path(&unit.label);
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o664
+        );
+        let inventory =
+            || manager.update_inventory(&layout, &unit.program, std::slice::from_ref(&unit.label));
+        assert_eq!(
+            inventory().unwrap()[unit.label.as_str()].definition,
+            unit_file(&unit).unwrap()
+        );
+        assert!(stub.called("list-units") && stub.called("list-jobs"));
+        assert!(
+            manager
+                .update_inventory(&layout, &unit.program, &[])
+                .is_err()
+        );
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(inventory().is_err());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o664)).unwrap();
+        fs::write(&path, "unexpected").unwrap();
+        assert!(inventory().is_err());
+        unit.env.last_mut().unwrap().1 = "x".repeat(64 * 1024);
+        fs::write(&path, unit_file(&unit).unwrap()).unwrap();
+        assert!(inventory().is_err());
+        fs::remove_file(path).unwrap();
+        assert!(inventory().unwrap().is_empty());
+        for command in ["list-units", "list-jobs"] {
+            crate::test_scripts::write_script(
+                &manager.systemctl,
+                &format!(
+                    "case \"$*\" in\n*UnitPath*) {} ;;\n*{command}*) echo '{name}' ;;\nesac",
+                    answer("UnitPath=UNITS", &manager.units_dir)
+                ),
+            );
+            assert!(inventory().is_err());
+        }
+    }
     const NOT_FOUND: &str = "LoadState=not-found\nActiveState=inactive\nMainPID=0";
 
     #[test]

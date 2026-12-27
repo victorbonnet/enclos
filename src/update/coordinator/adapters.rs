@@ -22,6 +22,11 @@
 //! Linux. This module claims nothing about power loss, macOS, two processes
 //! saving at once (there is no lock), restoring the old binary, or an
 //! end-to-end update.
+//!
+//! The separate Linux `snapshot` entry point takes the per-install writer
+//! lock and stops at durable preparation. Its journal uses the same active
+//! name with a distinct encoding. Neither coordinator resumes the other's
+//! transaction. The verification-only CLI still uses inert ports.
 
 use std::fs::File;
 use std::io::{Read, Write};
@@ -39,6 +44,8 @@ use crate::service::ServiceLabel;
 
 pub mod restore;
 pub mod restore_journal;
+#[cfg(target_os = "linux")]
+pub mod snapshot;
 
 /// The journal's name in the install's private folder.
 pub const JOURNAL_FILE: &str = "host-update.json";
