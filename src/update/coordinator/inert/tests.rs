@@ -36,7 +36,7 @@ use std::io::Write as _;
 use std::path::Path;
 
 use super::super::{
-    Checked, Ports, Preflight, ProductionVerifier, archive, map_archive_refusal, run_on,
+    Checked, NEWER, Ports, Preflight, ProductionVerifier, archive, map_archive_refusal, run_on,
 };
 use super::*;
 use crate::build::{Build, Track};
@@ -339,12 +339,9 @@ fn real_checks(
     installed: u32,
 ) -> Result<Checked, Refusal> {
     PREFLIGHT_CALLS.with(|c| c.set(c.get() + 1));
-    let checked = archive::preflight_as(archive, bundle, offer, installed, SIGNED_TARGET)
-        .map_err(map_archive_refusal)?;
-    Ok(Checked {
-        archive: checked.bytes().into(),
-        executable: checked.executable().into(),
-    })
+    archive::preflight_as(archive, bundle, offer, installed, SIGNED_TARGET)
+        .map(Checked::from)
+        .map_err(map_archive_refusal)
 }
 
 /// On the build just before the recorded one.
@@ -632,6 +629,7 @@ fn seam_the_inert_ports_refuse_every_effect() {
         source: Offered::Dev.source(),
         digest: [0; 32],
         executable: b"member".to_vec().into_boxed_slice(),
+        builds: NEWER,
     };
     assert_eq!(ports.installer.install(&verified), Err(inert()));
     assert_eq!(

@@ -678,6 +678,43 @@ WantedBy=default.target
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn update_start_puts_back_the_exact_definition_and_replaces_nothing() {
+        let bridge = label("enclos.12345678.bridge");
+        let text = "[Service]\nExecStart=\"/a\" \"100%%\"\n";
+        let files = |stub: &Stub| {
+            let mut names: Vec<_> = std::fs::read_dir(&stub.systemd.units_dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+        for failing in [None, Some("daemon-reload"), Some("enable")] {
+            let stub = Stub::failing("UnitPath=UNITS", LOADED, failing);
+            std::fs::create_dir(&stub.systemd.units_dir).unwrap();
+            let result = stub.systemd.update_start(&bridge, text);
+            assert_eq!(result.is_ok(), failing.is_none(), "{failing:?}");
+            assert_eq!(files(&stub), ["enclos.12345678.bridge.service"]);
+            let path = stub.systemd.unit_path(&bridge);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+            assert_eq!(
+                stub.called("--user enable --now enclos.12345678.bridge.service"),
+                failing != Some("daemon-reload")
+            );
+        }
+
+        let stub = Stub::new("UnitPath=UNITS", LOADED);
+        std::fs::create_dir(&stub.systemd.units_dir).unwrap();
+        let path = stub.systemd.unit_path(&bridge);
+        std::fs::write(&path, "another").unwrap();
+        assert!(stub.systemd.update_start(&bridge, text).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "another");
+        assert_eq!(files(&stub), ["enclos.12345678.bridge.service"]);
+        assert!(!stub.called("enable") && !stub.called("daemon-reload"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn update_inventory_under_umask_0002() {
         use crate::layout::Layout;
         use std::fs;

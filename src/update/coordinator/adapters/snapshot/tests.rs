@@ -1,16 +1,33 @@
 use super::*;
 use crate::model::sandbox::{BackendKind, SandboxRecord, SandboxState};
 use crate::service::{Owner, ServiceUnit, systemd::unit_file};
-use crate::update::coordinator::Offered;
+use crate::update::coordinator::{NEWER, Offered};
 use std::cell::RefCell;
 
+mod install;
+
+/// Temporary files and a fake service manager: no systemd, no real binary.
 struct Host {
     _dir: tempfile::TempDir,
     layout: Layout,
     exe: PathBuf,
+    /// The update's executable.
+    candidate: &'static [u8],
     units: RefCell<BTreeMap<String, bool>>,
     stops: RefCell<Vec<String>>,
+    starts: RefCell<Vec<String>>,
+    /// How often the stand-in for the new binary was asked to migrate.
+    migrations: std::cell::Cell<usize>,
     fault: Option<&'static str>,
+}
+
+fn verified() -> Verified {
+    Verified {
+        source: Offered::Dev.source(),
+        digest: [7; 32],
+        executable: Box::from(&b"new"[..]),
+        builds: NEWER,
+    }
 }
 
 impl Host {
@@ -27,12 +44,21 @@ impl Host {
             _dir: dir,
             layout,
             exe,
+            candidate: b"new",
             units: Default::default(),
             stops: Default::default(),
+            starts: Default::default(),
+            migrations: Default::default(),
             fault: None,
         };
         host.seed("bridge", true);
         host
+    }
+    fn verified(&self) -> Verified {
+        Verified {
+            executable: Box::from(self.candidate),
+            ..verified()
+        }
     }
     fn label(&self, suffix: &str) -> String {
         format!("enclos.{}.{suffix}", self.layout.install_id().unwrap())
@@ -85,13 +111,7 @@ impl Host {
             &self.layout,
             &self.exe,
             manager,
-            || {
-                Ok(Verified {
-                    source: Offered::Dev.source(),
-                    digest: [7; 32],
-                    executable: Box::from(&b"new"[..]),
-                })
-            },
+            || Ok(self.verified()),
             sync,
         )
     }
@@ -139,13 +159,36 @@ impl Manager for Host {
             assert_eq!(&hex(&Sha256::digest(fs::read(copy).unwrap())), digest);
         }
         assert!(record.units.keys().eq(record.definitions.keys()));
-        assert_eq!(record.digest, "07".repeat(32));
+        assert_eq!(record.candidate, Binding::of(&self.verified()).unwrap());
+        assert_eq!(record.candidate.digest, "07".repeat(32));
         assert!(!record.backup.exists());
         self.stops.borrow_mut().push(label.to_string());
         if self.fault != Some("still running") {
             self.units.borrow_mut().remove(label.as_str());
         }
         if self.fault == Some("after effect") {
+            return Err(refuse("lost reply"));
+        }
+        Ok(())
+    }
+    fn start(&self, label: &ServiceLabel, definition: &str) -> Result<(), PortError> {
+        // The update turn is held, the state lock is not, and the install
+        // and the migration are on disk and recorded.
+        assert!(WriterGuard::acquire(&self.root()).is_err());
+        assert!(state(&self.layout).try_lock().unwrap().is_some());
+        let record = self.record();
+        assert!(matches!(record.phase, Phase::Migrated { .. }));
+        assert_eq!(fs::read(&self.exe).unwrap(), self.candidate);
+        self.starts.borrow_mut().push(label.to_string());
+        let bridge = label.as_str().ends_with(".bridge");
+        if bridge && self.fault == Some("bridge start refused") {
+            return Err(refuse("start refused"));
+        }
+        let running = self.fault != Some("bridge dies at start") || !bridge;
+        self.units.borrow_mut().insert(label.to_string(), running);
+        let digest = hex(&Sha256::digest(definition.as_bytes()));
+        assert_eq!(digest, record.definitions[label.as_str()]);
+        if bridge && self.fault == Some("bridge start reply lost") {
             return Err(refuse("lost reply"));
         }
         Ok(())
@@ -180,14 +223,22 @@ fn stopping_journal_reserves_space_for_completion_before_copying_units() {
     let _prepared = h.run().unwrap();
     let mut record = h.record();
     record.phase = Phase::Stopping;
+    let unit = h.label("bridge");
     let remaining = MAX_JOURNAL_BYTES as usize - encode(&record).unwrap().len();
     record
         .definitions
         .values_mut()
         .next()
         .unwrap()
-        .push_str(&"x".repeat(remaining - 64));
+        .push_str(&"x".repeat(remaining - 64 - unit.len()));
     assert!(journal_bytes(&record).is_ok());
+    // The longest later phase still fits.
+    record.phase = Phase::StartFailed {
+        present: [false; 3],
+        unit,
+    };
+    assert!(journal_bytes(&record).is_ok());
+    record.phase = Phase::Stopping;
     record.definitions.values_mut().next().unwrap().push('x');
     assert!(journal_bytes(&record).is_err());
 }
