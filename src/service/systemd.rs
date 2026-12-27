@@ -40,6 +40,16 @@ impl Systemd {
         }
     }
 
+    /// The real adapter running a test's stand-in instead of `SYSTEMCTL`,
+    /// for tests outside this module.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn scripted(units_dir: &Path, systemctl: &Path) -> Systemd {
+        Systemd {
+            units_dir: units_dir.to_owned(),
+            systemctl: systemctl.to_owned(),
+        }
+    }
+
     fn unit_path(&self, label: &ServiceLabel) -> PathBuf {
         self.units_dir.join(unit_name(label))
     }
