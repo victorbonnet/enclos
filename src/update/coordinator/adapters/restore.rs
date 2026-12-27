@@ -43,7 +43,17 @@
 //! FilesRestored is durable, and supply durable file restores. A snapshot of
 //! running services cannot establish that no writer ran during a gap.
 //! Tests model these conditions with fake files and services. The file-backed
-//! journal lives in [`super::restore_journal`].
+//! journal lives in [`super::restore_journal`]. The first call to [`restore`]
+//! may create a new restore record, so integration must use [`resume`] whenever
+//! its independent update evidence says a restore has already begun; a missing
+//! record on that recovery path is a refusal, never permission to start over.
+//! A new restore attempt needs a fresh identity, independent of the candidate
+//! digest.
+//!
+//! This executor does not remove restore copies or journal records, verify
+//! that started services remain healthy, or report a failure to a person.
+//! No production file/database or service-manager adapters are wired here, and
+//! no macOS implementation or behavior is claimed.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -315,8 +325,10 @@ pub(super) fn check(plan: &RestorePlan) -> Result<(), String> {
     Ok(())
 }
 
-/// Begins the restore of `plan`, or goes on with it when the journal already
-/// holds it. Refuses, with nothing changed, a plan the journal does not hold
+/// Begins a new restore attempt of `plan`, or goes on with it when a journal
+/// holds that plan. Integration must use [`resume`] when independent update
+/// evidence says this restore attempt already began; `restore` treats a
+/// missing journal as a new attempt. Refuses a plan the journal does not hold
 /// when it holds another, and an unreadable journal.
 pub fn restore(plan: &RestorePlan, ports: RestorePorts<'_>) -> RestoreOutcome {
     if let Err(reason) = check(plan) {

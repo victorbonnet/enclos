@@ -1,12 +1,19 @@
 //! Linux restore journal for a single cooperating updater under the install
-//! lock. Integration must supply an already durable private directory and
-//! the unique update ID and validated plan from independent update evidence.
+//! Integration must supply an already durable private directory and a fresh,
+//! per-restore-attempt update ID (never the candidate digest) plus the
+//! validated plan from independent update evidence.
 //! The binary changes during restore, so its current inode cannot identify it.
 //!
-//! Assumes honest sync and cooperative writers. Old binaries, direct manager
-//! commands, hostile same-user processes, lying storage and host snapshot
-//! rollback are outside this model. No integrated recovery or native power-loss
+//! Every successful sync is treated as a durability barrier, subject to the
+//! filesystem and device honoring it. A later successful sync cannot detect
+//! storage that lies about success or a host snapshot rolled back afterward.
+//! Old binaries, direct manager commands and hostile same-user processes are
+//! also outside this model. No integrated recovery or native power-loss
 //! behavior has been demonstrated.
+//!
+//! Unrenamed staging files left by a process crash are ignored. Integration
+//! owns cleanup under the same-user update lock; this journal never removes
+//! staging names it did not create in its current process.
 
 use std::fs::File;
 use std::io::{Read, Write};
@@ -55,6 +62,8 @@ pub struct RestoreJournalFile {
     #[cfg(test)]
     trace: std::cell::RefCell<Vec<Step>>,
     #[cfg(test)]
+    synced: std::cell::RefCell<Vec<Step>>,
+    #[cfg(test)]
     fail: std::cell::Cell<Option<Step>>,
 }
 
@@ -87,6 +96,8 @@ impl RestoreJournalFile {
             #[cfg(test)]
             trace: Default::default(),
             #[cfg(test)]
+            synced: Default::default(),
+            #[cfg(test)]
             fail: Default::default(),
         })
     }
@@ -100,6 +111,14 @@ impl RestoreJournalFile {
             }
         }
         let _ = step;
+        Ok(())
+    }
+
+    fn sync(&self, file: &File, step: Step) -> Result<(), PortError> {
+        self.before(step)?;
+        file.sync_all().map_err(io)?;
+        #[cfg(test)]
+        self.synced.borrow_mut().push(step);
         Ok(())
     }
 
@@ -138,12 +157,10 @@ impl RestoreJournalFile {
             return Err(refuse("ambiguous restore journal"));
         }
         for (file, _) in active.iter().chain(&archive) {
-            self.before(Step::LoadFile)?;
-            file.sync_all().map_err(io)?;
+            self.sync(file, Step::LoadFile)?;
         }
         if active.is_some() || archive.is_some() {
-            self.before(Step::LoadDirectory)?;
-            self.dir.sync_all().map_err(io)?;
+            self.sync(&self.dir, Step::LoadDirectory)?;
         }
         Ok((active.map(|(_, i)| i), archive.is_some()))
     }
@@ -162,8 +179,7 @@ impl RestoreJournalFile {
             private_file(&file)?;
             self.before(Step::Write)?;
             file.write_all(bytes).map_err(io)?;
-            self.before(Step::StageSync)?;
-            file.sync_all().map_err(io)?;
+            self.sync(&file, Step::StageSync)?;
             self.before(Step::Rename)?;
             fs::renameat(&self.dir, &stage, &self.dir, name).map_err(io)
         })();
@@ -171,8 +187,7 @@ impl RestoreJournalFile {
             remove_if_same(&self.dir, &stage, id);
             return Err(error);
         }
-        self.before(Step::PublishSync)?;
-        self.dir.sync_all().map_err(io)
+        self.sync(&self.dir, Step::PublishSync)
     }
 
     /// Retain the terminal record by update ID. Retry after either failed
@@ -190,8 +205,7 @@ impl RestoreJournalFile {
         }
         self.before(Step::Remove)?;
         fs::unlinkat(&self.dir, ACTIVE, AtFlags::empty()).map_err(io)?;
-        self.before(Step::RemoveSync)?;
-        self.dir.sync_all().map_err(io)
+        self.sync(&self.dir, Step::RemoveSync)
     }
 }
 

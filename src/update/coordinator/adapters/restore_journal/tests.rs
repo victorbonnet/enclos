@@ -42,6 +42,7 @@ fn seed(dir: &tempfile::TempDir, phase: RestorePhase) -> RestoreJournalFile {
         }
     }
     journal.trace.borrow_mut().clear();
+    journal.synced.borrow_mut().clear();
     journal
 }
 
@@ -148,12 +149,21 @@ fn failed_publication_stops_before_start_and_either_visible_phase_can_resume() {
                         vec![LoadFile, LoadDirectory]
                     }
                 );
+                assert_eq!(
+                    *fresh.synced.borrow(),
+                    if error == LoadFile {
+                        vec![]
+                    } else {
+                        vec![LoadFile]
+                    }
+                );
                 assert_eq!(host.copies.get(), 1);
                 assert!(!host.started.get());
             }
             let fresh = open(&dir);
             assert_eq!(host.run(&fresh), RestoreOutcome::Restored);
             assert_eq!(&fresh.trace.borrow()[..2], &[LoadFile, LoadDirectory]);
+            assert_eq!(&fresh.synced.borrow()[..2], &[LoadFile, LoadDirectory]);
             assert_eq!(
                 host.copies.get(),
                 if old || fault != PublishSync { 2 } else { 1 }
@@ -164,7 +174,7 @@ fn failed_publication_stops_before_start_and_either_visible_phase_can_resume() {
 }
 
 #[test]
-fn missing_invalid_or_mismatched_evidence_never_authorizes_recovery() {
+fn resume_refuses_missing_invalid_or_mismatched_evidence() {
     let dir = folder();
     let host = Host::default();
     let journal = open(&dir);
@@ -227,6 +237,9 @@ fn permissions_and_aliases_fail_closed() {
     fs::remove_file(&path).unwrap();
     symlink(alias, &path).unwrap();
     assert!(journal.load().is_err());
+    fs::remove_file(&path).unwrap();
+    fs::write(&path, &journal.encodings[0]).unwrap();
+    fs::set_permissions(&path, Permissions::from_mode(0o600)).unwrap();
     fs::set_permissions(dir.path(), Permissions::from_mode(0o750)).unwrap();
     assert!(journal.load().is_err());
     assert!(RestoreJournalFile::open(dir.path(), [1; 32], &plan()).is_err());
@@ -347,10 +360,10 @@ fn two_crashes(negative_control: bool) -> Host {
     assert!(host.new_work.get());
     // Second crash after a writer. The model loses every unsynced rename.
     // No terminal save has had a chance to establish another barrier.
-    match restart.trace.borrow().as_slice() {
+    match restart.synced.borrow().as_slice() {
         [] => fs::write(&path, durable).unwrap(),
         [LoadFile, LoadDirectory] => (),
-        other => panic!("unexpected barriers before writer: {other:?}"),
+        other => panic!("unexpected successful syncs before writer: {other:?}"),
     }
     // After the second crash the writer is stopped. Only its first start
     // committed work, so restarting it cannot hide a destructive re-copy.
