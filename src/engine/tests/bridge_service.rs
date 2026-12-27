@@ -78,8 +78,10 @@ const TEST_PORTS: std::ops::RangeInclusive<u16> = 23000..=23999;
 ///   these; nothing here coordinates with other users or keeps a process
 ///   that ignores the claims from binding a port.
 /// - Ownership: `/tmp` is sticky on Linux and macOS, so only its owner
-///   removes or renames a claim file. [`open_claim`] fails when a file of
-///   that name is another user's.
+///   removes or renames a claim file. A regular file of that name that this
+///   user may not write, as another user's may be, is left alone and its
+///   port passed over; [`open_claim`] fails when it can write one that is
+///   another user's.
 /// - Cleanup: the files (empty, at most one per port of [`TEST_PORTS`])
 ///   are left in place. A claim file removed while held would let another
 ///   run make it anew and claim the same port; one removed while free,
@@ -95,40 +97,65 @@ const PORT_CLAIMS: &str = "/tmp";
 
 /// The file a test locks to hold `port` of [`TEST_PORTS`] as its own.
 fn port_claim(port: u16) -> std::path::PathBuf {
+    port_claim_in(std::path::Path::new(PORT_CLAIMS), port)
+}
+
+/// [`port_claim`], in the folder `claims`.
+fn port_claim_in(claims: &std::path::Path, port: u16) -> std::path::PathBuf {
     let me = rustix::process::geteuid().as_raw();
-    std::path::Path::new(PORT_CLAIMS).join(format!("enclos-tests-bridge-port-{me}-{port}.lock"))
+    claims.join(format!("enclos-tests-bridge-port-{me}-{port}.lock"))
 }
 
 /// Opens a claim file, made if missing, for [`Claim`] to lock, or fails
 /// the test saying why the claim cannot be made.
-fn open_claim(port: u16) -> std::fs::File {
-    use std::os::unix::fs::MetadataExt;
-    let path = port_claim(port);
+///
+/// `None` only for a regular file that is there and that this user may not
+/// write: that port cannot be claimed, but another can. A folder that takes
+/// no new file is no such case, nor is a link (wherever it leads) or any
+/// other entry that is no regular file, denied or not, nor any other error:
+/// those fail the test. A link is never followed, and what was opened is
+/// checked through its descriptor, so an entry swapped meanwhile is not taken.
+fn open_claim(claims: &std::path::Path, port: u16) -> Option<std::fs::File> {
+    use rustix::fs::OFlags;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let path = port_claim_in(claims, port);
+    let claims = claims.display();
     let needs = format!(
-        "these tests claim ports through files in {PORT_CLAIMS}, shared by \
+        "these tests claim ports through files in {claims}, shared by \
          every run of this user whatever its TMPDIR; give the run a \
-         {PORT_CLAIMS} it may write"
+         {claims} it may write"
     );
-    let file = std::fs::OpenOptions::new()
+    // `NONBLOCK` so that a FIFO there fails the test rather than hanging it.
+    let flags = (OFlags::NOFOLLOW | OFlags::NONBLOCK).bits();
+    let file = match std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
+        .custom_flags(flags as i32)
         .open(&path)
-        .unwrap_or_else(|e| {
-            panic!("cannot open claim file for port {port} in {PORT_CLAIMS}: {e}: {needs}")
-        });
-    let owner = file
-        .metadata()
-        .unwrap_or_else(|e| {
-            panic!("cannot read claim file for port {port} in {PORT_CLAIMS}: {e}: {needs}")
-        })
-        .uid();
+    {
+        Ok(file) => file,
+        Err(e)
+            if e.kind() == std::io::ErrorKind::PermissionDenied
+                && path.symlink_metadata().is_ok_and(|meta| meta.is_file()) =>
+        {
+            return None;
+        }
+        Err(e) => panic!("cannot open claim file for port {port} in {claims}: {e}: {needs}"),
+    };
+    let meta = file.metadata().unwrap_or_else(|e| {
+        panic!("cannot read claim file for port {port} in {claims}: {e}: {needs}")
+    });
+    assert!(
+        meta.is_file(),
+        "claim file for port {port} in {claims} is not a regular file: {needs}"
+    );
     let me = rustix::process::geteuid().as_raw();
     assert!(
-        owner == me,
-        "claim file for port {port} in {PORT_CLAIMS} is owned by another user, not this user: {needs}"
+        meta.uid() == me,
+        "claim file for port {port} in {claims} is owned by another user, not this user: {needs}"
     );
-    file
+    Some(file)
 }
 
 /// The first port of [`TEST_PORTS`], looking from the `first`th on, that is
@@ -136,22 +163,46 @@ fn open_claim(port: u16) -> std::fs::File {
 fn claim_port(first: usize) -> (u16, Claim) {
     let (low, high) = (*TEST_PORTS.start(), *TEST_PORTS.end());
     let len = usize::from(high - low) + 1;
-    for i in 0..len {
-        let port = low + u16::try_from((first + i) % len).unwrap();
-        let file = open_claim(port);
+    let ports = (0..len).map(|i| low + u16::try_from((first + i) % len).unwrap());
+    claim_port_in(std::path::Path::new(PORT_CLAIMS), ports, |port| {
+        TcpListener::bind(("127.0.0.1", port)).is_ok()
+    })
+}
+
+/// The first of `ports` that is claimed for no one in the folder `claims`
+/// and that `is_free` once claimed, with its claim. Fails the test when there
+/// is none, saying how many this user could not claim.
+fn claim_port_in(
+    claims: &std::path::Path,
+    ports: impl Iterator<Item = u16>,
+    is_free: impl Fn(u16) -> bool,
+) -> (u16, Claim) {
+    let mut denied = 0;
+    for port in ports {
+        let Some(file) = open_claim(claims, port) else {
+            denied += 1;
+            continue;
+        };
         match file.try_lock() {
             Ok(()) => {}
             Err(std::fs::TryLockError::WouldBlock) => continue,
             Err(std::fs::TryLockError::Error(e)) => {
-                panic!("cannot lock claim file for port {port} in {PORT_CLAIMS}: {e}")
+                panic!(
+                    "cannot lock claim file for port {port} in {}: {e}",
+                    claims.display()
+                )
             }
         }
         let claim = Claim(file);
-        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+        if is_free(port) {
             return (port, claim);
         }
     }
-    panic!("no port of {TEST_PORTS:?} is free");
+    panic!(
+        "no port of {TEST_PORTS:?} is free; {denied} have a claim file in {} \
+         that this user may not write",
+        claims.display()
+    );
 }
 
 impl World {
@@ -259,6 +310,207 @@ fn a_port_given_to_a_test_is_its_own_until_it_ends() {
             "the host's ephemeral ports {low}-{high} meet {TEST_PORTS:?}"
         );
     }
+}
+
+/// Two ports for the tests of [`claim_port_in`] below, which only name claim
+/// files in a folder of the test's own. Neither is of [`TEST_PORTS`], and
+/// nothing binds them: [`claim_made_up`] takes them as free.
+const MADE_UP_PORTS: [u16; 2] = [1, 2];
+
+/// [`claim_port_in`] with every port of `ports` taken as free.
+fn claim_made_up(claims: &std::path::Path, ports: &[u16]) -> (u16, Claim) {
+    claim_port_in(claims, ports.iter().copied(), |_| true)
+}
+
+/// Why [`claim_made_up`] fails the test, given `claims` and `ports`.
+fn claim_failure(claims: &std::path::Path, ports: &[u16]) -> String {
+    let failed = std::panic::catch_unwind(|| claim_made_up(claims, ports));
+    *failed.unwrap_err().downcast::<String>().unwrap()
+}
+
+/// A folder with less access than its owner needs, given it back when this
+/// is dropped, so that a test that fails still removes its folders.
+struct Restricted<'a>(&'a std::path::Path);
+
+impl<'a> Restricted<'a> {
+    fn to(folder: &'a std::path::Path, mode: u32) -> Self {
+        std::fs::set_permissions(folder, std::fs::Permissions::from_mode(mode)).unwrap();
+        Self(folder)
+    }
+}
+
+impl Drop for Restricted<'_> {
+    fn drop(&mut self) {
+        let _ = std::fs::set_permissions(self.0, std::fs::Permissions::from_mode(0o700));
+    }
+}
+
+/// A claim file this user may not write costs its port, not the test.
+#[test]
+fn a_claim_file_this_user_may_not_write_is_passed_over() {
+    let [one, two] = MADE_UP_PORTS;
+    let dir = TempDir::new().unwrap();
+    let file = port_claim_in(dir.path(), one);
+    let is_held = |port: u16| {
+        // A claim too, so that a lock it gets is let go at once.
+        let other = Claim(std::fs::File::open(port_claim_in(dir.path(), port)).unwrap());
+        matches!(other.0.try_lock(), Err(std::fs::TryLockError::WouldBlock))
+    };
+
+    // One it may write is claimed, and stays so until it is let go.
+    std::fs::write(&file, "").unwrap();
+    let (got, claim) = claim_made_up(dir.path(), &[one, two]);
+    assert_eq!(got, one);
+    assert!(is_held(one));
+    drop(claim);
+    assert!(!is_held(one));
+
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o400)).unwrap();
+    // Root writes it all the same.
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let (got, claim) = claim_made_up(dir.path(), &[one, two]);
+    assert_eq!(got, two);
+    assert!(is_held(two));
+    assert!(!is_held(one));
+    drop(claim);
+
+    // With no other port to go to, there is none to give.
+    let why = claim_failure(dir.path(), &[one]);
+    assert!(why.contains("is free; 1 have a claim file"), "{why}");
+}
+
+/// Only a regular file is passed over when denied: a link to one, a link
+/// that leads where this user may not look, or a socket fails the test,
+/// though the next port could be claimed.
+#[test]
+fn a_denied_claim_that_is_no_regular_file_fails_the_test() {
+    // Root is denied none of these.
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let [one, two] = MADE_UP_PORTS;
+    let dir = TempDir::new().unwrap();
+    let entry = port_claim_in(dir.path(), one);
+    let read_only = |path: &std::path::Path| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o400)).unwrap();
+    };
+    let is_denied = || {
+        let opened = std::fs::OpenOptions::new().write(true).open(&entry);
+        opened.unwrap_err().kind() == std::io::ErrorKind::PermissionDenied
+    };
+
+    // The regular file itself, denied, is passed over.
+    std::fs::write(&entry, "").unwrap();
+    read_only(&entry);
+    assert!(is_denied());
+    assert_eq!(claim_made_up(dir.path(), &[one, two]).0, two);
+
+    // The same file, reached through a link, is not.
+    let file = dir.path().join("file");
+    std::fs::rename(&entry, &file).unwrap();
+    std::os::unix::fs::symlink(&file, &entry).unwrap();
+    assert!(is_denied());
+    let why = claim_failure(dir.path(), &[one, two]);
+    assert!(why.contains("cannot open claim file"), "{why}");
+    std::fs::remove_file(&entry).unwrap();
+
+    // Nor is a link into a folder this user may not look in.
+    let closed = dir.path().join("closed");
+    std::fs::create_dir(&closed).unwrap();
+    std::fs::write(closed.join("file"), "").unwrap();
+    std::os::unix::fs::symlink(closed.join("file"), &entry).unwrap();
+    {
+        let _closed = Restricted::to(&closed, 0o000);
+        assert!(is_denied());
+        let why = claim_failure(dir.path(), &[one, two]);
+        assert!(why.contains("cannot open claim file"), "{why}");
+    }
+    std::fs::remove_file(&entry).unwrap();
+
+    // Nor is a socket. It is bound by a short name, as its address must be
+    // short. Systems differ in the error, so that it is denied is not asked.
+    let short = dir.path().join("s");
+    let _socket = std::os::unix::net::UnixListener::bind(&short).unwrap();
+    std::fs::rename(&short, &entry).unwrap();
+    read_only(&entry);
+    let why = claim_failure(dir.path(), &[one, two]);
+    assert!(why.contains("cannot open claim file"), "{why}");
+}
+
+/// A link fails the test even when it leads to a regular file this user owns
+/// and may write, or to nothing yet: it is never followed, so neither is
+/// locked or made in its place.
+#[test]
+fn a_claim_that_is_a_link_this_user_may_write_through_fails_the_test() {
+    let [one, two] = MADE_UP_PORTS;
+    let dir = TempDir::new().unwrap();
+    let entry = port_claim_in(dir.path(), one);
+    let file = dir.path().join("file");
+    std::os::unix::fs::symlink(&file, &entry).unwrap();
+
+    let why = claim_failure(dir.path(), &[one, two]);
+    assert!(why.contains("cannot open claim file"), "{why}");
+    assert!(!file.exists());
+
+    std::fs::write(&file, "").unwrap();
+    // Followed, the link would open: only its being a link is wrong.
+    drop(
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&entry)
+            .unwrap(),
+    );
+    let why = claim_failure(dir.path(), &[one, two]);
+    assert!(why.contains("cannot open claim file"), "{why}");
+
+    // The same file, there by its own name, is claimed.
+    std::fs::rename(&file, &entry).unwrap();
+    assert_eq!(claim_made_up(dir.path(), &[one, two]).0, one);
+}
+
+/// An entry that opens for writing but is no regular file fails the test: a
+/// FIFO this user owns, which opens as something reads it.
+#[test]
+fn a_claim_that_opens_but_is_no_regular_file_fails_the_test() {
+    use std::os::unix::fs::OpenOptionsExt;
+    let [one, two] = MADE_UP_PORTS;
+    let dir = TempDir::new().unwrap();
+    let entry = port_claim_in(dir.path(), one);
+    let made = std::process::Command::new("/usr/bin/mkfifo")
+        .arg(&entry)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let _reader = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
+        .open(&entry)
+        .unwrap();
+    let why = claim_failure(dir.path(), &[one, two]);
+    assert!(why.contains("is not a regular file"), "{why}");
+}
+
+/// Only a file that is there and denied is passed over: any other failure to
+/// open one fails the test, though the next port could be claimed.
+#[test]
+fn a_claim_file_that_cannot_be_opened_otherwise_fails_the_test() {
+    let [one, two] = MADE_UP_PORTS;
+    let dir = TempDir::new().unwrap();
+    let not_a_file = port_claim_in(dir.path(), one);
+    std::fs::create_dir(&not_a_file).unwrap();
+    let why = claim_failure(dir.path(), &[one, two]);
+    assert!(why.contains("cannot open claim file"), "{why}");
+    std::fs::remove_dir(&not_a_file).unwrap();
+
+    // Root makes files in the folder all the same.
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let _restricted = Restricted::to(dir.path(), 0o500);
+    let why = claim_failure(dir.path(), &[one, two]);
+    assert!(why.contains("cannot open claim file"), "{why}");
 }
 
 /// Set for [`holds_a_port_as_another_run`] when the test below runs it.
