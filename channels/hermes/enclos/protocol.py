@@ -569,8 +569,12 @@ def attachment(file: str, mime: str, name: str, size: int) -> dict[str, Any]:
 
 
 # A markdown image whose source is not a web address: a file the agent made,
-# by its path (`![Unicorn](cache/generated/images/x.png)`).
-LOCAL_IMAGE = re.compile(r"!\[([^\]]*)\]\((?!https?://)([^)\s]+)\)")
+# by its path (`![Unicorn](cache/generated/images/x.png)`), which is between
+# angle brackets when it has spaces, with or without a title after it. The path
+# is group 2 between angle brackets, else group 3.
+LOCAL_IMAGE = re.compile(
+    r"!\[([^\]]*)\]\(\s*(?:<(?!https?://)([^<>\n]+)>|(?!<|https?://)([^)\s]+))"
+    r"(?:\s+(?:\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|\((?:\\.|[^()\\])*\)))?\s*\)")
 
 
 def local_images(text: str, sendable: Callable[[str], bool] = lambda path: True) -> tuple[str, list[tuple[str, str]]]:
@@ -580,13 +584,58 @@ def local_images(text: str, sendable: Callable[[str], bool] = lambda path: True)
     found: list[tuple[str, str]] = []
 
     def take(m: re.Match) -> str:
-        if not sendable(m.group(2)):
+        path = m.group(2) or m.group(3)
+        if not sendable(path):
             return m.group(0)
-        found.append((m.group(1), m.group(2)))
+        found.append((m.group(1), path))
         return ""
 
     rest = LOCAL_IMAGE.sub(take, text)
     return re.sub(r"\n{3,}", "\n\n", rest).strip(), found
+
+
+# Where an image or a definition points, group 1 (2 in a definition) being there
+# for a web address only.
+_SOURCE = r"[ \t]*(?:\r?\n[ \t>]*)?<?((?i:https?://))?[^\s<>)]"
+_INLINE_SOURCE = re.compile(r"\(" + _SOURCE)
+_LABEL = re.compile(r"\[((?:\\[\s\S]|[^\[\]\\]){0,999})\]")
+# `[id]: chart.png` on its own line, in a quote or a list too.
+_DEFINITION = re.compile(r"^[ \t]*(?:(?:>|[-*+]|\d+[.)])[ \t]*)*" + _LABEL.pattern + ":" + _SOURCE, re.MULTILINE)
+_BRACKET = re.compile(r"\\[\s\S]|!\[|\[|\]")
+
+
+def _same_label(label: str) -> str:
+    """A reference's label as markdown compares it: without case or spacing."""
+    return " ".join(label.split()).casefold()
+
+
+def shows_local_image(text: str) -> bool:
+    """Whether the text has a markdown image whose source is not a web address:
+    one LOCAL_IMAGE finds, one with brackets in its alt text, or one by
+    reference (`![alt][id]`, `![alt][]`, `![alt]`) to a definition in the text.
+    Only `local_images` says which are sent as files. In doubt, it is one."""
+    if LOCAL_IMAGE.search(text):
+        return True
+    local = {_same_label(m.group(1)) for m in _DEFINITION.finditer(text) if not m.group(2)}
+    opened: list[tuple[bool, int]] = []  # each open bracket: an image's or not, and where its text starts
+    for m in _BRACKET.finditer(text):
+        if m.group() in ("[", "!["):
+            opened.append((m.group() == "![", m.end()))
+        elif m.group() == "]" and opened:
+            image, start = opened[-1]
+            if image:
+                source, label = _INLINE_SOURCE.match(text, m.end()), _LABEL.match(text, m.end())
+                if source and not source.group(1):
+                    return True
+                if not text.startswith("(", m.end()):
+                    # The alt text is the label when none is given. A label has at most 999 characters.
+                    alt = text[start:min(m.start(), start + 1000)]
+                    if _same_label(label.group(1) if label and label.group(1).strip() else alt) in local:
+                        return True
+                    if not label:
+                        continue  # maybe a bracket within the alt text (in code): the image is still open
+            opened.pop()
+    return False
 
 
 def with_files_not_sent(text: str, names: list[str]) -> str:

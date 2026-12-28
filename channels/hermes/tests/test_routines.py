@@ -375,15 +375,20 @@ class NativeHermesRoutines(unittest.TestCase):
         class StopBeforeDelivery(Exception):
             pass
 
+        seen = []
+
         def check(job, **kwargs):
-            self.assertIs(routines.routine_ref(job["id"])["success"], not kwargs["for_failure"])
+            seen.append(routines.routine_ref(job["id"]).get("success"))
             raise StopBeforeDelivery
 
         with patch.dict(inspect.unwrap(original).__globals__, {"_resolve_delivery_targets": check}):
-            for failure in (True, False):
-                with self.assertRaises(StopBeforeDelivery):
-                    scheduler._deliver_result({"id": "test"}, "report", for_failure=failure)
-                self.assertEqual(routines.routine_ref("test"), {"id": "test"})
+            for text in ("report", "report\nMEDIA:/tmp/chart.png"):
+                for failure in (True, False):
+                    with self.assertRaises(StopBeforeDelivery):
+                        scheduler._deliver_result({"id": "test"}, text, for_failure=failure)
+                    self.assertEqual(routines.routine_ref("test"), {"id": "test"})
+        # A success with files is not said one: Hermes sends them apart from the text.
+        self.assertEqual(seen, [False, True, False, None])
 
     def test_a_created_routine_keeps_who_made_it_from_which_device(self):
         origin = self.native(self.create())["origin"]

@@ -7246,6 +7246,100 @@ mod pause {
 }
 
 #[test]
+fn a_report_sent_with_a_file_is_no_plain_success_live_or_at_sync_even_when_it_is_refused() {
+    let (dir, home, inbox, _media) = folders();
+    let (hub, received) = hub_with(dir.path(), &["alice@example.com"]);
+    let store = hub.store().unwrap();
+    store
+        .conversation("c-1", "lab", "main", "alice@example.com")
+        .unwrap();
+    std::fs::write(inbox.join("report.png"), b"x").unwrap();
+    // The outcome sent, the files sent, then the files kept and the outcome.
+    let cases = [
+        (true, vec![], 0, Some(true)),
+        (true, vec![out("missing.png")], 0, None),
+        (true, vec![out("missing.png"), out("../bad.png")], 0, None),
+        (true, vec![out("report.png")], 1, None),
+        (false, vec![out("missing.png")], 0, Some(false)),
+    ];
+    for (i, (success, files, kept, expected)) in cases.into_iter().enumerate() {
+        let report = ConversationMessage {
+            kind: "notify".into(),
+            routine: Some(enclos_protocol::routine::RoutineRef {
+                id: "job".into(),
+                name: None,
+                success: Some(success),
+            }),
+            ..agent_says("Report")
+        };
+        hub.store_agent_text(
+            &store,
+            &MessageId::new(format!("m-{i}")).unwrap(),
+            report,
+            &files,
+            &home,
+            &From::Agent,
+        )
+        .unwrap()
+        .unwrap();
+        let ToDevice::Message(live) = received[0].try_recv().unwrap() else {
+            panic!()
+        };
+        let saved = store.since("alice@example.com", 0).unwrap().pop().unwrap();
+        assert_eq!(saved.seq, live.seq);
+        assert_eq!(live.attachments.len(), kept, "case {i}");
+        assert_eq!(live.routine.unwrap().success, expected, "case {i}, live");
+        assert_eq!(saved.routine.unwrap().success, expected, "case {i}, synced");
+    }
+}
+
+#[test]
+fn a_text_only_multipart_report_is_no_plain_success_pushed_live_or_at_sync() {
+    for (success, expected) in [(Some(true), None), (Some(false), Some(false)), (None, None)] {
+        let report = ConversationMessage {
+            kind: "notify".into(),
+            routine: Some(enclos_protocol::routine::RoutineRef {
+                id: "job".into(),
+                name: None,
+                success,
+            }),
+            ..agent_says(&"word ".repeat(30_000))
+        };
+        // Its owner away: one push, of the ordinary kind.
+        let (dir, home, _inbox, _media) = folders();
+        let (hub, queue) = queued_hub(dir.path(), &[]);
+        let last = agent_stores(&hub, &home, "long", report.clone()).unwrap();
+        let job = queue.try_recv().unwrap();
+        assert_eq!(job.seq, last);
+        let preview: serde_json::Value = serde_json::from_slice(&job.preview).unwrap();
+        assert_eq!(preview["kind"], "message", "{success:?}");
+        assert!(queue.try_recv().is_err());
+
+        // Its owner connected: every piece, live and as synced later.
+        let (dir, home, _inbox, _media) = folders();
+        let (hub, received) = hub_with(dir.path(), &["alice@example.com"]);
+        let store = hub.store().unwrap();
+        store
+            .conversation("c-1", "lab", "main", "alice@example.com")
+            .unwrap();
+        agent_stores(&hub, &home, "long", report).unwrap();
+        let saved = store.since("alice@example.com", 0).unwrap();
+        assert!(saved.len() > 1);
+        for piece in saved {
+            let ToDevice::Message(live) = received[0].try_recv().unwrap() else {
+                panic!()
+            };
+            assert_eq!((piece.seq, &piece.text), (live.seq, &live.text));
+            assert_eq!(piece.routine, live.routine);
+            let routine = live.routine.unwrap();
+            assert_eq!(routine.id, "job");
+            assert_eq!(routine.success, expected, "sent as {success:?}");
+        }
+        assert!(received[0].try_recv().is_err());
+    }
+}
+
+#[test]
 fn multipart_reports_with_files_or_choices_stay_visible_live_and_at_sync() {
     for file in [true, false] {
         let (dir, home, inbox, _media) = folders();

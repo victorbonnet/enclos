@@ -7,6 +7,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unicodedata
 import unittest
 from unittest.mock import patch
@@ -474,6 +475,39 @@ class Files(unittest.TestCase):
         rest, found = protocol.local_images(text, lambda path: path == "images/a.png")
         self.assertEqual(found, [("a", "images/a.png")])
         self.assertEqual(rest, "Two:\n\n![b](/etc/b.png)")
+
+    def test_a_text_that_shows_a_local_image_is_told_from_one_that_does_not(self):
+        for text in (
+                "![a](images/a.png)", '![a](<my charts/a.png> "A")',
+                # Brackets in the alt text: nested, escaped, in code.
+                "![chart [draft]](a.png)", "![a [b [c]] d](<my a.png> 'A')", r"![a \] b](a.png)", "![`]`](a.png)",
+                "[![chart [draft]](a.png)](https://x.y)",
+                # By reference: full, collapsed, shortcut; labels ignore case and spacing.
+                "![a][id]\n\n[id]: a.png", "![a][]\n\n[a]: /tmp/a.png", "![a]\n\n[a]: a.png",
+                "![chart [draft]][id]\n\n[id]: a.png", "![a][My  ID]\n\n[my id]: <my a.png> 'A'",
+                "[id]: a.png\n\n![a][id]", "![a][id]\r\n\r\n[id]:\r\n  a.png",
+                "> ![a][id]\n>\n> [id]: a.png", "- ![a][id]\n\n  [id]: a.png",
+                # Next to a web image.
+                "![w](https://x.y/a.png) ![a][id] ![w][web]\n\n[web]: https://x.y/a.png\n[id]: a.png"):
+            with self.subTest(text):
+                self.assertTrue(protocol.shows_local_image(text))
+        for text in (
+                "Report", "![]", "]![", "![a]()", "[a](a.md) [b][id]\n\n[id]: a.md",
+                "![a](https://x.y/a.png)", "![chart [draft]](<https://x.y/a.png> 'A')",
+                "![a][id]\n\n[id]: https://x.y/a.png", "![a][id]\n\n[id]: <HTTPS://x.y/a.png>",
+                "![a][]\n\n[a]:\n  http://x.y/a.png", "![a]\n\n[a]: https://x.y/a.png",
+                # A local link by an external image, and a reference with no definition.
+                "![a][id] and [notes][n]\n\n[id]: https://x.y/a.png\n[n]: notes.md",
+                "Done![1] See [notes](notes.md).", "![a][id]", "![a][id]\n\n[id]:\n\nEnd"):
+            with self.subTest(text):
+                self.assertFalse(protocol.shows_local_image(text))
+
+    def test_reading_a_text_for_local_images_takes_no_long_time(self):
+        for text in ("![" * 20_000, "![a" + "]" * 50_000, "![" + "[]" * 20_000 + "\n[a]: b", "[a]:\n" * 20_000):
+            with self.subTest(text[:8]):
+                started = time.monotonic()
+                self.assertFalse(protocol.shows_local_image(text))
+                self.assertLess(time.monotonic() - started, 5)
 
     def test_a_file_that_could_not_be_sent_is_said_in_the_text(self):
         self.assertEqual(protocol.with_files_not_sent("Here", []), "Here")

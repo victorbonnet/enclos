@@ -56,6 +56,18 @@ def _hermes_stand_ins() -> dict:
                 raise self.failures.pop(0)
             self.received.append(event)
 
+        @staticmethod
+        def extract_media(content):
+            # Hermes's reading of its file tags, in short.
+            lines = content.splitlines()
+            return ([(line[6:], False) for line in lines if line.startswith("MEDIA:")],
+                    "\n".join(line for line in lines if not line.startswith("MEDIA:")))
+
+        @staticmethod
+        def validate_media_delivery_path(path):
+            # Hermes's check of a file it may send, in short: one that exists.
+            return os.path.realpath(path) if os.path.isfile(path) else None
+
     class MessageEvent:
         def __init__(self, **fields):
             self.__dict__.update(fields)
@@ -860,9 +872,9 @@ class AdapterTest(unittest.IsolatedAsyncioTestCase):
         await self.hello(reader, writer)
         loop = asyncio.get_running_loop()
 
-        def deliver(job, *, for_failure=False):
+        def deliver(job, content, *, for_failure=False):
             self.assertEqual(routines.routine_ref("another"), {"id": "another"})
-            send = self.adapter.send("c-1", "Same text", metadata={"job_id": job["id"]})
+            send = self.adapter.send("c-1", content, metadata={"job_id": job["id"]})
             return asyncio.run_coroutine_threadsafe(send, loop).result(5)
 
         scheduler = types.SimpleNamespace(_deliver_result=deliver)
@@ -873,7 +885,7 @@ class AdapterTest(unittest.IsolatedAsyncioTestCase):
             self.assertIs(scheduler._deliver_result, observed)
 
         def run(kwargs):
-            result = observed({"id": "job"}, **kwargs)
+            result = observed({"id": "job"}, "Same text", **kwargs)
             self.assertTrue(result.success)
             self.assertEqual(routines.routine_ref("job"), {"id": "job"})
 
@@ -883,6 +895,188 @@ class AdapterTest(unittest.IsolatedAsyncioTestCase):
                 await asyncio.to_thread(run, kwargs)
                 sent = json.loads(await asyncio.wait_for(reader.readline(), 5))
                 self.assertIs(sent["routine"].get("success"), expected)
+        writer.close()
+        await writer.wait_closed()
+
+    async def test_a_cron_report_whose_files_go_apart_is_no_plain_success(self):
+        from enclos import routines
+        from gateway.platforms.base import BasePlatformAdapter
+        reader, writer = await self.bridge()
+        await self.hello(reader, writer)
+        loop = asyncio.get_running_loop()
+        path = os.path.join(self.dir, "chart.pdf")
+        Path(path).write_bytes(b"pdf")
+
+        def wait(send):
+            return asyncio.run_coroutine_threadsafe(send, loop).result(5)
+
+        def deliver(job, content, adapters=None, loop=None, *, for_failure=False):
+            # As Hermes does: the text names the job, its files after it do not.
+            files, text = BasePlatformAdapter.extract_media(content)
+            wait(self.adapter.send("c-1", text, metadata={"job_id": job["id"]}))
+            for file, _ in files:
+                wait(self.adapter.send_document("c-1", file, metadata={"notify": True}))
+
+        scheduler = types.SimpleNamespace(_deliver_result=deliver)
+        with patch.dict(sys.modules, {"cron": types.SimpleNamespace(scheduler=scheduler)}):
+            routines.observe_deliveries()
+        report = f"Report\nMEDIA:{path}"
+        by_name = lambda job, **kwargs: scheduler._deliver_result(job=job, content=report, **kwargs)
+        by_place = lambda job, **kwargs: scheduler._deliver_result(job, report, **kwargs)
+        with patch.object(self.adapter._routines, "name_of", return_value=None):
+            for call in (by_place, by_name):
+                for failure, expected in [(False, None), (True, False)]:
+                    await asyncio.to_thread(call, {"id": "job"}, for_failure=failure)
+                    text = json.loads(await asyncio.wait_for(reader.readline(), 5))
+                    file = json.loads(await asyncio.wait_for(reader.readline(), 5))
+                    self.assertEqual((text["text"], text["routine"]["id"]), ("Report", "job"))
+                    self.assertIs(text["routine"].get("success"), expected)
+                    self.assertEqual(len(file["attachments"]), 1)
+                    self.assertNotIn("routine", file)
+            # Not known to be without files: not said a success.
+            with patch.object(BasePlatformAdapter, "extract_media", side_effect=[ValueError, ([], "Report")]):
+                await asyncio.to_thread(by_place, {"id": "job"}, for_failure=False)
+            text = json.loads(await asyncio.wait_for(reader.readline(), 5))
+            self.assertNotIn("success", text["routine"])
+        writer.close()
+        await writer.wait_closed()
+
+    async def test_a_cron_report_with_an_image_is_no_plain_success_sent_or_not(self):
+        from enclos import routines
+        reader, writer = await self.bridge()
+        await self.hello(reader, writer)
+        path = os.path.join(self.dir, "chart.png")
+        Path(path).write_bytes(b"png")
+        with patch.object(self.adapter._routines, "name_of", return_value=None):
+            for image, sent in [(path, 1), (os.path.join(self.dir, "gone.png"), 0)]:
+                for success, expected in [(True, None), (False, False)]:
+                    token = routines._delivery.set(("job", success))
+                    try:
+                        with patch.object(self.adapter, "_local_image", return_value=image):
+                            await self.adapter.send("c-1", f"Report\n\n![chart]({image})", metadata={"job_id": "job"})
+                    finally:
+                        routines._delivery.reset(token)
+                    message = json.loads(await asyncio.wait_for(reader.readline(), 5))
+                    self.assertEqual(len(message.get("attachments", [])), sent)
+                    self.assertEqual(message["routine"]["id"], "job")
+                    self.assertIs(message["routine"].get("success"), expected)
+        writer.close()
+        await writer.wait_closed()
+
+    async def test_a_cron_report_whose_image_stays_in_its_text_is_no_plain_success(self):
+        # Through `_local_image` itself: a missing file, one Hermes refuses, a
+        # type that is no image it sends, and a relative path with no home.
+        from enclos import routines
+        reader, writer = await self.bridge()
+        await self.hello(reader, writer)
+        refused, drawing = os.path.join(self.dir, "refused.png"), os.path.join(self.dir, "chart.svg")
+        for path in (refused, drawing):
+            Path(path).write_bytes(b"image")
+        allowed = self.adapter.validate_media_delivery_path
+        validate = lambda path: None if path == refused else allowed(path)
+
+        async def report(text, success):
+            token = routines._delivery.set(("job", success))
+            try:
+                result = await self.adapter.send("c-1", text, metadata={"job_id": "job"})
+            finally:
+                routines._delivery.reset(token)
+            self.assertTrue(result.success)
+            message = json.loads(await asyncio.wait_for(reader.readline(), 5))
+            self.assertEqual(self.adapter._outbox.pending()[-1]["routine"], message["routine"])
+            self.assertEqual((message["kind"], message["text"], message["routine"]["id"]), ("notify", text, "job"))
+            self.assertNotIn("attachments", message)
+            return message["routine"].get("success")
+
+        with patch.object(self.adapter._routines, "name_of", return_value=None), \
+                patch.object(self.adapter, "validate_media_delivery_path", validate), \
+                patch.dict(os.environ, {"HERMES_HOME": ""}):
+            for image in (os.path.join(self.dir, "gone.png"), refused, drawing, "images/chart.png"):
+                with self.subTest(image):
+                    self.assertIsNone(self.adapter._local_image(image))
+                    text = f"Report\n\n![chart]({image})\n\nEnd"
+                    for success, expected in [(True, None), (False, False), (None, None)]:
+                        self.assertIs(await report(text, success), expected)
+            # Without an image, a success is still one.
+            self.assertIs(await report("Report", True), True)
+        writer.close()
+        await writer.wait_closed()
+
+    async def test_a_cron_report_keeping_an_image_with_a_title_or_spaces_is_no_plain_success(self):
+        from enclos import routines
+        reader, writer = await self.bridge()
+        await self.hello(reader, writer)
+        gone, spaced = os.path.join(self.dir, "gone.png"), os.path.join(self.dir, "my charts", "gone one.png")
+        with patch.object(self.adapter._routines, "name_of", return_value=None):
+            for source, successes in [
+                    (f'{gone} "Sales (Q3)"', [(True, None), (False, False), (None, None)]),
+                    (f"<{spaced}>", [(True, None), (False, False), (None, None)]),
+                    (f"<{spaced}> 'Sales'", [(True, None)]),
+                    # No local image left in the text: a success is still one.
+                    ('https://x.y/a.png "Sales"', [(True, True)]),
+                    ("<https://x.y/a.png>", [(True, True)])]:
+                for success, expected in successes:
+                    with self.subTest(source, success=success):
+                        text = f"Report\n\n![chart]({source})\n\nEnd"
+                        token = routines._delivery.set(("job", success))
+                        try:
+                            await self.adapter.send("c-1", text, metadata={"job_id": "job"})
+                        finally:
+                            routines._delivery.reset(token)
+                        message = json.loads(await asyncio.wait_for(reader.readline(), 5))
+                        self.assertEqual((message["text"], message["routine"]["id"]), (text, "job"))
+                        self.assertNotIn("attachments", message)
+                        self.assertIs(message["routine"].get("success"), expected)
+        writer.close()
+        await writer.wait_closed()
+
+    async def test_a_cron_report_showing_a_reference_or_nested_bracket_image_is_no_plain_success(self):
+        from enclos import routines
+        reader, writer = await self.bridge()
+        await self.hello(reader, writer)
+        # A file that exists: these forms stay in the text even then.
+        chart = os.path.join(self.dir, "chart.png")
+        Path(chart).write_bytes(b"png")
+        web = "https://x.y/a.png"
+        rich = [(True, None), (False, False), (None, None)]
+        with patch.object(self.adapter._routines, "name_of", return_value=None):
+            for image, successes in [
+                    (f"![chart][q3]\n\n[q3]: {chart}", rich),
+                    (f"![chart][]\n\n[chart]: {chart}", rich),
+                    (f"![chart [draft]]({chart})", rich),
+                    # No local image: a success is still one.
+                    (f"![chart][q3]\n\n[q3]: {web}", [(True, True)]),
+                    (f"![chart][]\n\n[chart]: <{web}>", [(True, True)]),
+                    (f"![chart [draft]]({web})", [(True, True)])]:
+                for success, expected in successes:
+                    with self.subTest(image, success=success):
+                        text = f"Report\n\n{image}"
+                        token = routines._delivery.set(("job", success))
+                        try:
+                            await self.adapter.send("c-1", text, metadata={"job_id": "job"})
+                        finally:
+                            routines._delivery.reset(token)
+                        message = json.loads(await asyncio.wait_for(reader.readline(), 5))
+                        self.assertEqual((message["text"], message["routine"]["id"]), (text, "job"))
+                        self.assertNotIn("attachments", message)
+                        self.assertIs(message["routine"].get("success"), expected)
+        writer.close()
+        await writer.wait_closed()
+
+    async def test_an_image_with_a_title_or_spaces_goes_as_a_file(self):
+        reader, writer = await self.bridge()
+        await self.hello(reader, writer)
+        plain, spaced = os.path.join(self.dir, "chart.png"), os.path.join(self.dir, "my chart.png")
+        for path in (plain, spaced):
+            Path(path).write_bytes(b"png")
+        kept = f'![gone](<{self.dir}/gone one.png> "Gone")'
+        for source, name in [(f'{plain} "Sales (Q3)"', "chart.png"), (f"<{spaced}>", "my chart.png"),
+                             (f"<{spaced}> 'Sales'", "my chart.png")]:
+            with self.subTest(source):
+                await self.adapter.send("c-1", f"Report\n\n![chart]({source})\n\n{kept}")
+                message = json.loads(await asyncio.wait_for(reader.readline(), 5))
+                self.assertEqual(message["text"], f"Report\n\n{kept}")
+                self.assertEqual([a["name"] for a in message["attachments"]], [name])
         writer.close()
         await writer.wait_closed()
 

@@ -232,6 +232,26 @@ def cron_result(text, job):
 _delivery = ContextVar("enclos_cron_delivery", default=(None, None))
 
 
+def _may_have_files(content):
+    """Whether Hermes sends files with a cron result: it takes them out of the
+    text and sends them after it, in messages that do not name the job. True
+    when that cannot be told, so that such a report is never said a success."""
+    try:
+        from gateway.platforms.base import BasePlatformAdapter
+        files, _ = BasePlatformAdapter.extract_media(content)
+        return bool(files)
+    except Exception:
+        return True
+
+
+def without_success(ref):
+    """`ref`, a `routine_ref`, for a message that is no plain report: without
+    its outcome when that is a success. A failure stays one."""
+    if ref and ref.get("success"):
+        return {key: value for key, value in ref.items() if key != "success"}
+    return ref
+
+
 def observe_deliveries():
     try:
         from cron import scheduler
@@ -250,7 +270,10 @@ def observe_deliveries():
         job = args[0] if args else kwargs.get("job")
         job_id = job.get("id") if isinstance(job, dict) else None
         failure = kwargs.get("for_failure")
-        token = _delivery.set((job_id, not failure if isinstance(failure, bool) else None))
+        success = not failure if isinstance(failure, bool) else None
+        if success and _may_have_files(args[1] if len(args) > 1 else kwargs.get("content")):
+            success = None
+        token = _delivery.set((job_id, success))
         try:
             return deliver(*args, **kwargs)
         finally:

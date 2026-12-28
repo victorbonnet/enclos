@@ -2423,11 +2423,11 @@ impl Hub {
             );
             pieces.truncate(1);
         }
-        // Files live on the first piece and choices on the last. Do not
-        // allow a device to fold the other pieces as plain successes.
-        if pieces.len() > 1
-            && ConversationPush::for_agent(&whole, from, !attachments.is_empty())
-                != ConversationPush::RoutineSuccess
+        // A device may fold a plain success. No piece of a longer report is
+        // one, whatever the report carries, nor is a message whose files are
+        // all refused below: it is stored with none. Cleared here, the outcome
+        // is absent from the push, the live pieces and the stored ones alike.
+        if (pieces.len() > 1 || !attachments.is_empty())
             && let Some(routine) = &mut whole.routine
             && routine.success == Some(true)
         {

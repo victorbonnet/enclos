@@ -1455,8 +1455,9 @@ class EnclosAdapter(BasePlatformAdapter):
             last, at = self._last_in[chat_id]
             if asyncio.get_running_loop().time() - at < self.FILES_ANSWER_SECONDS:
                 reply_to = last
+        # Even with no file left to send, it is no plain report.
         message = protocol.message_out(chat_id, text, reply_to, files,
-                                       routine=None if reply_to else routine)
+                                       routine=None if reply_to else routines.without_success(routine))
         pending_replies = suggested_replies.peek(self, chat_id, reply_to)
         replies = pending_replies.replies if pending_replies else []
         if replies:
@@ -1640,6 +1641,10 @@ class EnclosAdapter(BasePlatformAdapter):
         files = [(sendable[p], None) for _, p in images]
         if files:
             return await self._send_files(chat_id, files, rest, reply_to, routine=routine)
+        # An image left in the text, one it may not send or does not take for a
+        # file (by reference, brackets in its alt text): no plain report either.
+        if routine and protocol.shows_local_image(content):
+            routine = routines.without_success(routine)
         # Hermes about itself (gateway online, shutting down), or about a message that
         # came while a turn runs, whose reply is still to come: a quiet line.
         notice = False if literal_approval or routine else (
