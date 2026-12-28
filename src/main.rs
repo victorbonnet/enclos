@@ -115,6 +115,17 @@ enum Command {
     /// Exits 0 when the build passed, 1 when it was refused.
     #[command(hide = true)]
     VerifyUpdate(cli::verify_update::VerifyUpdateArgs),
+    /// Replace this install's enclos with a downloaded build, on Linux: check the build, stop the install's services, copy its databases, install, migrate, start the services again and check that they serve. A failure restores the enclos from before.
+    ///
+    /// An update that did not end, as after a crash, is restored by the
+    /// next run, or by `enclos update --recover`. Exits 0 only when what was
+    /// asked for was done and recorded. A restore whose services are not
+    /// shown to serve exits 1, and says that the files were restored.
+    #[command(hide = true)]
+    Update(cli::update::UpdateArgs),
+    /// Say whether services of this install serve; run by an update, of the enclos it installed.
+    #[command(hide = true)]
+    UpdateHealth(cli::update::UpdateHealthArgs),
 }
 
 #[derive(Args)]
@@ -314,6 +325,11 @@ fn run(cli: Cli) -> Result<u8> {
         Command::Holder(args) => return cli::holder::run(args),
         // Opens nothing of the enclos folder, and applies nothing.
         Command::VerifyUpdate(args) => return cli::verify_update::run(args),
+        // Opens what it needs once it holds the update's own lock.
+        Command::Update(args) => {
+            let confirm = Confirm::from_flags(cli.yes, cli.dry_run);
+            return cli::update::run(&Layout::from_env()?, &current_actor(), confirm, args);
+        }
         command => command,
     };
     let accepted = match &command {
@@ -382,9 +398,14 @@ fn run(cli: Cli) -> Result<u8> {
         Command::Policy(args) => cli::policy::run(&engine, &current_actor(), confirm, args),
         Command::Net(args) => cli::net::run(&engine, args),
         Command::Proxy(args) => cli::proxy::run(&engine, &current_actor(), args),
-        Command::Relay(_) | Command::Inside(_) | Command::Holder(_) | Command::VerifyUpdate(_) => {
+        Command::Relay(_)
+        | Command::Inside(_)
+        | Command::Holder(_)
+        | Command::VerifyUpdate(_)
+        | Command::Update(_) => {
             unreachable!("run above, before this engine opens")
         }
+        Command::UpdateHealth(args) => cli::update::health(&engine, args),
         Command::Launch(args) => cli::launch::run(&engine, &current_actor(), args),
         Command::Logs(args) => cli::launch::logs(&engine, args),
         Command::Dashboard(args) => cli::dashboard::run(&engine, &current_actor(), args),
@@ -425,6 +446,7 @@ fn ends_on_closed_output(command: &Command) -> bool {
         | Command::Net(_)
         | Command::Prices(_)
         | Command::Status(_)
+        | Command::UpdateHealth(_)
         | Command::VerifyUpdate(_) => true,
         Command::Agent(args) => args.runs_no_program(),
         Command::Connect(_)
@@ -438,6 +460,8 @@ fn ends_on_closed_output(command: &Command) -> bool {
         | Command::Launch(_)
         | Command::Dashboard(_)
         | Command::Usage(_)
+        // A reader that left must not end it between two builds.
+        | Command::Update(_)
         | Command::Logs(_) => false,
     }
 }
@@ -472,6 +496,9 @@ fn writes_wait(command: &Command) -> Wait {
         | Command::Prices(_)
         | Command::Logs(_)
         | Command::App(_)
+        // Writes through an engine of its own.
+        | Command::Update(_)
+        | Command::UpdateHealth(_)
         // Writes nothing; run before any database opens.
         | Command::VerifyUpdate(_) => Wait::Command,
     }

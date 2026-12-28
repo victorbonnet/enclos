@@ -53,7 +53,8 @@
 //!
 //! This executor does not remove restore copies or journal records, verify
 //! that started services remain healthy, or report a failure to a person.
-//! No CLI entry is wired here. No macOS behavior is claimed.
+//! `super::snapshot::update` does those for `enclos update`. No macOS
+//! behavior is claimed.
 
 use std::collections::BTreeSet;
 use std::fmt;

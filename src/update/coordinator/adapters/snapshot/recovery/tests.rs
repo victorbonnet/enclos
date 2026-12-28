@@ -7,6 +7,8 @@ use crate::update::coordinator::{Installer, adapters::BinaryInstaller};
 use std::cell::{Cell, RefCell};
 use std::time::Duration;
 
+mod update;
+
 struct Host {
     _dir: tempfile::TempDir,
     layout: Layout,

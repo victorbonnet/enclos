@@ -1,0 +1,822 @@
+//! The whole of `enclos update` through [`run_with`], which production calls
+//! with other effects. Real here: the lock, the journals, the copies, SQLite,
+//! the installer and the restore, all in a temporary folder. Simulated: the
+//! service manager, the verifier's answer, the new program's migration,
+//! whether a service serves, and the audit log. A run that dies is a panic
+//! unwinding out of it at one step: it runs no more of the update's code,
+//! but it is no killed process and no power cut, and what was written is
+//! seen whether or not it reached the disk. Nothing here shows systemd or a
+//! real service.
+
+use super::super::super::update::{Effects, run_with};
+use super::*;
+use crate::model::audit::{AuditResult, Outcome as Entry};
+use crate::update::coordinator::{Builds, NEWER};
+use crate::update::host::Outcome;
+use rusqlite::config::DbConfig;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
+struct Sim {
+    h: Host,
+    builds: Builds,
+    /// What fails, each time it is asked.
+    fails: Cell<&'static str>,
+    /// The step the run dies at, counted from 1; 0 for none.
+    dies_at: Cell<usize>,
+    steps: Cell<usize>,
+    /// A sync that fails, given the point and the journal's phase.
+    sync_fails: fn(Point, Option<&Phase>) -> bool,
+    /// Whether the files of `state.db` change while they are flushed.
+    changes: Cell<bool>,
+    /// What each database file held when it was last flushed.
+    flushed: RefCell<BTreeMap<String, Vec<u8>>>,
+}
+
+impl Sim {
+    fn new() -> Self {
+        Sim {
+            h: Host::new(),
+            builds: NEWER,
+            fails: Cell::new(""),
+            dies_at: Cell::new(0),
+            steps: Cell::new(0),
+            sync_fails: |_, _| false,
+            changes: Cell::new(false),
+            flushed: Default::default(),
+        }
+    }
+
+    /// Keeps what a flush of `file` puts on the disk.
+    fn flush(&self, file: &File) {
+        let id = |m: fs::Metadata| (m.dev(), m.ino());
+        let data = self.h.layout.data();
+        let name = fs::read_dir(data)
+            .unwrap()
+            .map(|e| e.unwrap())
+            .find(|e| id(e.metadata().unwrap()) == id(file.metadata().unwrap()))
+            .map(|e| e.file_name().into_string().unwrap());
+        // `None` is the folder itself.
+        let Some(name) = name else { return };
+        let bytes = fs::read(data.join(&name)).unwrap();
+        let of_state = name.starts_with("state.db");
+        self.flushed.borrow_mut().insert(name, bytes);
+        if of_state && self.changes.take() {
+            let log = data.join("state.db-wal");
+            assert_ne!(fs::metadata(&log).unwrap().len(), 0);
+            let db = Connection::open(self.h.layout.state_db()).unwrap();
+            db.query_row("SELECT count(*) FROM migrated", [], |_| Ok(()))
+                .unwrap();
+            db.close().unwrap();
+            assert!(!log.exists());
+        }
+    }
+
+    fn failing(what: &'static str) -> Self {
+        let s = Self::new();
+        s.fails.set(what);
+        s
+    }
+
+    /// Dies here, if it is to.
+    fn step(&self) {
+        self.steps.set(self.steps.get() + 1);
+        if self.steps.get() == self.dies_at.get() {
+            panic!("the run dies at step {}", self.steps.get());
+        }
+    }
+
+    /// One effect: dies before it, or after it, and fails when it is to.
+    fn effect<T>(
+        &self,
+        name: &'static str,
+        effect: impl FnOnce() -> Result<T, PortError>,
+    ) -> Result<T, PortError> {
+        self.step();
+        if self.fails.get() == name {
+            return Err(refuse(format!("{name} failed")));
+        }
+        let done = effect();
+        self.step();
+        done
+    }
+
+    fn say(&self, what: impl Into<String>) {
+        self.h.effects.borrow_mut().push(what.into());
+    }
+
+    fn said(&self) -> Vec<String> {
+        self.h.effects.borrow().clone()
+    }
+
+    fn run(&self, recover_only: bool) -> Outcome {
+        run_with(&self.h.layout, &self.h.exe, recover_only, self)
+    }
+
+    fn update(&self) -> Outcome {
+        self.run(false)
+    }
+
+    /// Runs until it dies at `step`; false when it ended before.
+    fn dies(&self, step: usize, recover_only: bool) -> bool {
+        self.steps.set(0);
+        self.dies_at.set(step);
+        let died = catch_unwind(AssertUnwindSafe(|| self.run(recover_only))).is_err();
+        self.dies_at.set(0);
+        // As the kernel lets go of a dead process's lock.
+        assert!(WriterGuard::acquire(&self.h.root()).is_ok());
+        died
+    }
+
+    /// Every later run finds nothing wrong.
+    fn mend(&self) {
+        self.fails.set("");
+        self.h.fault.set("");
+    }
+
+    fn journal(&self) -> Option<Transaction> {
+        load_record(&self.h.root(), &[JOURNAL_FILE], &sync).unwrap()
+    }
+
+    fn migrated(&self) -> bool {
+        Connection::open(self.h.layout.state_db())
+            .unwrap()
+            .table_exists(None, "migrated")
+            .unwrap()
+    }
+
+    fn services_are_back(&self) {
+        let units = self.h.units.borrow();
+        let running: Vec<_> = units.iter().map(|(n, u)| (n.clone(), u.running)).collect();
+        assert_eq!(
+            running,
+            [
+                (self.h.label("bridge"), true),
+                (self.h.label("idle.proxy"), false),
+                (self.h.label("work.proxy"), true),
+            ]
+        );
+    }
+
+    /// Everything is as before the update.
+    fn is_old(&self) {
+        assert_eq!(fs::read(&self.h.exe).unwrap(), b"old");
+        assert_eq!(fs::metadata(&self.h.exe).unwrap().mode() & 0o7777, 0o751);
+        assert!(!self.migrated());
+        assert!(!self.h.layout.app_store().exists());
+        self.services_are_back();
+    }
+
+    fn is_new(&self) {
+        assert_eq!(fs::read(&self.h.exe).unwrap(), b"new");
+        assert!(self.migrated());
+        assert!(self.h.layout.app_store().exists());
+        self.services_are_back();
+    }
+
+    /// No copy and no journal is left, here or beside the databases.
+    fn is_clean(&self) {
+        let names = |folder: &Path| -> Vec<_> {
+            fs::read_dir(folder)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect()
+        };
+        assert_eq!(names(&self.h.root()), ["writer.lock"]);
+        let data = names(self.h.layout.data());
+        assert!(!data.iter().any(|n| n.starts_with(".restore-")), "{data:?}");
+    }
+}
+
+impl Manager for Sim {
+    fn inventory(
+        &self,
+        layout: &Layout,
+        binary: &Path,
+        allowed: &[ServiceLabel],
+    ) -> Result<Inventory, PortError> {
+        self.h.inventory(layout, binary, allowed)
+    }
+    fn stop(&self, label: &ServiceLabel) -> Result<(), PortError> {
+        self.effect("stop", || self.h.stop(label))
+    }
+    fn start(&self, label: &ServiceLabel, definition: &str) -> Result<(), PortError> {
+        self.effect("start", || {
+            self.h.start(label, definition)?;
+            // The new bridge makes the database there was none of.
+            if !self.h.record().restoring && *label.as_str() == self.h.label("bridge") {
+                Connection::open(self.h.layout.app_store())
+                    .and_then(|db| db.execute_batch("CREATE TABLE IF NOT EXISTS new(n)"))
+                    .map_err(error)?;
+            }
+            Ok(())
+        })
+    }
+}
+
+impl RecoveryManager for Sim {
+    fn reload(&self) -> Result<(), PortError> {
+        self.effect("reload", || self.h.reload())
+    }
+    fn stop_inventory(
+        &self,
+        layout: &Layout,
+        binary: &Path,
+        allowed: &[ServiceLabel],
+    ) -> Result<Inventory, PortError> {
+        self.h.stop_inventory(layout, binary, allowed)
+    }
+}
+
+impl Effects for Sim {
+    fn manager(&self) -> &dyn RecoveryManager {
+        self
+    }
+    fn is_installed(&self, _: &Path) -> Result<(), PortError> {
+        self.effect("is_installed", || Ok(()))
+    }
+    fn verify(&self) -> Result<Verified, PortError> {
+        self.say("verify");
+        self.effect("verify", || {
+            Ok(Verified {
+                source: Offered::Dev.source(),
+                digest: [7; 32],
+                builds: self.builds,
+                executable: Box::from(&b"new"[..]),
+            })
+        })
+    }
+    fn ready(&self, _: &Path, running: &[ServiceLabel]) -> Result<(), PortError> {
+        assert_eq!(running.len(), 2);
+        assert!(self.journal().is_none());
+        self.effect("ready", || Ok(()))
+    }
+    fn install(&self, binary: &Path, verified: &Verified) -> Result<(), PortError> {
+        self.effect("install", || {
+            self.say("install");
+            install_binary(binary, verified)
+        })
+    }
+    fn migrate(&self, binary: &Path, layout: &Layout) -> Result<(), PortError> {
+        assert_eq!(fs::read(binary).unwrap(), b"new");
+        self.effect("migrate", || {
+            self.say("migrate");
+            // Leaves the files as enclos's own connections do.
+            Connection::open(layout.state_db())
+                .and_then(|db| {
+                    db.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+                    db.execute_batch("CREATE TABLE migrated(n)")
+                })
+                .map_err(error)
+        })
+    }
+    fn serves(&self, binary: &Path, running: &[ServiceLabel]) -> Result<(), PortError> {
+        // The lock is held, and not yet recorded as done.
+        assert!(WriterGuard::acquire(&self.h.root()).is_err());
+        let phase = self.h.record().phase;
+        let new = fs::read(binary).unwrap() == b"new";
+        assert_eq!(new, matches!(phase, Phase::Started { .. }));
+        assert_eq!(new, phase != Phase::RolledBack);
+        let names: Vec<_> = running.iter().map(ToString::to_string).collect();
+        assert_eq!(names, [self.h.label("bridge"), self.h.label("work.proxy")]);
+        self.say(if new { "serves new" } else { "serves old" });
+        if self.fails.get() == "new serves" && new {
+            return Err(refuse("the bridge is not ready"));
+        }
+        if self.fails.get() == "bridge ends after it served" && new {
+            let mut units = self.h.units.borrow_mut();
+            units.get_mut(&self.h.label("bridge")).unwrap().running = false;
+        }
+        self.effect("serves", || Ok(()))
+    }
+    fn note(&self, command: &str, _: Option<String>, entry: Entry) -> Result<(), PortError> {
+        self.effect("note", || {
+            let result = match entry.result {
+                AuditResult::Ok => "ok",
+                AuditResult::Failed => "failed",
+            };
+            self.say(format!("note {command}: {result}"));
+            Ok(())
+        })
+    }
+    fn sync(&self, file: &File, point: Point) -> io::Result<()> {
+        self.step();
+        // Not through `journal`, which refuses a half written one.
+        let phase = fs::read(self.h.root().join(JOURNAL_FILE))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<(String, Transaction, String)>(&b).ok())
+            .map(|(_, t, _)| t.phase);
+        if (self.sync_fails)(point, phase.as_ref()) {
+            return Err(io::Error::other("sync failed"));
+        }
+        file.sync_all()?;
+        if point == Point::Database {
+            self.flush(file);
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn an_update_ends_as_updated_once_its_services_serve_and_leaves_no_copy() {
+    let s = Sim::new();
+    let Outcome::Updated { update, notes } = s.update() else {
+        panic!("not updated");
+    };
+    assert_eq!((update.builds, notes), (NEWER, vec![]));
+    assert_eq!(update.digest, "07".repeat(32));
+    let (bridge, proxy) = (s.h.label("bridge"), s.h.label("work.proxy"));
+    assert_eq!(
+        s.said(),
+        [
+            "verify".to_owned(),
+            "note update: ok".to_owned(),
+            format!("stop {bridge}"),
+            format!("stop {proxy}"),
+            "install".to_owned(),
+            "migrate".to_owned(),
+            format!("start {proxy}"),
+            format!("start {bridge}"),
+            "serves new".to_owned(),
+            "note update ended: ok".to_owned(),
+        ]
+    );
+    s.is_new();
+    s.is_clean();
+    assert_eq!(s.run(true), Outcome::NothingToRecover);
+}
+
+/// Nothing is stopped or recorded for a candidate the verifier refuses (a
+/// wrong track or provenance), one that is not newer, a program that is not
+/// the installed one, a host that is not ready, or an audit log that takes
+/// no entry.
+#[test]
+fn what_is_refused_before_the_first_stop_changes_nothing() {
+    let not_newer = [(2, 2), (3, 2)].map(|(installed, candidate)| Sim {
+        builds: Builds {
+            installed,
+            candidate,
+        },
+        ..Sim::new()
+    });
+    let refused = ["is_installed", "verify", "ready", "note"].map(Sim::failing);
+    for s in not_newer.into_iter().chain(refused) {
+        let why = match s.update() {
+            Outcome::Refused { why } => why,
+            other => panic!("{other:?}"),
+        };
+        assert!(
+            why.contains(s.fails.get()) && (s.fails.get() != "" || why.contains("not newer")),
+            "{why}"
+        );
+        assert!(s.said().iter().all(|e| e == "verify"), "{:?}", s.said());
+        s.is_old();
+        s.is_clean();
+        // The control: the same host takes an update that is newer.
+        s.mend();
+        let s = Sim { builds: NEWER, ..s };
+        assert!(matches!(s.update(), Outcome::Updated { .. }));
+        s.is_new();
+    }
+}
+
+#[test]
+fn a_held_lock_refuses_an_update_and_a_recovery_before_anything() {
+    let s = Sim::new();
+    s.h.trial();
+    let guard = WriterGuard::acquire(&s.h.root()).unwrap();
+    let journal = fs::read(s.h.root().join(JOURNAL_FILE)).unwrap();
+    for recover_only in [false, true] {
+        let Outcome::Refused { why } = s.run(recover_only) else {
+            panic!("not refused");
+        };
+        assert!(why.contains("is held"), "{why}");
+    }
+    assert_eq!(s.steps.get(), 0);
+    assert!(s.said().is_empty());
+    assert_eq!(fs::read(s.h.root().join(JOURNAL_FILE)).unwrap(), journal);
+    drop(guard);
+    assert_eq!(s.run(true), Outcome::Recovered { notes: vec![] });
+    s.is_old();
+}
+
+#[test]
+fn services_that_do_not_serve_restore_the_host() {
+    let s = Sim::failing("new serves");
+    let Outcome::Restored { failure, notes } = s.update() else {
+        panic!("not restored");
+    };
+    assert_eq!(failure, "the bridge is not ready");
+    assert!(notes.is_empty(), "{notes:?}");
+    let said = s.said();
+    // Asked again of the program put back, and recorded as failed.
+    let serves: Vec<_> = said.iter().filter(|e| e.starts_with("serves")).collect();
+    assert_eq!(serves, ["serves new", "serves old"]);
+    assert_eq!(said.last().unwrap(), "note update ended: failed");
+    s.is_old();
+    s.is_clean();
+}
+
+#[test]
+fn a_failure_at_any_later_step_restores_the_host() {
+    for fails in ["install", "migrate", "bridge ends after it served"] {
+        let s = Sim::failing(fails);
+        assert!(matches!(s.update(), Outcome::Restored { .. }), "{fails}");
+        s.is_old();
+        s.is_clean();
+    }
+    // A stop or a start whose reply is lost, though it took effect.
+    for fault in ["stopped", "trial"] {
+        let s = Sim::new();
+        s.h.fault.set(fault);
+        let outcome = s.update();
+        // The manager refuses again as the restore stops what was started.
+        if matches!(outcome, Outcome::Unfinished { .. }) {
+            assert!(s.journal().is_some());
+            s.mend();
+            assert_eq!(s.run(true), Outcome::Recovered { notes: vec![] });
+        } else {
+            assert!(matches!(outcome, Outcome::Restored { .. }), "{outcome:?}");
+        }
+        s.is_old();
+        s.is_clean();
+    }
+}
+
+#[test]
+fn a_restore_that_fails_is_told_as_unfinished_and_goes_on_later() {
+    // The new program serves nothing, and the manager does not read its
+    // units again, which only a restore asks.
+    let s = Sim::failing("new serves");
+    s.h.fault.set("reload");
+    let Outcome::Unfinished { failure, why } = s.update() else {
+        panic!("not unfinished");
+    };
+    assert_eq!(failure.as_deref(), Some("the bridge is not ready"));
+    assert!(why.contains("reload failed"), "{why}");
+    let backup = s.journal().unwrap().backup;
+    assert_eq!(fs::read(backup.join("enclos")).unwrap(), b"old");
+    assert_eq!(fs::read(&s.h.exe).unwrap(), b"new");
+
+    s.mend();
+    s.h.effects.borrow_mut().clear();
+    // An update asked for now restores first, and installs nothing.
+    assert_eq!(s.update(), Outcome::Recovered { notes: vec![] });
+    let said = s.said();
+    assert!(!said.iter().any(|e| e == "verify" || e == "install"));
+    s.is_old();
+    s.is_clean();
+    assert!(matches!(s.update(), Outcome::Updated { .. }));
+    s.is_new();
+}
+
+/// A run that dies at each step of an update, and what `--recover` then
+/// makes of the host: the old enclos until the update is recorded as done,
+/// the new one from then on, and never a mix.
+#[test]
+fn a_run_that_dies_anywhere_leaves_a_host_that_recovers_to_one_build() {
+    let (mut old, mut restored, mut done) = (0, 0, 0);
+    for step in 1.. {
+        let s = Sim::new();
+        if !s.dies(step, false) {
+            break;
+        }
+        let journal = s.journal().map(|t| t.phase);
+        let outcome = s.run(true);
+        match (&journal, &outcome) {
+            (Some(Phase::Committed), Outcome::AlreadyEnded { done: true, .. }) => done += 1,
+            // The journal goes last.
+            (None, Outcome::NothingToRecover) if done > 0 => {}
+            (None, Outcome::NothingToRecover) => old += 1,
+            (Some(phase), Outcome::Recovered { notes }) if !phase.terminal() => {
+                assert!(notes.is_empty(), "{step}: {notes:?}");
+                restored += 1;
+            }
+            other => panic!("{step}: {other:?}"),
+        }
+        assert!(s.journal().is_none(), "{step}");
+        if done > 0 {
+            s.is_new();
+            s.is_clean();
+            continue;
+        }
+        s.is_old();
+        if restored > 0 {
+            s.is_clean();
+        }
+        // The host takes the update after all.
+        assert!(matches!(s.update(), Outcome::Updated { .. }), "{step}");
+        s.is_new();
+    }
+    assert!(old > 0 && restored > 20 && done > 0);
+}
+
+/// The same for a restore, in the failed update's own run and in a later
+/// one: whatever it dies at, the next goes on to the old enclos.
+#[test]
+fn a_restore_that_dies_anywhere_goes_on_to_the_old_build() {
+    for in_a_later_run in [false, true] {
+        let mut died = 0;
+        for step in 1.. {
+            let s = Sim::failing("new serves");
+            if in_a_later_run {
+                s.h.trial();
+            }
+            if !s.dies(step, in_a_later_run) {
+                break;
+            }
+            s.mend();
+            let ended = match s.journal() {
+                None => {
+                    assert_eq!(s.run(true), Outcome::NothingToRecover);
+                    s.is_old();
+                    continue;
+                }
+                Some(t) => t.phase.terminal(),
+            };
+            died += 1;
+            let outcome = s.run(true);
+            match ended {
+                true => assert!(
+                    matches!(outcome, Outcome::AlreadyEnded { done: false, .. }),
+                    "{step}: {outcome:?}"
+                ),
+                false => assert_eq!(outcome, Outcome::Recovered { notes: vec![] }, "{step}"),
+            }
+            s.is_old();
+            s.is_clean();
+        }
+        assert!(died > 20, "{died}");
+    }
+}
+
+/// A save that fails does not say which record is there: only the one read
+/// back decides, and what is recorded as done is never restored.
+#[test]
+fn an_end_whose_save_fails_is_read_back_before_it_is_told() {
+    // Not renamed yet: the update is not done, and is restored.
+    let s = Sim {
+        sync_fails: |point, phase| {
+            point == Point::Database && matches!(phase, Some(Phase::Started { .. }))
+        },
+        ..Sim::new()
+    };
+    assert!(matches!(s.update(), Outcome::Restored { .. }));
+    s.is_old();
+    s.is_clean();
+
+    // Renamed, and synced when it is read back.
+    let s = Sim {
+        sync_fails: |point, phase| {
+            point == Point::Published && matches!(phase, Some(Phase::Committed))
+        },
+        ..Sim::new()
+    };
+    assert!(matches!(s.update(), Outcome::Updated { .. }));
+    s.is_new();
+    s.is_clean();
+
+    // Never synced: neither told as done nor restored.
+    let s = Sim {
+        sync_fails: |_, phase| matches!(phase, Some(Phase::Committed)),
+        ..Sim::new()
+    };
+    let outcome = s.update();
+    assert!(matches!(outcome, Outcome::Unfinished { .. }), "{outcome:?}");
+    s.is_new();
+    let s = Sim {
+        sync_fails: |_, _| false,
+        ..s
+    };
+    assert!(matches!(
+        s.run(true),
+        Outcome::AlreadyEnded { done: true, .. }
+    ));
+    s.is_new();
+    s.is_clean();
+}
+
+/// What an update flushes before it is recorded as done holds the migration,
+/// also when the services use the databases meanwhile. This is no power cut,
+/// and says nothing of a disk.
+#[test]
+fn what_is_flushed_before_an_update_is_done_holds_the_migration() {
+    for changes in [false, true] {
+        let s = Sim {
+            changes: Cell::new(changes),
+            ..Sim::new()
+        };
+        assert!(matches!(s.update(), Outcome::Updated { .. }));
+        assert!(!s.changes.get());
+        let disk = tempfile::tempdir().unwrap();
+        for (name, bytes) in s.flushed.borrow().iter() {
+            fs::write(disk.path().join(name), bytes).unwrap();
+        }
+        let db = Connection::open(disk.path().join("state.db")).unwrap();
+        let migrated = db.table_exists(None, "migrated").unwrap();
+        assert!(migrated, "changes: {changes}");
+        let check: String = db
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(check, "ok");
+        s.is_new();
+        s.is_clean();
+    }
+}
+
+#[test]
+fn services_that_do_not_serve_after_a_restore_are_told_and_keep_the_copies() {
+    let s = Sim::failing("serves");
+    let Outcome::RestoredUnconfirmed {
+        failure: Some(failure),
+        notes,
+    } = s.update()
+    else {
+        panic!("not restored, or said to serve");
+    };
+    assert_eq!(failure, "serves failed");
+    assert_eq!(s.said().last().unwrap(), "note update ended: failed");
+    let t = s.journal().unwrap();
+    assert_eq!(t.phase, Phase::RolledBack);
+    assert!(t.backup.join("state.db").exists());
+    assert!(
+        notes.len() == 1 && notes[0].contains("serves failed"),
+        "{notes:?}"
+    );
+    assert!(notes[0].contains(t.backup.to_str().unwrap()), "{notes:?}");
+    s.is_old();
+    // What the services wrote since stays: nothing is restored again.
+    fs::write(s.h.layout.app_store(), b"accepted").unwrap();
+    // Nor is it told as a success while they still do not serve, or when
+    // another program than the restored one would be asked.
+    let other = s.h.layout.data().join("other");
+    for (binary, why) in [(&s.h.exe, "serves failed"), (&other, "--installed")] {
+        s.h.effects.borrow_mut().clear();
+        let Outcome::RestoredUnconfirmed {
+            failure: None,
+            notes,
+        } = run_with(&s.h.layout, binary, true, &s)
+        else {
+            panic!("told as confirmed");
+        };
+        assert!(notes.len() == 1 && notes[0].contains(why), "{notes:?}");
+        let said = s.said();
+        assert!(
+            !said.iter().any(|e| e.starts_with("st")),
+            "nothing is stopped or started again: {said:?}"
+        );
+        assert_eq!(s.journal().unwrap().phase, Phase::RolledBack);
+        assert!(t.backup.join("state.db").exists());
+        assert_eq!(fs::read(s.h.layout.app_store()).unwrap(), b"accepted");
+    }
+    s.mend();
+    assert!(matches!(
+        s.run(true),
+        Outcome::AlreadyEnded { done: false, .. }
+    ));
+    assert_eq!(fs::read(s.h.layout.app_store()).unwrap(), b"accepted");
+    s.is_clean();
+}
+
+/// The same for a restore of an earlier run's update, whether it is asked
+/// for or found by the next update, which then goes on once they serve.
+#[test]
+fn an_earlier_update_restored_without_serving_is_not_told_as_recovered() {
+    for recover_only in [false, true] {
+        let s = Sim::new();
+        s.h.trial();
+        s.fails.set("serves");
+        let outcome = s.run(recover_only);
+        let Outcome::RestoredUnconfirmed {
+            failure: None,
+            notes,
+        } = outcome
+        else {
+            panic!("{outcome:?}");
+        };
+        let t = s.journal().unwrap();
+        assert_eq!(t.phase, Phase::RolledBack);
+        assert!(t.backup.join("state.db").exists());
+        assert!(
+            notes.len() == 1 && notes[0].contains("serves failed"),
+            "{notes:?}"
+        );
+        assert_eq!(s.said().last().unwrap(), "note update ended: failed");
+        s.is_old();
+        s.mend();
+        assert!(matches!(s.update(), Outcome::Updated { .. }));
+        s.is_new();
+        s.is_clean();
+    }
+}
+
+#[test]
+fn copies_that_cannot_be_removed_do_not_change_what_the_update_is() {
+    let s = Sim {
+        sync_fails: |point, phase| {
+            point == Point::Removed && matches!(phase, Some(Phase::Committed))
+        },
+        ..Sim::new()
+    };
+    let Outcome::Updated { notes, .. } = s.update() else {
+        panic!("not updated");
+    };
+    assert!(
+        notes.len() == 1 && notes[0].contains("--recover"),
+        "{notes:?}"
+    );
+    assert_eq!(s.journal().unwrap().phase, Phase::Committed);
+    // Another update waits until they are gone.
+    s.h.effects.borrow_mut().clear();
+    assert!(matches!(s.update(), Outcome::Refused { .. }));
+    assert!(s.said().is_empty());
+    // It then removes them and goes on to its own checks.
+    let s = Sim {
+        sync_fails: |_, _| false,
+        fails: Cell::new("verify"),
+        ..s
+    };
+    assert!(matches!(s.update(), Outcome::Refused { .. }));
+    assert_eq!(s.said(), ["verify"]);
+    s.is_new();
+    s.is_clean();
+}
+
+#[test]
+fn a_journal_that_cannot_be_read_or_a_restore_without_one_stops_every_run() {
+    for name in [JOURNAL_FILE, ACTIVE] {
+        let s = Sim::new();
+        drop(Turn::take(&s.h.layout, &sync).unwrap());
+        let mut file = private_new(&s.h.root().join(name)).unwrap();
+        file.write_all(b"unknown").unwrap();
+        for recover_only in [false, true] {
+            assert!(matches!(
+                s.run(recover_only),
+                Outcome::Unfinished { failure: None, .. }
+            ));
+        }
+        assert_eq!(s.said(), ["note update ended: failed"; 2]);
+        assert_eq!(fs::read(s.h.root().join(name)).unwrap(), b"unknown");
+        s.is_old();
+    }
+}
+
+/// Only a bridge, and no `state.db`: none is migrated or made, whether the
+/// update is done or restored.
+#[test]
+fn an_install_without_a_state_database_is_updated_and_restored_without_one() {
+    for (fails, new) in [("", true), ("new start", false)] {
+        let s = Sim::failing(fails);
+        for path in std::iter::once(s.h.layout.state_db()).chain(sidecars(&s.h.layout.state_db())) {
+            let _ = fs::remove_file(path);
+        }
+        let bridge = s.h.label("bridge");
+        s.h.units.borrow_mut().retain(|name, _| *name == bridge);
+        let only = OnlyBridge(&s, new);
+        let outcome = run_with(&s.h.layout, &s.h.exe, false, &only);
+        assert_eq!(matches!(outcome, Outcome::Updated { .. }), new);
+        assert_eq!(matches!(outcome, Outcome::Restored { .. }), !new);
+        assert!(!s.said().iter().any(|e| e == "migrate"));
+        assert!(!s.h.layout.state_db().exists());
+        assert_eq!(s.h.layout.app_store().exists(), new);
+        assert!(s.h.units.borrow()[&bridge].running);
+        s.is_clean();
+    }
+}
+
+/// [`Sim`] for an install whose only service is the bridge; `.1` says
+/// whether the new one serves.
+struct OnlyBridge<'a>(&'a Sim, bool);
+
+impl Effects for OnlyBridge<'_> {
+    fn manager(&self) -> &dyn RecoveryManager {
+        self.0
+    }
+    fn is_installed(&self, binary: &Path) -> Result<(), PortError> {
+        self.0.is_installed(binary)
+    }
+    fn verify(&self) -> Result<Verified, PortError> {
+        self.0.verify()
+    }
+    fn ready(&self, _: &Path, running: &[ServiceLabel]) -> Result<(), PortError> {
+        assert_eq!(running.len(), 1);
+        Ok(())
+    }
+    fn install(&self, binary: &Path, verified: &Verified) -> Result<(), PortError> {
+        self.0.install(binary, verified)
+    }
+    fn migrate(&self, binary: &Path, layout: &Layout) -> Result<(), PortError> {
+        self.0.migrate(binary, layout)
+    }
+    fn serves(&self, binary: &Path, _: &[ServiceLabel]) -> Result<(), PortError> {
+        if fs::read(binary).unwrap() == b"new" && !self.1 {
+            return Err(refuse("not ready"));
+        }
+        Ok(())
+    }
+    fn note(&self, command: &str, target: Option<String>, entry: Entry) -> Result<(), PortError> {
+        self.0.note(command, target, entry)
+    }
+    fn sync(&self, file: &File, point: Point) -> io::Result<()> {
+        self.0.sync(file, point)
+    }
+}

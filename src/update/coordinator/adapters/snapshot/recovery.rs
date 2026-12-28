@@ -5,7 +5,10 @@
 //! As in preparation, cooperative writers must stay out until FilesRestored.
 //! Neither this lock nor an inventory proves exclusion across a process gap.
 //! Manual writers, old binaries, login restarts and host rollback remain risks.
-//! Trial writes before FilesRestored are discarded. No CLI calls this yet.
+//! Trial writes before FilesRestored are discarded. A successful outcome
+//! leaves both journals and all copies: [`super::update`], the only caller,
+//! records the end and removes them. A transaction already recorded as ended
+//! is refused here, so a finished update is never rolled back.
 
 use super::super::restore::{
     ChannelPlugin, RestoreFiles, RestoreJournal, RestoreOutcome, RestorePhase, RestorePlan,
@@ -19,18 +22,7 @@ fn error(e: impl std::fmt::Display) -> PortError {
     refuse(format!("host update recovery failed: {e}"))
 }
 
-/// Recover only the transaction already on disk. A successful outcome leaves
-/// both journals and all copies for the successor's terminal cleanup.
-pub fn recover(layout: &Layout, installed: &Path) -> Result<RestoreOutcome, PortError> {
-    run(
-        layout,
-        installed,
-        &Systemd::for_user(layout.units_dir()),
-        &|file, _| file.sync_all(),
-    )
-}
-
-fn digest(s: &str) -> bool {
+pub(super) fn digest(s: &str) -> bool {
     s.len() == 64
         && s.bytes()
             .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
@@ -99,6 +91,7 @@ fn validate(
         | Phase::Migrated { .. }
         | Phase::StartFailed { .. }
         | Phase::Started { .. } => candidate || t.restoring && restored,
+        Phase::Committed | Phase::RolledBack => false,
     };
     if !expected {
         return Err(refuse("unexpected installed executable"));
@@ -106,7 +99,7 @@ fn validate(
     Ok(live)
 }
 
-trait RecoveryManager: Manager {
+pub(super) trait RecoveryManager: Manager {
     fn reload(&self) -> Result<(), PortError>;
     fn stop_inventory(
         &self,
@@ -273,6 +266,7 @@ impl RestoreServices for Services<'_> {
     }
 }
 
+#[cfg(test)]
 fn run(
     layout: &Layout,
     installed: &Path,
@@ -282,6 +276,8 @@ fn run(
     recover_with(layout, installed, manager, sync, |_| {})
 }
 
+/// [`recover_in_turn`] in a turn of its own.
+#[cfg(test)]
 fn recover_with(
     layout: &Layout,
     installed: &Path,
@@ -291,20 +287,40 @@ fn recover_with(
 ) -> Result<RestoreOutcome, PortError> {
     let data = layout.data().canonicalize().map_err(error)?;
     let root = candidate_dir(&data);
-    let _guard = WriterGuard::acquire(&root).map_err(error)?;
+    let guard = Rc::new(WriterGuard::acquire(&root).map_err(error)?);
+    let turn = Turn { guard, data, root };
+    recover_in_turn(&turn, layout, installed, manager, sync, configure)
+}
+
+/// Restores the unfinished transaction on disk, in the turn the caller
+/// holds. Progress is durable: an interrupted or failed restore goes on from
+/// it, and what is recorded as restored is not written again.
+pub(super) fn recover_in_turn(
+    turn: &Turn,
+    layout: &Layout,
+    installed: &Path,
+    manager: &dyn RecoveryManager,
+    sync: &SyncFile<'_>,
+    configure: impl FnOnce(&RestoreJournalFile),
+) -> Result<RestoreOutcome, PortError> {
+    let Turn { data, root, .. } = turn;
     let load = || {
-        load_record(&root, &[JOURNAL_FILE], sync)?.ok_or_else(|| refuse("no snapshot transaction"))
+        load_record(root, &[JOURNAL_FILE], sync)?.ok_or_else(|| refuse("no snapshot transaction"))
     };
     let mut t = load()?;
-    let live = validate(&t, &data, installed, &root)?;
+    let live = validate(&t, data, installed, root)?;
     let restoring = t.restoring;
     t.restoring = false;
     // Bind even the presence bits and definition hashes, not just the labels.
     let identity = Sha256::digest(encode(&t)?).into();
-    let services = Services::open(layout, &t, manager, &root)?;
+    let services = Services::open(layout, &t, manager, root)?;
     let presence = match t.phase {
-        // Started records an observation only. There is no committed-success
-        // phase in this schema. A future terminal phase must never roll back.
+        // `validate` refused these already.
+        Phase::Committed | Phase::RolledBack => {
+            return Err(refuse("the update already ended"));
+        }
+        // Started records an observation only: the services were not yet
+        // shown to serve, so it is rolled back like the phases before it.
         Phase::Complete { present }
         | Phase::Installing { present }
         | Phase::Installed { present }
@@ -331,7 +347,7 @@ fn recover_with(
         // This snapshot performs no plugin refresh and records no plugin copies.
         channel_plugins: vec![],
     };
-    let journal = RestoreJournalFile::open(&root, identity, &plan)?;
+    let journal = RestoreJournalFile::open(root, identity, &plan)?;
     configure(&journal);
     let phase = match journal.load()? {
         Some(record) if restoring || record.phase == RestorePhase::Stopping => record.phase,
@@ -358,10 +374,10 @@ fn recover_with(
     }
     if !restoring {
         expected.restoring = true;
-        let dir = open_folder(&root).map_err(refuse)?;
+        let dir = open_folder(root).map_err(refuse)?;
         let mut nonce = [0; 16];
         getrandom::fill(&mut nonce).map_err(error)?;
-        publish(&root, &dir, &hex(&nonce), &journal_bytes(&expected)?, sync)?;
+        publish(root, &dir, &hex(&nonce), &journal_bytes(&expected)?, sync)?;
         if encode(&load()?)? != encode(&expected)? {
             return Err(refuse("restore intent not confirmed"));
         }

@@ -69,6 +69,8 @@ Today a person stops every sandbox and the bridge, runs the installer, runs `enc
 5. The bridge's protocol.
 6. The app: the track, the badge, the update and its result.
 
+Built so far: the bridge as a service, the build numbers and Dev builds, and a hidden `enclos update` for Linux that takes a downloaded build in the person's terminal ([design](../design.md#updating-enclos) says what it does and leaves out). The prototype of slice 3 has not run on a real host.
+
 ## Consequences
 
 - One sandbox whose runtime does not come back restores the whole host. Starting what ran before is the promise, and half a host updated would be harder to explain.

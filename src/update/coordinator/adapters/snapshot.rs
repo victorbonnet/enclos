@@ -1,18 +1,19 @@
 //! Linux preparation, under the cooperative per-install writer lock.
 //! Ordinary commands don't all take it. A manager restart or manual writer
 //! can still race us. Neither host rollback nor hostile writers are covered.
-//! No CLI calls this until installation and recovery are wired together.
-//! This implements part of proposed ADR 0093. It deliberately leaves
-//! initially inactive definitions alone, so login may start them later.
-//! No plugin refresh, replacement, migration or restart takes place here;
-//! `install` has the next step and what is still missing before a command
-//! may call either.
+//! [`update`] is the one entry: it holds the lock over this preparation,
+//! `install`, the check that the services serve, the terminal record and any
+//! recovery. This implements part of proposed ADR 0093. It deliberately
+//! leaves initially inactive definitions alone, so login may start them
+//! later. No plugin refresh, replacement, migration or restart takes place
+//! here; `install` has the next step.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
@@ -29,16 +30,13 @@ use crate::layout::Layout;
 use crate::service::writer_lock::{WriterGuard, candidate_dir};
 use crate::service::{ServiceLabel, ServiceManager, systemd::Systemd};
 use crate::state::{StateStore, Wait, sqlite::SqliteStateStore};
-use crate::update::coordinator::{
-    Builds, Candidate, Offered, PortError, ProductionVerifier, SelectedTrack, SourceRequirements,
-    Verified, Verifier,
-};
+use crate::update::coordinator::{Builds, Offered, PortError, SourceRequirements, Verified};
 
 use crate::service::systemd::UpdateUnit;
 
 mod install;
-pub use install::{Started, install_and_start};
-pub mod recovery;
+mod recovery;
+pub mod update;
 
 // Tests can make one copy fail part way.
 #[cfg(not(test))]
@@ -131,6 +129,19 @@ enum Phase {
     // Each unit that ran was seen running once. Not a health check, not a
     // finished update: the copies are still needed.
     Started { present: [bool; 3] },
+    // Terminal: the new build's services were checked, and the update is
+    // done. Nothing is restored from here on. Only the copies are left to
+    // remove, then this journal.
+    Committed,
+    // Terminal: the restore put everything back and started what ran, which
+    // was not yet shown to serve. Once it is, the same is left to do.
+    RolledBack,
+}
+
+impl Phase {
+    fn terminal(&self) -> bool {
+        matches!(self, Phase::Committed | Phase::RolledBack)
+    }
 }
 
 /// What the verifier accepted, as journaled before the first stop.
@@ -193,6 +204,10 @@ enum Point {
     LoadDirectory,
     RestoreFile,
     RestoreDirectory,
+    // A migrated database or its log, before the update is recorded as done.
+    Database,
+    // A folder that copies or the journal were removed from.
+    Removed,
 }
 type SyncFile<'a> = dyn Fn(&File, Point) -> io::Result<()> + 'a;
 
@@ -352,12 +367,41 @@ fn publish(
     still_named(root, dir)
 }
 
+/// The update turn: the writer lock, held by whoever has a copy, and the
+/// recovery folder it is in.
+#[derive(Clone)]
+struct Turn {
+    guard: Rc<WriterGuard>,
+    data: PathBuf,
+    root: PathBuf,
+}
+
+impl Turn {
+    /// Takes the turn without waiting, in the recovery folder, made here
+    /// when missing.
+    fn take(layout: &Layout, sync: &SyncFile<'_>) -> Result<Self, PortError> {
+        let data = layout.data().canonicalize().map_err(error)?;
+        let root = candidate_dir(&data);
+        match fs::DirBuilder::new().mode(0o700).create(&root) {
+            Ok(()) => (),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+            Err(e) => return Err(error(e)),
+        }
+        let guard = Rc::new(WriterGuard::acquire(&root).map_err(error)?);
+        let dir = open_folder(&root).map_err(refuse)?;
+        private_directory(&dir)?;
+        sync(&dir, Point::Root).map_err(error)?;
+        sync(&open_folder(&data).map_err(refuse)?, Point::Parent).map_err(error)?;
+        Ok(Self { guard, data, root })
+    }
+}
+
 /// Holds the update turn and the exact verified bytes for the next step,
-/// [`install_and_start`], with the transaction as it was last saved.
-/// Dropping it leaves the transaction on disk and blocks another attempt.
+/// `install`, with the transaction as it was last saved. Dropping it leaves
+/// the transaction on disk and blocks another attempt.
 #[must_use]
-pub struct Prepared {
-    guard: WriterGuard,
+struct Prepared {
+    guard: Rc<WriterGuard>,
     verified: Verified,
     layout: Layout,
     root: PathBuf,
@@ -367,34 +411,16 @@ pub struct Prepared {
     record: Transaction,
 }
 
+#[cfg(test)]
 impl Prepared {
-    pub fn verified(&self) -> &Verified {
+    fn verified(&self) -> &Verified {
         &self.verified
     }
 }
 
-/// For the installed executable, before replacement. The caller supplies
-/// the person's track and offer, never a service list or a backup path.
-pub fn stop_and_snapshot(
-    layout: &Layout,
-    candidate: &Candidate,
-    offer: Offered,
-    selected: SelectedTrack,
-) -> Result<Prepared, PortError> {
-    let binary = std::env::current_exe().map_err(error)?;
-    prepare(
-        layout,
-        &binary,
-        &Systemd::for_user(layout.units_dir()),
-        || {
-            ProductionVerifier::new(offer, selected)
-                .verify(candidate)
-                .map_err(error)
-        },
-        |file, _| file.sync_all(),
-    )
-}
-
+/// [`prepare_in_turn`] in a turn of its own, with nothing to check before
+/// the first stop.
+#[cfg(test)]
 fn prepare(
     layout: &Layout,
     binary: &Path,
@@ -402,18 +428,25 @@ fn prepare(
     verify: impl FnOnce() -> Result<Verified, PortError>,
     sync: impl Fn(&File, Point) -> io::Result<()>,
 ) -> Result<Prepared, PortError> {
-    let data = layout.data().canonicalize().map_err(error)?;
-    let root = candidate_dir(&data);
-    match fs::DirBuilder::new().mode(0o700).create(&root) {
-        Ok(()) => (),
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
-        Err(e) => return Err(error(e)),
-    }
-    let guard = WriterGuard::acquire(&root).map_err(error)?;
+    let turn = Turn::take(layout, &sync)?;
+    prepare_in_turn(turn, layout, binary, manager, verify, |_, _| Ok(()), &sync)
+}
+
+/// For the installed executable at `binary`, before its replacement: checks
+/// the candidate, then asks `ready` about the candidate and the services
+/// that run. Until both agree nothing is recorded or stopped.
+fn prepare_in_turn(
+    turn: Turn,
+    layout: &Layout,
+    binary: &Path,
+    manager: &dyn Manager,
+    verify: impl FnOnce() -> Result<Verified, PortError>,
+    ready: impl FnOnce(&Verified, &[ServiceLabel]) -> Result<(), PortError>,
+    sync: &SyncFile<'_>,
+) -> Result<Prepared, PortError> {
+    let Turn { guard, data, root } = turn;
     let dir = open_folder(&root).map_err(refuse)?;
     private_directory(&dir)?;
-    sync(&dir, Point::Root).map_err(error)?;
-    sync(&open_folder(&data).map_err(refuse)?, Point::Parent).map_err(error)?;
     if read_record(&root)?.is_some() {
         return Err(refuse("host update requires recovery"));
     }
@@ -442,6 +475,12 @@ fn prepare(
         }
         (labels, units)
     };
+    let running: Vec<_> = labels
+        .iter()
+        .filter(|l| units.get(l.as_str()).is_some_and(|unit| unit.running))
+        .cloned()
+        .collect();
+    ready(&verified, &running)?;
     let mut nonce = [0; 32];
     getrandom::fill(&mut nonce).map_err(error)?;
     let id = hex(&nonce);
@@ -473,7 +512,7 @@ fn prepare(
         restoring: false,
         phase: Phase::Stopping,
     };
-    save_definitions(&root, &dir, &record, &units, &sync)?;
+    save_definitions(&root, &dir, &record, &units, sync)?;
     // Shutdown may itself take the state lock.
     let mut expected = units;
     let confirm = |expected: &Inventory| -> Result<(), PortError> {
@@ -499,12 +538,12 @@ fn prepare(
         return Err(refuse("sandbox inventory changed"));
     }
     record.phase = Phase::Copying;
-    publish(&root, &dir, &record.id, &journal_bytes(&record)?, &sync)?;
-    let present = copy_all(&record, &sync)?;
+    publish(&root, &dir, &record.id, &journal_bytes(&record)?, sync)?;
+    let present = copy_all(&record, sync)?;
     sync(&dir, Point::Root).map_err(error)?;
     confirm(&expected)?;
     record.phase = Phase::Complete { present };
-    publish(&root, &dir, &record.id, &journal_bytes(&record)?, &sync)?;
+    publish(&root, &dir, &record.id, &journal_bytes(&record)?, sync)?;
     Ok(Prepared {
         guard,
         verified,

@@ -1,16 +1,19 @@
 //! The host-update lifecycle: verify the candidate, then stop, install,
 //! restart, and recover an interrupted run from its journal.
 //!
-//! Linux only. No update is applied by anything at this base. `coordinator`
-//! holds the production verifier over the archive preflight;
-//! `coordinator::adapters` holds the production journal, installer and
-//! services adapters, which no caller constructs; `coordinator::inert`, the
-//! hidden `enclos verify-update`, runs the coordinator with ports that refuse
-//! every effect, as a verification-only check.
+//! Linux only. `host` is what the hidden `enclos update` calls: it verifies
+//! a downloaded build and applies it through
+//! `coordinator::adapters::snapshot::update`, which restores the host when
+//! that fails. `coordinator` holds the production verifier over the archive
+//! preflight, and an earlier run logic whose journal and services adapters
+//! no caller constructs; `coordinator::inert`, the hidden
+//! `enclos verify-update`, runs that logic with ports that refuse every
+//! effect, as a verification-only check.
 
 #[cfg(test)]
 mod admission_drain_model;
 pub mod coordinator;
+pub mod host;
 #[cfg(test)]
 mod shared_target_fixture;
 #[cfg(test)]
