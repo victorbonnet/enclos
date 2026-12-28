@@ -99,6 +99,37 @@ class BuildMarkTests(Checkout):
         self.assertEqual(result.returncode, 1)
         self.assertIn("not on main", result.stderr)
 
+    def merge_a_branch(self):
+        """Merges a branch of one commit into main, which has moved on by one."""
+        self.git(self.origin, "switch", "-q", "-c", "side")
+        self.commit("aside")
+        self.git(self.origin, "switch", "-q", "main")
+        self.commit("change 4")
+        self.git(self.origin, "merge", "-q", "--no-ff", "-m", "merge side", "side")
+        self.fetch()
+
+    def test_a_commit_merged_in_from_a_branch_is_refused(self):
+        self.merge_a_branch()
+        self.git(self.clone, "checkout", "-q", "--detach", "origin/side")
+        # An ancestor of main all the same: this fails if it is not.
+        self.git(self.clone, "merge-base", "--is-ancestor", "HEAD", "origin/main")
+        for track in ["dev", "release"]:
+            with self.subTest(track=track):
+                result = self.mark(track)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("not on main's first-parent history", result.stderr)
+                self.assertEqual(result.stdout, "")
+
+    def test_the_commits_of_main_keep_their_numbers_around_a_merge(self):
+        self.merge_a_branch()
+        # The merge counts the branch's commit too; `~` follows first parents.
+        for back, number in enumerate([6, 4, 3, 2, 1]):
+            with self.subTest(back=back):
+                self.git(self.clone, "checkout", "-q", "--detach", f"origin/main~{back}")
+                result = self.mark("dev")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f"ENCLOS_BUILD_NUMBER={number}\n", result.stdout)
+
     def test_a_releases_number_is_higher_than_every_other_releases(self):
         self.git(self.origin, "tag", "v0.1.0", "HEAD~1")
         self.git(self.origin, "tag", "v0.2.0")

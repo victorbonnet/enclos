@@ -8,9 +8,9 @@
 #
 # TRACK is `release` or `dev`. The build number is how many commits lead to
 # the one checked out, so the whole history must be there, the commit must be
-# on origin/main, and a release's number higher than that of every other
-# release. Only for a build that is published: a trial's number would be that
-# of another build.
+# on origin/main's first-parent history, and a release's number higher than
+# that of every other release. Only for a build that is published: a trial's
+# number would be that of another build.
 set -euo pipefail
 
 usage() { echo "usage: $0 release|dev" >&2; exit 2; }
@@ -25,8 +25,12 @@ case "$track" in release | dev) ;; *) usage ;; esac
 commit=$(git rev-parse --verify 'HEAD^{commit}')
 number=$(git rev-list --count "$commit")
 
-git merge-base --is-ancestor "$commit" refs/remotes/origin/main \
-  || fail "$commit is not on main, so its build number says nothing"
+# Numbers only rise along first parents: a commit merged in from another branch
+# is an ancestor of main too, but can have the number of one made on main.
+mainline=$(git rev-list --first-parent refs/remotes/origin/main) \
+  || fail "cannot read the history of origin/main"
+grep -qxF "$commit" <<< "$mainline" \
+  || fail "$commit is not on main's first-parent history, so its build number says nothing"
 if [ "$track" = release ]; then
   while read -r tag; do
     other=$(git rev-parse --verify "refs/tags/$tag^{commit}")
