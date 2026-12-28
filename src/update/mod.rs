@@ -1,8 +1,9 @@
-//! The host-update lifecycle: verify the candidate, then stop, install,
-//! restart, and recover an interrupted run from its journal.
+//! The host-update lifecycle: verify the candidate, then stop, install and
+//! restart.
 //!
 //! Linux only. `host` is what the hidden `enclos update` calls: it verifies
-//! a downloaded build through `coordinator::adapters::snapshot::update`.
+//! a downloaded build and applies it through
+//! `coordinator::adapters::snapshot::update`.
 //! `coordinator` holds the production verifier over the archive
 //! preflight, and an earlier run logic whose journal and services adapters
 //! no caller constructs; `coordinator::inert`, the hidden

@@ -5,8 +5,8 @@
 //! # Order
 //!
 //! 1. Take the turn, or refuse: another updater holds it.
-//! 2. Settle an earlier update first. One that did not end is restored, and
-//!    the run ends there: the program that runs may no longer be the
+//! 2. Settle an earlier update first. If it did not end, the run ends
+//!    there: the program that runs may no longer be the
 //!    installed one. One that ended has its copies removed, by `--recover`
 //!    only once the services of a restored host are shown to serve.
 //! 3. Check that this program is the installed one, verify the candidate
@@ -23,8 +23,7 @@
 //!    nothing is ever restored.
 //! 7. Remove the copies, and the journal last.
 //!
-//! What a run
-//! reports comes from the journal read back from the disk, never from the
+//! The result comes from the journal read back from the disk, never from the
 //! step that returned: a save that failed may still have replaced it.
 //!
 //! `RolledBack` says that the files are back and that the services were
@@ -34,10 +33,9 @@
 //!
 //! # When this process ends early
 //!
-//! The journal stays. Until it is terminal, the next `enclos update`, or
-//! `enclos update --recover`, restores the host. INT, TERM and HUP are held
-//! off while a run lasts, but KILL, a crash and a power cut are not, and
-//! nothing starts the recovery by itself.
+//! The journal stays. INT, TERM and HUP are held off while a run lasts,
+//! but KILL, a crash and a power cut are not, and nothing starts the
+//! recovery by itself.
 //!
 //! # Not covered
 //!
@@ -118,8 +116,7 @@ pub(in crate::update) fn run(layout: &Layout, by: &Actor, asked: &Asked) -> Outc
 }
 
 /// Keeps a Ctrl-C, a closed terminal or a TERM from ending this process
-/// between two builds. A program it started still gets a Ctrl-C, and its
-/// failure is then restored as any other.
+/// between two builds. A program it started still gets a Ctrl-C.
 struct HeldSignals(Vec<signal_hook::SigId>);
 
 impl HeldSignals {
