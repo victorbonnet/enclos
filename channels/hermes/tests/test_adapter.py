@@ -1050,6 +1050,10 @@ class AdapterTest(unittest.IsolatedAsyncioTestCase):
                     # A bracket in code in the alt text.
                     (f"![chart `[`][id]\n\n[id]: {chart}", rich),
                     (f"![chart `[` [draft]]({chart})", rich),
+                    (f"![chart][id]\n\n[id]: < {self.dir}/my chart.png>", rich),
+                    # A bracket in the title of a link in the alt text.
+                    (f'![chart [link](https://example.org "see [draft")][id]\n\n[id]: {chart}', rich),
+                    (f'![chart [link](https://example.org "see [draft")][id]\n\n[id]: {web}', [(True, True)]),
                     # No local image: a success is still one.
                     (f"![chart `[`][id]\n\n[id]: {web}", [(True, True)]),
                     (f"![chart `[` [draft]]({web})", [(True, True)]),
@@ -1085,6 +1089,41 @@ class AdapterTest(unittest.IsolatedAsyncioTestCase):
                 message = json.loads(await asyncio.wait_for(reader.readline(), 5))
                 self.assertEqual(message["text"], f"Report\n\n{kept}")
                 self.assertEqual([a["name"] for a in message["attachments"]], [name])
+        writer.close()
+        await writer.wait_closed()
+
+    async def test_an_image_in_a_code_example_is_no_file_and_stays_in_the_text(self):
+        from enclos import routines
+        reader, writer = await self.bridge()
+        await self.hello(reader, writer)
+        # A file it could send.
+        chart = os.path.join(self.dir, "chart.png")
+        Path(chart).write_bytes(b"png")
+        self.assertIsNotNone(self.adapter._local_image(chart))
+        image = f'![chart]({chart} "title")'
+        with patch.object(self.adapter._routines, "name_of", return_value=None):
+            for example in (f"Use `{image}` here.", f"Write:\n\n```markdown\n{image}\n```\n\nEnd",
+                            f"Write:\n\n~~~\n{image}\n~~~"):
+                with self.subTest(example):
+                    await self.adapter.send("c-1", example)
+                    message = json.loads(await asyncio.wait_for(reader.readline(), 5))
+                    self.assertEqual(message["text"], example)
+                    self.assertNotIn("attachments", message)
+                    # In a routine's report: in doubt, no plain success.
+                    token = routines._delivery.set(("job", True))
+                    try:
+                        await self.adapter.send("c-1", example, metadata={"job_id": "job"})
+                    finally:
+                        routines._delivery.reset(token)
+                    message = json.loads(await asyncio.wait_for(reader.readline(), 5))
+                    self.assertEqual((message["text"], message["routine"]["id"]), (example, "job"))
+                    self.assertNotIn("attachments", message)
+                    self.assertNotIn("success", message["routine"])
+                    # Next to the image itself, which goes as a file.
+                    await self.adapter.send("c-1", f"{example}\n\n{image}")
+                    message = json.loads(await asyncio.wait_for(reader.readline(), 5))
+                    self.assertEqual(message["text"], example)
+                    self.assertEqual([a["name"] for a in message["attachments"]], ["chart.png"])
         writer.close()
         await writer.wait_closed()
 
