@@ -10,12 +10,11 @@
 //!    installed one. One that ended has its copies removed, by `--recover`
 //!    only once the services of a restored host are shown to serve.
 //! 3. Check that this program is the installed one, verify the candidate
-//!    (its track, provenance and build number), and check that no unit of
-//!    another install names this program, that no bridge runs in a terminal,
+//!    (its track, provenance and build number).
+//!    Also check that no bridge runs in a terminal,
 //!    that no runtime update runs, that a running service of this install
 //!    runs each open session whose recorded root process is live, and that
-//!    each service serves now. Other processes are not looked for. Until
-//!    all of that holds nothing is stopped or recorded.
+//!    each service serves now. Other processes are not looked for.
 //! 4. Record, stop and copy ([`super`]), install, migrate and start
 //!    ([`super::install`]).
 //! 5. Ask the installed program whether each service serves
