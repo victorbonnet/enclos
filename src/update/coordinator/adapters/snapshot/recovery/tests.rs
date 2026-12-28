@@ -453,6 +453,290 @@ fn simulated_interruption_at_every_restore_publication() {
     }
 }
 
+const RESTORE_PHASES: [RestorePhase; 4] = [
+    RestorePhase::Stopping,
+    RestorePhase::RestoringFiles,
+    RestorePhase::FilesRestored,
+    RestorePhase::Restored,
+];
+
+/// A database file and its `-wal`, `-shm` and `-journal`, `None` where absent.
+type LiveFiles = [Option<Vec<u8>>; 4];
+
+const NO_FILES: LiveFiles = [None, None, None, None];
+
+fn live_files(path: &Path) -> LiveFiles {
+    let [wal, shm, journal] = sidecars(path);
+    [path.to_owned(), wal, shm, journal].map(|p| match fs::read(&p) {
+        Ok(bytes) => Some(bytes),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => panic!("{}: {e}", p.display()),
+    })
+}
+
+/// A real SQLite database whose only row is still in its WAL, so losing or
+/// replacing a sidecar loses the row. Copied while the writer is open, because
+/// closing it would fold the WAL into the database.
+fn wal_database(n: i64) -> LiveFiles {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("work.db");
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")
+        .unwrap();
+    db.execute_batch(&format!(
+        "CREATE TABLE work(n); INSERT INTO work VALUES({n});"
+    ))
+    .unwrap();
+    let files = live_files(&path);
+    assert!(files[..3].iter().all(Option::is_some));
+    files
+}
+
+fn write_live(path: &Path, files: &LiveFiles) {
+    let [wal, shm, _] = sidecars(path);
+    for (target, bytes) in [path.to_owned(), wal, shm].iter().zip(files) {
+        fs::write(target, bytes.as_ref().unwrap()).unwrap();
+    }
+}
+
+fn work_row(path: &Path) -> i64 {
+    Connection::open(path)
+        .unwrap()
+        .query_row("SELECT n FROM work", [], |r| r.get(0))
+        .unwrap()
+}
+
+/// Everything a retry restores from: the copies and the saved definitions.
+fn saved_files(h: &Host) -> BTreeMap<PathBuf, Vec<u8>> {
+    let t = h.record();
+    [
+        t.backup.clone(),
+        h.root().join(format!("definitions-{}", t.id)),
+    ]
+    .iter()
+    .flat_map(|folder| fs::read_dir(folder).unwrap())
+    .map(|entry| {
+        let path = entry.unwrap().path();
+        let bytes = fs::read(&path).unwrap();
+        (path, bytes)
+    })
+    .collect()
+}
+
+/// The phase in the active restore journal, read without the adapter.
+fn journaled_phase(h: &Host) -> Option<RestorePhase> {
+    let bytes = match fs::read(h.root().join(ACTIVE)) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+        Err(e) => panic!("{e}"),
+    };
+    let ((_, _, _, record), _): ((String, PathBuf, String, RestoreRecord), String) =
+        serde_json::from_slice(&bytes).unwrap();
+    Some(record.phase)
+}
+
+/// Whether `result` is exactly the journal error injected before or after the
+/// rename that publishes `phase`. Any other failure is not the interruption.
+fn interrupted(
+    result: &Result<RestoreOutcome, PortError>,
+    phase: RestorePhase,
+    after: bool,
+) -> bool {
+    use crate::update::coordinator::adapters::restore::RestoreStep;
+    let step = if after { "PublishSync" } else { "Rename" };
+    let error = format!("restore journal I/O failed: injected {step} failure");
+    let confirmed = RESTORE_PHASES.into_iter().rfind(|p| *p < phase);
+    *result
+        == match confirmed {
+            // The first publication precedes the restore run and its outcome.
+            None => Err(refuse(error)),
+            Some(confirmed) => Ok(RestoreOutcome::Incomplete {
+                phase: confirmed,
+                step: RestoreStep::Record(phase),
+                error,
+            }),
+        }
+}
+
+/// Synchronous simulation: the journal seam returns an error just before the
+/// rename or just after it (at the directory sync), the call returns, and the
+/// same process recovers again. Temporary files, real SQLite and the fake
+/// manager only. It shows nothing about process death, a native service
+/// manager or what survives a power cut.
+#[test]
+fn simulated_publication_interruptions_roll_back_absent_databases_only_before_files_restored() {
+    let optional = [Database::ProbeSources, Database::App];
+    let trial_work = wal_database(7);
+    let later_work = wal_database(8);
+    // `None` is the control: every database existed before the update.
+    for absent in [None, Some(Database::ProbeSources), Some(Database::App)] {
+        for (index, phase) in RESTORE_PHASES.into_iter().enumerate() {
+            for after in [false, true] {
+                let case = format!("absent {absent:?}, {phase:?}, after rename {after}");
+                let h = Host::new();
+                let live = |db: Database| h.layout.data().join(db.file_name());
+                for db in optional {
+                    assert_eq!(live_files(&live(db)), NO_FILES, "{case}");
+                    if absent != Some(db) {
+                        Connection::open(live(db))
+                            .unwrap()
+                            .execute_batch("CREATE TABLE work(n); INSERT INTO work VALUES(42);")
+                            .unwrap();
+                    }
+                }
+                h.trial();
+                let saved = saved_files(&h);
+                let transaction = encode(&h.record()).unwrap();
+                let backup = h.record().backup;
+                for db in Database::ALL {
+                    assert_eq!(
+                        saved.contains_key(&backup.join(db.file_name())),
+                        absent != Some(db),
+                        "{case}"
+                    );
+                }
+                // What a file restore must leave: the copy alone, or nothing.
+                let original = |db: Database| -> LiveFiles {
+                    let copy = saved.get(&backup.join(db.file_name())).cloned();
+                    [copy, None, None, None]
+                };
+                let evidence_kept = |restoring: bool| {
+                    assert_eq!(saved_files(&h), saved, "{case}");
+                    let mut t = h.record();
+                    assert_eq!(t.restoring, restoring, "{case}");
+                    t.restoring = false;
+                    assert_eq!(encode(&t).unwrap(), transaction, "{case}");
+                };
+                for db in optional {
+                    write_live(&live(db), &trial_work);
+                }
+
+                let result = recover_with(&h.layout, &h.exe, &h, &sync, |journal| {
+                    journal.interrupt.set(Some((phase, after)))
+                });
+                assert!(interrupted(&result, phase, after), "{case}: {result:?}");
+
+                // A failed rename leaves the previous phase, a failed sync
+                // after it the new one. The first publication comes before
+                // the update journal records the restore intent.
+                let held = if after {
+                    Some(phase)
+                } else {
+                    index.checked_sub(1).map(|i| RESTORE_PHASES[i])
+                };
+                assert_eq!(journaled_phase(&h), held, "{case}");
+                evidence_kept(phase != RestorePhase::Stopping);
+                // All files are put back before FilesRestored is published.
+                let files_back = phase >= RestorePhase::FilesRestored;
+                let exe: &[u8] = if files_back { b"old" } else { b"new" };
+                assert_eq!(fs::read(&h.exe).unwrap(), exe, "{case}");
+                for db in optional {
+                    let expected = if files_back {
+                        original(db)
+                    } else {
+                        trial_work.clone()
+                    };
+                    assert_eq!(live_files(&live(db)), expected, "{case}: {db}");
+                }
+                assert_eq!(
+                    h.effects.borrow().iter().any(|e| e.starts_with("start")),
+                    phase == RestorePhase::Restored,
+                    "{case}"
+                );
+
+                // New databases and sidecars appear before the retry. The
+                // journaled phase alone decides: below FilesRestored they are
+                // discarded, from there on they may be accepted work.
+                for db in optional {
+                    write_live(&live(db), &later_work);
+                }
+                let accepted = held >= Some(RestorePhase::FilesRestored);
+                let recovered = || {
+                    assert_eq!(journaled_phase(&h), Some(RestorePhase::Restored), "{case}");
+                    evidence_kept(true);
+                    for db in optional {
+                        let expected = if accepted {
+                            later_work.clone()
+                        } else {
+                            original(db)
+                        };
+                        assert_eq!(live_files(&live(db)), expected, "{case}: {db}");
+                    }
+                    assert_eq!(
+                        live_files(&live(Database::State)),
+                        original(Database::State),
+                        "{case}"
+                    );
+                };
+                assert_eq!(h.recover(), Ok(RestoreOutcome::Restored), "{case}");
+                recovered();
+                let idle = h.label("idle.proxy");
+                assert!(
+                    !h.effects.borrow().iter().any(|e| e.contains(&idle)),
+                    "{case}"
+                );
+
+                // Recovering again does nothing. `done` also checks the old
+                // executable, its mode and the original running/idle units.
+                h.effects.borrow_mut().clear();
+                let reloads = h.reloads.get();
+                assert_eq!(h.recover(), Ok(RestoreOutcome::Restored), "{case}");
+                assert!(h.effects.borrow().is_empty(), "{case}");
+                h.done();
+                assert_eq!(h.reloads.get(), reloads, "{case}");
+                recovered();
+
+                // Last, because opening a database can change its sidecars.
+                for db in optional {
+                    if accepted {
+                        assert_eq!(work_row(&live(db)), 8, "{case}: {db}");
+                    } else if absent != Some(db) {
+                        assert_eq!(work_row(&live(db)), 42, "{case}: {db}");
+                    }
+                }
+                let sandboxes: String = Connection::open(live(Database::State))
+                    .unwrap()
+                    .query_row(
+                        "SELECT group_concat(instance_id) FROM \
+                         (SELECT instance_id FROM sandboxes ORDER BY name)",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(sandboxes, "inst-idle,inst-work", "{case}");
+            }
+        }
+    }
+}
+
+/// Negative control for the matrix: a retry that starts at `FilesRestored`
+/// never publishes `RestoringFiles`, so that hook cannot fire. The check must
+/// say so even when the retry fails for another reason, which merely testing
+/// for an outcome other than `Restored` would take for the interruption.
+#[test]
+fn simulated_interruption_check_rejects_a_hook_that_was_never_reached() {
+    for (fault, completes) in [("", true), ("start", false)] {
+        let h = Host::new();
+        h.trial();
+        let reached = (RestorePhase::FilesRestored, true);
+        let result = recover_with(&h.layout, &h.exe, &h, &sync, |journal| {
+            journal.interrupt.set(Some(reached))
+        });
+        assert!(interrupted(&result, reached.0, reached.1), "{result:?}");
+        assert!(!interrupted(&result, reached.0, false), "wrong side");
+        assert_eq!(journaled_phase(&h), Some(RestorePhase::FilesRestored));
+
+        h.fault.set(fault);
+        let missed = (RestorePhase::RestoringFiles, true);
+        let result = recover_with(&h.layout, &h.exe, &h, &sync, |journal| {
+            journal.interrupt.set(Some(missed))
+        });
+        assert_eq!(result == Ok(RestoreOutcome::Restored), completes);
+        assert!(!interrupted(&result, missed.0, missed.1), "{result:?}");
+        h.done();
+    }
+}
+
 #[test]
 fn restarting_proxy_does_not_block_stopping_the_bridge_or_itself() {
     let h = Host::new();
