@@ -23,8 +23,7 @@
 //!    nothing is ever restored.
 //! 7. Remove the copies, and the journal last.
 //!
-//! After a failure past the first record, the same turn restores the host
-//! ([`super::recovery`]) and records [`Phase::RolledBack`]. What a run
+//! What a run
 //! reports comes from the journal read back from the disk, never from the
 //! step that returned: a save that failed may still have replaced it.
 //!

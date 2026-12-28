@@ -1,6 +1,5 @@
 //! `enclos update` as the CLI calls it: replaces this install's enclos with
-//! a downloaded build, and restores the one before when that fails
-//! (ADR 0093, proposed). [`run`] is the one entry. macOS is refused here,
+//! a downloaded build (ADR 0093, proposed). [`run`] is the one entry. macOS is refused here,
 //! before any of the update's own steps; the CLI has by then resolved the
 //! install's layout. Linux goes to
 //! [`super::coordinator::adapters::snapshot::update`].

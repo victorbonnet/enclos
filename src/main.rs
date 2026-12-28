@@ -115,7 +115,7 @@ enum Command {
     /// Exits 0 when the build passed, 1 when it was refused.
     #[command(hide = true)]
     VerifyUpdate(cli::verify_update::VerifyUpdateArgs),
-    /// Replace this install's enclos with a downloaded build, on Linux: check the build, stop the install's services, copy its databases, install, migrate, start the services again and check that they serve. A failure restores the enclos from before.
+    /// Replace this install's enclos with a downloaded build, on Linux: check the build, stop the install's services, copy its databases, install, migrate, start the services again and check that they serve.
     ///
     /// An update that did not end, as after a crash, is restored by the
     /// next run, or by `enclos update --recover`. Exits 0 only when what was

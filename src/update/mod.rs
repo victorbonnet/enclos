@@ -2,9 +2,8 @@
 //! restart, and recover an interrupted run from its journal.
 //!
 //! Linux only. `host` is what the hidden `enclos update` calls: it verifies
-//! a downloaded build and applies it through
-//! `coordinator::adapters::snapshot::update`, which restores the host when
-//! that fails. `coordinator` holds the production verifier over the archive
+//! a downloaded build through `coordinator::adapters::snapshot::update`.
+//! `coordinator` holds the production verifier over the archive
 //! preflight, and an earlier run logic whose journal and services adapters
 //! no caller constructs; `coordinator::inert`, the hidden
 //! `enclos verify-update`, runs that logic with ports that refuse every
