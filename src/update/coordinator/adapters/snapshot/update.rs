@@ -5,10 +5,7 @@
 //! # Order
 //!
 //! 1. Take the turn, or refuse: another updater holds it.
-//! 2. Settle an earlier update first. If it did not end, the run ends
-//!    there: the program that runs may no longer be the
-//!    installed one. One that ended has its copies removed, by `--recover`
-//!    only once the services of a restored host are shown to serve.
+//! 2. Settle an earlier update first.
 //! 3. Check that this program is the installed one, verify the candidate
 //!    (its track, provenance and build number).
 //!    Also check that no bridge runs in a terminal,
@@ -41,8 +38,7 @@
 //!
 //! - The lock is cooperative and per install. Only updaters take it: another
 //!   enclos command, `install.sh`, `systemctl` or a login that starts a
-//!   service can still act in the middle. What is found changed is refused
-//!   or restored; what changes and changes back is not seen.
+//!   service can still act in the middle. What changes and changes back is not seen.
 //! - The bridge serves devices as soon as it starts, before step 6. What it
 //!   takes in until then is lost if the update is restored.
 //! - A service that breaks after it served for [`STEADY`].
