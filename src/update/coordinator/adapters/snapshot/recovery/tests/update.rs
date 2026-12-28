@@ -35,6 +35,13 @@ struct Sim {
 }
 
 impl Sim {
+    fn retained() -> Self {
+        // A panic inside Host::new can still drop its TempDir before we get it.
+        let mut s = Self::new();
+        s.h._dir.disable_cleanup(true);
+        s
+    }
+
     fn new() -> Self {
         Sim {
             h: Host::new(),
@@ -408,7 +415,13 @@ fn wired_reentry_respects_the_lock_and_recovers_before_another_update() {
     use crate::error::exit;
 
     for recover in [true, false] {
-        let s = Rc::new(Sim::new());
+        let s = Rc::new(Sim::retained());
+        let root = s.h._dir.path().to_owned();
+        let destination = evidence_dir(if recover {
+            "wired-recover"
+        } else {
+            "wired-update"
+        });
         s.interrupt_after_install.set(true);
         let interrupted = catch_unwind(AssertUnwindSafe(|| wired(&s, DEV))).unwrap_err();
         assert_eq!(
@@ -418,6 +431,18 @@ fn wired_reentry_respects_the_lock_and_recovers_before_another_update() {
         assert_eq!(Rc::strong_count(&s), 1);
         assert!(matches!(s.h.record().phase, Phase::Installing { .. }));
         assert_eq!(fs::read(&s.h.exe).unwrap(), b"new");
+        let installing = Evidence::write(
+            destination.join(JOURNAL_FILE),
+            fs::read(s.h.root().join(JOURNAL_FILE)).unwrap(),
+        )
+        .unwrap();
+        installing.verify().unwrap();
+        let replacement = Evidence::write(
+            destination.join("installing.bin"),
+            fs::read(&s.h.exe).unwrap(),
+        )
+        .unwrap();
+        replacement.verify().unwrap();
         s.h.effects.borrow_mut().clear();
         s.steps.set(0);
         let lock = WriterGuard::acquire(&s.h.root()).unwrap();
@@ -448,6 +473,23 @@ fn wired_reentry_respects_the_lock_and_recovers_before_another_update() {
         assert!(!s.said().iter().any(|e| e == "verify" || e == "install"));
         s.is_old();
         s.is_clean();
+        let recovered = serde_json::to_vec(&serde_json::json!({
+            "recover_only": recover,
+            "executable": fs::read(&s.h.exe).unwrap(),
+            "journal_present": s.h.root().join(JOURNAL_FILE).try_exists().unwrap(),
+            "effects": s.said(),
+        }))
+        .unwrap();
+        let sim = Rc::into_inner(s).expect("dispatch released the fixture");
+        let evidence = export_before_cleanup(sim, || {
+            let restored = Evidence::write(destination.join("recovered.json"), recovered)?;
+            Ok([installing, replacement, restored])
+        })
+        .unwrap();
+        assert!(!root.try_exists().unwrap());
+        for item in evidence {
+            item.verify().unwrap();
+        }
     }
 }
 
@@ -1269,26 +1311,64 @@ impl Effects for OnlyBridge<'_> {
     }
 }
 
-fn export_before_cleanup(
-    sim: Sim,
-    destination: &Path,
-    after_export: impl FnOnce(&Path, &Path),
-) -> io::Result<()> {
-    use sha2::{Digest, Sha256};
+// Each run owns only its unique directory. Keep it for inspection until the
+// test runner's owner removes it or cleans this worktree's target directory.
+fn evidence_dir(case: &str) -> PathBuf {
+    let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/update-reentry-evidence");
+    fs::create_dir_all(&parent).unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix(&format!("{case}-"))
+        .tempdir_in(parent)
+        .unwrap()
+        .keep();
+    eprintln!("retained update evidence: {}", dir.display());
+    dir
+}
 
-    let captured = fs::read(sim.h.root().join(JOURNAL_FILE))?;
-    let exported = destination.join(JOURNAL_FILE);
-    let receipt = destination.join("receipt.sha256");
-    File::create_new(&exported)?.write_all(&captured)?;
-    let digest = Sha256::digest(fs::read(&exported)?);
-    File::create_new(&receipt)?.write_all(&digest)?;
-    after_export(&exported, &receipt);
+#[derive(Debug)]
+struct Evidence {
+    exported: PathBuf,
+    receipt: PathBuf,
+    captured: Vec<u8>,
+}
 
-    let received = fs::read(&exported)?;
-    if received != captured || fs::read(receipt)? != Sha256::digest(received).as_slice() {
-        return Err(io::Error::from(io::ErrorKind::InvalidData));
+impl Evidence {
+    fn write(exported: PathBuf, captured: Vec<u8>) -> io::Result<Self> {
+        use sha2::{Digest, Sha256};
+
+        let receipt = exported.with_added_extension("sha256");
+        File::create_new(&exported)?.write_all(&captured)?;
+        File::create_new(&receipt)?.write_all(&Sha256::digest(&captured))?;
+        Ok(Self {
+            exported,
+            receipt,
+            captured,
+        })
     }
-    sim.h._dir.close()
+
+    fn verify(&self) -> io::Result<()> {
+        use sha2::{Digest, Sha256};
+
+        let received = fs::read(&self.exported)?;
+        if received != self.captured
+            || fs::read(&self.receipt)? != Sha256::digest(received).as_slice()
+        {
+            return Err(io::Error::from(io::ErrorKind::InvalidData));
+        }
+        Ok(())
+    }
+}
+
+fn export_before_cleanup<const N: usize>(
+    sim: Sim,
+    export: impl FnOnce() -> io::Result<[Evidence; N]>,
+) -> io::Result<[Evidence; N]> {
+    let evidence = export()?;
+    for item in &evidence {
+        item.verify()?;
+    }
+    sim.h._dir.close()?;
+    Ok(evidence)
 }
 
 #[test]
@@ -1314,21 +1394,22 @@ fn fixture_cleanup_requires_a_verified_export_receipt() {
         InvalidReceipt,
         ChangedExport,
     ] {
-        let mut s = Sim::failing("serves");
-        // Retention starts here. A panic inside Host::new before it returns is unproved.
-        s.h._dir.disable_cleanup(true);
+        let s = Sim::retained();
+        s.fails.set("serves");
         let root = s.h._dir.path().to_owned();
         assert!(matches!(s.update(), Outcome::RestoredUnconfirmed { .. }));
         assert_eq!(s.journal().unwrap().phase, Phase::RolledBack);
         let journal = s.h.root().join(JOURNAL_FILE);
         let captured = fs::read(&journal).unwrap();
-        let destination = tempfile::tempdir().unwrap();
-        let exported = destination.path().join(JOURNAL_FILE);
+        let destination = evidence_dir(&format!("control-{case:?}"));
+        let exported = destination.join(JOURNAL_FILE);
         if matches!(case, FailedExport) {
             File::create_new(&exported).unwrap();
         }
 
-        let result = export_before_cleanup(s, destination.path(), |copy, receipt| {
+        let result = export_before_cleanup(s, || {
+            let evidence = Evidence::write(exported.clone(), captured.clone())?;
+            let (copy, receipt) = (&evidence.exported, &evidence.receipt);
             assert_eq!(fs::read(copy).unwrap(), captured);
             match case {
                 MissingReceipt => fs::remove_file(receipt).unwrap(),
@@ -1338,10 +1419,11 @@ fn fixture_cleanup_requires_a_verified_export_receipt() {
                 FailedExport => panic!("export unexpectedly succeeded"),
                 Success => {}
             }
+            Ok([evidence])
         });
         let expected = match case {
             Success => {
-                result.unwrap();
+                result.unwrap()[0].verify().unwrap();
                 assert!(!root.try_exists().unwrap());
                 assert_eq!(fs::read(exported).unwrap(), captured);
                 continue;
