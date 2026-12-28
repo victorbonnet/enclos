@@ -571,6 +571,137 @@ fn incomplete_preparation_restarts_only_missing_units_without_copying() {
     }
 }
 
+/// A preparation that failed before its copies were complete.
+fn failed_preparation(phase: &Phase) -> Host {
+    let h = Host::new();
+    match phase {
+        Phase::Stopping => h.fault.set("stopped"),
+        Phase::Copying => fs::write(h.layout.app_store(), b"broken").unwrap(),
+        _ => unreachable!("not an early phase"),
+    }
+    assert!(h.prepare().is_err());
+    assert_eq!(h.record().phase, *phase);
+    h.fault.set("");
+    h.effects.borrow_mut().clear();
+    h
+}
+
+/// Every refusal has a control in the same state whose transaction is
+/// untouched, and the changed host recovers once its transaction is put back.
+fn changed_identity_refuses_before_effects(early: Phase) {
+    // Without restore progress, then with progress already bound to the
+    // transaction, before and after the restore intent is saved.
+    for interrupted in [
+        None,
+        Some(RestorePhase::Stopping),
+        Some(RestorePhase::RestoringFiles),
+    ] {
+        for changed in [false, true] {
+            let h = failed_preparation(&early);
+            if let Some(phase) = interrupted {
+                let result = recover_with(&h.layout, &h.exe, &h, &sync, |journal| {
+                    journal.interrupt.set(Some((phase, true)))
+                });
+                assert!(!matches!(result, Ok(RestoreOutcome::Restored)));
+                assert_eq!(h.record().restoring, phase == RestorePhase::RestoringFiles);
+            }
+            assert_eq!(h.root().join(ACTIVE).exists(), interrupted.is_some());
+            assert!(h.effects.borrow().is_empty());
+            if !changed {
+                h.done();
+                continue;
+            }
+
+            let mut t = h.record();
+            let original = encode(&t).unwrap();
+            let definitions = |id: &str| h.root().join(format!("definitions-{id}"));
+            let old_id = std::mem::replace(&mut t.id, "ab".repeat(32));
+            let refusal = if interrupted.is_some() {
+                // Consistent under its new ID, so only the identity bound to
+                // the restore progress can tell the two transactions apart.
+                t.backup = h.root().join(format!("backup-{}", t.id));
+                fs::rename(definitions(&old_id), definitions(&t.id)).unwrap();
+                "mismatched update identity"
+            } else {
+                "invalid update identity"
+            };
+            fs::write(h.root().join(JOURNAL_FILE), encode(&t).unwrap()).unwrap();
+
+            let state = || {
+                let units: Vec<_> = h
+                    .units
+                    .borrow()
+                    .iter()
+                    .map(|(name, unit)| (name.clone(), unit.running))
+                    .collect();
+                (
+                    units,
+                    h.reloads.get(),
+                    [JOURNAL_FILE, ACTIVE].map(|name| fs::read(h.root().join(name)).ok()),
+                    [h.exe.clone(), h.layout.state_db(), h.layout.app_store()]
+                        .map(|path| fs::read(path).ok()),
+                )
+            };
+            let before = state();
+            let error = h.recover().unwrap_err().what;
+            assert!(error.contains(refusal), "{interrupted:?}: {error}");
+            assert!(h.effects.borrow().is_empty());
+            assert!(state() == before, "{interrupted:?}: changed by a refusal");
+
+            if interrupted.is_some() {
+                fs::rename(definitions(&t.id), definitions(&old_id)).unwrap();
+            }
+            fs::write(h.root().join(JOURNAL_FILE), original).unwrap();
+            h.done();
+        }
+    }
+}
+
+#[test]
+fn changed_identity_while_stopping_refuses_before_effects() {
+    changed_identity_refuses_before_effects(Phase::Stopping);
+}
+
+#[test]
+fn changed_identity_while_copying_refuses_before_effects() {
+    changed_identity_refuses_before_effects(Phase::Copying);
+}
+
+#[test]
+fn failure_before_the_first_file_is_not_labelled_a_binary_restore() {
+    let failed_step = |h: &Host, sync: &SyncFile<'_>| match run(&h.layout, &h.exe, h, sync) {
+        Ok(RestoreOutcome::Incomplete {
+            phase: RestorePhase::RestoringFiles,
+            step,
+            error,
+        }) => (step.to_string(), error),
+        other => panic!("{other:?}"),
+    };
+
+    // The saved binary is intact. A missing database copy is refused before
+    // any file is replaced.
+    let h = Host::new();
+    h.trial();
+    fs::remove_file(h.record().backup.join("state.db")).unwrap();
+    let (step, error) = failed_step(&h, &sync);
+    assert!(error.contains("snapshot disagrees with presence marker"));
+    assert_eq!(fs::read(&h.exe).unwrap(), b"new");
+    assert_eq!(step, "prepare file restore");
+
+    // A failure while replacing the binary keeps its own label.
+    let h = Host::new();
+    h.trial();
+    let (step, error) = failed_step(&h, &|file, point| {
+        if point == Point::RestoreFile {
+            return Err(io::Error::other("binary sync failed"));
+        }
+        file.sync_all()
+    });
+    assert!(error.contains("binary sync failed"));
+    assert_eq!(step, "restore binary");
+    h.done();
+}
+
 #[test]
 fn lock_and_ambiguous_evidence_refuse_before_effects() {
     let h = Host::with_all_databases();
