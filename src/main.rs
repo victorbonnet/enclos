@@ -116,8 +116,6 @@ enum Command {
     #[command(hide = true)]
     VerifyUpdate(cli::verify_update::VerifyUpdateArgs),
     /// Replace this install's enclos with a downloaded build, on Linux: check the build, stop the install's services, copy its databases, install, migrate, start the services again and check that they serve.
-    ///
-    /// Exits 0 only when what was asked for was done and recorded.
     #[command(hide = true)]
     Update(cli::update::UpdateArgs),
     /// Say whether services of this install serve; run by an update, of the enclos it installed.
