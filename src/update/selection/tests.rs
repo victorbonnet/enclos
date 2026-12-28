@@ -71,13 +71,25 @@ mod linux {
             assert_eq!(read(&bad), Err(Invalid));
             assert_eq!(compare_and_set(&bad, INITIAL, Dev), Err(Invalid));
         }
-        for bits in [0o755, 0o770, 0o300] {
+        for bits in [0o755, 0o770, 0o2710, 0o2701, 0o300] {
             mode(root.path(), bits);
             assert_eq!(read(&layout), Err(Invalid));
             assert_eq!(compare_and_set(&layout, INITIAL, Dev), Err(Invalid));
         }
         mode(root.path(), 0o700);
         assert!(!layout.host_update_selection_lock().exists());
+    }
+
+    #[test]
+    fn private_root_inheriting_setgid_supports_selection() {
+        let parent = tempfile::tempdir().unwrap();
+        mode(parent.path(), 0o2700);
+        let layout = Layout::at(parent.path().join("install"));
+        layout.create_roots().unwrap();
+        assert_eq!(layout.data().metadata().unwrap().mode() & 0o7777, 0o2700);
+        assert_eq!(read(&layout), Ok(INITIAL));
+        assert_eq!(compare_and_set(&layout, INITIAL, Dev), Ok(FIRST));
+        assert_eq!(read(&layout), Ok(FIRST));
     }
 
     #[test]

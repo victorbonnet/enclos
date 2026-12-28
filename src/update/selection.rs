@@ -83,7 +83,10 @@ fn directory(os: Os, layout: &Layout) -> Result<File, SelectionError> {
         fs::openat(parent, ".", flags | OFlags::RDONLY, Mode::empty()).map_err(open_error)?,
     );
     let meta = dir.metadata().map_err(|_| Io)?;
-    if meta.uid() != rustix::process::geteuid().as_raw() || meta.mode() & 0o7777 != 0o700 {
+    // A root created under a setgid parent inherits setgid without granting group access.
+    if meta.uid() != rustix::process::geteuid().as_raw()
+        || !matches!(meta.mode() & 0o7777, 0o700 | 0o2700)
+    {
         return Err(Invalid);
     }
     Ok(dir)
