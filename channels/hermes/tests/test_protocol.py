@@ -7,7 +7,6 @@ import json
 import os
 import sys
 import tempfile
-import time
 import unicodedata
 import unittest
 from unittest.mock import patch
@@ -476,185 +475,15 @@ class Files(unittest.TestCase):
         self.assertEqual(found, [("a", "images/a.png")])
         self.assertEqual(rest, "Two:\n\n![b](/etc/b.png)")
 
-    def test_an_image_in_inline_code_stays_in_the_text(self):
-        for text in (
-                'Use `![chart](chart.png "title")` here.', "Use `![chart](chart.png)` here.",
-                "Use ``![a](<my a.png>) ` ![b](b.png)`` here.", "> Use `a\n> ![chart](chart.png)` here.",
-                "- Use `![chart](chart.png)`\n- or `![chart](<my chart.png>)`",
-                "| `![chart](chart.png)` | `x` |", "# `![chart](chart.png)`",
-                # The image's text starts before the code.
-                "Use ![ and `![chart](chart.png)` here."):
+    def test_any_image_mark_may_show_an_image(self):
+        for text in ("![a](a.png)", '![a](a.png "A")', "![a][id]\n\n[id]: a.png", "![a](https://x.y/a.png)",
+                     # No image, but not told from one.
+                     "`![a](a.png)`", "    ![a](a.png)", r"\![a](a.png)", "Done![1]"):
             with self.subTest(text):
-                self.assertEqual(protocol.local_images(text), (text, []))
-        # A real image by it is still taken, with the code left as it was.
-        self.assertEqual(protocol.local_images('Use `![a](a.png "A")`:\n\n![b](b.png "B")\n\nor `![` ![c](c.png)'),
-                         ('Use `![a](a.png "A")`:\n\nor `![`', [("b", "b.png"), ("c", "c.png")]))
-
-    def test_an_image_in_a_fenced_block_stays_in_the_text(self):
-        for text in (
-                'Write:\n\n```markdown\n![chart](chart.png "title")\n```\n\nEnd', "~~~\n![chart](chart.png)\n\n![b](b.png)\n~~~",
-                # Only a fence as long, of the same kind and in the same quote closes it.
-                "````\n```\n![chart](chart.png)\n```\n````", "```\n~~~\n![chart](chart.png)\n```",
-                "```\n``` md\n![chart](chart.png)\n```", "```\n> ```\n![chart](chart.png)\n```",
-                "```\n    ```\n![chart](chart.png)\n```",
-                "> ```\n> ![chart](chart.png)\n>\n> ![b](b.png)\n> ```", "- ```\n  ![chart](chart.png)\n  ```",
-                "1. Write:\n\n    ```\n    ![chart](chart.png)\n    ```", "- > ```\n  > ![chart](chart.png)\n  > ```",
-                "```\r\n![chart](chart.png)\r\n```\r\n\r\nEnd",
-                # Never closed: to the end.
-                "```\n![chart](chart.png)\n\n![b](b.png)"):
+                self.assertTrue(protocol.may_show_image(text))
+        for text in ("", "Report", "Done! [notes](notes.md)", "[a][id]\n\n[id]: a.png", "a[0] != b[1]"):
             with self.subTest(text):
-                self.assertEqual(protocol.local_images(text), (text, []))
-        for before, after in (
-                ("```\ncode\n```\n", ""), ("~~~ `\ncode `\n~~~\n", ""), ("```\n5` long\n```\n", " `x"),
-                ("```\n![a](b.png)\n`````\n", "\n```\n![a](b.png)\n```"),
-                # The quote's end is its fence's.
-                ("> ```\n> code\n\n", ""), ("> ```\n> code\n", ""), ("```\r\ncode\r\n```\r\n", ""),
-                # No fence: code in a line, and too short a one.
-                ("```code``` ", ""), ("``\n", ""), ("~~x~~\n", "")):
-            with self.subTest((before, after)):
-                rest, found = protocol.local_images(f'{before}![real](a.png "A"){after}')
-                self.assertEqual(found, [("real", "a.png")])
-                self.assertEqual(rest, f"{before}{after}".strip())
-
-    def test_a_backtick_that_opens_no_code_hides_no_image(self):
-        for before, after in (
-                ("5` long\n\n", " `x"), ("- 5` long\n- ", " `x"), ("1. 5` long\n2. ", " `x"), ("# 5` long\n", " `x"),
-                ("| 5` | ", " | `x |"), ("5` long\n> ", " `x"), ("5` long\n***\n", " `x"),
-                ("\\`", "`"), ("``", "`"), ("`a` ", " `b`"), ("", " `a`")):
-            with self.subTest((before, after)):
-                rest, found = protocol.local_images(f'{before}![a](a.png "A"){after}')
-                self.assertEqual(found, [("a", "a.png")])
-                self.assertEqual(rest, f"{before}{after}".strip())
-        # Code in the image's own alt text or path.
-        self.assertEqual(protocol.local_images("![a `b` c](a.png)"), ("", [("a `b` c", "a.png")]))
-        self.assertEqual(protocol.local_images("![a](`a`.png)"), ("", [("a", "`a`.png")]))
-
-    def test_a_web_address_in_any_case_is_no_local_image(self):
-        for address in ("https://x.y/a.png", "HTTPS://x.y/a.png", "Http://x.y/a.png"):
-            for text in (f"![a]({address})", f"![a](<{address}>)", f'![a]({address} "A")',
-                         f"![chart [draft]]({address})", f"![chart `[`]({address})", f"![a][id]\n\n[id]: {address}"):
-                with self.subTest(text):
-                    self.assertEqual(protocol.local_images(text), (text, []))
-                    self.assertFalse(protocol.shows_local_image(text))
-        # A file whose name only starts as one does.
-        for path in ("HTTPS.png", "https/a.png"):
-            with self.subTest(path):
-                self.assertEqual(protocol.local_images(f"![a]({path})"), ("", [("a", path)]))
-                self.assertTrue(protocol.shows_local_image(f"![a]({path})"))
-
-    def test_a_text_that_shows_a_local_image_is_told_from_one_that_does_not(self):
-        for text in (
-                "![a](images/a.png)", '![a](<my charts/a.png> "A")',
-                # Brackets in the alt text: nested, escaped, in code.
-                "![chart [draft]](a.png)", "![a [b [c]] d](<my a.png> 'A')", r"![a \] b](a.png)", "![`]`](a.png)",
-                "[![chart [draft]](a.png)](https://x.y)",
-                # One bracket alone in code pairs with none outside it.
-                "![chart `[`](chart.png)", "![chart `[`][id]\n\n[id]: chart.png",
-                "![chart `[` [draft]](chart.png)", "![chart ``[ ` [`` [draft]][id]\n\n[id]: chart.png",
-                "![chart `![ [` [draft]](chart.png)", "![chart `\\` [draft] `[`](chart.png)",
-                "![chart `[\n[` [draft]](chart.png)",
-                # Nor one in the title or the address of a link in the alt text.
-                '![chart [link](https://example.org "see [draft")][id]\n\n[id]: chart.png',
-                "![chart [link](https://example.org 'see [draft')](chart.png)",
-                "![chart [link](<https://example.org/a b> (see [draft))][id]\n\n[id]: chart.png",
-                "![chart [link](https://example.org/a_(b)?c[d)](chart.png)",
-                '![chart ![w](https://x.y/a.png "see [draft")][id]\n\n[id]: chart.png',
-                '![chart `[` [link](https://example.org "see [draft")][id]\n\n[id]: chart.png',
-                # Only the inner one is a link there: what follows it is no title.
-                '![x [a [b](c) d](e "f](y.png)")',
-                # A backtick before the image, in another paragraph, item or cell, opens no code in it.
-                "5` long\n\n![chart `[` [draft]](chart.png)", "- 5` long\n- ![chart `[`][id]\n\n[id]: chart.png",
-                "| 5` | ![chart `[` [draft]](chart.png) |", "\\` ![chart `[` [draft]](chart.png)",
-                # What `local_images` takes for one, even where markdown sees none.
-                "![a [b](a.png)", r"![a\](a.png)", "![a](< my a.png>)", "![a](\n\n a.png)", "![![a](a.png)",
-                "![w](https://x.y/a.png) ![a [b](a.png)",
-                # By reference: full, collapsed, shortcut; labels ignore case and spacing.
-                "![a][id]\n\n[id]: a.png", "![a][]\n\n[a]: /tmp/a.png", "![a]\n\n[a]: a.png",
-                "![chart [draft]][id]\n\n[id]: a.png", "![a][My  ID]\n\n[my id]: <my a.png> 'A'",
-                "[id]: a.png\n\n![a][id]", "![a][id]\r\n\r\n[id]:\r\n  a.png",
-                "> ![a][id]\n>\n> [id]: a.png", "- ![a][id]\n\n  [id]: a.png",
-                # Spaces before the path between angle brackets.
-                "![a][id]\n\n[id]: < my chart.png>", "![a][]\n\n[a]:\n  <\t my chart.png> 'A'",
-                "![chart [draft]](< my chart.png>)",
-                # Next to a web image.
-                "![w](https://x.y/a.png) ![a][id] ![w][web]\n\n[web]: https://x.y/a.png\n[id]: a.png"):
-            with self.subTest(text):
-                self.assertTrue(protocol.shows_local_image(text))
-        for text in (
-                "Report", "![]", "]![", "![a]()", "[a](a.md) [b][id]\n\n[id]: a.md",
-                "![a](https://x.y/a.png)", "![chart [draft]](<https://x.y/a.png> 'A')",
-                "![a][id]\n\n[id]: https://x.y/a.png", "![a][id]\n\n[id]: <HTTPS://x.y/a.png>",
-                "![a][]\n\n[a]:\n  http://x.y/a.png", "![a]\n\n[a]: https://x.y/a.png",
-                # A local link by an external image, and a reference with no definition.
-                "![a][id] and [notes][n]\n\n[id]: https://x.y/a.png\n[n]: notes.md",
-                "Done![1] See [notes](notes.md).", "![a][id]", "![a][id]\n\n[id]:\n\nEnd",
-                "![a][id]\n\n[id]: <>", "![a][id]\n\n[id]: < >",
-                # Code in an external image's alt text, then a local link.
-                "![chart `[`](https://x.y/a.png) and [notes](notes.md)",
-                "![chart `[` [draft]][id] `[` [notes](notes.md)\n\n[id]: https://x.y/a.png"):
-            with self.subTest(text):
-                self.assertFalse(protocol.shows_local_image(text))
-
-    def test_reading_a_text_for_local_images_grows_with_its_length_not_its_square(self):
-        definition = "\n\n[z]: z.png"  # so that labels are compared too
-        shapes = {
-            "images never closed": lambda n: "![" * n,
-            "images never closed, with text": lambda n: "![a " * n + definition,
-            "images and backticks": lambda n: "![`" * n,
-            "brackets in code": lambda n: "![`[` " * n + definition,
-            "code of every length": lambda n: " ".join("`" * i + "![" for i in range(1, int((2 * n) ** 0.5))),
-            "one image, closed over and over": lambda n: "![" + "a" * 1_000 + "]" * n + definition,
-            "an image around links": lambda n: "![" + "[]" * n + definition,
-            "external images": lambda n: "![a](https://x.y/a.png) " * n,
-            "sources with no image": lambda n: "](a" * n,
-            "links with a bracket in the title": lambda n: '![a [b](https://x.y "[") ' * n + definition,
-            "links whose title never closes": lambda n: '[a](b "c\\" ' * n + definition,
-            "links whose title closes in the next": lambda n: "[a](b 'c " * n + definition,
-            "links whose address never closes": lambda n: "[a](b(c\\" * n + definition,
-            "a link and spaces": lambda n: "[a](b" + " " * n + "[a](b \"" + "\n " * n + definition,
-            "definitions": lambda n: "[a]:\n" * n,
-            "definitions of spaces": lambda n: ("[a]: <" + " " * 50 + ">\n") * (n // 50) + "[a]: <" + " " * n,
-            "blank lines": lambda n: "`" + "\n> " * n + "`",
-        }
-        sizes = (2_000, 4_000, 8_000, 16_000)
-        for name, shape in shapes.items():
-            with self.subTest(name):
-                took = []
-                for size in sizes:
-                    text, runs = shape(size), []
-                    for _ in range(3):
-                        started = time.process_time()
-                        shown = protocol.shows_local_image(text)
-                        runs.append(time.process_time() - started)
-                        self.assertFalse(shown)
-                    took.append(min(runs))
-                # 8 times the text: 8 times as long, or 64 were it read again from each image on.
-                self.assertLess(took[-1] / took[0], 24, took)
-
-    def test_reading_a_text_for_its_code_grows_with_its_length_not_its_square(self):
-        shapes = {
-            "code": lambda n: "`![a](b.png)` " * n,
-            "code of every length": lambda n: " ".join("`" * i for i in range(1, int((2 * n) ** 0.5))),
-            "backticks escaped": lambda n: "\\`" * n + "`" * n,
-            "fences": lambda n: "```\n![a](b.png)\n```\n" * n,
-            "a fence never closed": lambda n: "```\n" + "    ```\n> ``\n" * n,
-            "fences too long for a line": lambda n: "`" * n + "x`\n" + "~" * n,
-            "quotes in quotes": lambda n: ">" * n + "```\n" + "> `\n" * n,
-            "list marks": lambda n: "- " * n + "`\n" + "1. `\n" * n,
-            "cells": lambda n: "| ` \\" * n,
-            "rules and spaces": lambda n: "-" + " " * n + "x\n" + " " * n + "`",
-        }
-        for name, shape in shapes.items():
-            with self.subTest(name):
-                took = []
-                for size in (2_000, 4_000, 8_000, 16_000):
-                    text, runs = shape(size), []
-                    for _ in range(3):
-                        started = time.process_time()
-                        self.assertEqual(len(protocol._without_images_in_code(text)), len(text))
-                        runs.append(time.process_time() - started)
-                    took.append(min(runs))
-                self.assertLess(took[-1] / took[0], 24, took)
+                self.assertFalse(protocol.may_show_image(text))
 
     def test_a_file_that_could_not_be_sent_is_said_in_the_text(self):
         self.assertEqual(protocol.with_files_not_sent("Here", []), "Here")

@@ -10,7 +10,6 @@ import json
 import re
 import unicodedata
 import uuid
-from bisect import bisect_left
 from typing import Any, Callable
 
 VERSION = 1
@@ -570,214 +569,31 @@ def attachment(file: str, mime: str, name: str, size: int) -> dict[str, Any]:
 
 
 # A markdown image whose source is not a web address: a file the agent made,
-# by its path (`![Unicorn](cache/generated/images/x.png)`), which is between
-# angle brackets when it has spaces, with or without a title after it. The path
-# is group 2 between angle brackets, else group 3.
-LOCAL_IMAGE = re.compile(
-    r"!\[([^\]]*)\]\(\s*(?:<(?!(?i:https?://))([^<>\n]+)>|(?!<|(?i:https?://))([^)\s]+))"
-    r"(?:\s+(?:\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|\((?:\\.|[^()\\])*\)))?\s*\)")
+# by its path (`![Unicorn](cache/generated/images/x.png)`).
+LOCAL_IMAGE = re.compile(r"!\[([^\]]*)\]\((?!https?://)([^)\s]+)\)")
 
 
 def local_images(text: str, sendable: Callable[[str], bool] = lambda path: True) -> tuple[str, list[tuple[str, str]]]:
     """The text without the local markdown images whose path `sendable` takes,
     and each taken one's (alt, path). An image it does not take stays in the
-    text, so that nothing the agent wrote goes missing without a sign; so does
-    one in code, which is an example."""
+    text, so that nothing the agent wrote goes missing without a sign."""
     found: list[tuple[str, str]] = []
-    rest, at = [], 0
-    # Read without the images in code, each other character at its place.
-    for m in LOCAL_IMAGE.finditer(_without_images_in_code(text)):
-        alt, path = (text[slice(*m.span(group))] for group in (1, 2 if m.group(2) else 3))
-        if sendable(path):
-            found.append((alt, path))
-            rest.append(text[at:m.start()])
-            at = m.end()
-    rest.append(text[at:])
-    return re.sub(r"\n{3,}", "\n\n", "".join(rest)).strip(), found
+
+    def take(m: re.Match) -> str:
+        if not sendable(m.group(2)):
+            return m.group(0)
+        found.append((m.group(1), m.group(2)))
+        return ""
+
+    rest = LOCAL_IMAGE.sub(take, text)
+    return re.sub(r"\n{3,}", "\n\n", rest).strip(), found
 
 
-# As far as the source of each image LOCAL_IMAGE takes, read from the last `![`
-# before it: the alt text ends at the next one, so that no text is read again
-# from every `![` before it.
-_LOCAL_IMAGE_START = re.compile(
-    r"!\[(?:(?!!\[)[^\]])*\]\(\s*(?:<(?!(?i:https?://))[^<>\n]|(?!<|(?i:https?://))[^)\s])")
-# Where an image or a definition points, group 1 (2 in a definition) being there
-# for a web address only. Between angle brackets a path may start with spaces,
-# and is then no web address.
-_SOURCE = r"[ \t]*(?:\r?\n[ \t>]*)?(?:<[^\S\r\n]+|<?((?i:https?://))?)[^\s<>)]"
-_INLINE_SOURCE = re.compile(r"\(" + _SOURCE)
-_LABEL = re.compile(r"\[((?:\\[\s\S]|[^\[\]\\]){0,999})\]")
-# `[id]: chart.png` on its own line, in a quote or a list too.
-_DEFINITION = re.compile(r"^[ \t]*(?:(?:>|[-*+]|\d+[.)])[ \t]*)*" + _LABEL.pattern + ":" + _SOURCE, re.MULTILINE)
-# All that follows an inline link's text: `(address "title")`, whose title holds
-# no blank line and whose address may hold a pair of parentheses.
-_LINK_END = re.compile(
-    r"\(\s*(?:<(?:\\.|[^<>\n\\])*>|(?!<)(?:[^\s()\\]|\\(?:\S|(?=\s))|\((?:[^\s()\\]|\\(?:\S|(?=\s)))*\))+)"
-    r"(?:\s+(?:\"(?:[^\"\\\n]|\\(?:.|(?=\n))|\n(?![ \t]*\n))*\"|'(?:[^'\\\n]|\\(?:.|(?=\n))|\n(?![ \t]*\n))*'"
-    r"|\((?:[^()\\\n]|\\(?:.|(?=\n))|\n(?![ \t]*\n))*\)))?\s*\)")
-_BRACKET = re.compile(r"\\[\s\S]|`+|!\[|\[|\]")
-_BACKTICKS = re.compile(r"`+")
-# The end of a line that a blank one follows, in a quote too.
-_PARAGRAPH_END = re.compile(r"\n[ \t>]*(?=\r?\n)")
-
-
-def _same_label(label: str) -> str:
-    """A reference's label as markdown compares it: without case or spacing."""
-    return " ".join(label.split()).casefold()
-
-
-def _code_ends(text: str) -> Callable[[re.Match], int | None]:
-    """Where the inline code that a run of backticks opens ends: after the next
-    run as long in its paragraph, if there is one."""
-    runs: dict[int, list[int]] = {}
-    for m in _BACKTICKS.finditer(text):
-        runs.setdefault(len(m.group()), []).append(m.start())
-    paragraphs = [m.start() for m in _PARAGRAPH_END.finditer(text)]
-
-    def end(run: re.Match) -> int | None:
-        size = len(run.group())
-        starts = runs.get(size, [])
-        closing, paragraph = bisect_left(starts, run.end()), bisect_left(paragraphs, run.end())
-        if closing == len(starts) or (paragraph < len(paragraphs) and paragraphs[paragraph] < starts[closing]):
-            return None
-        return starts[closing] + size
-
-    return end
-
-
-_LINE = re.compile(r"[^\n]*\n|[^\n]+")
-# A line's quote and list marks (group 1), then what makes it a block of its
-# own (group 2): the fence that opens a code block, a heading, a table's row, or
-# a rule.
-_LINE_START = re.compile(
-    r"((?:[ \t]*(?:>|(?:[-*+]|\d{1,9}[.)])(?=[ \t])))*)[ \t]*"
-    r"(`{3,}(?=[^`\n]*$)|~{3,}|#{1,6}[ \t]|\||[-=*_][-=*_ \t]*\r?$)?", re.MULTILINE)
-_QUOTE_MARKS = re.compile(r"(?:[ \t]*>)*")
-_CELL = re.compile(r"(?:\\[\s\S]|[^|\\])+")
-_ESCAPE_OR_BACKTICKS = re.compile(r"\\[\s\S]|`+")
-# What starts an image, and what ends its alt text.
-_IMAGE_MARK = re.compile(r"!(?=\[)|\](?=\()")
-
-
-def _code(text: str) -> list[tuple[int, int]]:
-    """Where the text's code is, in order, its backticks included: fenced
-    blocks and inline code. A backtick pairs with none in another paragraph,
-    list item, heading or table cell. It takes time in proportion to the
-    text's length."""
-    found: list[tuple[int, int]] = []
-    blocks: list[tuple[int, int]] = []
-    start = quotes = None  # of the paragraph being read
-    fence = None  # that opened the block being read: where, its marks, how deep in quotes and indented
-    for line in _LINE.finditer(text):
-        if fence:
-            opened, fence_marks, depth, indent = fence
-            quote = _QUOTE_MARKS.match(text, line.start())
-            quoted = quote.group().count(">")
-            if quoted >= depth:
-                rest = text[quote.end():line.end()]
-                closing = rest.strip()
-                if (quoted == depth and closing.startswith(fence_marks) and not closing.strip(fence_marks[0])
-                        and len(rest) - len(rest.lstrip(" \t")) < indent + 4):
-                    found.append((opened, line.end()))
-                    fence = None
-                continue
-            # The quote it is in ends, and so does it.
-            found.append((opened, line.start()))
-            fence = None
-        marks = _LINE_START.match(text, line.start())
-        depth, own = marks.group(1).count(">"), marks.group(2)
-        blank = not text[marks.end(1):line.end()].strip()
-        if start is not None and (blank or own or depth > quotes or marks.group(1).strip("> \t")):
-            blocks.append((start, line.start()))
-            start = None
-        if own and own[0] in "`~":
-            quote_end = line.start() + marks.group(1).rfind(">") + 1
-            fence = (line.start(), own, depth, marks.start(2) - quote_end)
-        elif own == "|":
-            blocks += (cell.span() for cell in _CELL.finditer(text, line.start(), line.end()))
-        elif own:
-            blocks.append(line.span())
-        elif start is None and not blank:
-            start, quotes = line.start(), depth
-    if start is not None:
-        blocks.append((start, len(text)))
-    if fence:  # never closed: to the end
-        found.append((fence[0], len(text)))
-    for start, end in blocks:
-        block, at = text[start:end], 0
-        code_end = _code_ends(block)
-        while m := _ESCAPE_OR_BACKTICKS.search(block, at):
-            at = m.end()
-            if m.group()[0] == "`" and (closed := code_end(m)) is not None:
-                found.append((start + m.start(), start + closed))
-                at = closed
-    return sorted(found)
-
-
-def _without_images_in_code(text: str) -> str:
-    """The text, as long as it was, with no image mark in its code."""
-    parts, at = [], 0
-    for start, end in _code(text):
-        parts += (text[at:start], _IMAGE_MARK.sub("\0", text[start:end]))
-        at = end
-    return "".join(parts) + text[at:]
-
-
-def shows_local_image(text: str) -> bool:
-    """Whether the text has a markdown image whose source is not a web address:
-    one LOCAL_IMAGE finds, one with brackets in its alt text, or one by
-    reference (`![alt][id]`, `![alt][]`, `![alt]`) to a definition in the text.
-    Only `local_images` says which are sent as files. In doubt, it is one.
-    It takes time in proportion to the text's length."""
-    if _LOCAL_IMAGE_START.search(text):
-        return True
-    local = {_same_label(m.group(1)) for m in _DEFINITION.finditer(text) if not m.group(2)}
-    # A bracket in inline code pairs with none outside it. A backtick before an
-    # image may open code that hides it, or be in another list item or table
-    # cell, which is not read here: code is also read anew from each image on.
-    ways: list[dict[str, Any]] = [{}]
-    if "`" in text:
-        code_end = _code_ends(text)
-        ways += [{"code_end": code_end}, {"code_end": code_end, "anew": True}]
-    # Nor does one in a link's address or title. What looks like a link may be
-    # none (one around another is not), so its end is also read as text.
-    return any(_brackets_show_local_image(text, local, links=links, **way) for links in (False, True) for way in ways)
-
-
-def _brackets_show_local_image(text: str, local: set[str], code_end: Callable[[re.Match], int | None] | None = None,
-                               anew: bool = False, links: bool = False) -> bool:
-    """`shows_local_image` by pairing the text's brackets: `local` has the
-    labels of its local definitions. With `code_end` (`_code_ends`), inline code
-    is passed over, up to the first image in it when `anew`. With `links`, the
-    address and title of each inline link or web image are passed over."""
-    opened: list[tuple[bool, int]] = []  # each open bracket: an image's or not, and where its text starts
-    at = 0
-    while m := _BRACKET.search(text, at):
-        at = m.end()
-        if m.group()[0] == "`":
-            end = code_end(m) if code_end else None
-            if end is not None:
-                image_at = text.find("![", at, end) if anew else -1
-                at = end if image_at < 0 else image_at
-        elif m.group() in ("[", "!["):
-            opened.append((m.group() == "![", m.end()))
-        elif m.group() == "]" and opened:
-            image, start = opened[-1]
-            if image:
-                source, label = _INLINE_SOURCE.match(text, m.end()), _LABEL.match(text, m.end())
-                if source and not source.group(1):
-                    return True
-                if not text.startswith("(", m.end()):
-                    # The alt text is the label when none is given. A label has at most 999 characters.
-                    alt = text[start:min(m.start(), start + 1000)]
-                    if _same_label(label.group(1) if label and label.group(1).strip() else alt) in local:
-                        return True
-                    if not label:
-                        continue  # maybe a bracket within the alt text (in code): the image is still open
-            opened.pop()
-            if links and (link_end := _LINK_END.match(text, at)):
-                at = link_end.end()
-    return False
+def may_show_image(text: str) -> bool:
+    """Whether the text has the mark every markdown image starts with. On
+    purpose it reads no markdown, so it also takes what shows no local image:
+    a web image, an example in code, an escaped mark, `Done![1]`."""
+    return "![" in text
 
 
 def with_files_not_sent(text: str, names: list[str]) -> str:
