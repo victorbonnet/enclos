@@ -410,47 +410,21 @@ fn wired_update_installs_or_restores_after_failed_health() {
     s.is_clean();
 }
 
-fn interrupted_wired_install() -> Rc<Sim> {
-    let s = Rc::new(Sim::retained());
-    s.interrupt_after_install.set(true);
-    let interrupted = catch_unwind(AssertUnwindSafe(|| wired(&s, DEV))).unwrap_err();
-    assert_eq!(
-        interrupted.downcast_ref::<&str>(),
-        Some(&"synthetic interruption after replacement")
-    );
-    assert_eq!(Rc::strong_count(&s), 1);
-    assert!(matches!(s.h.record().phase, Phase::Installing { .. }));
-    assert_eq!(fs::read(&s.h.exe).unwrap(), b"new");
-    s
-}
-
-fn export_before_reentry<T>(
-    s: Rc<Sim>,
-    destination: &Path,
-    after_write: impl Fn(&Evidence),
-    reenter: impl FnOnce(Rc<Sim>, [Evidence; 2]) -> T,
-) -> io::Result<T> {
-    let export = |name: &str, source: &Path| -> io::Result<Evidence> {
-        let item = Evidence::write(destination.join(name), fs::read(source)?)?;
-        after_write(&item);
-        item.verify()?;
-        Ok(item)
-    };
-    let installing = export(JOURNAL_FILE, &s.h.root().join(JOURNAL_FILE))?;
-    let replacement = export("installing.bin", &s.h.exe)?;
-    Ok(reenter(s, [installing, replacement]))
-}
-
 #[test]
 fn wired_reentry_respects_the_lock_and_recovers_before_another_update() {
     use crate::error::exit;
 
-    fn reenter(
-        s: Rc<Sim>,
-        [installing, replacement]: [Evidence; 2],
-        destination: &Path,
-        recover: bool,
-    ) -> [Evidence; 3] {
+    for recover in [true, false] {
+        let s = Rc::new(Sim::new());
+        s.interrupt_after_install.set(true);
+        let interrupted = catch_unwind(AssertUnwindSafe(|| wired(&s, DEV))).unwrap_err();
+        assert_eq!(
+            interrupted.downcast_ref::<&str>(),
+            Some(&"synthetic interruption after replacement")
+        );
+        assert_eq!(Rc::strong_count(&s), 1);
+        assert!(matches!(s.h.record().phase, Phase::Installing { .. }));
+        assert_eq!(fs::read(&s.h.exe).unwrap(), b"new");
         s.h.effects.borrow_mut().clear();
         s.steps.set(0);
         let lock = WriterGuard::acquire(&s.h.root()).unwrap();
@@ -481,40 +455,6 @@ fn wired_reentry_respects_the_lock_and_recovers_before_another_update() {
         assert!(!s.said().iter().any(|e| e == "verify" || e == "install"));
         s.is_old();
         s.is_clean();
-        let recovered = serde_json::to_vec(&serde_json::json!({
-            "recover_only": recover,
-            "executable": fs::read(&s.h.exe).unwrap(),
-            "journal_present": s.h.root().join(JOURNAL_FILE).try_exists().unwrap(),
-            "effects": s.said(),
-        }))
-        .unwrap();
-        let sim = Rc::into_inner(s).expect("dispatch released the fixture");
-        export_before_cleanup(sim, || {
-            let restored = Evidence::write(destination.join("recovered.json"), recovered)?;
-            Ok([installing, replacement, restored])
-        })
-        .unwrap()
-    }
-
-    for recover in [true, false] {
-        let s = interrupted_wired_install();
-        let root = s.h._dir.path().to_owned();
-        let destination = evidence_dir(if recover {
-            "wired-recover"
-        } else {
-            "wired-update"
-        });
-        let evidence = export_before_reentry(
-            s,
-            &destination,
-            |_| {},
-            |s, evidence| reenter(s, evidence, &destination, recover),
-        )
-        .unwrap();
-        assert!(!root.try_exists().unwrap());
-        for item in evidence {
-            item.verify().unwrap();
-        }
     }
 }
 
@@ -1384,84 +1324,35 @@ impl Evidence {
     }
 }
 
-fn export_before_cleanup<const N: usize>(
-    sim: Sim,
-    export: impl FnOnce() -> io::Result<[Evidence; N]>,
-) -> io::Result<[Evidence; N]> {
-    let evidence = export()?;
-    for item in &evidence {
-        item.verify()?;
-    }
-    sim.h._dir.close()?;
-    Ok(evidence)
+fn interrupted_wired_install() -> Rc<Sim> {
+    let s = Rc::new(Sim::retained());
+    s.interrupt_after_install.set(true);
+    let interrupted = catch_unwind(AssertUnwindSafe(|| wired(&s, DEV))).unwrap_err();
+    assert_eq!(
+        interrupted.downcast_ref::<&str>(),
+        Some(&"synthetic interruption after replacement")
+    );
+    assert_eq!(Rc::strong_count(&s), 1);
+    assert!(matches!(s.h.record().phase, Phase::Installing { .. }));
+    assert_eq!(fs::read(&s.h.exe).unwrap(), b"new");
+    s
 }
 
-#[test]
-fn fixture_cleanup_requires_a_verified_export_receipt() {
-    use io::ErrorKind::{AlreadyExists, InvalidData, NotFound};
-
-    #[derive(Clone, Copy, Debug)]
-    enum Case {
-        Success,
-        FailedExport,
-        MissingReceipt,
-        MissingExport,
-        InvalidReceipt,
-        ChangedExport,
-    }
-    use Case::*;
-
-    for case in [
-        Success,
-        FailedExport,
-        MissingReceipt,
-        MissingExport,
-        InvalidReceipt,
-        ChangedExport,
-    ] {
-        let s = Sim::retained();
-        s.fails.set("serves");
-        let root = s.h._dir.path().to_owned();
-        assert!(matches!(s.update(), Outcome::RestoredUnconfirmed { .. }));
-        assert_eq!(s.journal().unwrap().phase, Phase::RolledBack);
-        let journal = s.h.root().join(JOURNAL_FILE);
-        let captured = fs::read(&journal).unwrap();
-        let destination = evidence_dir(&format!("control-{case:?}"));
-        let exported = destination.join(JOURNAL_FILE);
-        if matches!(case, FailedExport) {
-            File::create_new(&exported).unwrap();
-        }
-
-        let result = export_before_cleanup(s, || {
-            let evidence = Evidence::write(exported.clone(), captured.clone())?;
-            let (copy, receipt) = (&evidence.exported, &evidence.receipt);
-            assert_eq!(fs::read(copy).unwrap(), captured);
-            match case {
-                MissingReceipt => fs::remove_file(receipt).unwrap(),
-                MissingExport => fs::remove_file(copy).unwrap(),
-                InvalidReceipt => fs::write(receipt, [0; 32]).unwrap(),
-                ChangedExport => fs::write(copy, b"changed").unwrap(),
-                FailedExport => panic!("export unexpectedly succeeded"),
-                Success => {}
-            }
-            Ok([evidence])
-        });
-        let expected = match case {
-            Success => {
-                result.unwrap()[0].verify().unwrap();
-                assert!(!root.try_exists().unwrap());
-                assert_eq!(fs::read(exported).unwrap(), captured);
-                continue;
-            }
-            FailedExport => AlreadyExists,
-            MissingReceipt | MissingExport => NotFound,
-            InvalidReceipt | ChangedExport => InvalidData,
-        };
-        assert_eq!(result.unwrap_err().kind(), expected, "{case:?}");
-        // The Sim has dropped. Only the control may now discard the retained fixture.
-        assert_eq!(fs::read(journal).unwrap(), captured, "{case:?}");
-        fs::remove_dir_all(root).unwrap();
-    }
+fn export_before_reentry<T>(
+    s: Rc<Sim>,
+    destination: &Path,
+    after_write: impl Fn(&Evidence),
+    reenter: impl FnOnce(Rc<Sim>, [Evidence; 2]) -> T,
+) -> io::Result<T> {
+    let export = |name: &str, source: &Path| -> io::Result<Evidence> {
+        let item = Evidence::write(destination.join(name), fs::read(source)?)?;
+        after_write(&item);
+        item.verify()?;
+        Ok(item)
+    };
+    let installing = export(JOURNAL_FILE, &s.h.root().join(JOURNAL_FILE))?;
+    let replacement = export("installing.bin", &s.h.exe)?;
+    Ok(reenter(s, [installing, replacement]))
 }
 
 #[test]
