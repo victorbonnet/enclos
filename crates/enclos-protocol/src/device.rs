@@ -1314,14 +1314,14 @@ pub mod host_update_v1 {
                 reason: "no type".to_owned(),
             });
         };
-        let known = match kind {
+        let known = matches!(
+            kind,
             "host.update.preview"
-            | "host.update.confirm"
-            | "host.update.status"
-            | "host.update.preview_refused"
-            | "host.update.state" => true,
-            _ => false,
-        };
+                | "host.update.confirm"
+                | "host.update.status"
+                | "host.update.preview_refused"
+                | "host.update.state"
+        );
         if !known {
             return Err(DecodeError::UnknownType {
                 id,
