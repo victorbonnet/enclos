@@ -219,7 +219,14 @@ fn change(
     if current != expected {
         return Err(Busy);
     }
+    let sync_directory = || {
+        before(Step::DirectorySync)
+            .and_then(|()| dir.sync_all())
+            .map_err(|_| DurabilityUnknown)
+    };
     if desired == current.track {
+        // A previous rename may be visible even though its directory sync failed.
+        sync_directory()?;
         guard.unlock().map_err(|_| Io)?;
         return Ok(current);
     }
@@ -266,9 +273,7 @@ fn change(
 
     // Publication has happened. Never roll back or report a definite outcome
     // if directory persistence or verification fails.
-    before(Step::DirectorySync)
-        .and_then(|()| dir.sync_all())
-        .map_err(|_| DurabilityUnknown)?;
+    sync_directory()?;
     before(Step::Readback).map_err(|_| DurabilityUnknown)?;
     if load(&dir, &path) != Ok(next) {
         return Err(DurabilityUnknown);

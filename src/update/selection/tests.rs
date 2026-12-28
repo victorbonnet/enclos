@@ -289,6 +289,48 @@ mod linux {
         assert_eq!(fs::read_dir(root.path()).unwrap().count(), 2);
     }
 
+    fn retry_after_failed_directory_sync(
+        before: impl Fn(Step) -> io::Result<()>,
+    ) -> Result<Selection, SelectionError> {
+        let (_root, layout) = install();
+        let published = change(Os::Linux, &layout, INITIAL, Dev, |step| {
+            if step == Step::DirectorySync {
+                return Err(io::Error::other("injected"));
+            }
+            Ok(())
+        });
+        assert_eq!(published, Err(DurabilityUnknown));
+        let current = read(&layout).unwrap();
+        assert_eq!(current, FIRST);
+        let path = layout.host_update_selection();
+        let bytes = fs::read(&path).unwrap();
+        let result = change(Os::Linux, &layout, current, Dev, before);
+        assert_eq!(read(&layout), Ok(FIRST));
+        assert_eq!(fs::read(path).unwrap(), bytes);
+        result
+    }
+
+    #[test]
+    fn same_track_retry_syncs_without_rewriting() {
+        let synced = std::cell::Cell::new(false);
+        let result = retry_after_failed_directory_sync(|step| {
+            assert_eq!(step, Step::DirectorySync);
+            synced.set(true);
+            Ok(())
+        });
+        assert!(synced.get());
+        assert_eq!(result, Ok(FIRST));
+    }
+
+    #[test]
+    fn same_track_retry_reports_unknown_if_directory_sync_fails_again() {
+        let result = retry_after_failed_directory_sync(|step| {
+            assert_eq!(step, Step::DirectorySync);
+            Err(io::Error::other("injected"))
+        });
+        assert_eq!(result, Err(DurabilityUnknown));
+    }
+
     // Injected I/O failures exercise ordering, not power-loss durability on hardware.
     #[test]
     fn publication_failures_distinguish_unchanged_from_unknown() {
