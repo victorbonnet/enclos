@@ -10,9 +10,12 @@
 //!    installed one. One that ended has its copies removed, by `--recover`
 //!    only once the services of a restored host are shown to serve.
 //! 3. Check that this program is the installed one, verify the candidate
-//!    (its track, provenance and build number), and ask whether anything
-//!    outside the services uses the install and whether each service serves
-//!    now. Until all of that holds nothing is stopped or recorded.
+//!    (its track, provenance and build number), and check that no unit of
+//!    another install names this program, that no bridge runs in a terminal,
+//!    that no runtime update runs, that a running service of this install
+//!    runs each open session whose recorded root process is live, and that
+//!    each service serves now. Other processes are not looked for. Until
+//!    all of that holds nothing is stopped or recorded.
 //! 4. Record, stop and copy ([`super`]), install, migrate and start
 //!    ([`super::install`]).
 //! 5. Ask the installed program whether each service serves
@@ -73,7 +76,8 @@ const WAIT: Duration = Duration::from_secs(120);
 const STEADY: Duration = Duration::from_secs(5);
 
 /// Everything a run does outside the files of the transaction. Production
-/// has [`Host`] only; tests stand in for the manager and both programs.
+/// has [`Host`] only; tests have stand-ins, for example for the manager,
+/// both programs, the installed-program check and the audit log.
 pub(super) trait Effects {
     fn manager(&self) -> &dyn RecoveryManager;
     /// That this process runs the very file at `binary`, so that the build

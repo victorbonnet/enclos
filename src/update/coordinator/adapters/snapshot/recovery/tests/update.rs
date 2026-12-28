@@ -1,8 +1,9 @@
 //! The whole of `enclos update` through [`run_with`], which production calls
 //! with other effects. Real here: the lock, the journals, the copies, SQLite,
-//! the installer and the restore, all in a temporary folder. Simulated: the
-//! service manager, the verifier's answer, the new program's migration,
-//! whether a service serves, and the audit log. A run that dies is a panic
+//! the installer and the restore, all in a temporary folder. Simulated:
+//! installed-program identity, the service manager, the verifier's answer,
+//! the new program's migration, whether a service serves, and the audit log.
+//! A run that dies is a panic
 //! unwinding out of it at one step: it runs no more of the update's code,
 //! but it is no killed process and no power cut, and what was written is
 //! seen whether or not it reached the disk. Nothing here shows systemd or a
