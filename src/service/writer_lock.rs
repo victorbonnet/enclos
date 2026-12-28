@@ -1,8 +1,9 @@
 //! Host-update writer lock: a candidate primitive for keeping a second
 //! writer away while a host update's service recovery runs
 //! ([`super::recovery`], whose limits say it has no writer exclusion).
-//! Proposed, not wired into any command: no caller takes it at this
-//! revision, so nothing is excluded by it yet.
+//! Only `enclos update` takes it (`update::coordinator::adapters::snapshot`),
+//! for the whole of a run: two updates of one install exclude each other,
+//! and no other command is excluded by it yet.
 //!
 //! Linux only. Nothing here claims macOS behavior.
 //!

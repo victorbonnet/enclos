@@ -46,6 +46,7 @@ mod status;
 #[cfg(test)]
 pub(crate) mod tests;
 mod unenforced;
+mod update_health;
 mod usage;
 
 pub use crate::runtime::settings::{Held, SettingsFinding};

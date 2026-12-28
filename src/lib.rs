@@ -41,3 +41,11 @@ mod test_ports;
 #[cfg(test)]
 mod test_scripts;
 pub mod update;
+
+// The binary normally links the library without cfg(test). Compile its
+// dispatch here too so only library tests can pair it with the simulated
+// transaction. No feature or command-line flag enables simulated effects.
+#[cfg(all(test, target_os = "linux"))]
+extern crate self as enclos;
+#[cfg(all(test, target_os = "linux"))]
+include!("main.rs");

@@ -554,6 +554,31 @@ impl Engine {
         }
     }
 
+    /// The process of the bridge's service, once that very process says it
+    /// is ready: it opened its database, listens, and read its agents.
+    pub(super) fn ready_bridge(&self) -> Result<u32> {
+        let label = self.bridge_label()?;
+        let ServiceStatus::Running { pid } = self.services.status(&label)? else {
+            return Err(failed(format!("{label} does not run")));
+        };
+        match self.serving_bridge()? {
+            Some(s) if s.pid == pid && s.stage == Stage::Ready => Ok(pid),
+            _ => Err(failed(format!(
+                "{label} runs, and has not said that it is ready"
+            ))),
+        }
+    }
+
+    /// What is said of a bridge that runs outside its service, if one does.
+    pub(super) fn bridge_in_terminal(&self) -> Result<Option<String>> {
+        let Some(serving) = self.serving_bridge()? else {
+            return Ok(None);
+        };
+        let service = self.services.status(&self.bridge_label()?)?;
+        let its_own = service == ServiceStatus::Running { pid: serving.pid };
+        Ok((!its_own).then(|| serving.said()))
+    }
+
     /// Clears what a bridge that ended said, which a new process with its ID
     /// would be taken to say. One that runs keeps it.
     fn forget_serving(&self) {

@@ -11,55 +11,41 @@
 //! missing, and names a default backend in a `config.toml` that is missing
 //! or still holds `init`'s own placeholder. The copies hold none of these.
 //!
-//! Not an updater, and no command or bridge request may call it yet:
+//! One step of [`super::update`], not an update by itself:
 //!
-//! - **No automatic recovery.** Failure can leave some services stopped.
-//!   The journal and copies remain for [`super::recovery`]. No command
-//!   invokes it yet. [`Started`] does not authorize removing the copies.
-//!   Health checks and a final success record are still needed.
+//! - **No recovery here.** Failure can leave some services stopped. The
+//!   journal and copies remain, and [`super::update`] runs
+//!   [`super::recovery`] in the same turn. [`Started`] does not authorize
+//!   removing the copies: only a journal in a terminal phase does.
 //! - **Writers are not guaranteed quiescent.** A database that no longer
-//!   equals its copy refuses the install, but nothing here guarantees that
-//!   every writer is quiescent throughout. Restoring the copies, or letting
-//!   a command call this, needs coordination that later slices must add.
+//!   equals its copy refuses the install, but nothing here keeps every
+//!   writer away throughout: another command can still run.
 
 use std::collections::BTreeSet;
 use std::process::Command;
 use std::time::Duration;
 
-use super::super::BinaryInstaller;
 use super::*;
 use crate::layout::Os;
 use crate::lifecycle::bounded::output_within;
-use crate::update::coordinator::Installer;
 
 /// The most one saved definition holds, as when it was captured.
 const MAX_DEFINITION_BYTES: u64 = 64 * 1024;
 
 /// How long the installed binary may take to migrate. Generous, to end only
 /// one that hangs; not measured on a large database or a slow disk.
-const MIGRATION_LIMIT: Duration = Duration::from_secs(10 * 60);
+pub(super) const MIGRATION_LIMIT: Duration = Duration::from_secs(10 * 60);
+
+/// What the installed binary needs of this process's environment to ask the
+/// user's service manager.
+const MANAGER_VARS: [&str; 2] = ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"];
 
 /// The new binary is installed and each service that ran was seen running
 /// once. The transaction stays on disk, unfinished, and the update turn is
 /// held until this is dropped.
 #[must_use]
-pub struct Started {
-    _guard: WriterGuard,
-}
-
-/// Installs the exact bytes [`stop_and_snapshot`] verified, has them migrate
-/// `state.db`, then starts the services it stopped. Nothing starts unless
-/// the migration succeeded. The journal says how far this got, whatever the
-/// result. See the module for what a caller still lacks.
-pub fn install_and_start(prepared: Prepared) -> Result<Started, PortError> {
-    let manager = Systemd::for_user(prepared.layout.units_dir());
-    install_with(
-        prepared,
-        &manager,
-        |binary, verified| BinaryInstaller::new(binary.to_owned())?.install(verified),
-        |binary, layout| migrate_with(binary, layout, MIGRATION_LIMIT),
-        |file, _| file.sync_all(),
-    )
+pub(super) struct Started {
+    _guard: Rc<WriterGuard>,
 }
 
 /// Runs `enclos init` of the program at `binary` on the install `layout`
@@ -70,32 +56,77 @@ pub(super) fn migrate_with(
     layout: &Layout,
     limit: Duration,
 ) -> Result<(), PortError> {
-    let cannot = |why: String| {
+    run_installed(binary, layout, &["init"], &[], limit).map_err(|why| {
         refuse(format!(
-            "the installed update did not migrate state.db: {why}"
+            "the installed enclos did not migrate state.db: {why}"
         ))
-    };
+    })
+}
+
+/// Asks the program at `binary` whether each of `running` serves, and goes
+/// on serving for `steady` without a restart, within `wait`
+/// (`enclos update-health`). The installed program answers for its own
+/// services and databases, which this one may not be able to read. One
+/// without the command, or that does not answer, has not said yes.
+pub(super) fn serves_with(
+    binary: &Path,
+    layout: &Layout,
+    running: &[ServiceLabel],
+    wait: Duration,
+    steady: Duration,
+) -> Result<(), PortError> {
+    let seconds = |d: Duration| d.as_secs().to_string();
+    let (wait_arg, steady_arg) = (seconds(wait), seconds(steady));
+    let mut args = vec![
+        "update-health",
+        "--wait",
+        &wait_arg,
+        "--steady",
+        &steady_arg,
+    ];
+    for label in running {
+        args.extend(["--unit", label.as_str()]);
+    }
+    let env: Vec<_> = MANAGER_VARS
+        .iter()
+        .filter_map(|name| Some(((*name).to_owned(), std::env::var(name).ok()?)))
+        .collect();
+    // Past its own limits, for one that hangs.
+    let limit = wait + steady + Duration::from_secs(60);
+    run_installed(binary, layout, &args, &env, limit)
+        .map_err(|why| refuse(format!("the services were not shown to serve: {why}")))
+}
+
+/// Runs the program at `binary` with `args` on the install `layout` names,
+/// with nothing else of this process's environment but `extra`.
+fn run_installed(
+    binary: &Path,
+    layout: &Layout,
+    args: &[&str],
+    extra: &[(String, String)],
+    limit: Duration,
+) -> Result<(), String> {
     let mut env = layout.env();
     env.push(("HOME".into(), layout.user_home().display().to_string()));
     // `init` creates an install where it finds none, so one that would look
     // elsewhere (a path that is not UTF-8) must not run.
     let set = |name: &str| env.iter().find(|(n, _)| n == name).map(|(_, v)| v.into());
-    let found = Layout::resolve(Os::current(), set).map_err(|e| cannot(e.to_string()))?;
+    let found = Layout::resolve(Os::current(), set).map_err(|e| e.to_string())?;
     if (found.data(), found.config()) != (layout.data(), layout.config()) {
-        return Err(cannot("it would not find this install".into()));
+        return Err("it would not find this install".into());
     }
+    let what = format!("{} {}", binary.display(), args[0]);
     let mut command = Command::new(binary);
-    command.args(["--text", "init"]).env_clear().envs(env);
-    let out = output_within(&mut command, limit)
-        .map_err(|e| cannot(format!("{} init: {e}", binary.display())))?;
+    command
+        .arg("--text")
+        .args(args)
+        .env_clear()
+        .envs(env)
+        .envs(extra.iter().cloned());
+    let out = output_within(&mut command, limit).map_err(|e| format!("{what}: {e}"))?;
     if !out.status.success() {
         let said = String::from_utf8_lossy(&out.stderr);
-        return Err(cannot(format!(
-            "{} init ended with {}: {}",
-            binary.display(),
-            out.status,
-            said.trim()
-        )));
+        return Err(format!("{what} ended with {}: {}", out.status, said.trim()));
     }
     Ok(())
 }
@@ -225,7 +256,7 @@ fn saved_definitions(
 
 /// What ran is running again when in `started`, and gone otherwise. What
 /// did not run is as it was. Nothing else is installed.
-fn check_services(
+pub(super) fn check_services(
     record: &Transaction,
     units: &Inventory,
     started: &BTreeSet<&str>,
@@ -251,7 +282,7 @@ fn check_services(
 
 /// The copies are checked before installation. Raw reads are safe here as
 /// this process has no transaction open (see [`Reserved`]).
-fn check_snapshot(record: &Transaction, copied: [bool; 3]) -> Result<(), PortError> {
+pub(super) fn check_snapshot(record: &Transaction, copied: [bool; 3]) -> Result<(), PortError> {
     let folder = &record.backup;
     private_directory(&open_folder(folder).map_err(refuse)?)?;
     let copy = |name: &str| -> Result<String, PortError> {
@@ -270,8 +301,8 @@ fn check_snapshot(record: &Transaction, copied: [bool; 3]) -> Result<(), PortErr
         if !copied {
             continue;
         }
-        for suffix in ["-wal", "-journal"] {
-            let side = PathBuf::from(format!("{}{suffix}", live.display()));
+        let [wal, _, journal] = sidecars(&live);
+        for side in [wal, journal] {
             if present(&side)? && fs::metadata(side).map_err(error)?.len() != 0 {
                 return Err(refuse(format!("{db} was written to after its copy")));
             }

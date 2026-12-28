@@ -220,23 +220,30 @@ fn request(input: &Input) -> Result<UpdateRequest, Refused> {
     if input.units.is_empty() {
         return Err(Refused::NoUnits);
     }
-    let archive = read_bounded(&input.archive, ARCHIVE_LIMIT).map_err(|why| Refused::Archive {
-        path: input.archive.clone(),
-        why,
-    })?;
-    let provenance =
-        read_bounded(&input.provenance, BUNDLE_LIMIT).map_err(|why| Refused::Provenance {
-            path: input.provenance.clone(),
-            why,
-        })?;
     Ok(UpdateRequest {
-        candidate: Candidate {
-            archive,
-            provenance,
-            requirements: input.offer.source(),
-        },
+        candidate: read_candidate(&input.archive, &input.provenance, &input.offer)?,
         units: input.units.clone(),
         offer: input.offer.clone(),
+    })
+}
+
+/// The unverified candidate the two files hold, for `offer`: the source it
+/// must come from is the offer's own, never read from the files.
+pub(super) fn read_candidate(
+    archive: &Path,
+    provenance: &Path,
+    offer: &Offered,
+) -> Result<Candidate, Refused> {
+    Ok(Candidate {
+        archive: read_bounded(archive, ARCHIVE_LIMIT).map_err(|why| Refused::Archive {
+            path: archive.to_owned(),
+            why,
+        })?,
+        provenance: read_bounded(provenance, BUNDLE_LIMIT).map_err(|why| Refused::Provenance {
+            path: provenance.to_owned(),
+            why,
+        })?,
+        requirements: offer.source(),
     })
 }
 
