@@ -106,7 +106,10 @@ impl Tokens {
         self.input?;
         let read = self.cache_read?;
         let prompt = self.prompt();
-        (prompt > 0).then(|| read as f64 / prompt as f64)
+        if prompt == 0 {
+            return None;
+        }
+        Some(read as f64 / prompt as f64)
     }
 }
 
@@ -997,6 +1000,16 @@ mod tests {
         assert!(records.models[0].at_least("chats") && !records.models[0].at_least("calls"));
         let unknown = model_row(r#","incomplete":["joules"]"#);
         assert!(refused(&with_models(&[unknown])).contains("does not have"));
+    }
+
+    #[test]
+    fn an_empty_prompt_has_no_cache_share() {
+        let tokens = Tokens {
+            input: Some(0),
+            cache_read: Some(0),
+            ..Tokens::default()
+        };
+        assert_eq!(tokens.cache_hit(), None);
     }
 
     #[test]

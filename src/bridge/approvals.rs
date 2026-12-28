@@ -240,7 +240,8 @@ pub(super) fn only_probe_events(a: &Approval, (all, ordinary): &Refusals) -> boo
     all.iter().any(matches) && !ordinary.iter().any(matches)
 }
 
-fn preview(engine: &Engine, a: &mut Approval) {
+/// Fills in what approving `a` would do now, or why it cannot be.
+pub(super) fn preview(engine: &Engine, a: &mut Approval) {
     match a
         .sandbox
         .parse::<SandboxName>()

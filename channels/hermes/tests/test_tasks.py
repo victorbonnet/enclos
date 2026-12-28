@@ -99,6 +99,20 @@ class BoardTest(unittest.TestCase):
             "id": "t-1", "title": "Write the report", "assignee": "engineer", "asked_by": "main",
             "state": "done", "since": NOW - 10, "summary": "All fine", "comments": 0})
 
+    def test_only_decomposition_identifies_a_structural_parent(self):
+        self.scratch.task("root", assignee="lead")
+        self.scratch.task("dependency")
+        self.scratch.task("part")
+        self.scratch.link("dependency", "part")
+        self.scratch.link("part", "root")
+        self.scratch.run("UPDATE task_events SET payload=? WHERE task_id='part'",
+                         json.dumps({"from_decompose_of": "root"}))
+        self.assertEqual(self.read()["part"]["parent_id"], "root")
+        for bad in (None, "part", 3, " ", "x" * 129):
+            self.scratch.run("UPDATE task_events SET payload=? WHERE task_id='part'",
+                             json.dumps({"from_decompose_of": bad}))
+            self.assertNotIn("parent_id", self.read()["part"])
+
     def test_a_task_counts_its_comments(self):
         self.scratch.task("t-1")
         self.scratch.comment("t-1", "lead", "Go", NOW - 5)
@@ -636,6 +650,21 @@ class RealHermesBoardTest(unittest.TestCase):
         self.addCleanup(environment.stop)
         for name in ("HERMES_KANBAN_DB", "HERMES_KANBAN_BOARD"):
             os.environ.pop(name, None)
+
+    def test_native_decomposition_is_not_dependency_order(self):
+        from hermes_cli import kanban_db as kb
+        from hermes_cli.kanban_db_connect import connect
+        from hermes_cli.kanban_db_graph import decompose_triage_task
+        with contextlib.closing(connect()) as conn:
+            root = kb.create_task(conn, title="Release", triage=True)
+            first, second = decompose_triage_task(conn, root, root_assignee="engineer", children=[
+                {"title": "Build", "assignee": "engineer"},
+                {"title": "Verify", "assignee": "engineer", "parents": [0]},
+            ])
+        board = tasks.hermes_board(self.home, "enclos")
+        _, found = board.read("engineer")
+        self.assertEqual({t["id"]: t.get("parent_id") for t in found},
+                         {root: None, first: root, second: root})
 
     def test_the_plugin_reads_what_hermes_writes(self):
         from hermes_cli import kanban_db as kb

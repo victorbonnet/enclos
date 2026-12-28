@@ -307,7 +307,9 @@ export class ChannelTransport {
             const { token: _token, ...bridgeHello } = incoming;
             this.bridgeHello = bridgeHello;
             const capabilities = typeof this.capabilities === 'function' ? this.capabilities(bridgeHello) : this.capabilities;
-            this.write(message('hello', { runtime: 'openclaw', agent: this.account.agentId, capabilities }), peer);
+            // This loop answers `ping` itself, so it is announced to a bridge that asks.
+            const answers = this.bridgeCapabilities.has('ping') ? ['ping'] : [];
+            this.write(message('hello', { runtime: 'openclaw', agent: this.account.agentId, capabilities: [...capabilities, ...answers] }), peer);
             for (const pending of this.state.outbox) this.write(pending, peer);
             Promise.resolve(this.onHello?.(bridgeHello, this)).catch(() => {});
           } else {
@@ -337,6 +339,7 @@ export class ChannelTransport {
   }
 
   receive(incoming, peer) {
+    if (incoming.type === 'ping') { this.write(message('pong', { of: incoming.id }), peer); return; }
     if (incoming.type === 'approval.result') {
       if (peer === this.peer) this.settleApprovalWaiter(incoming.of, incoming);
       return;

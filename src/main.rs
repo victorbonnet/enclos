@@ -107,6 +107,14 @@ enum Command {
     /// Run, serve or join a bubblewrap sandbox's namespace holder; started by the service manager, and first in every session.
     #[command(hide = true)]
     Holder(cli::holder::HolderArgs),
+    /// Check a downloaded enclos build archive and its build provenance, as an update would before it stops anything. Verification only: it cannot apply an update.
+    ///
+    /// The archive goes through the host-update coordinator and its
+    /// production verifier, with ports that refuse every effect: nothing is
+    /// stopped, restarted or installed, and no update journal is written.
+    /// Exits 0 when the build passed, 1 when it was refused.
+    #[command(hide = true)]
+    VerifyUpdate(cli::verify_update::VerifyUpdateArgs),
 }
 
 #[derive(Args)]
@@ -304,6 +312,8 @@ fn run(cli: Cli) -> Result<u8> {
         Command::Relay(args) => return cli::relay::run(args),
         Command::Inside(args) => return cli::inside::run(args),
         Command::Holder(args) => return cli::holder::run(args),
+        // Opens nothing of the enclos folder, and applies nothing.
+        Command::VerifyUpdate(args) => return cli::verify_update::run(args),
         command => command,
     };
     let accepted = match &command {
@@ -372,7 +382,7 @@ fn run(cli: Cli) -> Result<u8> {
         Command::Policy(args) => cli::policy::run(&engine, &current_actor(), confirm, args),
         Command::Net(args) => cli::net::run(&engine, args),
         Command::Proxy(args) => cli::proxy::run(&engine, &current_actor(), args),
-        Command::Relay(_) | Command::Inside(_) | Command::Holder(_) => {
+        Command::Relay(_) | Command::Inside(_) | Command::Holder(_) | Command::VerifyUpdate(_) => {
             unreachable!("run above, before this engine opens")
         }
         Command::Launch(args) => cli::launch::run(&engine, &current_actor(), args),
@@ -414,7 +424,8 @@ fn ends_on_closed_output(command: &Command) -> bool {
         | Command::State(_)
         | Command::Net(_)
         | Command::Prices(_)
-        | Command::Status(_) => true,
+        | Command::Status(_)
+        | Command::VerifyUpdate(_) => true,
         Command::Agent(args) => args.runs_no_program(),
         Command::Connect(_)
         | Command::Exec(_)
@@ -460,7 +471,9 @@ fn writes_wait(command: &Command) -> Wait {
         | Command::Usage(_)
         | Command::Prices(_)
         | Command::Logs(_)
-        | Command::App(_) => Wait::Command,
+        | Command::App(_)
+        // Writes nothing; run before any database opens.
+        | Command::VerifyUpdate(_) => Wait::Command,
     }
 }
 

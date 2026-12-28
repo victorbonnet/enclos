@@ -899,7 +899,7 @@ fn a_granted_secret_is_read_from_its_recorded_store_or_refused() {
             &policy,
         )
         .unwrap_err();
-    assert!(matches!(err, Error::SecretsLocked { .. }), "{err}");
+    assert!(matches!(err, Error::SecretsUnreadable { .. }), "{err}");
     assert!(err.to_string().contains("does not answer"), "{err}");
 }
 

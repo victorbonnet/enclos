@@ -14,7 +14,7 @@ use crate::model::runtime::RuntimeKind;
 use crate::model::sandbox::SandboxName;
 use crate::model::secret::{SecretRecord, SecretRef, SecretValue, StoreName};
 use crate::runtime::{SecretFileFormat, adapter};
-use crate::secrets::{SecretError, SecretStore};
+use crate::secrets::{Barrier, SecretError, SecretStore, Unreadable};
 
 /// One way a policy gives a secret: as `variable`, to the whole sandbox,
 /// or to `agent` alone (ADR 0036).
@@ -279,7 +279,7 @@ impl Engine {
             .recorded(record.store)
             .map_err(|e| SecretError {
                 what: format!("secret {}: {}", record.secret, e.what),
-                ..e
+                untouched: true,
             })
     }
 
@@ -396,14 +396,21 @@ impl Engine {
             self.remove_secrets_file(name)?;
             return Ok(Vec::new());
         }
-        for record in self.granted_stores(policy)? {
-            self.store_of(&record)
-                .and_then(|store| store.readable())
-                .map_err(|e| Error::SecretsLocked {
-                    sandbox: name.to_string(),
-                    service: service.to_owned(),
-                    why: e.what,
-                })?;
+        if let Some(Unreadable { what, why }) = self.secrets_barrier(policy)? {
+            let (sandbox, service) = (name.to_string(), service.to_owned());
+            return Err(match why {
+                Barrier::Unknown => Error::SecretsUnreadable {
+                    sandbox,
+                    service,
+                    why: what,
+                },
+                Barrier::Locked | Barrier::LockedAsks => Error::SecretsLocked {
+                    sandbox,
+                    service,
+                    why: what,
+                    watched: why == Barrier::Locked,
+                },
+            });
         }
         let values = self.secret_env(policy)?;
         let Some(delivery) = adapter(kind).secret_files() else {
@@ -425,6 +432,24 @@ impl Engine {
             files.push((file, self.granted_values(grants)?, delivery.agent));
         }
         write_service_secret_files(name, &folder, &files, delivery.folder_variable)
+    }
+
+    /// What keeps a store that `policy` grants from from being read now
+    /// without asking anyone, if anything does.
+    pub(super) fn secrets_barrier(&self, policy: &Policy) -> Result<Option<Unreadable>> {
+        for record in self.granted_stores(policy)? {
+            let read = match self.secrets.recorded(record.store) {
+                Ok(store) => store.readable(),
+                Err(e) => Err(Unreadable {
+                    what: format!("secret {}: {}", record.secret, e.what),
+                    ..e
+                }),
+            };
+            if let Err(e) = read {
+                return Ok(Some(e));
+            }
+        }
+        Ok(None)
     }
 
     /// The variables with which a service reaches the stores `policy`

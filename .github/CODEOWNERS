@@ -1,0 +1,28 @@
+# Who must review a change to the files that enforce isolation, hold keys or
+# publish builds. GitHub enforces it only while the `main` ruleset requires a
+# code owner's review (docs/releases.md, Who can change what ships).
+
+# What builds, checks and publishes enclos, this file included
+/.github/                  @victorbonnet
+/install.sh                @victorbonnet
+/scripts/                  @victorbonnet
+/deny.toml                 @victorbonnet
+/rust-toolchain.toml       @victorbonnet
+/Cargo.toml                @victorbonnet
+/.gitleaks.toml            @victorbonnet
+/.gitleaksignore           @victorbonnet
+
+# The sandbox, its policy and its network
+/src/backend/              @victorbonnet
+/src/policy/               @victorbonnet
+/src/proxy/                @victorbonnet
+/src/net/                  @victorbonnet
+/src/relay/                @victorbonnet
+/src/relay.rs              @victorbonnet
+/src/engine/approvals.rs   @victorbonnet
+
+# Secrets, the audit log and what the phone may do on the host
+/src/secrets/              @victorbonnet
+/src/audit/                @victorbonnet
+/src/bridge/               @victorbonnet
+/crates/enclos-protocol/   @victorbonnet

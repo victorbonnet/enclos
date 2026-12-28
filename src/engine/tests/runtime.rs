@@ -280,15 +280,15 @@ const FAKE_PROXY: &str = "use Socket; my $parent = getppid(); \
 /// A sandbox whose proxy is a listener this test stands in ([`FAKE_PROXY`]),
 /// so that sessions can run through the fake backend; stopped when dropped,
 /// so the listener never outlives the test.
-struct Lab {
+pub(super) struct Lab {
     _dir: TempDir,
-    engine: Engine,
-    name: SandboxName,
-    home: PathBuf,
+    pub(super) engine: Engine,
+    pub(super) name: SandboxName,
+    pub(super) home: PathBuf,
 }
 
 impl Lab {
-    fn new() -> Lab {
+    pub(super) fn new() -> Lab {
         Lab::with_services(None)
     }
 
@@ -2912,6 +2912,56 @@ STUB
 chmod 700 \"$HOME/.local/bin/hermes\"
 ";
 
+/// A runtime whose gateway exits 0: at once the first time, then only once
+/// told to end.
+const ENDS_CLEANLY: &str = "#!/bin/sh
+mkdir -p \"$HOME/.local/bin\"
+cat > \"$HOME/.local/bin/hermes\" <<'STUB'
+#!/bin/sh
+[ \"$3\" = gateway ] || exit 0
+[ -e \"$HOME/ran\" ] || { : > \"$HOME/ran\"; exit 0; }
+trap 'exit 0' TERM
+: > \"$HOME/gateway-up\"
+while :; do sleep 0.1; done
+STUB
+chmod 700 \"$HOME/.local/bin/hermes\"
+";
+
+/// A service that exits 0 on its own is told from one that exits 0 as it is
+/// stopped: only the first is to be started again.
+#[test]
+fn a_service_that_ends_on_its_own_is_told_from_one_told_to_end() {
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let lab = Lab::new();
+    assert!(done(lab.install(ENDS_CLEANLY, Confirm::Yes).unwrap()).installed);
+    let ended = std::sync::atomic::AtomicBool::new(false);
+    let launch = || {
+        lab.engine
+            .launch_until(&alice(), &lab.name, "gateway", &ended)
+            .unwrap()
+    };
+    let end = launch();
+    assert_eq!((end.exit, end.told_to_end), (0, false), "{end:?}");
+    assert!(
+        end.notes.iter().any(|n| n.contains("ended on its own")),
+        "{end:?}"
+    );
+
+    let up = lab.home.join("gateway-up");
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let start = std::time::Instant::now();
+            while !up.exists() && start.elapsed() < std::time::Duration::from_secs(30) {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            ended.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        let end = launch();
+        assert_eq!((end.exit, end.told_to_end), (0, true), "{end:?}");
+        assert!(end.notes.is_empty(), "{end:?}");
+    });
+}
+
 /// A runtime whose gateway records its open-file limit, and whether a
 /// variable of enclos's own environment reached it.
 const RECORDS_LIMITS: &str = "#!/bin/sh
@@ -3038,7 +3088,30 @@ fn a_service_and_a_session_get_the_secrets_their_policy_grants() {
         "{:?}",
         record.state
     );
-    store.1.set(false);
+    // Told to end while it waits for the store, it does.
+    let ends = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            std::thread::sleep(Duration::from_millis(300));
+            ends.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        let err = lab
+            .engine
+            .launch_once_readable(&alice(), &lab.name, "gateway", &ends)
+            .unwrap_err();
+        assert!(err.to_string().contains("told to end"), "{err}");
+    });
+    // Unlocked at its third look, the service starts with no `sandbox
+    // start`, and the sandbox is no longer failed.
+    std::fs::remove_file(lab.home.join("gateway-env")).unwrap();
+    store.3.set(Some(3));
+    lab.engine
+        .launch_once_readable(&alice(), &lab.name, "gateway", &ended)
+        .unwrap();
+    let file = std::fs::read_to_string(lab.home.join("gateway-env")).unwrap();
+    assert_eq!(file, "TOKEN=\"tok-123:a'b\\\\c\"\n");
+    let record = lab.engine.state.get(&lab.name).unwrap().unwrap();
+    assert_eq!(record.state, crate::model::sandbox::SandboxState::Running);
     // Gone once the sandbox stops.
     done(
         lab.engine

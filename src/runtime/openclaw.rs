@@ -43,6 +43,7 @@ const CHECKED_RELEASES: &[&str] = &[
     "2026.12.10",
     "2026.12.12",
     "2026.12.13",
+    "2026.12.21",
 ];
 const CONFIG: &str = ".openclaw/openclaw.json";
 /// The sandbox-wide setting a fresh install turns off: OpenClaw's legacy
@@ -1161,6 +1162,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn current_and_previous_openclaw_ci_releases_remain_checked() {
+        let runtime = OpenClaw;
+        let advisory = |version: &str| {
+            crate::engine::releases::found(
+                crate::engine::releases::Lookup {
+                    at: 0,
+                    version: Some(version.into()),
+                    failed: None,
+                },
+                &runtime,
+            )
+        };
+        assert!(matches!(advisory("2026.12.13"), crate::engine::Fact::Known(ref r) if r.checked));
+        assert!(matches!(advisory("2026.12.21"), crate::engine::Fact::Known(ref r) if r.checked));
+        assert!(matches!(advisory("2026.12.20"), crate::engine::Fact::Known(ref r) if !r.checked));
+    }
+
+    #[test]
     fn the_checked_releases_include_the_openclaw_ci_installs() {
         let channel = include_str!("../../channels/openclaw/channel.js");
         let tested = channel
@@ -1169,6 +1188,14 @@ mod tests {
             .and_then(|rest| rest.strip_suffix("';"))
             .expect("channel.js names TESTED_OPENCLAW");
         assert!(CHECKED_RELEASES.contains(&tested), "{tested}");
+    }
+
+    /// The oldest OpenClaw the app channel's plugin loads in is a checked
+    /// release too (#650).
+    #[test]
+    fn the_checked_releases_include_the_plugins_minimum_openclaw() {
+        let minimum = minimum_openclaw().expect("channel.js names MINIMUM_OPENCLAW");
+        assert!(CHECKED_RELEASES.contains(&minimum), "{minimum}");
     }
 
     #[test]

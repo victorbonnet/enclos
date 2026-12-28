@@ -66,6 +66,13 @@ pub struct Task {
     /// The agent that asked for it, as the runtime claims it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asked_by: Option<String>,
+    /// Optional structural parent in the same sandbox, independent of dependencies.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "parent_id"
+    )]
+    pub parent_id: Option<String>,
     /// Where it was asked for, when the runtime knows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversation: Option<ConversationId>,
@@ -132,6 +139,14 @@ fn name(text: &str) -> Option<String> {
     (!out.is_empty()).then_some(out)
 }
 
+// Ignore malformed optional metadata without losing the underlying task.
+fn parent_id<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Ok(serde_json::Value::deserialize(d)?
+        .as_str()
+        .filter(|s| crate::routine::valid_id(s))
+        .map(str::to_owned))
+}
+
 impl Task {
     /// The task as the bridge keeps it: its text cleaned and cut, its id
     /// checked by the routine id rule. `now` bounds `since`.
@@ -145,6 +160,9 @@ impl Task {
         }
         Ok(Task {
             title,
+            parent_id: self
+                .parent_id
+                .filter(|p| p != &self.id && crate::routine::valid_id(p)),
             asked_by: self.asked_by.as_deref().and_then(name),
             summary: self
                 .summary
@@ -265,12 +283,34 @@ mod tests {
             id: id.into(),
             title: title.into(),
             assignee: "engineer".into(),
+            parent_id: None,
             asked_by: Some("lead".into()),
             conversation: None,
             state: TaskState::Running,
             since: 100,
             summary: None,
             comments: None,
+        }
+    }
+
+    #[test]
+    fn structural_parent_is_optional_and_cannot_hide_a_malformed_task_edge() {
+        for parent in [
+            serde_json::json!("root"),
+            serde_json::json!("t_1"),
+            serde_json::json!(" "),
+            serde_json::json!(42),
+        ] {
+            let mut value = serde_json::to_value(task("t_1", "Child")).unwrap();
+            value["parent_id"] = parent.clone();
+            let kept = serde_json::from_value::<Task>(value)
+                .unwrap()
+                .cleaned(100)
+                .unwrap();
+            assert_eq!(
+                kept.parent_id.as_deref(),
+                (parent == "root").then_some("root")
+            );
         }
     }
 

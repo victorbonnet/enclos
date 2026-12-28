@@ -5,7 +5,7 @@ export const VERSION = 1;
 export const MAX_MESSAGE_BYTES = 1024 * 1024;
 const utf8 = new TextDecoder('utf-8', { fatal: true });
 const known = new Set(['hello', 'message.in', 'message.part', 'ack', 'error', 'policy.context', 'approval.result',
-  'conversation.rename', 'conversation.delete', 'held_task.resume', 'task.get', 'turn.abort', 'routine.request', 'model.request', 'question.answer', 'question.sync']);
+  'conversation.rename', 'conversation.delete', 'held_task.resume', 'task.get', 'turn.abort', 'routine.request', 'model.request', 'question.answer', 'question.sync', 'ping']);
 
 export class ProtocolError extends Error {
   constructor(code, message, of) { super(message); this.code = code; this.of = of; }

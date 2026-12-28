@@ -30,7 +30,7 @@ use std::time::Duration;
 use zeroize::Zeroizing;
 
 use super::tool::{run, run_for, scrub, stderr};
-use super::{SecretError, SecretStore};
+use super::{Barrier, SecretError, SecretStore, Unreadable};
 use crate::model::secret::{SecretRef, SecretValue, StoreName};
 
 const SECURITY: &str = "/usr/bin/security";
@@ -102,14 +102,14 @@ impl Keychain {
     /// shows or on the unlock dialog it showed (also seen in a login
     /// session, macOS 26.5.2), past [`LOCK_WAIT`] counts as locked too, and
     /// a dialog shown stays on screen.
-    fn check_unlocked(&self) -> Result<(), SecretError> {
+    fn check_unlocked(&self) -> Result<(), Unreadable> {
         let which = match &self.file {
             Some(file) => format!("keychain {}", file.display()),
             None => "default keychain".to_owned(),
         };
-        let fail = |why: String| SecretError {
+        let fail = |why: String| Unreadable {
             what: format!("the {which} cannot be read without asking: {why}"),
-            untouched: true,
+            why: Barrier::LockedAsks,
         };
         let out = run_for(
             Command::new(SECURITY)
@@ -346,7 +346,7 @@ impl SecretStore for Keychain {
             .collect()
     }
 
-    fn readable(&self) -> Result<(), SecretError> {
+    fn readable(&self) -> Result<(), Unreadable> {
         self.check_unlocked()
     }
 }
@@ -574,7 +574,7 @@ mod tests {
             "{:?}",
             asked.elapsed()
         );
-        assert!(err.untouched);
+        assert_eq!(err.why, Barrier::LockedAsks);
         assert!(err.what.contains("locked"), "{}", err.what);
         security(&["unlock-keychain", "-p", "test", file]);
         store.readable().unwrap();

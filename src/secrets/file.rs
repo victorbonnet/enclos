@@ -19,7 +19,7 @@ use rustix::process::geteuid;
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
-use super::{SecretError, SecretStore};
+use super::{Barrier, SecretError, SecretStore, Unreadable};
 use crate::model::secret::{SecretRef, SecretValue, StoreName};
 
 const MODE: u32 = 0o600;
@@ -209,8 +209,11 @@ impl SecretStore for FileStore {
     }
 
     /// A file of a mode it would refuse is found before a service starts.
-    fn readable(&self) -> Result<(), SecretError> {
-        self.load().map(|_| ())
+    fn readable(&self) -> Result<(), Unreadable> {
+        self.load().map(|_| ()).map_err(|e| Unreadable {
+            what: e.what,
+            why: Barrier::Locked,
+        })
     }
 }
 
@@ -289,7 +292,7 @@ mod tests {
                 store.get(&secret()).map(|_| ()).unwrap_err(),
                 store.set(&secret(), &v("b")).unwrap_err(),
                 store.remove(&secret()).map(|_| ()).unwrap_err(),
-                store.readable().unwrap_err(),
+                store.readable().unwrap_err().into(),
             ];
             for err in tries {
                 assert!(err.untouched, "{err}");

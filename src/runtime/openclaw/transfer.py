@@ -26,8 +26,18 @@ import uuid
 FORMAT = 'openclaw-data-v1'
 MINIMUM_OPENCLAW = '2026.11.5'
 MAX_BYTES = 32 * 1024**3
+# How many files and folders an export may hold, held by export and import alike.
+MAX_ENTRIES = 1_000_000
 REBUILDABLE = {'node_modules', '__pycache__', '.venv', 'venv'}
 HOME_SKIP = {'.openclaw', '.openclaw.update-captures', '.cache', '.npm', '.bun', '.rustup', '.profile', '.bashrc', '.bash_profile', '.zshrc', 'tmp'}
+# Files a shell, git or a login runs or takes commands from as it starts, and
+# their folders. They are not agent data: export leaves them out, and import
+# drops them from an older export. In lower case, compared without case.
+STARTUP = {'.profile', '.bashrc', '.bash_profile', '.bash_login', '.bash_logout', '.bash_aliases',
+           '.zshrc', '.zshenv', '.zprofile', '.zlogin', '.zlogout', '.kshrc', '.cshrc', '.tcshrc', '.login', '.logout',
+           '.config/fish', '.config/zsh', '.config/nushell', '.gitconfig', '.config/git', '.inputrc',
+           '.pam_environment', '.xprofile', '.xsession', '.xsessionrc', '.xinitrc',
+           '.config/environment.d', '.config/systemd', '.config/autostart', '.local/share/systemd'}
 HELPERS = {'openclaw', 'enclos-openclaw-agent', 'enclos-openclaw-delete.mjs', 'enclos-openclaw-enable-telegram', 'uv', 'uvx'}
 NATIVE_SOURCE = ''
 
@@ -79,6 +89,12 @@ def regular_tree(root, home, prefix=Path(), skip=None, ancestors=frozenset(), di
         yield prefix, root
     elif not stat.S_ISSOCK(root.stat().st_mode):
         fail('unsupported special file in OpenClaw data')
+
+
+def startup(rel):
+    """Whether a path in the home is a startup file, or inside a folder of them."""
+    parts = tuple(part.lower() for part in rel.parts)
+    return any('/'.join(parts[:length]) in STARTUP for length in (1, 2, 3))
 
 
 def home_skip(rel, commands):
@@ -395,7 +411,8 @@ class LimitedOutput:
 
 
 def write_archive(data, output, limit):
-    entries = sorted(data.rglob('*'))
+    entries = sorted(data.rglob('*'))  # folders as well as files, as extract counts them
+    if len(entries) > MAX_ENTRIES: fail('agent data holds too many files and folders')
     if sum(p.stat().st_size for p in entries if p.is_file()) > limit: fail('unpacked agent data exceeds its limit')
     fd = os.open(output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
@@ -462,7 +479,7 @@ def export(home, agent, output, limit=MAX_BYTES, credential_files=None, settings
         commands = HELPERS | set(meta['agentNames'])
         for item in sorted(home.iterdir()):
             if item == output: continue
-            for rel, file in regular_tree(item, home, Path(item.name), lambda rel: home_skip(rel, commands), directories=True):
+            for rel, file in regular_tree(item, home, Path(item.name), lambda rel: startup(rel) or home_skip(rel, commands), directories=True):
                 if file is None: (data / 'home' / rel).mkdir(parents=True, exist_ok=True)
                 else: copy_consistent(file, data / 'home' / rel)
         state = home / '.enclos-app/openclaw-state' / agent / 'state.json'
@@ -481,14 +498,20 @@ def export(home, agent, output, limit=MAX_BYTES, credential_files=None, settings
 
 
 def extract(source, destination, limit=MAX_BYTES):
-    total = 0; seen = set()
+    # entries: every file and every folder the archive unpacks to, listed or not
+    total = 0; seen = set(); entries = set()
     with tarfile.open(source) as archive:
         for entry in archive:
             p = PurePosixPath(entry.name)
             if not (entry.isfile() or entry.isdir() and entry.size == 0) or not p.parts or p.is_absolute() or str(p) != entry.name or '\\' in entry.name or any(x in {'.', '..'} for x in p.parts) or entry.name in seen:
                 fail('unsafe or duplicate OpenClaw export entry')
             seen.add(entry.name); total += entry.size
+            # parents ends with '.'; slicing parents itself needs Python 3.10.
+            entries.add(entry.name); entries.update(str(parent) for parent in list(p.parents)[:-1])
             if total > limit or entry.size < 0: fail('unpacked agent data exceeds its limit')
+            if len(entries) > MAX_ENTRIES: fail('agent data holds too many files and folders')
+            # Startup files are dropped, even those HOME_SKIP also names.
+            if p.parts[0] == 'home' and len(p.parts) >= 2 and startup(PurePosixPath(*p.parts[1:])): continue
             if p.parts[0] == 'home' and (len(p.parts) < 2 and not entry.isdir() or home_skip(Path(*p.parts[1:]), HELPERS)): fail('runtime or control data in shared home archive')
             if p.parts[0] == 'agent' and (len(p.parts) < 2 and not entry.isdir() or len(p.parts) >= 2 and p.parts[1] == 'openclaw-agent.sqlite' or p.parts[-1].endswith(('-wal', '-shm', '.sock', '.pid'))): fail('live native state in agent archive')
             if p.parts[0] not in {'manifest.json', 'snapshot', 'agent', 'workspace', 'shared-skills', 'home'}: fail('unknown runtime export entry')

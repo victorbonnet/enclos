@@ -26,7 +26,7 @@ LINUX_ASSETS = {
     "aarch64": "enclos-aarch64-unknown-linux-musl.tar.gz",
 }
 RELEASES = "https://github.com/victorbonnet/enclos/releases"
-UPGRADE_GUIDE = "https://github.com/victorbonnet/enclos/blob/main/docs/release-notes/0.6.0.md#upgrading"
+UPGRADE_GUIDE = "https://github.com/victorbonnet/enclos/blob/main/docs/release-notes/0.7.0.md#upgrading"
 ISSUES_NEW = "https://github.com/victorbonnet/enclos/issues/new"
 # A Linux host the installer supports: Ubuntu 24.04's systemd.
 SYSTEMD_255 = "systemd 255 (255.4-1ubuntu8)\n+PAM +AUDIT +SELINUX\n"
@@ -96,6 +96,17 @@ elif name == "curl":
     else:
         sys.exit(95)
     Path(output).write_bytes(data)
+elif name == "gh":
+    state = value("GH", "signed-out")
+    if args[:2] == ["auth", "token"]:
+        sys.exit(1 if state == "signed-out" else 0)
+    if args[:2] != ["attestation", "verify"]:
+        sys.exit(94)
+    if "--help" in args:
+        sys.exit(1 if state == "old" else 0)
+    if state != "verified":
+        print("Error: no matching attestation", file=sys.stderr)
+        sys.exit(1)
 elif name == "tar":
     mode = args[0] if args else ""
     if "t" in mode and value("LIST_FAIL", "0") == "1":
@@ -142,7 +153,7 @@ class InstallerTests(unittest.TestCase):
         self.bin = self.root / "command stubs"
         self.bin.mkdir()
         self.log = self.root / "commands.jsonl"
-        for command in ("uname", "sysctl", "id", "sw_vers", "systemd-run", "sha256sum", "curl", "tar"):
+        for command in ("uname", "sysctl", "id", "sw_vers", "systemd-run", "sha256sum", "curl", "gh", "tar"):
             stub = self.bin / command
             stub.write_text("#!" + sys.executable + "\n" + textwrap.dedent(STUB), encoding="utf-8")
             stub.chmod(0o755)
@@ -233,15 +244,30 @@ class InstallerTests(unittest.TestCase):
         self.assertIn(message, result.stderr)
         self.assertNotIn("Installed enclos", result.stdout)
 
-    def assert_upgrade_guidance(self, result):
-        self.assertIn("Existing enclos installation detected.", result.stdout)
-        self.assertIn(
-            "Follow the upgrade steps before starting sandboxes or the app bridge:\n"
-            f"  {UPGRADE_GUIDE}\n",
-            result.stdout,
-        )
+    def assert_upgrade_guidance(self, result, prefix=None):
+        prefix = prefix or self.home / ".local"
+        self.assertIn("\nExisting enclos installation detected.\n", result.stdout)
+        # The installer has already put the new binary in place; it says so,
+        # says running services may still use the old one, and ends on the
+        # current release's upgrade steps instead of first-install steps.
+        self.assertTrue(result.stdout.endswith(
+            f"\nWarning: the installer installed or replaced the enclos binary in {prefix}/bin"
+            " while enclos services may still be running.\n"
+            "A running service, such as the app bridge or a sandbox's proxy, may keep using the"
+            " previous binary until it restarts. The installer stopped nothing and changed nothing else.\n"
+            "Follow the enclos 0.7.0 upgrade steps before starting sandboxes or the app bridge:\n"
+            f"  {UPGRADE_GUIDE}\n"
+        ), result.stdout)
+        self.assertEqual(result.stdout.count(UPGRADE_GUIDE), 1, result.stdout)
         self.assertNotIn("\nNext", result.stdout)
         self.assertNotIn("enclos init", result.stdout + result.stderr)
+
+    def assert_no_upgrade_guidance(self, result):
+        self.assertNotIn("Existing enclos", result.stdout)
+        self.assertNotIn("installed or replaced", result.stdout + result.stderr)
+        self.assertNotIn("services may still be running", result.stdout + result.stderr)
+        self.assertNotIn("Warning: the installer", result.stdout + result.stderr)
+        self.assertNotIn(UPGRADE_GUIDE, result.stdout + result.stderr)
 
     def test_installs_the_latest_release_from_a_file_or_a_pipe(self):
         for piped in (False, True):
@@ -264,13 +290,12 @@ class InstallerTests(unittest.TestCase):
                 self.assertIn("Installed enclos in " + str(self.home / ".local") + "/bin.", result.stdout)
                 self.assertIn("export PATH=", result.stdout)
                 self.assertNotIn("Another enclos", result.stdout)
-                self.assertIn(
+                # A fresh install ends on the first-install steps, exactly.
+                self.assertTrue(result.stdout.endswith(
                     "\nNext:\n  enclos init\n  enclos sandbox create lab --template assistant\n"
-                    "  enclos runtime install hermes --sandbox lab\n",
-                    result.stdout,
-                )
-                self.assertNotIn("Existing enclos", result.stdout)
-                self.assertNotIn(UPGRADE_GUIDE, result.stdout)
+                    "  enclos runtime install hermes --sandbox lab\n"
+                ), result.stdout)
+                self.assert_no_upgrade_guidance(result)
 
     def test_every_download_is_https_only_and_bounded(self):
         self.run_installer()
@@ -296,7 +321,7 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(binary.read_bytes(), fake_enclos())
         self.assertEqual(len(self.commands("curl")), 3)
         self.assertEqual(sorted(p.name for p in binary.parent.iterdir()), ["enclos", "old"])
-        self.assert_upgrade_guidance(result)
+        self.assert_upgrade_guidance(result, prefix)
         self.assertNotIn("Leftover artifacts", result.stdout)
         self.assertNotIn(ISSUES_NEW, result.stdout)
 
@@ -339,8 +364,7 @@ class InstallerTests(unittest.TestCase):
         })
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("\n  enclos init\n", result.stdout)
-        self.assertNotIn("Existing enclos", result.stdout)
-        self.assertNotIn(UPGRADE_GUIDE, result.stdout)
+        self.assert_no_upgrade_guidance(result)
 
     def test_recovery_markers_refuse_install_without_changes(self):
         for with_existing_binary in (False, True):
@@ -542,6 +566,32 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(self.commands("tar"), [])
         self.assertEqual(self.commands("enclos"), [])
 
+    def test_a_signed_in_gh_must_verify_who_built_the_archive(self):
+        result = self.run_installer(settings={"GH": "verified"})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("release workflow built this archive from v0.2.0", result.stdout)
+        args = self.commands("gh")[-1]["args"]
+        self.assertEqual(args[:2], ["attestation", "verify"])
+        for option, expected in (
+            ("--repo", "victorbonnet/enclos"),
+            ("--signer-workflow", "victorbonnet/enclos/.github/workflows/release.yml"),
+            ("--source-ref", "refs/tags/v0.2.0"),
+        ):
+            self.assertEqual(args[args.index(option) + 1], expected)
+
+    def test_an_archive_gh_cannot_verify_is_never_unpacked(self):
+        self.assert_failed(self.run_installer(settings={"GH": "refused"}), "Could not verify")
+        self.assertEqual(self.commands("tar"), [])
+        self.assertFalse(self.installed_binary().exists())
+
+    def test_without_a_usable_gh_it_says_what_was_not_checked(self):
+        for state in ("signed-out", "old"):
+            with self.subTest(gh=state):
+                result = self.run_installer(settings={"GH": state})
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("Not checked: who built this archive", result.stdout)
+                self.assertNotIn("Verified:", result.stdout)
+
     def test_shasum_binary_marks_and_a_missing_final_newline_are_accepted(self):
         digest = hashlib.sha256(self.release_archive.read_bytes()).hexdigest()
         for checksum in (digest + " *" + ASSET + "\n", digest + "  " + ASSET):
@@ -637,11 +687,14 @@ class InstallerTests(unittest.TestCase):
                 name = "x86_64" if asset == LINUX_ASSETS["x86_64"] else "arm64"
                 self.assertIn("Downloading enclos v0.2.0 for Linux on " + name, result.stdout)
                 self.assertIn("Installed enclos in " + str(self.home / ".local") + "/bin.", result.stdout)
-                self.assertIn("enclos sandbox create lab --backend bubblewrap", result.stdout)
-                self.assertIn("\n  enclos init\n  enclos doctor\n", result.stdout)
-                self.assertNotIn("Existing enclos", result.stdout)
-                self.assertNotIn(UPGRADE_GUIDE, result.stdout)
-                self.assertIn("docs/getting-started.md#linux-requirements", result.stdout)
+                # A fresh Linux install ends on the first-install steps, exactly.
+                self.assertTrue(result.stdout.endswith(
+                    "\nNext, with the bubblewrap package installed:\n  enclos init\n  enclos doctor\n"
+                    "  enclos sandbox create lab --backend bubblewrap --template assistant\n"
+                    "What Linux needs: https://github.com/victorbonnet/enclos/blob/main/docs/getting-started.md"
+                    "#linux-requirements\n"
+                ), result.stdout)
+                self.assert_no_upgrade_guidance(result)
                 self.assertNotIn("Warning", result.stderr)
                 # Linux's own tools: no macOS command is asked anything.
                 self.assertEqual([c["args"] for c in self.commands("systemd-run")], [["--version"]])

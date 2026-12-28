@@ -14,6 +14,7 @@ use super::Engine;
 use super::service::{PROXY_WAIT, Unit};
 use crate::backend::{HeldNamespace, NamespaceHolder};
 use crate::error::{Error, Result};
+use crate::file_lock::LockedFile;
 use crate::layout::LayoutError;
 use crate::model::sandbox::{BackendKind, SandboxName, SandboxRecord};
 use crate::service::ServiceLabel;
@@ -139,7 +140,7 @@ impl Engine {
     /// returned file is dropped or the process ends. Given `wait`, waits for
     /// another command that holds it; else `None` when one does. It is the
     /// innermost lock: nothing waits for the state lock while holding it.
-    pub(super) fn holder_turn(&self, name: &SandboxName, wait: bool) -> Result<Option<File>> {
+    pub(super) fn holder_turn(&self, name: &SandboxName, wait: bool) -> Result<Option<LockedFile>> {
         self.file_turn(name, "holder", wait)
     }
 
@@ -153,7 +154,7 @@ impl Engine {
     /// either is held, so it is the outermost of the three. In it, an update
     /// takes its update turn and a start or a stop asks whether one is held
     /// ([`Engine::update_turn`]), without waiting.
-    pub(super) fn lifecycle_turn(&self, name: &SandboxName) -> Result<File> {
+    pub(super) fn lifecycle_turn(&self, name: &SandboxName) -> Result<LockedFile> {
         Ok(self
             .file_turn(name, "lifecycle", true)?
             .expect("a turn waited for is taken"))
@@ -169,7 +170,7 @@ impl Engine {
     /// for it, only while it starts, never while it runs. `None` when the
     /// sandbox is not recorded: its start fails on its own, with no lock
     /// made for it.
-    pub(super) fn session_turn(&self, name: &SandboxName) -> Result<Option<File>> {
+    pub(super) fn session_turn(&self, name: &SandboxName) -> Result<Option<LockedFile>> {
         match self.state.get(name)? {
             Some(_) => self.lifecycle_turn(name).map(Some),
             None => Ok(None),
@@ -187,7 +188,7 @@ impl Engine {
     /// holds it waits for the lifecycle turn again, and for the state lock,
     /// later: nothing that holds the lifecycle turn waits for it, so the
     /// order lifecycle → update → state → holder has no cycle.
-    fn update_turn(&self, name: &SandboxName) -> Result<Option<File>> {
+    fn update_turn(&self, name: &SandboxName) -> Result<Option<LockedFile>> {
         self.file_turn(name, "update", false)
     }
 
@@ -286,7 +287,7 @@ impl Engine {
     /// there (or any command that holds it as long) keeps no stop waiting
     /// past [`CANCEL_WAIT`]; and an end seen only after that is not taken
     /// for one seen within it.
-    pub(super) fn await_cancelled_update(&self, name: &SandboxName) -> Result<Option<File>> {
+    pub(super) fn await_cancelled_update(&self, name: &SandboxName) -> Result<Option<LockedFile>> {
         #[cfg(test)]
         if let Some(error) = test_hooks::take_wait_error() {
             return Err(error);
@@ -566,9 +567,10 @@ impl Engine {
     }
 
     /// A file lock of the sandbox, `run/<name>.<which>.lock`, released when
-    /// the returned file is dropped or the process ends. Given `wait`, waits
-    /// for another command that holds it; else `None` when one does.
-    fn file_turn(&self, name: &SandboxName, which: &str, wait: bool) -> Result<Option<File>> {
+    /// the returned file is dropped, which unlocks it ([`LockedFile`]), or
+    /// the process ends. Given `wait`, waits for another command that holds
+    /// it; else `None` when one does.
+    fn file_turn(&self, name: &SandboxName, which: &str, wait: bool) -> Result<Option<LockedFile>> {
         use std::fs::{OpenOptions, TryLockError};
         let dir = self.layout.run_dir();
         let path = dir.join(format!("{name}.{which}.lock"));
@@ -577,12 +579,14 @@ impl Engine {
             source,
         };
         std::fs::create_dir_all(&dir).map_err(io)?;
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&path)
-            .map_err(io)?;
+        let file = LockedFile::new(
+            OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(&path)
+                .map_err(io)?,
+        );
         match file.try_lock() {
             Ok(()) => Ok(Some(file)),
             Err(TryLockError::WouldBlock) if wait => {
@@ -659,7 +663,7 @@ impl Engine {
     /// or by the service manager while one lives — off the first one's
     /// sockets, as `hold_proxy_lock` in `super::net` does for a proxy that
     /// holds no port.
-    pub(super) fn hold_holder_lock(&self, name: &SandboxName) -> Result<File> {
+    pub(super) fn hold_holder_lock(&self, name: &SandboxName) -> Result<LockedFile> {
         let path = self.layout.holder_lock(name.as_str());
         let io = |source| LayoutError::Io {
             path: path.clone(),
@@ -676,7 +680,7 @@ impl Engine {
             .open(&path)
             .map_err(io)?;
         match file.try_lock() {
-            Ok(()) => Ok(file),
+            Ok(()) => Ok(LockedFile::new(file)),
             Err(TryLockError::WouldBlock) => Err(Error::Holder {
                 why: format!(
                     "a namespace holder already runs for sandbox {name}: a second one would split the sandbox's sessions between two network namespaces"
@@ -693,7 +697,7 @@ impl Engine {
 /// killed or crashed, leaves the mark, and the next update, start or a
 /// `sandbox stop` sees an update that did not end, whose updater may run on.
 pub(super) struct UpdateClaim {
-    _turn: File,
+    _turn: LockedFile,
     running: std::path::PathBuf,
     /// Whether the mark stays when this is dropped ([`UpdateClaim::keep_mark`]).
     keep: bool,

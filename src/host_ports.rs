@@ -20,11 +20,20 @@ use std::time::{Duration, Instant};
 /// `HOST_PORTS` static.
 pub struct HostPorts;
 
-/// The turn, held until dropped. Closing the file, also when the test
-/// panics or its process dies, passes the turn on. Std opens it
-/// close-on-exec, so the programs a test starts never hold the turn.
+/// The turn, held until dropped, also when the test panics; its process
+/// ending passes it on too. Std opens the file close-on-exec, so a program
+/// a test starts lets go of its copy once it runs; but a child forked by
+/// another test's thread holds a copy of the descriptor until then, and
+/// `flock` holds the turn while any copy is open. So dropping the turn
+/// unlocks the file, not only closes it.
 pub struct Turn {
-    _file: File,
+    file: File,
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
 }
 
 impl HostPorts {
@@ -71,7 +80,7 @@ impl HostPorts {
             }
         };
         locked.unwrap_or_else(|e| panic!("cannot lock {}: {e}", path.display()));
-        Ok(Turn { _file: file })
+        Ok(Turn { file })
     }
 }
 

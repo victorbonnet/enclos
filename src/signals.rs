@@ -50,6 +50,13 @@ pub fn end_when_free() -> io::Result<()> {
     Ok(())
 }
 
+/// Whether this process, one that asked for [`end_when_free`], was told to
+/// end and stays only for what it holds: it starts nothing new, and ends soon
+/// what it waits for.
+pub(crate) fn ending() -> bool {
+    ENDING.into_iter().any(came)
+}
+
 /// Whether `signal` came while a [`Held`] lived, in a process that asked for
 /// [`end_when_free`]: it ends once the last of them goes.
 pub(crate) fn came(signal: i32) -> bool {

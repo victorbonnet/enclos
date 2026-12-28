@@ -28,6 +28,14 @@ const MAX_HELLO_BYTES: usize = 64 * 1024;
 /// connections locked.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long a plugin that answers `ping` may be quiet before the bridge asks,
+/// and how long it then waits before it asks again. A runtime that holds its
+/// event loop for a while, as one does under load, answers late and is kept.
+const PING_AFTER: Duration = Duration::from_secs(30);
+/// How many `ping`s in a row may go unanswered, with nothing else coming
+/// either, before the connection is ended: two and a half minutes in all.
+const PINGS_MISSED: u32 = 4;
+
 #[derive(Debug, thiserror::Error)]
 pub enum PluginError {
     #[error(
@@ -64,6 +72,11 @@ pub enum PluginError {
     Protocol(String),
     #[error("the agent's app channel sent a line over 1 MiB; the connection was ended")]
     TooLong,
+    #[error(
+        "the agent's app channel stopped answering: nothing came from it for {} s, not even an answer to {PINGS_MISSED} pings; the connection was ended, to be opened again",
+        .0.as_secs()
+    )]
+    Silent(Duration),
     #[error("the agent's app channel speaks protocol version {0}, which this bridge does not")]
     Version(u64),
 }
@@ -144,6 +157,9 @@ pub struct PluginWriter {
 pub struct PluginReader {
     lines: BufReader<UnixStream>,
     answers: PluginWriter,
+    /// How long it may be quiet before it is sent a `ping`; none for a
+    /// plugin that does not answer one.
+    ping_after: Option<Duration>,
 }
 
 /// Connects to the plugin at `socket` and opens the connection with
@@ -349,6 +365,7 @@ fn open_on(
                 Capability::AgentUsage,
                 Capability::TaskEvents,
                 Capability::Voice,
+                Capability::Ping,
             ],
             home: ConversationId::new(home).ok(),
         })
@@ -356,6 +373,7 @@ fn open_on(
     let mut reader = PluginReader {
         lines: BufReader::new(stream),
         answers: writer.try_clone()?,
+        ping_after: None,
     };
     let hello = match reader.receive_hello(deadline, wait) {
         Ok(Some(message)) => message,
@@ -376,7 +394,11 @@ fn open_on(
             hello.body
         )));
     };
-    read_wait(reader.lines.get_ref(), None)?;
+    reader.ping_when_quiet(
+        capabilities
+            .contains(&Capability::Ping)
+            .then_some(PING_AFTER),
+    )?;
     Ok((
         PluginHello {
             runtime,
@@ -640,6 +662,44 @@ impl PluginReader {
         }
     }
 
+    /// Asks the plugin whether it still runs each time it is quiet for
+    /// `after`, or never.
+    fn ping_when_quiet(&mut self, after: Option<Duration>) -> std::io::Result<()> {
+        self.ping_after = after;
+        read_wait(self.lines.get_ref(), after)
+    }
+
+    /// Reads the next line into `line`, up to `limit` bytes; one left empty
+    /// is the connection's end. While the plugin is quiet it is sent
+    /// `ping`s; any byte from it shows it runs. Only time spent waiting for
+    /// it here counts, never time the bridge took over its last message.
+    fn read_line(&mut self, line: &mut Vec<u8>, limit: usize) -> Result<(), PluginError> {
+        use std::io::ErrorKind::{TimedOut, WouldBlock};
+        let mut missed = 0;
+        loop {
+            let had = line.len();
+            let left = (limit - had) as u64;
+            // What came before an error stays in `line`.
+            let read = (&mut self.lines).take(left).read_until(b'\n', line);
+            let after = match (read, self.ping_after) {
+                (Ok(_), _) => return Ok(()),
+                (Err(e), Some(after)) if matches!(e.kind(), WouldBlock | TimedOut) => after,
+                (Err(e), _) => return Err(e.into()),
+            };
+            if line.len() > had {
+                missed = 0;
+            }
+            if missed == PINGS_MISSED {
+                // For every clone of the connection, so that what the bridge
+                // keeps for this agent goes again on the next one.
+                self.answers.shutdown();
+                return Err(PluginError::Silent(after * (missed + 1)));
+            }
+            self.answers.send(FromBridge::Ping)?;
+            missed += 1;
+        }
+    }
+
     /// The next message; `None` once the plugin closed the connection.
     ///
     /// As `docs/protocol.md` says: a line is read up to 1 MiB, and one
@@ -647,16 +707,17 @@ impl PluginReader {
     /// ([`PluginError::TooLong`]); a message this bridge cannot use is
     /// answered (`unknown_type`, `bad_message`, naming it when its id could
     /// be read) and reading goes on; a `v` it does not speak is answered
-    /// `version` and ends the connection.
+    /// `version` and ends the connection. A plugin that answers `ping` and
+    /// says nothing, not even to that, is [`PluginError::Silent`].
     pub fn receive(&mut self) -> Result<Option<Envelope<FromPlugin>>, PluginError> {
         loop {
             let mut line = Vec::new();
-            let limit = MAX_MESSAGE_BYTES as u64 + 1;
-            let read = (&mut self.lines).take(limit).read_until(b'\n', &mut line)?;
-            if read == 0 {
+            let limit = MAX_MESSAGE_BYTES + 1;
+            self.read_line(&mut line, limit)?;
+            if line.is_empty() {
                 return Ok(None);
             }
-            if !line.ends_with(b"\n") && line.len() as u64 >= limit {
+            if !line.ends_with(b"\n") && line.len() >= limit {
                 let _ = self
                     .answers
                     .error(None, ErrorCode::BadMessage, "a line over 1 MiB");
@@ -666,6 +727,8 @@ impl PluginReader {
                 return Err(PluginError::TooLong);
             }
             match decode_from_plugin(&line) {
+                // That it came is all it says.
+                Ok(message) if matches!(message.body, FromPlugin::Pong { .. }) => {}
                 Ok(message) => return Ok(Some(message)),
                 Err(DecodeError::UnknownType { id, kind }) => {
                     let why = format!("unknown type {kind}");
@@ -768,6 +831,82 @@ mod tests {
                 }
             }
         })
+    }
+
+    /// A reader that asks after `after`, and the plugin's end, whose reads
+    /// give up after 5 s.
+    fn asking(after: Option<Duration>) -> (PluginReader, UnixStream) {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        theirs
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut reader = PluginReader {
+            answers: PluginWriter::for_test(ours.try_clone().unwrap()),
+            lines: BufReader::new(ours),
+            ping_after: None,
+        };
+        reader.ping_when_quiet(after).unwrap();
+        (reader, theirs)
+    }
+
+    fn from_plugin(id: &str, body: FromPlugin) -> Vec<u8> {
+        encode_line(&Envelope::new(MessageId::new(id).unwrap(), body))
+    }
+
+    /// Connected and mute, as a runtime whose event loop is stuck: asked a
+    /// few times, then the connection ends on both sides.
+    #[test]
+    fn a_plugin_that_answers_no_ping_is_disconnected() {
+        let (mut reader, theirs) = asking(Some(Duration::from_millis(50)));
+        let err = reader.receive().unwrap_err();
+        assert!(matches!(err, PluginError::Silent(_)), "{err}");
+        let mut asked = 0;
+        for line in BufReader::new(theirs).lines() {
+            let line = line.expect("the connection was not ended");
+            let message = decode_from_bridge(line.as_bytes()).unwrap();
+            assert_eq!(message.body, FromBridge::Ping);
+            asked += 1;
+        }
+        assert_eq!(asked, PINGS_MISSED);
+    }
+
+    /// One that answers, or that is in the middle of a line, is kept however
+    /// long it says nothing else, and its answers reach nobody.
+    #[test]
+    fn a_quiet_plugin_that_answers_pings_is_kept() {
+        let (mut reader, theirs) = asking(Some(Duration::from_millis(50)));
+        let plugin = std::thread::spawn(move || {
+            let mut out = theirs.try_clone().unwrap();
+            let mut lines = BufReader::new(theirs).lines();
+            for _ in 0..3 * PINGS_MISSED {
+                let line = lines.next().unwrap().unwrap();
+                let of = decode_from_bridge(line.as_bytes()).unwrap().id;
+                out.write_all(&from_plugin("p", FromPlugin::Pong { of }))
+                    .unwrap();
+            }
+            let said = from_plugin("m", FromPlugin::Commands { commands: vec![] });
+            for piece in said.chunks(said.len() / 9) {
+                out.write_all(piece).unwrap();
+                std::thread::sleep(Duration::from_millis(60));
+            }
+        });
+        let message = reader.receive().unwrap().unwrap();
+        assert_eq!(message.id.as_str(), "m");
+        plugin.join().unwrap();
+    }
+
+    /// One that does not name `ping` is never asked, and never ended for it.
+    #[test]
+    fn a_plugin_that_names_no_ping_is_waited_for_as_before() {
+        let (mut reader, theirs) = asking(None);
+        let plugin = std::thread::spawn(move || {
+            theirs
+                .set_read_timeout(Some(Duration::from_millis(400)))
+                .unwrap();
+            assert!((&theirs).read(&mut [0]).is_err(), "it was sent something");
+        });
+        assert!(reader.receive().unwrap().is_none());
+        plugin.join().unwrap();
     }
 
     #[test]

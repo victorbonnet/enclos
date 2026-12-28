@@ -15,7 +15,8 @@ const NOT_A_FOLDER: &str = "/dev/null";
 
 /// bubblewrap's arguments for one launch, from [`read_host`]'s `host`, in the
 /// order the compiled file names (design §5): the rebuilt root and home, masks
-/// outside the home, the home's listening sockets, the compiled mounts, each staged file in `reads`
+/// outside the home, the host's listening sockets the root and home show,
+/// the compiled mounts, each staged file in `reads`
 /// read-only at its own path, the unmovable folders, the masks inside the
 /// grants, each folder made here and each the compiled file seals, read-only,
 /// then the options, whose place does not matter.
@@ -57,7 +58,9 @@ pub(super) fn arguments(
             Kind::Missing => {}
         }
     }
-    // Over what the home's mask binds back.
+    // Over what the root's and the home's masks bind back, and after the
+    // masks above, none under one of them: before the compiled mounts,
+    // none under one of them either, so no later mount undoes one.
     for socket in &host.sockets {
         push(
             &mut args,

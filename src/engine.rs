@@ -31,7 +31,7 @@ mod portable;
 mod portable_state;
 mod probe;
 mod proxy;
-mod releases;
+pub(crate) mod releases;
 mod restart;
 mod runtime;
 mod sandbox;

@@ -39,8 +39,39 @@ pub trait SecretStore {
     }
     /// Whether values can be read now without asking anyone: a locked
     /// keychain would ask to be unlocked, in a dialog nobody may see.
-    fn readable(&self) -> Result<(), SecretError> {
+    fn readable(&self) -> Result<(), Unreadable> {
         Ok(())
+    }
+}
+
+/// Why a store's values cannot be read now without asking anyone.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{what}")]
+pub struct Unreadable {
+    pub what: String,
+    pub why: Barrier,
+}
+
+/// What stands between a service and the values of a store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Barrier {
+    /// Only the user can take it away, by unlocking the store or mending its
+    /// file. Looking again asks nobody anything.
+    Locked,
+    /// As `Locked`, but looking again may show the user a dialog.
+    LockedAsks,
+    /// The store did not say: it did not answer, or not in a way enclos
+    /// reads. That may pass on its own.
+    Unknown,
+}
+
+/// Nothing was changed: the store was only looked at.
+impl From<Unreadable> for SecretError {
+    fn from(e: Unreadable) -> SecretError {
+        SecretError {
+            what: e.what,
+            untouched: true,
+        }
     }
 }
 
@@ -83,7 +114,7 @@ pub trait Stores {
     /// The store a new secret goes to.
     fn for_new(&self) -> Result<&dyn SecretStore, SecretError>;
     /// The store `name`, the one a secret's record names, if it answers.
-    fn recorded(&self, name: StoreName) -> Result<&dyn SecretStore, SecretError>;
+    fn recorded(&self, name: StoreName) -> Result<&dyn SecretStore, Unreadable>;
     /// The variables with which a service reaches `granted`, the stores
     /// holding what its policy grants.
     fn service_env(&self, granted: &[StoreName]) -> Vec<(String, String)>;
@@ -109,7 +140,7 @@ impl<T: SecretStore> Stores for T {
         Ok(self)
     }
 
-    fn recorded(&self, name: StoreName) -> Result<&dyn SecretStore, SecretError> {
+    fn recorded(&self, name: StoreName) -> Result<&dyn SecretStore, Unreadable> {
         match name == self.name() {
             true => Ok(self),
             false => Err(not_on_this_host(name)),
@@ -128,13 +159,13 @@ impl<T: SecretStore> Stores for T {
     }
 }
 
-fn not_on_this_host(name: StoreName) -> SecretError {
-    SecretError {
+fn not_on_this_host(name: StoreName) -> Unreadable {
+    Unreadable {
         what: format!(
             "it is in {}, which this host does not have, and enclos never looks for it in another store",
             name.shown()
         ),
-        untouched: true,
+        why: Barrier::Locked,
     }
 }
 
@@ -169,7 +200,7 @@ impl Stores for Picked {
         })
     }
 
-    fn recorded(&self, name: StoreName) -> Result<&dyn SecretStore, SecretError> {
+    fn recorded(&self, name: StoreName) -> Result<&dyn SecretStore, Unreadable> {
         if name == self.otherwise.name() {
             return Ok(&*self.otherwise);
         }
@@ -178,12 +209,12 @@ impl Stores for Picked {
         }
         match self.answers() {
             true => Ok(&*self.preferred),
-            false => Err(SecretError {
+            false => Err(Unreadable {
                 what: format!(
                     "it is in {}, which does not answer here, and enclos never looks for it in another store; run this where it answers",
                     name.shown()
                 ),
-                untouched: true,
+                why: Barrier::Unknown,
             }),
         }
     }
@@ -256,8 +287,11 @@ impl Stores for Unavailable {
         Err(self.error())
     }
 
-    fn recorded(&self, _: StoreName) -> Result<&dyn SecretStore, SecretError> {
-        Err(self.error())
+    fn recorded(&self, _: StoreName) -> Result<&dyn SecretStore, Unreadable> {
+        Err(Unreadable {
+            what: self.why.clone(),
+            why: Barrier::Unknown,
+        })
     }
 
     fn service_env(&self, _: &[StoreName]) -> Vec<(String, String)> {
@@ -293,6 +327,8 @@ pub struct InMemory(
     pub std::cell::Cell<bool>,
     /// The store it stands for; none, the Keychain.
     pub std::cell::Cell<Option<StoreName>>,
+    /// Locked, how many looks from now it is unlocked at; none, never.
+    pub std::cell::Cell<Option<usize>>,
 );
 
 #[cfg(test)]
@@ -333,11 +369,17 @@ impl SecretStore for InMemory {
         self.name() != StoreName::Keychain
     }
 
-    fn readable(&self) -> Result<(), SecretError> {
+    fn readable(&self) -> Result<(), Unreadable> {
+        if let Some(looks) = self.3.take() {
+            match looks {
+                0 => self.1.set(false),
+                more => self.3.set(Some(more - 1)),
+            }
+        }
         match self.1.get() {
-            true => Err(SecretError {
+            true => Err(Unreadable {
                 what: "the store in memory is locked".to_owned(),
-                untouched: true,
+                why: Barrier::Locked,
             }),
             false => Ok(()),
         }
@@ -374,7 +416,7 @@ impl<T: SecretStore> SecretStore for std::rc::Rc<T> {
         (**self).env()
     }
 
-    fn readable(&self) -> Result<(), SecretError> {
+    fn readable(&self) -> Result<(), Unreadable> {
         (**self).readable()
     }
 }
@@ -418,7 +460,7 @@ impl SecretStore for Stubbed {
         self.store.env()
     }
 
-    fn readable(&self) -> Result<(), SecretError> {
+    fn readable(&self) -> Result<(), Unreadable> {
         self.store.readable()
     }
 }
@@ -571,7 +613,7 @@ mod tests {
             .recorded(StoreName::Libsecret)
             .err()
             .expect("refused");
-        assert!(err.untouched, "{err}");
+        assert_eq!(err.why, Barrier::Unknown, "it may answer later: {err}");
         assert!(err.what.contains("the Secret Service"), "{err}");
         assert!(err.what.contains("does not answer"), "{err}");
     }
@@ -615,6 +657,7 @@ mod tests {
                 .err()
                 .expect("refused");
             assert!(err.what.contains("the Keychain"), "{err}");
+            assert_eq!(err.why, Barrier::Locked, "{err}");
         }
         let alone = InMemory::named(StoreName::File);
         assert!(alone.recorded(StoreName::File).is_ok());

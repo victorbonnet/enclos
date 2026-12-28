@@ -398,7 +398,7 @@ pub(super) struct Reconciled {
     /// That turn, which the update holds to its end, its audit entry
     /// included, and lets go after its claim: `None` when it could not be
     /// taken, and nothing was done.
-    pub turn: Option<std::fs::File>,
+    pub turn: Option<crate::file_lock::LockedFile>,
 }
 
 /// What running work the bridge's activity store reports for a sandbox
@@ -722,8 +722,11 @@ enum NotCreated {
 
 /// Exclusive per-sandbox install lock held across all phases of a runtime
 /// install to serialize overlapping installs and block concurrent removal.
+/// Unlocked when dropped, before its descriptor closes ([`LockedFile`]).
+///
+/// [`LockedFile`]: crate::file_lock::LockedFile
 struct InstallLock {
-    _file: File,
+    _file: crate::file_lock::LockedFile,
 }
 
 impl Engine {
@@ -3310,7 +3313,9 @@ impl Engine {
                 ),
             })?;
         match file.try_lock() {
-            Ok(()) => Ok(InstallLock { _file: file }),
+            Ok(()) => Ok(InstallLock {
+                _file: crate::file_lock::LockedFile::new(file),
+            }),
             Err(TryLockError::WouldBlock) => Err(Error::Session {
                 what: format!(
                     "another runtime install is already in progress for sandbox {name}; wait for it to finish before installing again"
@@ -3349,8 +3354,10 @@ impl Engine {
                 path.display()
             ),
         };
+        // Unlocked when dropped, not only closed: a child forked meanwhile
+        // would otherwise hold it for an install that starts right after.
         let file = match OpenOptions::new().read(true).write(true).open(&path) {
-            Ok(file) => file,
+            Ok(file) => crate::file_lock::LockedFile::new(file),
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
             Err(e) => return Err(cannot(e)),
         };

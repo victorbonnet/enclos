@@ -147,6 +147,138 @@ class AdapterTest(unittest.IsolatedAsyncioTestCase):
         answer = json.loads(await asyncio.wait_for(reader.readline(), 5))
         self.assertEqual(answer["type"], "hello")
 
+    async def test_a_ping_is_answered_while_a_message_is_still_being_handed_over(self):
+        from enclos import incoming
+        from test_incoming import message_in, part
+
+        given, release, received = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        delivered = []
+        data = b"x" * incoming.MAX_FILE_BYTES
+
+        async def slow(message, media=None):
+            delivered.append(message["text"])
+            if message["text"] == "hi":
+                given.set()
+                await release.wait()
+            elif media:
+                for path in media[0]:
+                    self.assertEqual(Path(path).read_bytes(), data)
+                self.assertEqual(len(media[0]), incoming.MAX_FILES)
+            else:
+                received.set()
+
+        self.adapter._on_message = slow
+        reader, writer = await self.bridge()
+        self.addCleanup(writer.close)
+        writer.write(line("hello", token=TOKEN, capabilities=["ping"]))
+        answer = json.loads(await asyncio.wait_for(reader.readline(), 5))
+        self.assertIn("ping", answer["capabilities"])
+        writer.write(line("message.in", conversation="c", person="p", text="hi"))
+        try:
+            await asyncio.wait_for(given.wait(), 5)
+            files = [{"name": f"{n}.txt", "mime": "text/plain", "size": len(data)}
+                     for n in range(incoming.MAX_FILES)]
+            writer.write(protocol.encode_line(message_in(files)))
+            async with asyncio.timeout(30):
+                for n in range(len(files)):
+                    for offset in range(0, len(data), incoming.MAX_PART_BYTES):
+                        chunk = data[offset:offset + incoming.MAX_PART_BYTES]
+                        writer.write(protocol.encode_line(part(n, offset, chunk)))
+                        await writer.drain()
+                writer.write(line("ping", id="p1"))
+                writer.write(line("message.in", conversation="other", person="p", text="after"))
+                writer.write(line("ping", id="p2"))
+                pongs = []
+                while len(pongs) < 2:
+                    said = json.loads(await reader.readline())
+                    if said["type"] == "pong":
+                        pongs.append(said["of"])
+                self.assertEqual(pongs, ["p1", "p2"])
+                self.assertEqual(delivered, ["hi"])
+        finally:
+            release.set()
+        await asyncio.wait_for(received.wait(), 15)
+        self.assertEqual(delivered, ["hi", "look", "after"])
+
+    async def test_next_message_after_a_pong_outlasts_the_first_handler(self):
+        await self.check_next_message(ping=True, gate=True)
+
+    async def test_next_message_after_an_immediate_pong(self):
+        await self.check_next_message(ping=True, gate=False)
+
+    async def test_next_message_without_a_ping(self):
+        await self.check_next_message(ping=False, gate=False)
+
+    async def check_next_message(self, *, ping, gate):
+        first, release_first, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        answering, release_pong, answered = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        second = asyncio.Event()
+        events = []
+        write = self.adapter._write
+
+        async def send(message):
+            if message["type"] != "pong":
+                return await write(message)
+            answering.set()
+            if gate:
+                await release_pong.wait()
+            sent = await write(message)
+            events.append(("pong", message["of"], sent))
+            answered.set()
+            return sent
+
+        async def handle(message, media=None):
+            if message["text"] == "first":
+                first.set()
+                await release_first.wait()
+                events.append("first")
+                finished.set()
+            else:
+                events.append(message["text"])
+                second.set()
+
+        self.adapter._write = send
+        self.adapter._on_message = handle
+        reader, writer = await self.bridge()
+        try:
+            async with asyncio.timeout(5):
+                writer.write(line("hello", token=TOKEN, capabilities=["ping"] if ping else []))
+                hello = json.loads(await reader.readline())
+                self.assertEqual("ping" in hello["capabilities"], ping)
+                writer.write(line("message.in", conversation="c", person="p", text="first"))
+                await first.wait()
+                writer.write((line("ping", id="p1") if ping else b"") +
+                             line("message.in", conversation="c", person="p", text="second"))
+                await writer.drain()
+                if ping:
+                    await answering.wait()
+                    if not gate:
+                        await answered.wait()
+                release_first.set()
+                await finished.wait()
+                if gate:
+                    self.assertEqual(events, ["first"])
+                    release_pong.set()
+                if ping:
+                    self.assertEqual((await self.frames_until(reader, "pong", []))["of"], "p1")
+                # The socket stays open and idle until delivery.
+                await second.wait()
+                expected = ["first", "second"]
+                if ping:
+                    expected.insert(1 if gate else 0, ("pong", "p1", True))
+                self.assertEqual(events, expected)
+        finally:
+            release_first.set()
+            release_pong.set()
+            writer.close()
+            await writer.wait_closed()
+
+    async def test_a_bridge_that_sends_no_ping_is_not_told_of_it(self):
+        reader, writer = await self.bridge()
+        writer.write(line("hello", token=TOKEN))
+        answer = json.loads(await asyncio.wait_for(reader.readline(), 5))
+        self.assertNotIn("ping", answer["capabilities"])
+
     async def test_saved_policy_refusals_reach_only_the_originating_agents_next_turn(self):
         other_path = os.path.join(self.dir, "app", "designer.sock")
         other = EnclosAdapter(PlatformConfig({"socket": other_path, "token": TOKEN}))

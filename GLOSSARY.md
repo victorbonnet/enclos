@@ -237,6 +237,10 @@ What the host's user does at the host's terminal to make a device a paired devic
 A message the bridge sends a paired device through its platform's push service while none of its person's devices is connected, holding a preview of what came that only that device can open.
 _Avoid_: notification (what the phone shows), alert, wake-up
 
+**Reminder**:
+A push for open items the person was already told of and has neither resolved nor dismissed.
+_Avoid_: nag, follow-up
+
 **Person**:
 Someone the bridge knows by the login their transport gives (a tailnet login with Tailscale), who talks to agents from their paired devices. The host's user is one.
 _Avoid_: user (for anyone but the host's user), member (a process's word), tenant, guest

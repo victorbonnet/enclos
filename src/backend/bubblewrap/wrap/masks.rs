@@ -93,10 +93,18 @@ fn place(real: &Path, grants: &Grants<'_>) -> Place {
 
 /// Whether `path` lies under a place the sandbox has its own of.
 fn sandbox_own(path: &Path) -> bool {
-    OWN_TMPFS
-        .iter()
-        .chain(OWN_MOUNTS)
-        .any(|own| is_within(path, Path::new(own)))
+    under_own(path, OWN_TMPFS.iter().chain(OWN_MOUNTS).copied())
+}
+
+/// Whether `path` lies under one of `places`, as written or where it really
+/// is now: the sandbox's own mount there follows the host's link, so it
+/// hides what the link leads to as well (`/tmp` -> `/private/tmp` on
+/// macOS). A place [`real_path`] cannot resolve is kept as written.
+pub(super) fn under_own<'a>(path: &Path, places: impl IntoIterator<Item = &'a str>) -> bool {
+    places
+        .into_iter()
+        .map(Path::new)
+        .any(|own| is_within(path, own) || is_within(path, &real_path(own)))
 }
 
 /// The masks of one launch, before the host says what each path is.
@@ -255,24 +263,88 @@ pub(super) fn agents_socket(
     })
 }
 
-/// Of the host's listening sockets, those the home's mask would show the
-/// sandbox, each at the path the sandbox reaches it by: under the user's
-/// home, but not inside the sandbox's own home or a workspace, which are
-/// its own, nor inside a path the home's mask leaves out already. No deny
+/// Where the compiled mounts put something of their own over the host's
+/// view, so that a mask made before them would be undone: each place
+/// `--tmpfs`, `--dev` or `--proc` hides, and each a bind of a path on itself
+/// shows on purpose, as written and where it really is, since the bind shows
+/// the same files through either name. An option that mounts nothing, or
+/// that this does not know, is passed over: at worst a mask is left that a
+/// later mount covers.
+pub(super) fn mounted(compiled: &CompiledSandbox) -> Vec<PathBuf> {
+    let mut words = compiled.bubblewrap.mounts.iter();
+    let mut found = Vec::new();
+    while let Some(option) = words.next() {
+        match option.as_str() {
+            "--tmpfs" | "--dev" | "--proc" | "--mqueue" => {
+                found.extend(words.next().map(PathBuf::from));
+            }
+            "--bind" | "--bind-try" | "--ro-bind" | "--ro-bind-try" | "--dev-bind"
+            | "--dev-bind-try" => {
+                let (Some(source), Some(at)) = (words.next(), words.next()) else {
+                    break;
+                };
+                let at = PathBuf::from(at);
+                if Path::new(source) == at {
+                    found.push(real_path(&at));
+                }
+                found.push(at);
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
+/// The host's listening sockets the sandbox would reach, each at the path
+/// it reaches it by, as [`host_sockets`] finds them.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct HostSockets {
+    /// Under the user's home, which the home's mask binds back.
+    pub(super) in_home: Vec<PathBuf>,
+    /// Anywhere else, which the root's view binds back.
+    pub(super) elsewhere: Vec<PathBuf>,
+}
+
+/// Of the host's listening sockets, those the root's and the home's masks
+/// would show the sandbox, each where it really is, at the path the sandbox
+/// reaches it by. Left out: one inside the sandbox's own home or a
+/// workspace, which are its own; one under a place the sandbox has its own
+/// of (`/run`, `/tmp`); one inside a path the home's mask leaves out or a
+/// mask after the `/` bind covers already, as written or where it really
+/// is; and one under what the compiled mounts put there ([`mounted`]), which
+/// hide it or show it on purpose, as the sandbox's proxy folder. No deny
 /// entry names them, and a read-only mount does not stop a connection.
-pub(super) fn home_sockets(
+pub(super) fn host_sockets(
     sockets: &[PathBuf],
     grants: &Grants<'_>,
-    hidden: &BTreeSet<PathBuf>,
-) -> Vec<PathBuf> {
-    sockets
+    masks: &Masks,
+    mounted: &[PathBuf],
+) -> HostSockets {
+    let covered: Vec<PathBuf> = masks
+        .elsewhere
         .iter()
-        .filter(|socket| socket.is_absolute())
-        .filter_map(|socket| match place(&real_path(socket), grants) {
-            Place::InHome(at) if !hidden.iter().any(|h| is_within(&at, h)) => Some(at),
-            _ => None,
-        })
-        .collect()
+        .flat_map(|mask| [mask.clone(), real_path(mask)])
+        .chain(mounted.iter().cloned())
+        .collect();
+    let is_covered = |at: &Path, real: &Path| {
+        covered
+            .iter()
+            .any(|c| is_within(at, c) || is_within(real, c))
+    };
+    let mut found = HostSockets::default();
+    for socket in sockets.iter().filter(|socket| socket.is_absolute()) {
+        let real = real_path(socket);
+        match place(&real, grants) {
+            Place::InHome(at)
+                if !masks.hidden.iter().any(|h| is_within(&at, h)) && !is_covered(&at, &real) =>
+            {
+                found.in_home.push(at);
+            }
+            Place::Elsewhere(at) if !is_covered(&at, &real) => found.elsewhere.push(at),
+            _ => {}
+        }
+    }
+    found
 }
 
 /// The folders bound on themselves so the sandbox cannot move them: those

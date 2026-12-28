@@ -538,6 +538,7 @@ mod tests {
                     id: "t1".into(),
                     title: "Fix the login page".into(),
                     assignee: "main".into(),
+                    parent_id: None,
                     asked_by: Some("lead".into()),
                     conversation: None,
                     state: TaskState::Running,

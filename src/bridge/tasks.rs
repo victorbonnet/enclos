@@ -350,6 +350,7 @@ mod tests {
             id: "t1".into(),
             title: "Fix\u{202E} it\nnow".into(),
             assignee: assignee.into(),
+            parent_id: None,
             asked_by: Some("lead".into()),
             conversation: None,
             state: TaskState::Running,

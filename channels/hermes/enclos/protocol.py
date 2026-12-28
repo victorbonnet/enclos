@@ -17,7 +17,7 @@ MAX_MESSAGE_BYTES = 1024 * 1024
 MAX_ID_BYTES = 128
 
 FROM_BRIDGE_TYPES = ("policy.context", "hello", "message.in", "message.part", "conversation.rename", "turn.abort", "conversation.delete", "routine.request", "model.request",
-                     "question.answer", "question.sync", "held_task.resume", "task.get", "ack", "error")
+                     "question.answer", "question.sync", "held_task.resume", "task.get", "ping", "ack", "error")
 CAPABILITIES = ("typing", "titles", "tools", "approval")
 # The longest label of a tool step: a line on a phone.
 MAX_TOOL_LABEL_CHARS = 120
@@ -681,6 +681,11 @@ def held_task_resumed(of: str) -> dict[str, Any]:
 
 def ack(of: str) -> dict[str, Any]:
     return _message("ack", of=of)
+
+
+def pong(of: str) -> dict[str, Any]:
+    """The answer to the bridge's `ping`."""
+    return _message("pong", of=of)
 
 
 def error(code: str, text: str, of: str | None = None) -> dict[str, Any]:

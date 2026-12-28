@@ -145,13 +145,7 @@ pub fn run(engine: &Engine, by: &Actor, confirm: Confirm, args: AppArgs) -> Resu
             conversation,
         } => chat(engine, by, target, conversation),
         AppVerb::Start { listen } if confirm == Confirm::DryRun => {
-            planned(engine, |there, label| {
-                let does = match there {
-                    true => "replace the bridge's service",
-                    false => "install the bridge as a service",
-                };
-                format!("{does}, {label}, listening on 127.0.0.1:{}", listen.port)
-            })
+            start_dry_run(engine, listen.port)
         }
         AppVerb::Stop if confirm == Confirm::DryRun => {
             planned(engine, |there, label| match there {
@@ -321,6 +315,30 @@ fn failed(what: String) -> Error {
 fn open_store(engine: &Engine) -> Result<Store> {
     Store::open(&engine.app_store_path())
         .map_err(|e| failed(format!("cannot open the bridge's database: {e}")))
+}
+
+/// Builds the `app start --dry-run` plan after validating the port, before
+/// querying the service manager or install label.
+fn start_dry_run_plan(port: u16, inspect: impl FnOnce() -> Result<(bool, String)>) -> Result<Plan> {
+    Engine::validate_bridge_port(port)?;
+    let (there, label) = inspect()?;
+    let does = match there {
+        true => "replace the bridge's service",
+        false => "install the bridge as a service",
+    };
+    Ok(Plan {
+        changes: vec![format!("{does}, {label}, listening on 127.0.0.1:{port}")],
+        ..Plan::default()
+    })
+}
+
+fn start_dry_run(engine: &Engine, port: u16) -> Result<u8> {
+    let plan = start_dry_run_plan(port, || {
+        let there = engine.bridge_service()? != enclos::engine::BridgeService::NotInstalled;
+        Ok((there, engine.bridge_label()?.as_str().to_owned()))
+    })?;
+    output::show_plan(&plan);
+    Ok(exit::OK)
 }
 
 /// Shows what `app start` or `app stop` would do, given whether the service
@@ -1562,5 +1580,45 @@ mod tests {
             other => panic!("not a refusal to confirm: {other:?}"),
         }
         assert!(!hold(Confirm::DryRun, "changing something", "change something").unwrap());
+    }
+
+    #[test]
+    fn app_start_dry_run_rejects_port_zero_without_producing_a_plan() {
+        let mut inspected = false;
+        let error = start_dry_run_plan(0, || {
+            inspected = true;
+            Ok((false, "enclos.test.bridge".into()))
+        })
+        .unwrap_err();
+        assert!(
+            !inspected,
+            "port validation must run before service queries"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("give --port a number from 1 to 65535"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn app_start_dry_run_plans_install_and_replace_for_valid_port() {
+        let install =
+            start_dry_run_plan(8443, || Ok((false, "enclos.test.bridge".into()))).unwrap();
+        assert_eq!(
+            install.changes,
+            vec![
+                "install the bridge as a service, enclos.test.bridge, listening on 127.0.0.1:8443"
+            ]
+        );
+        assert!(install.create.is_empty());
+
+        let replace = start_dry_run_plan(8443, || Ok((true, "enclos.test.bridge".into()))).unwrap();
+        assert_eq!(
+            replace.changes,
+            vec!["replace the bridge's service, enclos.test.bridge, listening on 127.0.0.1:8443"]
+        );
+        assert!(replace.create.is_empty());
     }
 }

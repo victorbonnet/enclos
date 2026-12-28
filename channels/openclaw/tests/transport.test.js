@@ -355,3 +355,17 @@ test('imported routes preserve native peers while binding remapped conversations
   imported.state.routes['destination-conversation'].origin.conversation = 'forged-source'; imported.save();
   assert.throws(() => new ChannelTransport(account, { onMessage: async () => {} }), /invalid enclos channel conversation route/);
 });
+
+test('a ping is answered while a message is still being delivered, and announced only to a bridge that asks', async t => {
+  const account = accountFixture(t); let release;
+  const blocked = new Promise(resolve => { release = resolve; });
+  const channel = new ChannelTransport(account, { capabilities: ['typing'], onMessage: () => blocked });
+  await channel.start(); t.after(() => channel.close()); t.after(() => release());
+  const quiet = await bridge(account.socket);
+  assert.deepEqual((await quiet.hello()).capabilities, ['typing']); await quiet.close();
+  const asks = await bridge(account.socket); t.after(() => asks.close());
+  assert.deepEqual((await asks.hello({ capabilities: ['ping'] })).capabilities, ['typing', 'ping']);
+  asks.send(message('message.in', { conversation: 'c', person: 'p', text: 'hi' }));
+  const ping = message('ping', {}); asks.send(ping);
+  assert.equal((await asks.next('pong')).of, ping.id);
+});

@@ -1,8 +1,8 @@
 # Releases
 
-See the [0.6.0 release notes](release-notes/0.6.0.md) for highlights, known gaps and upgrade guidance.
+See the [0.7.0 release notes](release-notes/0.7.0.md) for highlights, known gaps and upgrade guidance.
 
-enclos 0.5.0 introduced CLI JSON schema 2, which 0.6.0 also uses. In status output, read `dashboard_command` in place of the old `dashboard` URL field. It is null when the dashboard command is unavailable. Consumers that require schema 1 must handle version 2 before upgrading. The [0.6.0 upgrade steps](release-notes/0.6.0.md#upgrading) cover the separate state database migration.
+enclos 0.5.0 introduced CLI JSON schema 2, which 0.6.0 and 0.7.0 also use. In status output, read `dashboard_command` in place of the old `dashboard` URL field. It is null when the dashboard command is unavailable. Consumers that require schema 1 must handle version 2 before upgrading. 0.7.0 adds an `enclos` object, the version and build mark, to `status` and `doctor` output. See the [0.7.0 upgrade guidance](release-notes/0.7.0.md#upgrading) before upgrading an existing installation.
 
 A release is a GitHub Release with three archives, each with its checksum beside it:
 
@@ -37,7 +37,7 @@ The tag runs [`release.yml`](../.github/workflows/release.yml). Three of its job
 
 **notes**, once build and try have passed, with read access only: checks out the tagged commit without keeping its token, and picks `docs/release-notes/<version>.md` there with [`scripts/release-notes.sh`](../scripts/release-notes.sh), for the version build checked against the tag. A missing or empty file fails this job, so publish never runs and no release is created.
 
-**publish**, which builds nothing and checks out nothing, once build, try and notes have passed:
+**publish**, which builds nothing and checks out nothing, once build, try and notes have passed, in the `release` environment, which it names; any required reviewers must be configured separately in GitHub ([who can change what ships](#who-can-change-what-ships)):
 
 - checks that it received every archive and checksum, and each archive against its checksum;
 - records a signed [build provenance attestation](https://docs.github.com/actions/security-for-github-actions/using-artifact-attestations) for each archive;
@@ -50,6 +50,8 @@ A version with a suffix, such as `0.2.0-rc.1`, is published as a prerelease and 
 If a step fails, the release stays a draft. Rerunning the workflow replaces that draft's assets and publishes it with the notes from the tagged commit, replacing whatever notes the draft had, including any edited on GitHub; it refuses to touch a published release. GitHub allows a rerun only up to 30 days after the run first started ([re-running workflows](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs)); the run's artifacts follow the repository's retention setting, so they can expire before then or outlive it. When publish has no notes artifact, its step that downloads the notes fails before it checks, creates or edits anything, and the draft stays a draft with its notes unchecked. Within the 30 days, rerun all jobs, so the notes job picks the notes again; that rebuilds the archives too, and the draft gets the new ones. Past the 30 days, stop: change nothing (leave the draft, its assets and the tag as they are, and publish nothing by hand) and ask the owner how to proceed. A manual run of the workflow does not help, since it never publishes.
 
 A pull request that changes `release.yml` or a workflow it shares, the packaging, mark or notes script, the toolchain or the dependencies runs build, try and notes as a dry run, for the version in `Cargo.toml`, and so can a manual run of the workflow: ci-passed checks nothing and nothing is published. Its archives are the candidates for the manual end-to-end test. CI's `musl` job runs the test suite against the musl build on both architectures on every change.
+
+A dry run's archives stay unmarked, on purpose. The mark script accepts only commits already on `main`, and numbers builds there; a pull request's merge commit is not on `main` yet, so it cannot have a valid Dev build identity. The marked packaging path first runs on `main`, in a Dev build, and a failure there publishes nothing. The first Dev run on `main` to cover marked packaging was [run 51856258847](https://github.com/victorbonnet/enclos/actions/runs/51856258847), Dev build 483 on commit `46e41b5d`. Its macOS archive and attestation are kept in [`tests/fixtures/marked-macos-dev-483/`](../tests/fixtures/marked-macos-dev-483/), and a test in `src/build/archive/tests.rs` replays both, offline, through the update archive check. That shows the check accepts a real marked archive and its real attestation; enclos still does not offer updates.
 
 ## Dev builds
 
@@ -79,6 +81,17 @@ gh attestation verify enclos-aarch64-apple-darwin.tar.gz --repo victorbonnet/enc
 ```
 
 The same works for each Linux archive, and for a Dev build's.
+
+`install.sh` makes this check when the GitHub CLI is there and signed in, and holds it to `release.yml` and the release's own tag: when it fails, nothing is installed. Without the CLI it installs after the checksum alone and says that it did not check who built the archive.
+
+## Who can change what ships
+
+Every commit of `main` that passes CI ships as a Dev build, so whoever can merge to `main` can ship. The attestation shows where a build came from, not that a person read the change. [`CODEOWNERS`](../.github/CODEOWNERS) names an owner for the files that enforce isolation, hold keys or publish builds. It only asks for a review until these repository settings, which are not in git, enforce it:
+
+- the `main` ruleset requires a pull request approved by a code owner, dismisses an approval when new commits are pushed, and lets only the owner bypass it, for pull requests alone (GitHub does not let authors approve their own);
+- a tag ruleset lets only the owner create, move or delete `v*` tags;
+- the publish job runs in the `release` environment, whose required reviewers must be configured separately in GitHub Settings → Environments; naming the environment in the workflow does not itself configure reviewers;
+- releases are immutable, so a published asset cannot be replaced.
 
 The macOS binary is not signed with an Apple Developer ID or notarized. `curl` does not mark what it downloads for Gatekeeper, so the installed binary runs without a prompt; a browser download would be blocked.
 

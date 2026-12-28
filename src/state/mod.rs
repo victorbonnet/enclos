@@ -43,6 +43,18 @@ impl StateLock {
     }
 }
 
+/// Lets go by unlocking, not only by closing. A child of this process that
+/// was forked while the lock was held keeps a copy of the descriptor, and
+/// `flock` holds the lock while any copy is open: closing alone would leave
+/// the lock taken until that child runs its own program.
+impl Drop for StateLock {
+    fn drop(&mut self) {
+        if let Some(file) = self._file.take() {
+            let _ = file.unlock();
+        }
+    }
+}
+
 /// A change of the state database schema made by [`StateStore::migrate`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Migration {

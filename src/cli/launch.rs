@@ -39,21 +39,21 @@ pub fn run(engine: &Engine, by: &Actor, args: LaunchArgs) -> Result<u8> {
 }
 
 /// Whether `error` is one only the user can fix, recorded as the sandbox's
-/// failure: not when a cleanup or its record failed around it.
+/// failure: not when a cleanup or its record failed around it. A locked
+/// store enclos can look at without asking never gets here: the engine waits
+/// for it.
 fn waits_for_the_user(error: &Error) -> bool {
-    match error {
-        Error::SecretsLocked { .. } | Error::SecretsFileRefused { .. } => true,
-        Error::WithContext { error, .. } | Error::FailedAfter { error, .. } => {
-            waits_for_the_user(error)
-        }
-        _ => false,
-    }
+    matches!(
+        error.recorded_root(),
+        Error::SecretsLocked { .. } | Error::SecretsFileRefused { .. }
+    )
 }
 
-/// A service asked to restart exits non-zero, so the service manager starts
-/// it again, even when its program exits 0 (ADR 0031).
+/// A service asked to restart (ADR 0031), or that ended with nobody asking,
+/// exits non-zero even when its program exits 0, so the service manager
+/// starts it again, at its own pace. One told to end keeps its program's exit.
 fn service_exit(end: &SessionEnd) -> u8 {
-    let exit = if end.restarting && end.exit == 0 {
+    let exit = if end.exit == 0 && (end.restarting || !end.told_to_end) {
         EX_TEMPFAIL
     } else {
         end.exit
@@ -291,6 +291,7 @@ mod tests {
             sandbox: "home".into(),
             service: "gateway".into(),
             why: "the login keychain cannot be read without asking".into(),
+            watched: false,
         };
         let refused = Error::SecretsFileRefused {
             sandbox: "home".into(),
@@ -305,6 +306,12 @@ mod tests {
         assert!(!waits_for_the_user(&Error::CleanupFailed {
             error: Box::new(locked()),
             left: "sandbox home not marked failed".into(),
+        }));
+        // Not known to be locked: the service manager tries again.
+        assert!(!waits_for_the_user(&Error::SecretsUnreadable {
+            sandbox: "home".into(),
+            service: "gateway".into(),
+            why: "the bus does not answer".into(),
         }));
         assert!(!waits_for_the_user(&Error::Session {
             what: "anything else".into()
@@ -420,20 +427,25 @@ mod tests {
     }
 
     #[test]
-    fn a_service_asked_to_restart_never_exits_0() {
-        let end = |exit, restarting| SessionEnd {
+    fn a_service_exits_0_only_when_told_to_end() {
+        let end = |exit, restarting, told_to_end| SessionEnd {
             session: enclos::model::session::SessionId(1),
             exit,
             signal: None,
             left: enclos::engine::Left::Nothing,
             notes: Vec::new(),
             restarting,
+            told_to_end,
         };
-        assert_eq!(service_exit(&end(0, true)), 75);
-        assert_eq!(service_exit(&end(75, true)), 75);
-        assert_eq!(service_exit(&end(143, true)), 143);
-        assert_eq!(service_exit(&end(0, false)), 0);
-        assert_eq!(service_exit(&end(3, false)), 3);
+        assert_eq!(service_exit(&end(0, true, false)), 75);
+        assert_eq!(service_exit(&end(75, true, false)), 75);
+        assert_eq!(service_exit(&end(143, true, false)), 143);
+        // On its own.
+        assert_eq!(service_exit(&end(0, false, false)), 75);
+        assert_eq!(service_exit(&end(3, false, false)), 3);
+        // By a stop or a pause.
+        assert_eq!(service_exit(&end(0, false, true)), 0);
+        assert_eq!(service_exit(&end(143, false, true)), 143);
     }
 
     fn pieces(written: &[u8]) -> Vec<serde_json::Value> {
