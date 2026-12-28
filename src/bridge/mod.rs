@@ -4,6 +4,7 @@
 //! serves paired devices over the tailnet (`server`).
 
 pub mod groups;
+pub mod host_updates;
 pub mod keys;
 pub mod pace;
 pub mod page;

@@ -1192,6 +1192,149 @@ pub struct RuntimeRelease {
     pub checked: bool,
 }
 
+/// Inert v1 wire shapes. Kept out of both device dispatch tables until
+/// the host can support the full exchange.
+pub mod host_update_v1 {
+    use super::*;
+
+    /// Opaque wire value only. Parsing says nothing about validity on a host.
+    #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(try_from = "String")]
+    pub struct Preview(String);
+
+    impl std::fmt::Debug for Preview {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("Preview([redacted])")
+        }
+    }
+
+    impl TryFrom<String> for Preview {
+        type Error = &'static str;
+
+        fn try_from(value: String) -> Result<Self, Self::Error> {
+            if value.len() > 256 || value.trim().is_empty() || value.chars().any(char::is_control) {
+                return Err("invalid host update preview");
+            }
+            Ok(Self(value))
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "type", deny_unknown_fields)]
+    pub enum Request {
+        #[serde(rename = "host.update.preview")]
+        Preview {},
+        #[serde(rename = "host.update.confirm")]
+        Confirm { preview: Preview },
+        #[serde(rename = "host.update.status")]
+        Status { operation: MessageId },
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "type", deny_unknown_fields)]
+    pub enum Response {
+        #[serde(rename = "host.update.preview_refused")]
+        PreviewRefused {
+            of: MessageId,
+            #[serde(deserialize_with = "string_enum")]
+            reason: Refusal,
+        },
+        #[serde(rename = "host.update.state")]
+        State {
+            of: MessageId,
+            operation: MessageId,
+            #[serde(deserialize_with = "string_enum")]
+            state: State,
+        },
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum Refusal {
+        Unsupported,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum State {
+        Unknown,
+    }
+
+    // Serde also accepts object-shaped unit variants. Only strings are on the wire.
+    fn string_enum<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+        T: serde::de::DeserializeOwned,
+    {
+        use serde::de::IntoDeserializer;
+        T::deserialize(String::deserialize(deserializer)?.into_deserializer())
+    }
+
+    pub fn decode_request(bytes: &[u8]) -> Result<Envelope<Request>, DecodeError> {
+        decode_v1(bytes)
+    }
+
+    pub fn decode_response(bytes: &[u8]) -> Result<Envelope<Response>, DecodeError> {
+        decode_v1(bytes)
+    }
+
+    fn decode_v1<B: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<Envelope<B>, DecodeError> {
+        const MAX_HOST_UPDATE_MESSAGE_BYTES: usize = 4096;
+        if bytes.len() > MAX_HOST_UPDATE_MESSAGE_BYTES {
+            return Err(DecodeError::Bad {
+                id: None,
+                reason: "host update message exceeds 4096 bytes".into(),
+            });
+        }
+        // Inspect only the standard envelope fields first, matching the shared
+        // decoder's version/unknown-type behavior. The final direct parse below
+        // still rejects duplicates that a generic JSON Value would collapse.
+        let value: serde_json::Value = serde_json::from_slice(bytes)
+            .map_err(|error| DecodeError::NotJson(error.to_string()))?;
+        let object = value
+            .as_object()
+            .ok_or_else(|| DecodeError::NotJson("not an object".to_owned()))?;
+        let id = object
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        match object.get("v").and_then(serde_json::Value::as_u64) {
+            Some(1) => {}
+            Some(v) => return Err(DecodeError::Version { id, v }),
+            None => {
+                return Err(DecodeError::Bad {
+                    id,
+                    reason: "no version".to_owned(),
+                });
+            }
+        }
+        let Some(kind) = object.get("type").and_then(serde_json::Value::as_str) else {
+            return Err(DecodeError::Bad {
+                id,
+                reason: "no type".to_owned(),
+            });
+        };
+        let known = matches!(
+            kind,
+            "host.update.preview"
+                | "host.update.confirm"
+                | "host.update.status"
+                | "host.update.preview_refused"
+                | "host.update.state"
+        );
+        if !known {
+            return Err(DecodeError::UnknownType {
+                id,
+                kind: kind.to_owned(),
+            });
+        }
+        serde_json::from_slice(bytes).map_err(|error| DecodeError::Bad {
+            id,
+            reason: error.to_string(),
+        })
+    }
+}
+
 /// The body of `runtime.update.previewed`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeUpdatePreviewed {
@@ -1503,6 +1646,138 @@ pub fn decode_to_device(bytes: &[u8]) -> Result<Envelope<ToDevice>, DecodeError>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_update_v1_fixtures_stay_out_of_device_dispatch() {
+        use host_update_v1::*;
+        for fixture in [
+            r#"{"v":1,"id":"req-1","type":"host.update.preview"}"#,
+            r#"{"v":1,"id":"op-1","type":"host.update.confirm","preview":"opaque"}"#,
+            r#"{"v":1,"id":"req-2","type":"host.update.status","operation":"op-1"}"#,
+        ] {
+            let bytes = fixture.as_bytes();
+            let request = decode_request(bytes).unwrap();
+            assert_eq!(encode_line(&request), format!("{fixture}\n").as_bytes());
+            assert!(decode_response(bytes).is_err());
+            assert!(matches!(
+                decode_from_device(bytes),
+                Err(DecodeError::UnknownType { .. })
+            ));
+        }
+        for fixture in [
+            r#"{"v":1,"id":"reply-1","type":"host.update.preview_refused","of":"req-1","reason":"unsupported"}"#,
+            r#"{"v":1,"id":"reply-2","type":"host.update.state","of":"op-1","operation":"op-1","state":"unknown"}"#,
+            r#"{"v":1,"id":"reply-3","type":"host.update.state","of":"req-2","operation":"op-1","state":"unknown"}"#,
+        ] {
+            let bytes = fixture.as_bytes();
+            let response = decode_response(bytes).unwrap();
+            assert_eq!(encode_line(&response), format!("{fixture}\n").as_bytes());
+            assert!(decode_request(bytes).is_err());
+            assert!(matches!(
+                decode_to_device(bytes),
+                Err(DecodeError::UnknownType { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn host_update_v1_rejects_malformed_or_unsupported_fields() {
+        use host_update_v1::*;
+        for fixture in [
+            r#"{"v":2,"id":"r","type":"host.update.preview"}"#,
+            r#"{"v":2,"id":"r","type":"host.update.preview","track":"dev"}"#,
+            r#"{"v":1,"id":"r","type":0}"#,
+            r#"{"v":1,"id":"r","type":"host.update.preview","track":"dev"}"#,
+            r#"{"v":1,"id":"r","type":"runtime.update.preview","sandbox":"lab"}"#,
+            r#"{"v":1,"id":"r","type":"host.update.confirm"}"#,
+            r#"{"v":1,"id":"r","type":"host.update.confirm","preview":"a","preview":"b"}"#,
+            r#"{"v":1,"id":"r","type":"host.update.status","operation":""}"#,
+            r#"{"v":1,"id":"r","type":"host.update.status","operation":42}"#,
+            r#"{"v":1,"id":"r","type":"host.update.state","operation":"o","state":"unknown"}"#,
+            r#"{"v":1,"id":"r","type":"host.update.state","of":"q","operation":"o","state":"accepted"}"#,
+            r#"{"v":1,"id":"r","type":"host.update.state","of":"q","operation":"o","state":{"unknown":null}}"#,
+            r#"{"v":1,"id":"r","type":"host.update.preview_refused","of":"q","reason":{"unsupported":null}}"#,
+            r#"{"v":1,"id":"r","type":"host.update.preview_refused","of":"q","reason":"unsupported","preview":"a"}"#,
+        ] {
+            assert!(decode_request(fixture.as_bytes()).is_err(), "{fixture}");
+            assert!(decode_response(fixture.as_bytes()).is_err(), "{fixture}");
+        }
+    }
+
+    #[test]
+    fn host_update_v1_preserves_envelope_error_classification() {
+        use host_update_v1::*;
+        assert_eq!(
+            decode_request(br#"{"v":2,"id":"r","type":"host.update.preview","extra":true}"#),
+            Err(DecodeError::Version {
+                id: Some("r".into()),
+                v: 2,
+            })
+        );
+        assert_eq!(
+            decode_request(br#"{"v":1,"id":"r","type":"future.update.v2"}"#),
+            Err(DecodeError::UnknownType {
+                id: Some("r".into()),
+                kind: "future.update.v2".into(),
+            })
+        );
+        assert!(matches!(
+            decode_request(br#"{"v":1,"v":1,"id":"r","type":"host.update.preview"}"#),
+            Err(DecodeError::Bad { id: Some(id), .. }) if id == "r"
+        ));
+        assert!(
+            decode_request(br#"{"v":1,"id":"r","id":"other","type":"host.update.preview"}"#)
+                .is_err()
+        );
+        assert!(decode_request(
+            br#"{"v":1,"id":"r","type":"host.update.preview","type":"host.update.status","operation":"op"}"#
+        )
+        .is_err());
+        let oversized = format!(
+            r#"{{"v":1,"id":"r","type":"host.update.preview"}}{}"#,
+            " ".repeat(4096)
+        );
+        assert!(matches!(
+            decode_request(oversized.as_bytes()),
+            Err(DecodeError::Bad { reason, .. }) if reason.contains("4096 bytes")
+        ));
+    }
+
+    #[test]
+    fn host_update_v1_bounds_are_in_bytes() {
+        use host_update_v1::*;
+        let confirm = |preview: &str| {
+            decode_request(
+                &serde_json::to_vec(&serde_json::json!({
+                    "v":1, "id":"op", "type":"host.update.confirm", "preview":preview
+                }))
+                .unwrap(),
+            )
+        };
+        let limit = "é".repeat(128);
+        assert!(confirm(&limit).is_ok());
+        for invalid in ["", " ", "a\nb", &format!("{limit}x")] {
+            assert!(confirm(invalid).is_err());
+        }
+        for size in [MAX_ID_BYTES, MAX_ID_BYTES + 1] {
+            let operation = "a".repeat(size);
+            let status = format!(
+                r#"{{"v":1,"id":"r","type":"host.update.status","operation":"{operation}"}}"#
+            );
+            assert_eq!(
+                decode_request(status.as_bytes()).is_ok(),
+                size == MAX_ID_BYTES
+            );
+        }
+        let oversized = format!(
+            r#"{{"v":1,"id":"r","type":"host.update.preview"}}{}"#,
+            " ".repeat(4096)
+        );
+        assert!(matches!(
+            decode_request(oversized.as_bytes()),
+            Err(DecodeError::Bad { reason, .. }) if reason.contains("4096 bytes")
+        ));
+    }
 
     fn agent_text(text: &str) -> ConversationMessage {
         ConversationMessage {
