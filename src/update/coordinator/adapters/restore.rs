@@ -284,6 +284,8 @@ pub enum RestoreStep {
     /// Writing the journal's next phase.
     Record(RestorePhase),
     StopStarted(ServiceLabel),
+    /// Locking and checking before the first file is put back.
+    PrepareFiles,
     Binary,
     Database(Database),
     ChannelPlugin(ChannelPlugin),
@@ -298,6 +300,7 @@ impl fmt::Display for RestoreStep {
         match self {
             RestoreStep::Record(phase) => write!(f, "record {phase}"),
             RestoreStep::StopStarted(s) => write!(f, "stop started service {s}"),
+            RestoreStep::PrepareFiles => f.write_str("prepare file restore"),
             RestoreStep::Binary => f.write_str("restore binary"),
             RestoreStep::Database(d) => write!(f, "restore database {d}"),
             RestoreStep::ChannelPlugin(p) => write!(f, "restore channel plugin {p}"),
@@ -436,7 +439,7 @@ impl Run<'_, '_> {
         let _lock;
         if self.plan.copies_complete {
             let files = self.ports.files;
-            _lock = self.effect(|| RestoreStep::Binary, files.begin())?;
+            _lock = self.effect(|| RestoreStep::PrepareFiles, files.begin())?;
             self.effect(|| RestoreStep::Binary, files.restore_binary())?;
             for d in Database::ALL {
                 self.effect(|| RestoreStep::Database(d), files.restore_database(d))?;
