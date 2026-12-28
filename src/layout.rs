@@ -145,6 +145,14 @@ impl Layout {
         &self.data
     }
 
+    pub(crate) fn host_update_selection(&self) -> PathBuf {
+        self.data.join("host-update-selection.json")
+    }
+
+    pub(crate) fn host_update_selection_lock(&self) -> PathBuf {
+        self.data.join("host-update-selection.lock")
+    }
+
     /// What tells this install apart from the user's other ones
     /// (`ENCLOS_HOME`) where they share a name space, as in launchd labels
     /// and Keychain items: the first 8 hex digits of the SHA-256 of the data
