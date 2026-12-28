@@ -1300,6 +1300,7 @@ fn fixture_cleanup_requires_a_verified_export_receipt() {
         Success,
         FailedExport,
         MissingReceipt,
+        MissingExport,
         InvalidReceipt,
         ChangedExport,
     }
@@ -1309,6 +1310,7 @@ fn fixture_cleanup_requires_a_verified_export_receipt() {
         Success,
         FailedExport,
         MissingReceipt,
+        MissingExport,
         InvalidReceipt,
         ChangedExport,
     ] {
@@ -1330,6 +1332,7 @@ fn fixture_cleanup_requires_a_verified_export_receipt() {
             assert_eq!(fs::read(copy).unwrap(), captured);
             match case {
                 MissingReceipt => fs::remove_file(receipt).unwrap(),
+                MissingExport => fs::remove_file(copy).unwrap(),
                 InvalidReceipt => fs::write(receipt, [0; 32]).unwrap(),
                 ChangedExport => fs::write(copy, b"changed").unwrap(),
                 FailedExport => panic!("export unexpectedly succeeded"),
@@ -1344,7 +1347,7 @@ fn fixture_cleanup_requires_a_verified_export_receipt() {
                 continue;
             }
             FailedExport => AlreadyExists,
-            MissingReceipt => NotFound,
+            MissingReceipt | MissingExport => NotFound,
             InvalidReceipt | ChangedExport => InvalidData,
         };
         assert_eq!(result.unwrap_err().kind(), expected, "{case:?}");
