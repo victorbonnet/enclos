@@ -226,6 +226,26 @@ mod linux {
     }
 
     #[test]
+    fn dropping_writer_lock_releases_it_even_with_a_retained_descriptor() {
+        let (_root, layout) = install();
+        let dir = directory(Os::Linux, &layout).unwrap();
+        let path = layout.host_update_selection_lock();
+        let guard = lock(&dir, &path).unwrap();
+        // Like an inherited descriptor, the clone shares the open file description.
+        let retained = guard.try_clone().unwrap();
+        assert!(matches!(lock(&dir, &path), Err(Busy)));
+        drop(guard);
+
+        let independent = lock(&dir, &path).unwrap();
+        let inode = independent.metadata().unwrap().ino();
+        drop(independent);
+        assert_eq!(compare_and_set(&layout, INITIAL, Release), Ok(INITIAL));
+        assert_eq!(compare_and_set(&layout, INITIAL, Dev), Ok(FIRST));
+        assert_eq!(read(&layout), Ok(FIRST));
+        assert_eq!(retained.metadata().unwrap().ino(), inode);
+    }
+
+    #[test]
     fn concurrent_writers_have_one_winner() {
         let (_root, layout) = install();
         let barrier = Barrier::new(2);

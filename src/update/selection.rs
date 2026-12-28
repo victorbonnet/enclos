@@ -11,6 +11,7 @@ use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
 
 use super::coordinator::SelectedTrack;
+use crate::file_lock::LockedFile;
 use crate::layout::{Layout, Os};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -177,19 +178,20 @@ fn load(dir: &File, path: &Path) -> Result<Selection, SelectionError> {
     })
 }
 
-fn lock(dir: &File, path: &Path) -> Result<File, SelectionError> {
+fn lock(dir: &File, path: &Path) -> Result<LockedFile, SelectionError> {
     let flags = FILE_FLAGS | OFlags::RDWR | OFlags::CREATE;
     let file =
         File::from(fs::openat(dir, checked_name(dir, path)?, flags, PRIVATE).map_err(open_error)?);
     validate(&file, rustix::process::geteuid().as_raw())?;
-    file.try_lock().map_err(|error| match error {
+    let guard = LockedFile::new(file);
+    guard.try_lock().map_err(|error| match error {
         TryLockError::WouldBlock => Busy,
         TryLockError::Error(_) => Io,
     })?;
-    if file.metadata().map_err(|_| Io)?.nlink() != 1 {
+    if guard.metadata().map_err(|_| Io)?.nlink() != 1 {
         return Err(Invalid);
     }
-    Ok(file)
+    Ok(guard)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -211,13 +213,14 @@ fn change(
     before: impl Fn(Step) -> io::Result<()>,
 ) -> Result<Selection, SelectionError> {
     let dir = directory(os, layout)?;
-    let _lock = lock(&dir, &layout.host_update_selection_lock())?;
+    let guard = lock(&dir, &layout.host_update_selection_lock())?;
     let path = layout.host_update_selection();
     let current = load(&dir, &path)?;
     if current != expected {
         return Err(Busy);
     }
     if desired == current.track {
+        guard.unlock().map_err(|_| Io)?;
         return Ok(current);
     }
     let next = Selection {
@@ -270,6 +273,7 @@ fn change(
     if load(&dir, &path) != Ok(next) {
         return Err(DurabilityUnknown);
     }
+    guard.unlock().map_err(|_| DurabilityUnknown)?;
     Ok(next)
 }
 
