@@ -1,6 +1,9 @@
 //! What an update of enclos (ADR 0093, proposed) asks of this install:
-//! whether anything outside its services uses it, before one is stopped, and
-//! whether its services serve, once they were started again. Reads only.
+//! before a service is stopped, whether an open session whose recorded root
+//! process is live is run by none of its running services and, as checks of
+//! their own, whether a bridge runs in a terminal or a runtime update runs;
+//! and whether its services serve, once they were started again. Other
+//! processes are not looked for. Reads only.
 //!
 //! A service serves when it says so itself, not when its manager runs it:
 //!
@@ -65,10 +68,12 @@ fn run_by(session: &SessionRecord, pid: u32) -> Result<bool> {
 
 impl Engine {
     /// Refuses an update of enclos while something its services' stop would
-    /// not end uses this install: a bridge in a terminal, a session that no
-    /// running service of the install runs, or a runtime update. Each keeps
-    /// the old program running, which refuses the databases the new one
-    /// migrated. Only what this install recorded is looked at.
+    /// not end uses this install: a bridge in a terminal, an open session
+    /// whose recorded root process is live and that no running service of
+    /// the install runs, or a runtime update. Each keeps the old program
+    /// running, which refuses the databases the new one migrated. Sessions
+    /// and runtime updates are looked at only for the sandboxes recorded in
+    /// an existing `state.db`.
     pub fn check_before_host_update(&self) -> Result<()> {
         if let Some(said) = self.bridge_in_terminal()? {
             return Err(failed(format!("{said}: stop it with Ctrl-C there first")));
