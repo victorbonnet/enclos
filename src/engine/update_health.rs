@@ -119,7 +119,18 @@ impl Engine {
         wait: Duration,
         steady: Duration,
     ) -> Result<()> {
-        let begun = Instant::now();
+        self.services_serve_with(labels, wait, steady, Instant::now, std::thread::sleep)
+    }
+
+    pub(super) fn services_serve_with(
+        &self,
+        labels: &[ServiceLabel],
+        wait: Duration,
+        steady: Duration,
+        clock: impl Fn() -> Instant,
+        sleep: impl Fn(Duration),
+    ) -> Result<()> {
+        let begun = clock();
         let mut since: Option<(Instant, Vec<Serving>)> = None;
         // What served last, kept over a look that found one that did not.
         let mut last: Option<Vec<Serving>> = None;
@@ -129,9 +140,9 @@ impl Engine {
                 Ok(now) => {
                     let first = match since.take() {
                         Some((first, before)) if before == now => first,
-                        _ => Instant::now(),
+                        _ => clock(),
                     };
-                    if first.elapsed() >= steady {
+                    if clock().duration_since(first) >= steady {
                         return Ok(());
                     }
                     again |= last.as_ref().is_some_and(|before| *before != now);
@@ -150,10 +161,10 @@ impl Engine {
                     e.to_string()
                 }
             };
-            if begun.elapsed() >= wait + steady {
+            if clock().duration_since(begun) >= wait + steady {
                 return Err(failed(why));
             }
-            std::thread::sleep(POLL);
+            sleep(POLL);
         }
     }
 

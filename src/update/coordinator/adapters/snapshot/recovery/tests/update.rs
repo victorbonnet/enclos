@@ -11,7 +11,7 @@
 
 use super::super::super::update::{Effects, run_with};
 use super::*;
-use crate::model::audit::{AuditResult, Outcome as Entry};
+use crate::model::audit::{Actor, AuditResult, Outcome as Entry};
 use crate::update::coordinator::{Builds, NEWER};
 use crate::update::host::Outcome;
 use rusqlite::config::DbConfig;
@@ -24,6 +24,7 @@ struct Sim {
     fails: Cell<&'static str>,
     /// The step the run dies at, counted from 1; 0 for none.
     dies_at: Cell<usize>,
+    interrupt_after_install: Cell<bool>,
     steps: Cell<usize>,
     /// A sync that fails, given the point and the journal's phase.
     sync_fails: fn(Point, Option<&Phase>) -> bool,
@@ -40,6 +41,7 @@ impl Sim {
             builds: NEWER,
             fails: Cell::new(""),
             dies_at: Cell::new(0),
+            interrupt_after_install: Cell::new(false),
             steps: Cell::new(0),
             sync_fails: |_, _| false,
             changes: Cell::new(false),
@@ -254,7 +256,11 @@ impl Effects for Sim {
     fn install(&self, binary: &Path, verified: &Verified) -> Result<(), PortError> {
         self.effect("install", || {
             self.say("install");
-            install_binary(binary, verified)
+            install_binary(binary, verified)?;
+            if self.interrupt_after_install.take() {
+                panic!("synthetic interruption after replacement");
+            }
+            Ok(())
         })
     }
     fn migrate(&self, binary: &Path, layout: &Layout) -> Result<(), PortError> {
@@ -314,6 +320,447 @@ impl Effects for Sim {
             self.flush(file);
         }
         Ok(())
+    }
+}
+
+// Parse and dispatch the same command as the binary. Only the layout,
+// current executable and external effects come from this temporary host.
+fn wired(s: &Rc<Sim>, args: &[&str]) -> u8 {
+    use super::super::super::update::with_simulation;
+
+    let root = s.h._dir.path();
+    let (cli, name) = crate::parse(
+        ["enclos", "--yes", "update"]
+            .into_iter()
+            .map(std::ffi::OsString::from)
+            .chain(args.iter().map(|arg| match *arg {
+                "build" | "bundle" => root.join(arg).into_os_string(),
+                _ => std::ffi::OsString::from(arg),
+            })),
+    )
+    .unwrap();
+    assert_eq!(name, "update");
+    assert!(s.h.layout.user_home().starts_with(root));
+    assert!(s.h.exe.starts_with(root));
+    assert!(s.h.layout.data().starts_with(root));
+    assert!(s.h.layout.units_dir().starts_with(root));
+    with_simulation(s.h.exe.clone(), s.clone(), || {
+        crate::dispatch(
+            cli,
+            Some((
+                s.h.layout.clone(),
+                Actor::on_this_host("fixture".to_owned()),
+            )),
+        )
+        .unwrap()
+    })
+}
+
+const DEV: &[&str] = &[
+    "--archive",
+    "build",
+    "--provenance",
+    "bundle",
+    "--track",
+    "dev",
+    "--dev",
+];
+
+#[test]
+fn wired_fixture_is_released_even_if_dispatch_panics_before_entry() {
+    use super::super::super::update::with_simulation;
+    let s = Rc::new(Sim::new());
+    assert!(
+        catch_unwind(AssertUnwindSafe(|| {
+            with_simulation(s.h.exe.clone(), s.clone(), || panic!("before dispatch"))
+        }))
+        .is_err()
+    );
+    assert_eq!(Rc::strong_count(&s), 1);
+    assert_eq!(wired(&s, &["--recover"]), crate::error::exit::OK);
+    assert!(s.said().is_empty());
+}
+
+#[test]
+fn wired_update_installs_or_restores_after_failed_health() {
+    use crate::error::exit;
+
+    let s = Rc::new(Sim::new());
+    assert_eq!(wired(&s, DEV), exit::OK);
+    s.is_new();
+    s.is_clean();
+
+    let s = Rc::new(Sim::failing("new serves"));
+    assert_eq!(wired(&s, DEV), exit::ERROR);
+    let said = s.said();
+    assert_eq!(
+        said.iter()
+            .filter(|e| e.starts_with("serves"))
+            .collect::<Vec<_>>(),
+        ["serves new", "serves old"]
+    );
+    s.is_old();
+    s.is_clean();
+}
+
+#[test]
+fn wired_reentry_respects_the_lock_and_recovers_before_another_update() {
+    use crate::error::exit;
+
+    for recover in [true, false] {
+        let s = Rc::new(Sim::new());
+        s.interrupt_after_install.set(true);
+        let interrupted = catch_unwind(AssertUnwindSafe(|| wired(&s, DEV))).unwrap_err();
+        assert_eq!(
+            interrupted.downcast_ref::<&str>(),
+            Some(&"synthetic interruption after replacement")
+        );
+        assert_eq!(Rc::strong_count(&s), 1);
+        assert!(matches!(s.h.record().phase, Phase::Installing { .. }));
+        assert_eq!(fs::read(&s.h.exe).unwrap(), b"new");
+        s.h.effects.borrow_mut().clear();
+        s.steps.set(0);
+        let lock = WriterGuard::acquire(&s.h.root()).unwrap();
+        let args = ["--recover", "--installed", s.h.exe.to_str().unwrap()];
+        for request in [&args[..], DEV] {
+            assert_eq!(wired(&s, request), exit::ERROR);
+        }
+        assert_eq!(s.steps.get(), 0);
+        assert!(s.said().is_empty());
+        drop(lock);
+        assert_eq!(
+            wired(
+                &s,
+                &[
+                    "--recover",
+                    "--installed",
+                    s.h._dir.path().join("wrong").to_str().unwrap()
+                ]
+            ),
+            exit::ERROR
+        );
+        assert!(s.journal().is_some());
+        if recover {
+            assert_eq!(wired(&s, &args), exit::OK);
+        } else {
+            assert_eq!(wired(&s, DEV), exit::ERROR);
+        }
+        assert!(!s.said().iter().any(|e| e == "verify" || e == "install"));
+        s.is_old();
+        s.is_clean();
+    }
+}
+
+#[test]
+fn reentry_after_a_complete_snapshot_preserves_a_later_committed_state_write() {
+    use crate::error::exit;
+
+    let s = Rc::new(Sim::new());
+    let prepared = s.h.prepare().unwrap();
+    drop(prepared);
+
+    let store = state(&s.h.layout);
+    let guard = store.lock().unwrap();
+    let db = Connection::open(s.h.layout.state_db()).unwrap();
+    db.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+        .unwrap();
+    db.execute_batch("UPDATE sandboxes SET proxy_port=41009 WHERE name='work'")
+        .unwrap();
+    let before: i64 = db
+        .query_row(
+            "SELECT proxy_port FROM sandboxes WHERE name='work'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    drop(db);
+    drop(guard);
+    let path = s.h.layout.state_db();
+    let files = live_files(&path);
+    assert!(files[1].as_ref().is_some_and(|wal| !wal.is_empty()));
+
+    assert_eq!(wired(&s, &["--recover"]), exit::OK);
+    assert_eq!(live_files(&path), files);
+    s.services_are_back();
+    assert!(s.said().iter().any(|e| e == "serves old"));
+    s.is_clean();
+
+    s.h.effects.borrow_mut().clear();
+    assert_eq!(wired(&s, &["--recover"]), exit::OK);
+    assert!(s.said().is_empty());
+    s.services_are_back();
+    s.is_clean();
+    assert_eq!(live_files(&path), files);
+
+    let db = Connection::open(s.h.layout.state_db()).unwrap();
+    let after: i64 = db
+        .query_row(
+            "SELECT proxy_port FROM sandboxes WHERE name='work'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+
+    assert_eq!(before, 41009);
+    assert_eq!(after, before, "recovery must not overwrite committed state");
+}
+
+#[test]
+fn ambiguous_live_data_keeps_both_the_journal_and_the_snapshot_on_retry() {
+    for installing in [false, true] {
+        let s = Sim::new();
+        let prepared = s.h.prepare().unwrap();
+        let live = s.h.layout.state_db();
+        let saved = s.h.record().backup.join("state.db");
+        let copy = fs::read(&saved).unwrap();
+        if installing {
+            assert!(
+                install::install_with(
+                    prepared,
+                    &s.h,
+                    |_, _| Err(refuse("before replacement")),
+                    |_, _| unreachable!(),
+                    sync,
+                )
+                .is_err()
+            );
+            assert!(matches!(s.h.record().phase, Phase::Installing { .. }));
+            Connection::open(&live)
+                .unwrap()
+                .execute_batch("CREATE TABLE accepted(n)")
+                .unwrap();
+        } else {
+            drop(prepared);
+            fs::remove_file(&live).unwrap();
+        }
+        for _ in 0..2 {
+            assert!(matches!(s.run(true), Outcome::Unfinished { .. }));
+            assert!(s.journal().is_some());
+            assert_eq!(fs::read(&saved).unwrap(), copy);
+            if installing {
+                assert!(
+                    Connection::open(&live)
+                        .unwrap()
+                        .table_exists(None, "accepted")
+                        .unwrap()
+                );
+            } else {
+                assert!(!live.exists());
+            }
+        }
+    }
+}
+
+#[test]
+fn installing_before_replacement_refuses_live_logs_or_a_missing_database() {
+    for suffix in ["-wal", "-journal", ""] {
+        let s = Sim::new();
+        let prepared = s.h.prepare().unwrap();
+        assert!(
+            install::install_with(
+                prepared,
+                &s.h,
+                |_, _| Err(refuse("before replacement")),
+                |_, _| unreachable!(),
+                sync,
+            )
+            .is_err()
+        );
+        let t = s.h.record();
+        assert!(matches!(t.phase, Phase::Installing { .. }));
+        let path = s.h.layout.state_db();
+        if suffix.is_empty() {
+            fs::remove_file(&path).unwrap();
+        } else {
+            fs::write(
+                s.h.layout.data().join(format!("state.db{suffix}")),
+                b"pending",
+            )
+            .unwrap();
+        }
+        let files = live_files(&path);
+        let saved = saved_files(&s.h);
+        for _ in 0..2 {
+            let Outcome::Unfinished { why, .. } = s.run(true) else {
+                panic!("unexpected recovery with {suffix:?}");
+            };
+            assert!(why.contains("original executable still installed"), "{why}");
+            assert_eq!(identify(&s.h.exe).unwrap(), t.binary);
+            assert_eq!(live_files(&path), files);
+            assert_eq!(saved_files(&s.h), saved);
+            assert_eq!(s.h.record().phase, t.phase);
+        }
+    }
+}
+
+#[test]
+fn installing_with_another_copy_of_the_old_binary_keeps_divergent_data() {
+    let s = Sim::new();
+    let prepared = s.h.prepare().unwrap();
+    assert!(
+        install::install_with(
+            prepared,
+            &s.h,
+            |_, _| Err(refuse("before replacement")),
+            |_, _| unreachable!(),
+            sync,
+        )
+        .is_err()
+    );
+    let t = s.h.record();
+    assert!(matches!(t.phase, Phase::Installing { .. }));
+    let other = s.h.exe.with_extension("other");
+    fs::copy(&s.h.exe, &other).unwrap();
+    fs::rename(other, &s.h.exe).unwrap();
+    let live = identify(&s.h.exe).unwrap();
+    assert_eq!(live.sha256, t.binary.sha256);
+    assert_ne!(live.inode, t.binary.inode);
+    let app = s.h.layout.app_store();
+    let files = wal_database(42);
+    write_live(&app, &files);
+    for _ in 0..2 {
+        assert!(matches!(s.run(true), Outcome::Unfinished { .. }));
+        assert_eq!(live_files(&app), files);
+        assert_eq!(identify(&s.h.exe).unwrap(), live);
+        assert_eq!(s.h.record().phase, t.phase);
+        assert!(t.backup.join("state.db").exists());
+    }
+}
+
+#[test]
+fn complete_refuses_orphaned_sidecars_and_preserves_new_wal_databases() {
+    for index in 0..3 {
+        let s = Sim::new();
+        drop(s.h.prepare().unwrap());
+        let app = s.h.layout.app_store();
+        let side = &sidecars(&app)[index];
+        fs::write(side, b"orphan").unwrap();
+        let saved = s.h.record().backup.join("state.db");
+        for _ in 0..2 {
+            assert!(matches!(s.run(true), Outcome::Unfinished { .. }));
+            assert!(saved.exists());
+            assert!(s.journal().is_some());
+            assert_eq!(fs::read(side).unwrap(), b"orphan");
+        }
+        fs::remove_file(side).unwrap();
+        let files = wal_database(42);
+        write_live(&app, &files);
+        assert!(matches!(s.run(true), Outcome::Recovered { .. }));
+        assert_eq!(live_files(&app), files);
+        assert_eq!(work_row(&app), 42);
+        s.is_clean();
+    }
+}
+
+#[test]
+fn installing_retries_before_and_after_the_binary_rename() {
+    // One directory sync for each database, then the executable.
+    for boundary in 1..=4 {
+        let s = Sim::new();
+        let prepared = s.h.prepare().unwrap();
+        assert!(
+            install::install_with(
+                prepared,
+                &s.h,
+                |path, verified| {
+                    install_binary(path, verified)?;
+                    Err(refuse("lost install reply"))
+                },
+                |_, _| unreachable!(),
+                sync
+            )
+            .is_err()
+        );
+        s.migrate(&s.h.exe, &s.h.layout).unwrap();
+        let count = Cell::new(0);
+        let outcome = run(&s.h.layout, &s.h.exe, &s.h, &|file, point| {
+            if point == Point::RestoreDirectory {
+                count.set(count.get() + 1);
+                if count.get() == boundary {
+                    return Err(io::Error::other("interrupted restore"));
+                }
+            }
+            file.sync_all()
+        })
+        .unwrap();
+        assert!(matches!(outcome, RestoreOutcome::Incomplete { .. }));
+        assert_eq!(count.get(), boundary);
+        assert_eq!(
+            fs::read(&s.h.exe).unwrap(),
+            if boundary == 4 { b"old" } else { b"new" }
+        );
+        assert!(matches!(s.run(true), Outcome::Recovered { .. }));
+        s.is_old();
+        s.is_clean();
+    }
+}
+
+#[test]
+fn database_recovery_follows_the_install_phase_across_restart_failure_and_reentry() {
+    for replacing in [false, true] {
+        let s = Sim::new();
+        let prepared = s.h.prepare().unwrap();
+        if replacing {
+            // The replacement took effect but was never acknowledged.
+            assert!(
+                install::install_with(
+                    prepared,
+                    &s.h,
+                    |path, verified| {
+                        install_binary(path, verified)?;
+                        Err(refuse("lost install reply"))
+                    },
+                    |_, _| unreachable!(),
+                    sync,
+                )
+                .is_err()
+            );
+            assert!(matches!(s.h.record().phase, Phase::Installing { .. }));
+            // Simulate another command using the replacement before recovery.
+            s.migrate(&s.h.exe, &s.h.layout).unwrap();
+            assert!(s.migrated());
+        } else {
+            drop(prepared);
+            assert!(matches!(s.h.record().phase, Phase::Complete { .. }));
+        }
+
+        let saved = s.h.record().backup.join("state.db");
+        let original = fs::read(&saved).unwrap();
+        let app = s.h.layout.app_store();
+        Connection::open(&app)
+            .unwrap()
+            .execute_batch("CREATE TABLE accepted(n)")
+            .unwrap();
+        s.fails.set("start");
+        assert!(matches!(s.run(true), Outcome::Unfinished { .. }));
+        assert!(s.journal().unwrap().restoring);
+        assert_eq!(journaled_phase(&s.h), Some(RestorePhase::FilesRestored));
+        assert_eq!(fs::read(&saved).unwrap(), original);
+        assert_eq!(fs::read(&s.h.exe).unwrap(), b"old");
+        assert!(!s.migrated());
+        assert_eq!(app.exists(), !replacing);
+        s.fails.set("serves");
+        assert!(matches!(s.run(true), Outcome::RestoredUnconfirmed { .. }));
+        assert_eq!(s.journal().unwrap().phase, Phase::RolledBack);
+        assert_eq!(fs::read(&saved).unwrap(), original);
+        s.services_are_back();
+        s.mend();
+        assert!(matches!(
+            s.run(true),
+            Outcome::AlreadyEnded { done: false, .. }
+        ));
+        if replacing {
+            s.is_old();
+        } else {
+            assert!(
+                Connection::open(&app)
+                    .unwrap()
+                    .table_exists(None, "accepted")
+                    .unwrap()
+            );
+        }
+        s.is_clean();
+        assert_eq!(s.run(true), Outcome::NothingToRecover);
     }
 }
 

@@ -182,7 +182,7 @@ impl Told {
                 ..told(
                     "restored",
                     format!(
-                        "the update failed, and the enclos from before it, its databases and its services were restored: {failure}"
+                        "the update failed ({failure}). The previous enclos is in place and the services that ran before serve again."
                     ),
                     false,
                 )
@@ -192,7 +192,7 @@ impl Told {
                 ..told(
                     "recovered",
                     match recover {
-                        true => "An update that did not end was restored: the enclos from before it, its databases and its services are back.".to_owned(),
+                        true => "Recovery finished. The previous enclos is in place and the services that ran before serve again.".to_owned(),
                         false => "an earlier update did not end, and was restored first; nothing was installed. Run the command again to update".to_owned(),
                     },
                     recover,
@@ -208,7 +208,7 @@ impl Told {
                     ..told(
                         "restored_unconfirmed",
                         format!(
-                            "{first} enclos from before it and its databases are in place, but its services were not confirmed to serve. Look at the services, then run `enclos update --recover`: it checks them again, and does not restore the databases a second time"
+                            "{first} enclos from before it and its databases are in place, but its services were not confirmed to serve. Look at the services, then run `enclos update --recover`: it checks them again and leaves the databases in place"
                         ),
                         false,
                     )

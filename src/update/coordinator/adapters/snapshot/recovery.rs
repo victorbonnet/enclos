@@ -5,8 +5,12 @@
 //! As in preparation, cooperative writers must stay out until FilesRestored.
 //! Neither this lock nor an inventory proves exclusion across a process gap.
 //! Manual writers, old binaries, login restarts and host rollback remain risks.
-//! Trial writes before FilesRestored are discarded. A successful outcome
-//! leaves both journals and all copies: [`super::update`], the only caller,
+//! Through Complete, recovery preserves later database commits. At Installing,
+//! divergent data stops recovery unless the candidate is in place.
+//! Otherwise, from Installing until FilesRestored, rollback restores
+//! the saved databases and removes any absent at snapshot time.
+//! After FilesRestored, retries leave all databases alone. A successful
+//! outcome leaves both journals and all copies: [`super::update`], the only caller,
 //! records the end and removes them. A transaction already recorded as ended
 //! is refused here, so a finished update is never rolled back.
 
@@ -415,14 +419,6 @@ struct Files<'a> {
     sync: &'a SyncFile<'a>,
 }
 
-fn sidecars(path: &Path) -> [PathBuf; 3] {
-    ["-wal", "-shm", "-journal"].map(|suffix| {
-        let mut name = path.as_os_str().to_owned();
-        name.push(suffix);
-        name.into()
-    })
-}
-
 fn remove(path: &Path) -> Result<(), PortError> {
     if present(path)? {
         fs::remove_file(path).map_err(error)?;
@@ -529,12 +525,39 @@ impl RestoreFiles for Files<'_> {
                 }
             }
             let live = t.data.join(db.file_name());
-            present(&live)?;
-            for side in sidecars(&live) {
-                present(&side)?;
+            if matches!(t.phase, Phase::Complete { .. }) {
+                if !database_present(&live)? && existed {
+                    return Err(refuse(format!("{db} disappeared after its snapshot")));
+                }
+            } else {
+                present(&live)?;
+                for side in sidecars(&live) {
+                    present(&side)?;
+                }
+            }
+        }
+        // The original identity means the rename never happened. Another
+        // copy of the old program is ambiguous, including after a retry.
+        // Neither authorizes discarding divergent databases.
+        if let Phase::Installing { present } = t.phase {
+            let live = identify(&t.binary.path)?;
+            if live.sha256 == t.binary.sha256 {
+                let why = if live == t.binary {
+                    "original executable still installed"
+                } else {
+                    "cannot confirm replacement from another copy of the original executable"
+                };
+                install::check_snapshot(t, present).map_err(|e| refuse(format!("{why}: {e}")))?;
+            } else if live.sha256 != t.candidate.executable {
+                return Err(refuse("unexpected executable during installation recovery"));
             }
         }
         Ok(Some(lock))
+    }
+    fn databases_first(&self) -> bool {
+        // At Installing the journal alone cannot prove replacement. Keep
+        // the candidate visible across retries until every DB is synced.
+        matches!(self.services.transaction.phase, Phase::Installing { .. })
     }
     fn restore_binary(&self) -> Result<(), PortError> {
         let t = self.services.transaction;
@@ -547,6 +570,12 @@ impl RestoreFiles for Files<'_> {
     }
     fn restore_database(&self, db: Database) -> Result<(), PortError> {
         let t = self.services.transaction;
+        // At Complete the updater has neither installed nor migrated. Once
+        // Installing is recorded, another command may use the replacement
+        // even if its acknowledgement was lost before recording Installed.
+        if matches!(t.phase, Phase::Complete { .. }) {
+            return Ok(());
+        }
         let path = t.data.join(db.file_name());
         let index = Database::ALL
             .iter()

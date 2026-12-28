@@ -214,19 +214,47 @@ fn a_service_that_restarts_has_not_served_steadily() {
     let turn = w.engine.serve_alone(23998, "tailscale").unwrap();
     turn.ready().unwrap();
     let steady = Duration::from_millis(300);
-    let ask = || {
-        w.engine
-            .services_serve(std::slice::from_ref(&bridge), steady, steady)
+    // Keep the real bridge file and PID observations. Advance only the
+    // polling clock, independently of filesystem and scheduler latency.
+    let ask = |pids: &[u32], first_probe: Duration, expected: Duration| {
+        use std::cell::Cell;
+        use std::time::Instant;
+
+        *w.fake.pids.borrow_mut() = pids.iter().copied().collect();
+        let start = Instant::now();
+        let elapsed = Cell::new(Duration::ZERO);
+        let result = w.engine.services_serve_with(
+            std::slice::from_ref(&bridge),
+            steady,
+            steady,
+            || {
+                let at = start + elapsed.get();
+                // The first clock read starts the overall deadline.
+                if elapsed.get().is_zero() {
+                    elapsed.set(first_probe);
+                }
+                at
+            },
+            |poll| {
+                assert_eq!(poll, Duration::from_millis(200));
+                assert!(elapsed.get() < steady + steady);
+                elapsed.set(elapsed.get() + poll);
+            },
+        );
+        assert_eq!(elapsed.get(), expected);
+        assert!(w.fake.pids.borrow().is_empty());
+        result
     };
-    let begun = std::time::Instant::now();
-    ask().unwrap();
-    assert!(begun.elapsed() >= steady);
-    // Every second look finds that it does not run.
-    let mut pids = w.fake.pids.borrow_mut();
-    pids.clear();
-    pids.extend((0..64).map(|i| if i % 2 == 0 { me() } else { me() + 1 }));
-    drop(pids);
-    assert!(ask().is_err());
+    ask(&[me(); 3], NOW, Duration::from_millis(400)).unwrap();
+    // Every other probe sees a PID that doesn't own the ready file.
+    let deadline = steady + steady;
+    assert!(ask(&[me(), me() + 1, me(), me() + 1], NOW, deadline).is_err());
+    // Synthetic example of a stable service missing the same deadline:
+    // only 200 ms separate its first and last successful observations.
+    let why = ask(&[me(); 2], Duration::from_millis(400), deadline)
+        .unwrap_err()
+        .to_string();
+    assert!(why.contains("not yet for 0.3 seconds"), "{why}");
 }
 
 /// One that serves too late to be watched long enough did not start again,

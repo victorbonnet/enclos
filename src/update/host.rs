@@ -64,8 +64,9 @@ pub enum Outcome {
     Refused {
         why: String,
     },
-    /// This run's update failed. The enclos and databases from before it are
-    /// back, and the services that ran were shown to serve.
+    /// This run's update failed. The previous enclos is in place, and the
+    /// services that ran were shown to serve. Recovery preserves live
+    /// databases when installation has not begun.
     Restored {
         failure: String,
         notes: Vec<String>,
@@ -75,9 +76,8 @@ pub enum Outcome {
     Recovered {
         notes: Vec<String>,
     },
-    /// The enclos and databases from before an update are back and that is
-    /// recorded, but the services, which were started again, were not shown
-    /// to serve. What is left of the copies is kept. `notes` say why.
+    /// Recovery of the files is recorded, but the restarted services have
+    /// not been shown to serve. The remaining copies are kept. `notes` say why.
     RestoredUnconfirmed {
         /// Why this run's own update failed, when it began one.
         failure: Option<String>,

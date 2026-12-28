@@ -282,7 +282,7 @@ pub(super) fn check_services(
 
 /// The copies are checked before installation. Raw reads are safe here as
 /// this process has no transaction open (see [`Reserved`]).
-fn check_snapshot(record: &Transaction, copied: [bool; 3]) -> Result<(), PortError> {
+pub(super) fn check_snapshot(record: &Transaction, copied: [bool; 3]) -> Result<(), PortError> {
     let folder = &record.backup;
     private_directory(&open_folder(folder).map_err(refuse)?)?;
     let copy = |name: &str| -> Result<String, PortError> {
@@ -301,8 +301,8 @@ fn check_snapshot(record: &Transaction, copied: [bool; 3]) -> Result<(), PortErr
         if !copied {
             continue;
         }
-        for suffix in ["-wal", "-journal"] {
-            let side = PathBuf::from(format!("{}{suffix}", live.display()));
+        let [wal, _, journal] = sidecars(&live);
+        for side in [wal, journal] {
             if present(&side)? && fs::metadata(side).map_err(error)?.len() != 0 {
                 return Err(refuse(format!("{db} was written to after its copy")));
             }

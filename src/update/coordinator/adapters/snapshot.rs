@@ -580,10 +580,17 @@ struct Reserved {
     source: File,
 }
 
+fn sidecars(path: &Path) -> [PathBuf; 3] {
+    ["-wal", "-shm", "-journal"].map(|suffix| {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        name.into()
+    })
+}
+
 fn database_present(path: &Path) -> Result<bool, PortError> {
     let exists = present(path)?;
-    for suffix in ["-wal", "-shm", "-journal"] {
-        let side = PathBuf::from(format!("{}{suffix}", path.display()));
+    for side in sidecars(path) {
         if present(&side)? && !exists {
             return Err(refuse("database missing beside SQLite sidecar"));
         }
@@ -617,7 +624,7 @@ fn reserve(path: &Path) -> Result<Option<Reserved>, PortError> {
         return Err(refuse("SQLite checkpoint incomplete"));
     }
     db.execute_batch("BEGIN IMMEDIATE").map_err(error)?;
-    let wal = PathBuf::from(format!("{}-wal", path.display()));
+    let [wal, _, _] = sidecars(path);
     if present(&wal)? && fs::metadata(wal).map_err(error)?.len() != 0 {
         return Err(refuse("SQLite log changed during checkpoint"));
     }

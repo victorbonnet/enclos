@@ -1,5 +1,5 @@
-//! The enclos CLI: parse arguments into models, call the engine, print the
-//! result. Commands follow `enclos <noun> <verb>` (design §10).
+// The enclos CLI: parse arguments into models, call the engine, print the
+// result. Commands follow `enclos <noun> <verb>` (design §10).
 
 mod cli;
 
@@ -139,12 +139,15 @@ enum AuditVerb {
     Verify,
 }
 
+fn parse(args: impl IntoIterator<Item = std::ffi::OsString>) -> clap::error::Result<(Cli, String)> {
+    let matches = Cli::command().try_get_matches_from(args)?;
+    let name = matches.subcommand_name().unwrap_or_default().to_owned();
+    Cli::from_arg_matches(&matches).map(|cli| (cli, name))
+}
+
 fn main() -> ExitCode {
     use cli::output::Output;
-    let parsed = Cli::command().try_get_matches().and_then(|matches| {
-        let name = matches.subcommand_name().unwrap_or_default().to_owned();
-        Cli::from_arg_matches(&matches).map(|cli| (cli, name))
-    });
+    let parsed = parse(std::env::args_os());
     let (cli, name) = match parsed {
         Ok(parsed) => parsed,
         Err(err) => return usage_error(&err),
@@ -314,6 +317,14 @@ fn say(line: &str) {
 }
 
 fn run(cli: Cli) -> Result<u8> {
+    dispatch(
+        cli,
+        #[cfg(test)]
+        None,
+    )
+}
+
+fn dispatch(cli: Cli, #[cfg(test)] fixture: Option<(Layout, Actor)>) -> Result<u8> {
     let command = match cli.command {
         Command::Relay(args) => return cli::relay::run(args),
         Command::Inside(args) => return cli::inside::run(args),
@@ -323,7 +334,11 @@ fn run(cli: Cli) -> Result<u8> {
         // Opens what it needs once it holds the update's own lock.
         Command::Update(args) => {
             let confirm = Confirm::from_flags(cli.yes, cli.dry_run);
-            return cli::update::run(&Layout::from_env()?, &current_actor(), confirm, args);
+            let installed = || -> Result<_> { Ok((Layout::from_env()?, current_actor())) };
+            #[cfg(test)]
+            let installed = || fixture.map_or_else(installed, Ok);
+            let (layout, by) = installed()?;
+            return cli::update::run(&layout, &by, confirm, args);
         }
         command => command,
     };

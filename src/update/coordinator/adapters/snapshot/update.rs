@@ -46,6 +46,8 @@
 //!   entry, missing folders, a default backend) are not undone.
 
 use std::cell::Cell;
+#[cfg(test)]
+use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
@@ -87,6 +89,37 @@ pub(super) trait Effects {
     fn sync(&self, file: &File, point: Point) -> io::Result<()>;
 }
 
+// Only the library test binary can supply a simulated installed program
+// and effects. Take them once, on the thread dispatching the command.
+#[cfg(test)]
+thread_local! {
+    static SIMULATED: RefCell<Option<(PathBuf, Rc<dyn Effects>)>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn with_simulation<T>(
+    exe: PathBuf,
+    effects: Rc<dyn Effects>,
+    dispatch: impl FnOnce() -> T,
+) -> T {
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            SIMULATED.take();
+        }
+    }
+
+    assert!(SIMULATED.with_borrow(Option::is_none));
+    let _clear = Clear;
+    SIMULATED.set(Some((exe, effects)));
+    let result = dispatch();
+    assert!(
+        SIMULATED.take().is_none(),
+        "did not enter the Linux updater"
+    );
+    result
+}
+
 /// The production entry, reached through [`crate::update::host::run`].
 pub(in crate::update) fn run(layout: &Layout, by: &Actor, asked: &Asked) -> Outcome {
     let refused = |why: String| Outcome::Refused { why };
@@ -98,7 +131,15 @@ pub(in crate::update) fn run(layout: &Layout, by: &Actor, asked: &Asked) -> Outc
         Asked::Update(request) => (Some(request), None),
         Asked::Recover { installed } => (None, installed.clone()),
     };
-    let binary = match installed.map_or_else(std::env::current_exe, Ok) {
+    #[cfg(not(test))]
+    let current = std::env::current_exe;
+    #[cfg(test)]
+    let (exe, simulated) = SIMULATED
+        .take()
+        .expect("expected an isolated update fixture");
+    #[cfg(test)]
+    let current = || Ok::<_, io::Error>(exe);
+    let binary = match installed.map_or_else(current, Ok) {
         Ok(binary) => binary,
         Err(e) => return refused(format!("cannot find the installed enclos: {e}")),
     };
@@ -108,7 +149,11 @@ pub(in crate::update) fn run(layout: &Layout, by: &Actor, asked: &Asked) -> Outc
         request,
         manager: Systemd::for_user(layout.units_dir()),
     };
-    run_with(layout, &binary, host.request.is_none(), &host)
+    #[cfg(not(test))]
+    let effects: &dyn Effects = &host;
+    #[cfg(test)]
+    let effects = simulated.as_ref();
+    run_with(layout, &binary, host.request.is_none(), effects)
 }
 
 /// Keeps a Ctrl-C, a closed terminal or a TERM from ending this process
@@ -118,6 +163,10 @@ struct HeldSignals(Vec<signal_hook::SigId>);
 impl HeldSignals {
     fn new() -> io::Result<Self> {
         use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+        // A simulated command must not install process-wide handlers.
+        if cfg!(test) {
+            return Ok(HeldSignals(Vec::new()));
+        }
         // The guard first, so that a later failure undoes the earlier ones.
         let mut held = HeldSignals(Vec::new());
         for signal in [SIGINT, SIGTERM, SIGHUP] {
@@ -649,7 +698,8 @@ impl Run<'_> {
             }
             Outcome::Recovered { .. } => Entry::ok("an update that did not end was restored"),
             Outcome::RestoredUnconfirmed { failure, .. } => {
-                const WHAT: &str = "enclos and its databases were restored, but its services were not shown to serve";
+                const WHAT: &str =
+                    "the previous enclos is in place, but its services were not shown to serve";
                 Entry::failed(match failure {
                     Some(failure) => format!("{failure}; {WHAT}"),
                     None => WHAT.to_owned(),
