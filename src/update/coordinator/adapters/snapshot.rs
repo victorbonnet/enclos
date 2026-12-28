@@ -40,6 +40,12 @@ mod install;
 pub use install::{Started, install_and_start};
 pub mod recovery;
 
+// Tests can make one copy fail part way.
+#[cfg(not(test))]
+use std::io::copy as copy_bytes;
+#[cfg(test)]
+use tests::copy_bytes;
+
 type Inventory = BTreeMap<String, UpdateUnit>;
 
 trait Manager {
@@ -590,7 +596,7 @@ fn copy_all(record: &Transaction, sync: &SyncFile<'_>) -> Result<[bool; 3], Port
     let exe = folder.join("enclos");
     let mut target = private_new(&exe)?;
     let (mut binary, _) = open_binary(&record.binary.path)?;
-    io::copy(&mut binary, &mut target).map_err(error)?;
+    copy_bytes(&mut binary, &mut target).map_err(error)?;
     sync(&target, Point::Copy).map_err(error)?;
     if identify(&exe)?.sha256 != record.binary.sha256
         || identify(&record.binary.path)? != record.binary
@@ -606,7 +612,7 @@ fn copy_all(record: &Transaction, sync: &SyncFile<'_>) -> Result<[bool; 3], Port
         let path = folder.join(db.file_name());
         if let Some(reservation) = &mut reserved[i] {
             let mut out = private_new(&path)?;
-            io::copy(&mut reservation.source, &mut out).map_err(error)?;
+            copy_bytes(&mut reservation.source, &mut out).map_err(error)?;
             // Close the checker before syncing. A WAL-mode open can
             // create temporary sidecars even for an integrity check.
             let check = Connection::open_with_flags(

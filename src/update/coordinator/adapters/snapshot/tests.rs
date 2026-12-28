@@ -520,6 +520,116 @@ fn corrupt_third_database_retains_incomplete_snapshot() {
     assert!(h.run().is_err());
 }
 
+const COPY_FAULT: &str = "injected copy write failure";
+
+thread_local! {
+    /// How many copies on this thread succeed before one fails. That one
+    /// disarms it, so a retry meets no fault.
+    static COPIES_LEFT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// `io::copy`, as in production, except that the copy a test picked fails
+/// after four bytes.
+pub(super) fn copy_bytes(from: &mut File, to: &mut File) -> io::Result<u64> {
+    match COPIES_LEFT.take() {
+        Some(0) => io::copy(from, &mut Failing { file: to, room: 4 }),
+        left => {
+            COPIES_LEFT.set(left.map(|n| n - 1));
+            io::copy(from, to)
+        }
+    }
+}
+
+struct Failing<'a> {
+    file: &'a mut File,
+    room: usize,
+}
+
+impl Write for Failing<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.room == 0 {
+            return Err(io::Error::other(COPY_FAULT));
+        }
+        let n = self.file.write(&bytes[..bytes.len().min(self.room)])?;
+        self.room -= n;
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
+#[test]
+fn failed_copy_keeps_the_partial_backup_and_refuses_a_retry() {
+    let healthy: &[(&str, &[u8])] = &[("enclos", b"old executable"), ("state.db", b"SQLite")];
+    let no_executable: &[(&str, &[u8])] = &[("enclos", b"old ")];
+    let no_database: &[(&str, &[u8])] = &[("enclos", b"old executable"), ("state.db", b"SQLi")];
+    // This host has two files to copy, so a fault on a third never fires.
+    for (succeed, saved) in [(0, no_executable), (1, no_database), (2, healthy)] {
+        let h = Host::new();
+        h.sandbox();
+        let before = h.units.borrow().clone();
+        COPIES_LEFT.set(Some(succeed));
+        let result = h.run();
+        let left = COPIES_LEFT.take();
+        let failed = succeed < 2;
+        assert_eq!(left, if failed { None } else { Some(0) });
+
+        let stops = [h.label("bridge"), h.label("home.proxy")];
+        assert_eq!(*h.stops.borrow(), stops);
+        assert!(h.units.borrow().is_empty());
+        let record = h.record();
+        assert_eq!(record.units, before);
+        let backup = || {
+            fs::read_dir(&record.backup)
+                .unwrap()
+                .map(|entry| {
+                    let entry = entry.unwrap();
+                    let name = entry.file_name().into_string().unwrap();
+                    (name, fs::read(entry.path()).unwrap())
+                })
+                .collect::<BTreeMap<_, _>>()
+        };
+        let kept = backup();
+        assert!(kept.keys().eq(saved.iter().map(|(name, _)| name)));
+        for (name, bytes) in saved {
+            // Only the healthy database is compared by its first bytes.
+            if failed || *name == "enclos" {
+                assert_eq!(kept[*name], *bytes, "{name}");
+            } else {
+                assert!(kept[*name].starts_with(bytes), "{name}");
+            }
+        }
+        assert_eq!(fs::read(&h.exe).unwrap(), b"old executable");
+
+        if !failed {
+            assert!(result.is_ok());
+            let present = [true, false, false];
+            assert_eq!(record.phase, Phase::Complete { present });
+            continue;
+        }
+        assert_eq!(
+            result.err().unwrap().what,
+            format!("host update preparation failed: {COPY_FAULT}")
+        );
+        assert_eq!(record.phase, Phase::Copying);
+
+        let journal = fs::read(h.root().join(JOURNAL_FILE)).unwrap();
+        let retry = prepare(
+            &h.layout,
+            &h.exe,
+            &h,
+            || panic!("a retry must be refused before verification"),
+            |file, _| file.sync_all(),
+        );
+        assert_eq!(retry.err().unwrap().what, "host update requires recovery");
+        assert_eq!(*h.stops.borrow(), stops);
+        assert!(h.starts.borrow().is_empty());
+        assert_eq!(fs::read(h.root().join(JOURNAL_FILE)).unwrap(), journal);
+        assert_eq!(backup(), kept);
+    }
+}
+
 #[test]
 fn complete_publication_follows_all_file_and_directory_syncs() {
     let trace = RefCell::new(Vec::new());
