@@ -1279,30 +1279,59 @@ pub mod host_update_v1 {
     }
 
     fn decode_v1<B: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<Envelope<B>, DecodeError> {
-        // Even escaped, these short records fit in 4 KiB. Parse directly
-        // so duplicate fields cannot collapse into a single JSON value.
-        if bytes.len() > 4096 {
-            return Err(DecodeError::TooBig);
-        }
-        // Serde can otherwise interpret a numeric tag as a variant index.
-        #[derive(Deserialize)]
-        struct Tag {
-            #[serde(rename = "type")]
-            _kind: String,
-        }
-        let invalid = |_| DecodeError::Bad {
-            id: None,
-            reason: "invalid host update message".into(),
-        };
-        serde_json::from_slice::<Tag>(bytes).map_err(invalid)?;
-        let message: Envelope<B> = serde_json::from_slice(bytes).map_err(invalid)?;
-        if message.v != 1 {
-            return Err(DecodeError::Version {
-                id: Some(message.id.to_string()),
-                v: message.v.into(),
+        const MAX_HOST_UPDATE_MESSAGE_BYTES: usize = 4096;
+        if bytes.len() > MAX_HOST_UPDATE_MESSAGE_BYTES {
+            return Err(DecodeError::Bad {
+                id: None,
+                reason: "host update message exceeds 4096 bytes".into(),
             });
         }
-        Ok(message)
+        // Inspect only the standard envelope fields first, matching the shared
+        // decoder's version/unknown-type behavior. The final direct parse below
+        // still rejects duplicates that a generic JSON Value would collapse.
+        let value: serde_json::Value = serde_json::from_slice(bytes)
+            .map_err(|error| DecodeError::NotJson(error.to_string()))?;
+        let object = value
+            .as_object()
+            .ok_or_else(|| DecodeError::NotJson("not an object".to_owned()))?;
+        let id = object
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        match object.get("v").and_then(serde_json::Value::as_u64) {
+            Some(1) => {}
+            Some(v) => return Err(DecodeError::Version { id, v }),
+            None => {
+                return Err(DecodeError::Bad {
+                    id,
+                    reason: "no version".to_owned(),
+                });
+            }
+        }
+        let Some(kind) = object.get("type").and_then(serde_json::Value::as_str) else {
+            return Err(DecodeError::Bad {
+                id,
+                reason: "no type".to_owned(),
+            });
+        };
+        let known = match kind {
+            "host.update.preview"
+            | "host.update.confirm"
+            | "host.update.status"
+            | "host.update.preview_refused"
+            | "host.update.state" => true,
+            _ => false,
+        };
+        if !known {
+            return Err(DecodeError::UnknownType {
+                id,
+                kind: kind.to_owned(),
+            });
+        }
+        serde_json::from_slice(bytes).map_err(|error| DecodeError::Bad {
+            id,
+            reason: error.to_string(),
+        })
     }
 }
 
@@ -1656,6 +1685,7 @@ mod tests {
         use host_update_v1::*;
         for fixture in [
             r#"{"v":2,"id":"r","type":"host.update.preview"}"#,
+            r#"{"v":2,"id":"r","type":"host.update.preview","track":"dev"}"#,
             r#"{"v":1,"id":"r","type":0}"#,
             r#"{"v":1,"id":"r","type":"host.update.preview","track":"dev"}"#,
             r#"{"v":1,"id":"r","type":"runtime.update.preview","sandbox":"lab"}"#,
@@ -1672,6 +1702,45 @@ mod tests {
             assert!(decode_request(fixture.as_bytes()).is_err(), "{fixture}");
             assert!(decode_response(fixture.as_bytes()).is_err(), "{fixture}");
         }
+    }
+
+    #[test]
+    fn host_update_v1_preserves_envelope_error_classification() {
+        use host_update_v1::*;
+        assert_eq!(
+            decode_request(br#"{"v":2,"id":"r","type":"host.update.preview","extra":true}"#),
+            Err(DecodeError::Version {
+                id: Some("r".into()),
+                v: 2,
+            })
+        );
+        assert_eq!(
+            decode_request(br#"{"v":1,"id":"r","type":"future.update.v2"}"#),
+            Err(DecodeError::UnknownType {
+                id: Some("r".into()),
+                kind: "future.update.v2".into(),
+            })
+        );
+        assert!(matches!(
+            decode_request(br#"{"v":1,"v":1,"id":"r","type":"host.update.preview"}"#),
+            Err(DecodeError::Bad { id: Some(id), .. }) if id == "r"
+        ));
+        assert!(
+            decode_request(br#"{"v":1,"id":"r","id":"other","type":"host.update.preview"}"#)
+                .is_err()
+        );
+        assert!(decode_request(
+            br#"{"v":1,"id":"r","type":"host.update.preview","type":"host.update.status","operation":"op"}"#
+        )
+        .is_err());
+        let oversized = format!(
+            r#"{{"v":1,"id":"r","type":"host.update.preview"}}{}"#,
+            " ".repeat(4096)
+        );
+        assert!(matches!(
+            decode_request(oversized.as_bytes()),
+            Err(DecodeError::Bad { reason, .. }) if reason.contains("4096 bytes")
+        ));
     }
 
     #[test]
@@ -1704,10 +1773,10 @@ mod tests {
             r#"{{"v":1,"id":"r","type":"host.update.preview"}}{}"#,
             " ".repeat(4096)
         );
-        assert_eq!(
+        assert!(matches!(
             decode_request(oversized.as_bytes()),
-            Err(DecodeError::TooBig)
-        );
+            Err(DecodeError::Bad { reason, .. }) if reason.contains("4096 bytes")
+        ));
     }
 
     fn agent_text(text: &str) -> ConversationMessage {
