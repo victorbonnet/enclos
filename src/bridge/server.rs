@@ -1975,6 +1975,12 @@ impl Hub {
                             }
                             _ => None,
                         };
+                        // A routine's result names its routine: only what came
+                        // as a `notify`, the agent's own, is one. A task event
+                        // kept below as a `notify` is not.
+                        let routine = routine
+                            .filter(|_| matches!(kind, OutKind::Notify))
+                            .and_then(enclos_protocol::routine::RoutineRef::cleaned);
                         let kind = match kind {
                             OutKind::Reply => "reply",
                             OutKind::Notify => "notify",
@@ -1982,11 +1988,6 @@ impl Hub {
                             OutKind::TaskEvent if task_event.is_some() => "task_event",
                             OutKind::TaskEvent => "notify",
                         };
-                        // A routine's result names its routine: only a
-                        // `notify`, the agent's own, is one.
-                        let routine = routine
-                            .filter(|_| kind == "notify")
-                            .and_then(enclos_protocol::routine::RoutineRef::cleaned);
                         // A group this agent is a member of: its reply may end
                         // its turn, or pass, or come too late to be kept.
                         let member = agent

@@ -5962,6 +5962,70 @@ fn only_successful_plain_routine_reports_get_the_push_hint() {
     assert_eq!(ordinary["kind"], "message");
 }
 
+/// A task event whose task cannot be used is kept as its text, a `notify`. It
+/// came as a task event all the same, so a routine it names makes it no result.
+#[test]
+fn a_task_event_without_a_usable_task_is_never_a_routine_success() {
+    use enclos_protocol::task_event::{TaskEvent, TaskEventKind};
+    let dir = tempfile::tempdir().unwrap();
+    let (pusher, queue) = super::super::push::Pusher::queued();
+    let hub = Arc::into_inner(hub(dir.path(), &["main"])).unwrap();
+    let hub = Arc::new(hub.with_push(pusher, "mac".to_owned()));
+    let store = hub.store().unwrap();
+    store
+        .add_device(&pushable("alice-phone", "alice@example.com"))
+        .unwrap();
+    store
+        .conversation("c-1", "lab", "main", "alice@example.com")
+        .unwrap();
+    let (plugin, from_bridge) =
+        scripted_plugin(&dir.path().join("main.sock"), vec![Capability::TaskEvents]);
+    hub.plugin("lab/main").unwrap();
+    let blank = TaskEvent {
+        task: "t_1".into(),
+        title: " \u{200B}".into(),
+        assignee: None,
+        event: TaskEventKind::Done,
+        state: None,
+    };
+    for (kind, task_event, pushed) in [
+        (OutKind::TaskEvent, None, "message"),
+        (OutKind::TaskEvent, Some(blank), "message"),
+        // The same message, sent as the `notify` a result is.
+        (OutKind::Notify, None, "routine_success"),
+    ] {
+        plugin
+            .send(Some(FromPlugin::MessageOut {
+                spoken: false,
+                suggested_replies: vec![],
+                conversation: ConversationId::new("c-1").unwrap(),
+                text: "Report".into(),
+                kind,
+                reply_to: None,
+                attachments: vec![],
+                task_event,
+                routine: Some(enclos_protocol::routine::RoutineRef {
+                    success: Some(true),
+                    id: "job1".into(),
+                    name: None,
+                }),
+            }))
+            .unwrap();
+        let answer = from_bridge.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(answer, FromBridge::Ack { .. }), "{answer:?}");
+        let preview: serde_json::Value =
+            serde_json::from_slice(&queue.try_recv().unwrap().preview).unwrap();
+        assert_eq!(
+            (&preview["kind"], &preview["text"]),
+            (&pushed.into(), &"Report".into())
+        );
+        let kept = store.since("alice@example.com", 0).unwrap();
+        let kept = kept.last().unwrap();
+        assert_eq!((kept.kind.as_str(), &kept.task_event), ("notify", &None));
+        assert_eq!(kept.routine.is_some(), pushed == "routine_success");
+    }
+}
+
 #[test]
 fn a_refused_file_still_keeps_a_routine_success_as_ordinary() {
     let (dir, home, _inbox, _media) = folders();

@@ -1014,7 +1014,10 @@ class AdapterTest(unittest.IsolatedAsyncioTestCase):
                     (f"<{spaced}> 'Sales'", [(True, None)]),
                     # No local image left in the text: a success is still one.
                     ('https://x.y/a.png "Sales"', [(True, True)]),
-                    ("<https://x.y/a.png>", [(True, True)])]:
+                    ("<https://x.y/a.png>", [(True, True)]),
+                    # A web address's scheme is one in any case.
+                    ("HTTPS://x.y/a.png", [(True, True), (False, False), (None, None)]),
+                    ('<HTTPS://x.y/a.png> "Sales"', [(True, True)])]:
                 for success, expected in successes:
                     with self.subTest(source, success=success):
                         text = f"Report\n\n![chart]({source})\n\nEnd"
@@ -1044,7 +1047,12 @@ class AdapterTest(unittest.IsolatedAsyncioTestCase):
                     (f"![chart][q3]\n\n[q3]: {chart}", rich),
                     (f"![chart][]\n\n[chart]: {chart}", rich),
                     (f"![chart [draft]]({chart})", rich),
+                    # A bracket in code in the alt text.
+                    (f"![chart `[`][id]\n\n[id]: {chart}", rich),
+                    (f"![chart `[` [draft]]({chart})", rich),
                     # No local image: a success is still one.
+                    (f"![chart `[`][id]\n\n[id]: {web}", [(True, True)]),
+                    (f"![chart `[` [draft]]({web})", [(True, True)]),
                     (f"![chart][q3]\n\n[q3]: {web}", [(True, True)]),
                     (f"![chart][]\n\n[chart]: <{web}>", [(True, True)]),
                     (f"![chart [draft]]({web})", [(True, True)])]:

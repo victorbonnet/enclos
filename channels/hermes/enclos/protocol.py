@@ -10,6 +10,7 @@ import json
 import re
 import unicodedata
 import uuid
+from bisect import bisect_left
 from typing import Any, Callable
 
 VERSION = 1
@@ -573,7 +574,7 @@ def attachment(file: str, mime: str, name: str, size: int) -> dict[str, Any]:
 # angle brackets when it has spaces, with or without a title after it. The path
 # is group 2 between angle brackets, else group 3.
 LOCAL_IMAGE = re.compile(
-    r"!\[([^\]]*)\]\(\s*(?:<(?!https?://)([^<>\n]+)>|(?!<|https?://)([^)\s]+))"
+    r"!\[([^\]]*)\]\(\s*(?:<(?!(?i:https?://))([^<>\n]+)>|(?!<|(?i:https?://))([^)\s]+))"
     r"(?:\s+(?:\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|\((?:\\.|[^()\\])*\)))?\s*\)")
 
 
@@ -594,6 +595,11 @@ def local_images(text: str, sendable: Callable[[str], bool] = lambda path: True)
     return re.sub(r"\n{3,}", "\n\n", rest).strip(), found
 
 
+# As far as the source of each image LOCAL_IMAGE takes, read from the last `![`
+# before it: the alt text ends at the next one, so that no text is read again
+# from every `![` before it.
+_LOCAL_IMAGE_START = re.compile(
+    r"!\[(?:(?!!\[)[^\]])*\]\(\s*(?:<(?!(?i:https?://))[^<>\n]|(?!<|(?i:https?://))[^)\s])")
 # Where an image or a definition points, group 1 (2 in a definition) being there
 # for a web address only.
 _SOURCE = r"[ \t]*(?:\r?\n[ \t>]*)?<?((?i:https?://))?[^\s<>)]"
@@ -601,7 +607,10 @@ _INLINE_SOURCE = re.compile(r"\(" + _SOURCE)
 _LABEL = re.compile(r"\[((?:\\[\s\S]|[^\[\]\\]){0,999})\]")
 # `[id]: chart.png` on its own line, in a quote or a list too.
 _DEFINITION = re.compile(r"^[ \t]*(?:(?:>|[-*+]|\d+[.)])[ \t]*)*" + _LABEL.pattern + ":" + _SOURCE, re.MULTILINE)
-_BRACKET = re.compile(r"\\[\s\S]|!\[|\[|\]")
+_BRACKET = re.compile(r"\\[\s\S]|`+|!\[|\[|\]")
+_BACKTICKS = re.compile(r"`+")
+# The end of a line that a blank one follows, in a quote too.
+_PARAGRAPH_END = re.compile(r"\n[ \t>]*(?=\r?\n)")
 
 
 def _same_label(label: str) -> str:
@@ -609,17 +618,61 @@ def _same_label(label: str) -> str:
     return " ".join(label.split()).casefold()
 
 
+def _code_ends(text: str) -> Callable[[re.Match], int | None]:
+    """Where the inline code that a run of backticks opens ends: after the next
+    run as long in its paragraph, if there is one."""
+    runs: dict[int, list[int]] = {}
+    for m in _BACKTICKS.finditer(text):
+        runs.setdefault(len(m.group()), []).append(m.start())
+    paragraphs = [m.start() for m in _PARAGRAPH_END.finditer(text)]
+
+    def end(run: re.Match) -> int | None:
+        size = len(run.group())
+        starts = runs.get(size, [])
+        closing, paragraph = bisect_left(starts, run.end()), bisect_left(paragraphs, run.end())
+        if closing == len(starts) or (paragraph < len(paragraphs) and paragraphs[paragraph] < starts[closing]):
+            return None
+        return starts[closing] + size
+
+    return end
+
+
 def shows_local_image(text: str) -> bool:
     """Whether the text has a markdown image whose source is not a web address:
     one LOCAL_IMAGE finds, one with brackets in its alt text, or one by
     reference (`![alt][id]`, `![alt][]`, `![alt]`) to a definition in the text.
-    Only `local_images` says which are sent as files. In doubt, it is one."""
-    if LOCAL_IMAGE.search(text):
+    Only `local_images` says which are sent as files. In doubt, it is one.
+    It takes time in proportion to the text's length."""
+    if _LOCAL_IMAGE_START.search(text):
         return True
     local = {_same_label(m.group(1)) for m in _DEFINITION.finditer(text) if not m.group(2)}
+    if _brackets_show_local_image(text, local):
+        return True
+    if "`" not in text:
+        return False
+    # A bracket in inline code pairs with none outside it. A backtick before an
+    # image may open code that hides it, or be in another list item or table
+    # cell, which is not read here: code is also read anew from each image on.
+    code_end = _code_ends(text)
+    return (_brackets_show_local_image(text, local, code_end)
+            or _brackets_show_local_image(text, local, code_end, anew=True))
+
+
+def _brackets_show_local_image(text: str, local: set[str], code_end: Callable[[re.Match], int | None] | None = None,
+                               anew: bool = False) -> bool:
+    """`shows_local_image` by pairing the text's brackets: `local` has the
+    labels of its local definitions. With `code_end` (`_code_ends`), inline code
+    is passed over, up to the first image in it when `anew`."""
     opened: list[tuple[bool, int]] = []  # each open bracket: an image's or not, and where its text starts
-    for m in _BRACKET.finditer(text):
-        if m.group() in ("[", "!["):
+    at = 0
+    while m := _BRACKET.search(text, at):
+        at = m.end()
+        if m.group()[0] == "`":
+            end = code_end(m) if code_end else None
+            if end is not None:
+                image_at = text.find("![", at, end) if anew else -1
+                at = end if image_at < 0 else image_at
+        elif m.group() in ("[", "!["):
             opened.append((m.group() == "![", m.end()))
         elif m.group() == "]" and opened:
             image, start = opened[-1]
