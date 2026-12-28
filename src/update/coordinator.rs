@@ -13,8 +13,10 @@
 //!   bytes it checked. [`run`]'s only production caller is [`inert::check`]
 //!   (the hidden `enclos verify-update`), which runs it with ports that
 //!   refuse every effect: it verifies, and cannot apply an update. The
-//!   production journal, installer and services adapters exist in
-//!   [`adapters`], and are still reached by no caller.
+//!   production journal and services adapters exist in [`adapters`], and are
+//!   still reached by no command. The hidden `enclos update` does not go
+//!   through [`run`]: `adapters::snapshot::update` has its own transaction,
+//!   over this same verifier.
 //! - **Linux only**: macOS is refused immediately before any journal read,
 //!   verification, or host mutation.
 //! - **Scoped journal**: [`Record`] is this coordinator's own durable
@@ -105,9 +107,9 @@
 //!
 //! The selection only narrows what is taken. It does not authorize an
 //! install or authenticate a candidate, which stays the preflight's job.
-//! Only [`inert::check`], which applies nothing, supplies one, from its
-//! command line, and no selection is persisted yet; [`SelectedTrack`] says
-//! what an integration that applies updates must guarantee.
+//! [`inert::check`], which applies nothing, and `enclos update` take one
+//! from their command line, and no selection is persisted yet;
+//! [`SelectedTrack`] says what another integration must guarantee.
 //! The tests pass fixture selections, which stand for no stored state.
 //!
 //! A refused selection on a resume goes through the same recovery as any
@@ -189,10 +191,12 @@ impl Offered {
 ///
 /// A value of this type is not authority. It neither authorizes an install
 /// nor says anything about a candidate's provenance; it only lets
-/// [`ProductionVerifier`] refuse an offer on another track. Only
-/// [`inert::check`], which applies nothing, supplies one, from its command
-/// line, and no selection is persisted. A future caller that applies updates
-/// must source the current selection from host-owned authoritative state and
+/// [`ProductionVerifier`] refuse an offer on another track. No selection is
+/// persisted. [`inert::check`], which applies nothing, and `enclos update`
+/// each take one from their command line: what the person at the host's
+/// terminal says for that run, and no record of the track the host follows.
+/// A caller that applies updates for anyone else, such as the bridge, must
+/// source the current selection from host-owned authoritative state and
 /// synchronize selection changes with a fresh update's stop/install interval.
 /// Recovery must continue to follow its journaled request and conservative
 /// existing refusal path; it must not be made to depend on a fresh selection
@@ -251,9 +255,39 @@ pub struct Verified {
     source: SourceRequirements,
     digest: [u8; 32],
     executable: Box<[u8]>,
+    builds: Builds,
 }
 
+/// The two build numbers the preflight compared to refuse a downgrade.
+/// `installed` is what the running binary says of itself (see the module's
+/// anti-rollback limit).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Builds {
+    pub installed: u32,
+    pub candidate: u32,
+}
+
+impl Builds {
+    /// Whether the candidate is strictly newer, the only accepted case.
+    pub fn newer(self) -> bool {
+        self.candidate > self.installed
+    }
+}
+
+/// What a test's own [`Verified`] says was compared.
+#[cfg(test)]
+const NEWER: Builds = Builds {
+    installed: 1,
+    candidate: 2,
+};
+
 impl Verified {
+    /// The build numbers that were compared.
+    pub fn builds(&self) -> Builds {
+        self.builds
+    }
+
     /// The verified source metadata.
     pub fn source(&self) -> &SourceRequirements {
         &self.source
@@ -291,6 +325,20 @@ fn hex(digest: &[u8; 32]) -> String {
 struct Checked {
     archive: Box<[u8]>,
     executable: Box<[u8]>,
+    builds: Builds,
+}
+
+impl From<archive::CheckedArchive> for Checked {
+    fn from(checked: archive::CheckedArchive) -> Self {
+        Checked {
+            archive: checked.bytes().into(),
+            executable: checked.executable().into(),
+            builds: Builds {
+                installed: checked.installed(),
+                candidate: checked.number(),
+            },
+        }
+    }
 }
 
 /// The preflight seam: the real one is [`archive_preflight`]; only tests
@@ -302,11 +350,9 @@ fn archive_preflight(
     bundle: &[u8],
     offer: archive::Offer<'_>,
 ) -> Result<Checked, Refusal> {
-    let checked = archive::preflight(archive, bundle, offer).map_err(map_archive_refusal)?;
-    Ok(Checked {
-        archive: checked.bytes().to_vec().into_boxed_slice(),
-        executable: checked.executable().to_vec().into_boxed_slice(),
-    })
+    archive::preflight(archive, bundle, offer)
+        .map(Checked::from)
+        .map_err(map_archive_refusal)
 }
 
 /// Each preflight refusal keeps its own coordinator refusal.
@@ -408,18 +454,15 @@ impl ProductionVerifier {
     fn check_archive(&self, candidate: &Candidate) -> Result<Checked, Refusal> {
         #[cfg(feature = "test-simulated-host")]
         if let Some((installed, target)) = self.simulated_host {
-            let checked = archive::preflight_as(
+            return archive::preflight_as(
                 candidate.archive.clone(),
                 &candidate.provenance,
                 self.offer.archive_offer(),
                 installed,
                 target,
             )
-            .map_err(map_archive_refusal)?;
-            return Ok(Checked {
-                archive: checked.bytes().to_vec().into_boxed_slice(),
-                executable: checked.executable().to_vec().into_boxed_slice(),
-            });
+            .map(Checked::from)
+            .map_err(map_archive_refusal);
         }
         (self.preflight)(
             candidate.archive.clone(),
@@ -463,6 +506,7 @@ impl Verifier for ProductionVerifier {
             source,
             digest: Sha256::digest(&checked.archive).into(),
             executable: checked.executable,
+            builds: checked.builds,
         })
     }
 }
@@ -1232,6 +1276,7 @@ mod tests {
                 source,
                 digest,
                 executable: candidate.archive.clone(),
+                builds: NEWER,
             })
         }
     }
@@ -2298,6 +2343,7 @@ mod tests {
         Ok(Checked {
             archive,
             executable: recorded.member.into_boxed_slice(),
+            builds: NEWER,
         })
     }
 
@@ -2323,6 +2369,7 @@ mod tests {
         Ok(Checked {
             archive,
             executable: CHECKED_MEMBER.into(),
+            builds: NEWER,
         })
     }
 
@@ -2338,6 +2385,7 @@ mod tests {
         Ok(Checked {
             archive,
             executable: CHECKED_MEMBER.into(),
+            builds: NEWER,
         })
     }
 

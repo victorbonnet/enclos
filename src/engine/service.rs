@@ -90,7 +90,7 @@ impl Engine {
             .collect()
     }
 
-    fn units(&self, record: &SandboxRecord) -> Vec<Unit> {
+    pub(super) fn units(&self, record: &SandboxRecord) -> Vec<Unit> {
         let services = record
             .runtime
             .map(|kind| adapter(kind).services())

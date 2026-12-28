@@ -1,8 +1,9 @@
 //! Host-update writer lock: a candidate primitive for keeping a second
 //! writer away while a host update's service recovery runs
 //! ([`super::recovery`], whose limits say it has no writer exclusion).
-//! Proposed, not wired into any command: no caller takes it at this
-//! revision, so nothing is excluded by it yet.
+//! Only `enclos update` takes it (`update::coordinator::adapters::snapshot`),
+//! for the whole of a run: two updates of one install exclude each other,
+//! and no other command is excluded by it yet.
 //!
 //! Linux only. Nothing here claims macOS behavior.
 //!
@@ -273,7 +274,7 @@ impl WriterGuard {
             why,
         };
         let file = LockedFile::new(file);
-        let opened = check_file(&file).map_err(&refused)?;
+        let opened = check_file(&file).map_err(refused)?;
         #[cfg(test)]
         tests::run_before_try_lock(&lock);
         match file.try_lock() {
@@ -294,7 +295,7 @@ impl WriterGuard {
         // closes it.
         #[cfg(test)]
         tests::run_before_check_named(&lock);
-        check_named(&dir, &opened).map_err(&refused)?;
+        check_named(&dir, &opened).map_err(refused)?;
         Ok(WriterGuard { lock, _file: file })
     }
 

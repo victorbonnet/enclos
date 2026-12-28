@@ -229,6 +229,160 @@ fn init_leaves_a_finished_audit_entry() {
     );
 }
 
+/// The host update's install step runs `init` this way: with the two folders
+/// and nothing else of its environment (`migrate_with`, `src/update`).
+#[test]
+fn init_with_only_its_folders_named_upgrades_an_older_database_or_fails() {
+    let home = Home::new();
+    home.init(1);
+    let db = home.root.join("state.db");
+    let open = || rusqlite::Connection::open(&db).unwrap();
+    let version = || -> u32 {
+        open()
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap()
+    };
+    let current = version();
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(home.root.join(format!("state.db{suffix}")));
+    }
+    // Schema 1, as its migration makes it.
+    open()
+        .execute_batch(
+            "CREATE TABLE sandboxes (name TEXT PRIMARY KEY, backend TEXT NOT NULL,
+                 state TEXT NOT NULL, failed_reason TEXT, created_at TEXT NOT NULL) STRICT;
+             INSERT INTO sandboxes VALUES
+                 ('home', 'bubblewrap', 'stopped', NULL, '2026-01-02T03:04:05Z');
+             PRAGMA user_version = 1;",
+        )
+        .unwrap();
+    let config = "# mine\nschema_version = 1\ndefault_backend = \"bubblewrap\"\n";
+    std::fs::write(home.root.join("config.toml"), config).unwrap();
+    let init = || {
+        Run(Command::new(env!("CARGO_BIN_EXE_enclos"))
+            .args(["--text", "init"])
+            .env_clear()
+            .env("ENCLOS_HOME", &home.root)
+            .env("HOME", home._dir.path())
+            .output()
+            .unwrap())
+    };
+
+    let out = init();
+    let upgraded = format!("upgraded state.db from schema 1 to {current}");
+    assert!(out.ok().stdout().contains(&upgraded), "{}", out.stdout());
+    assert_eq!(version(), current);
+    // The audit log still names who ran it.
+    let audit = home.audit_lines();
+    let begin = &audit[audit.len() - 2];
+    assert!(begin.contains("\"command\":\"init\""), "{begin}");
+    assert!(!begin.contains("\"user\":\"unknown\""), "{begin}");
+    let kept: String = open()
+        .query_row("SELECT name FROM sandboxes", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(kept, "home");
+    assert_eq!(
+        std::fs::read_to_string(home.root.join("config.toml")).unwrap(),
+        config
+    );
+
+    open()
+        .pragma_update(None, "user_version", current + 1)
+        .unwrap();
+    let refused = init();
+    assert_eq!(refused.code(), 1);
+    assert!(refused.stderr().contains("newer enclos"));
+    assert_eq!(version(), current + 1);
+}
+
+/// The production `enclos update`, up to its checks: this build carries no
+/// workflow mark, so it is offered no update, and nothing here gets as far
+/// as the service manager. What it does past them is shown with simulated
+/// services (`snapshot::recovery::tests::update`).
+#[cfg(target_os = "linux")]
+#[test]
+fn an_update_is_refused_on_an_unmarked_build_or_while_another_runs() {
+    let home = Home::new();
+    home.init(1);
+    let state = std::fs::read(home.root.join("state.db")).unwrap();
+    let audit = home.audit_lines();
+    let archive = home._dir.path().join("enclos.tar.gz");
+    std::fs::write(&archive, b"archive").unwrap();
+    let archive = archive.to_str().unwrap();
+    let update = [
+        "update",
+        "--archive",
+        archive,
+        "--provenance",
+        archive,
+        "--track",
+        "dev",
+        "--dev",
+    ];
+    let yes = [&["--yes"], &update[..]].concat();
+    let folder = home.root.join("host-update-recovery");
+
+    // Not asked for with --yes, it does nothing at all.
+    let (code, asked) = home.json(&update);
+    assert_eq!(
+        (code, &asked["error"]["kind"]),
+        (3, &"needs_confirmation".into())
+    );
+    assert!(!folder.exists());
+
+    let refused = |args: &[&str], why: &str| {
+        let (code, doc) = home.json(args);
+        assert_eq!((code, &doc["outcome"]), (1, &"refused".into()), "{doc}");
+        let message = doc["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("nothing was stopped or installed"),
+            "{doc}"
+        );
+        assert!(message.contains(why), "{doc}");
+    };
+    refused(&yes, "no workflow mark");
+    let (code, nothing) = home.json(&["--yes", "update", "--recover"]);
+    assert_eq!(
+        (code, &nothing["outcome"]),
+        (0, &"nothing_to_recover".into())
+    );
+    let elsewhere = ["--yes", "update", "--recover", "--installed", "/opt/enclos"];
+    assert_eq!(home.json(&elsewhere).1["outcome"], "nothing_to_recover");
+
+    let lock = File::open(folder.join("writer.lock")).unwrap();
+    lock.lock().unwrap();
+    refused(&yes, "is held");
+    refused(&["--yes", "update", "--recover"], "is held");
+    lock.unlock().unwrap();
+    refused(&yes, "no workflow mark");
+
+    let left: Vec<_> = std::fs::read_dir(&folder)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(left, ["writer.lock"]);
+    assert_eq!(std::fs::read(home.root.join("state.db")).unwrap(), state);
+    assert_eq!(home.audit_lines(), audit);
+}
+
+/// What an update asks the program it installed: with no service named, that
+/// it reads this install's state database.
+#[test]
+fn update_health_says_no_for_a_database_it_cannot_read() {
+    let home = Home::new();
+    assert_eq!(home.run(&["update-health"]).code(), 0);
+    assert!(!home.root.join("state.db").exists());
+    home.init(1);
+    assert_eq!(home.run(&["update-health"]).code(), 0);
+    let other = ["update-health", "--unit", "enclos.deadbeef.bridge"];
+    assert!(home.run(&other).stderr().contains("not a service of"));
+    rusqlite::Connection::open(home.root.join("state.db"))
+        .unwrap()
+        .pragma_update(None, "user_version", 999)
+        .unwrap();
+    assert_eq!(home.run(&["update-health"]).code(), 1);
+}
+
 #[test]
 fn a_state_changing_command_waits_for_the_state_lock() {
     let home = Home::new();

@@ -1787,6 +1787,49 @@ fn migration_15_assigns_unique_instance_ids_to_existing_sandboxes() {
     assert_ne!(home.instance_id, work.instance_id);
 }
 
+#[test]
+fn a_failed_migration_16_rolls_back_migration_15() {
+    let (_dir, store) = store();
+    let conn = Connection::open(&store.db).unwrap();
+    for sql in &schema::MIGRATIONS[..14] {
+        conn.execute_batch(sql).unwrap();
+    }
+    conn.pragma_update(None, "user_version", 14u32).unwrap();
+    // The schema check compares columns, so this collision occurs only at migration 16.
+    conn.execute_batch(
+        "INSERT INTO sandboxes (name, backend, state, created_at)
+             VALUES ('work', 'bubblewrap', 'stopped', '2026-01-02T03:04:06.678Z');
+         CREATE INDEX net_events_denied ON net_events (at);",
+    )
+    .unwrap();
+    drop(conn);
+
+    let lock = store.lock().unwrap();
+    assert!(matches!(
+        store.migrate(&lock),
+        Err(StateError::Sqlite { source, .. }) if source.to_string().contains("net_events_denied")
+    ));
+
+    let conn = Connection::open(&store.db).unwrap();
+    assert_eq!(user_version(&conn).unwrap(), 14);
+    let columns: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM pragma_table_info('sandboxes') WHERE name = 'instance_id'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(columns, 0);
+    let state: String = conn
+        .query_row(
+            "SELECT state FROM sandboxes WHERE name = 'work'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(state, "stopped");
+}
+
 /// A database at schema 15 holding connections gains the index over the
 /// refused ones, and reading a sandbox's refusals then reads that index
 /// alone: not the table, and so not the connections that were allowed.

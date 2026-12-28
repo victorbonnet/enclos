@@ -9,12 +9,14 @@
 //!
 //! 1. [`RestorePhase::Stopping`]: stop every service the attempted update
 //!    started ([`RestorePlan::started`]).
-//! 2. [`RestorePhase::RestoringFiles`]: put back the old binary, then the
-//!    databases `state.db`, `probe-sources.db` and `app.db` ([`Database`]),
-//!    then the old channel plugin of every agent whose plugin the update
-//!    refreshed ([`ChannelPlugin`]). Only when the update's journal said its
-//!    copies were complete ([`RestorePlan::copies_complete`]); before that
-//!    the originals were never touched, and no file is written.
+//! 2. [`RestorePhase::RestoringFiles`]: skip all files unless the copies
+//!    are complete ([`RestorePlan::copies_complete`]). Recover the binary
+//!    and each [`Database`] in the order specified by [`RestoreFiles`], then
+//!    put back each refreshed [`ChannelPlugin`]. The snapshot adapter
+//!    preserves live databases at `Complete` and restores their original
+//!    contents or absence from `Installing` onward. Its preflight refuses
+//!    missing originals at `Complete` and divergent data at `Installing`
+//!    unless the live executable proves the candidate was installed.
 //! 3. [`RestorePhase::FilesRestored`]: written once every file is back. Only
 //!    then does anything start: each pre-start service
 //!    ([`RestorePlan::pre_start`], the services that ran before the update)
@@ -32,25 +34,29 @@
 //! resumed run only starts the pre-start services that do not run.
 //!
 //! A port or journal write that fails ends the run with
-//! [`RestoreOutcome::Incomplete`], naming the phase the journal still holds
-//! and the step that failed. The journal and the copies are left as they
-//! were, and the next [`resume`] goes on from that phase. A journal that
-//! cannot be read, or that names something this executor cannot act on,
-//! refuses the run before any effect.
+//! [`RestoreOutcome::Incomplete`], naming the last confirmed phase.
+//! After a failed save either phase may be visible. Only a fresh validated,
+//! re-synced load decides where to resume.
 //!
 //! # Boundary
 //!
-//! This executor is not connected to the host. Its three ports
-//! ([`RestoreJournal`], [`RestoreFiles`], [`RestoreServices`]) are injected,
-//! and this module ships no implementation of them: nothing here opens a
-//! file, a database or the service manager, and nothing outside its tests
-//! calls it. Its tests use an in-memory fake host only. It claims nothing
-//! about how a production port copies a database through SQLite, flushes a
-//! file, removes the log beside a database, or what "durable" means for a
-//! journal: those are each port's contract, stated on its trait and still
-//! to build and verify (ADR 0093, slice 3). It does not remove the copies or
-//! the journal after a restore, check that started services keep running,
-//! say what failed to the person, or apply to macOS.
+//! The public generic entries remain disabled outside tests. Linux snapshot
+//! recovery enters the executor with validated, locked evidence. Integration must
+//! hold the same-user update lock, exclude cooperating writers until
+//! FilesRestored is durable, and supply durable file restores. A snapshot of
+//! running services cannot establish that no writer ran during a gap.
+//! Tests model these conditions with fake files and services. The file-backed
+//! journal lives in [`super::restore_journal`]. The first call to [`restore`]
+//! may create a new restore record, so integration must use [`resume`] whenever
+//! its independent update evidence says a restore has already begun; a missing
+//! record on that recovery path is a refusal, never permission to start over.
+//! A new restore attempt needs a fresh identity, independent of the candidate
+//! digest.
+//!
+//! This executor does not remove restore copies or journal records, verify
+//! that started services remain healthy, or report a failure to a person.
+//! `super::snapshot::update` does those for `enclos update`. No macOS
+//! behavior is claimed.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -162,7 +168,7 @@ pub struct RestoreRecord {
 }
 
 impl RestoreRecord {
-    fn new(plan: &RestorePlan, phase: RestorePhase) -> RestoreRecord {
+    pub(super) fn new(plan: &RestorePlan, phase: RestorePhase) -> RestoreRecord {
         let names =
             |labels: &[ServiceLabel]| labels.iter().map(|l| l.as_str().to_owned()).collect();
         RestoreRecord {
@@ -196,8 +202,9 @@ impl RestoreRecord {
 
 /// Keeps the restore's [`RestoreRecord`] across interruptions.
 ///
-/// `save` returns only once the record is durable and has replaced the
-/// previous one at once: a failed save leaves the previous record loadable.
+/// Save must sync the complete file, atomically replace and sync the directory.
+/// A failure may leave either record visible. Load must validate identity and
+/// bytes and sync the opened file and directory before returning a record.
 pub trait RestoreJournal {
     fn load(&self) -> Result<Option<RestoreRecord>, PortError>;
     fn save(&self, record: &RestoreRecord) -> Result<(), PortError>;
@@ -205,13 +212,25 @@ pub trait RestoreJournal {
 
 /// Puts the install's files back from the copies the update made.
 ///
-/// Each restore copies from its copy, never moves or changes it, replaces
-/// the installed file whole, and returns only once the file is flushed. Each
+/// Each replacement reads its copy, never moves or changes it, replaces
+/// the installed file whole, and returns only after syncing the data
+/// and all affected directories, including log removals. Each
 /// must be safe to repeat any number of times, also after an interruption
 /// left the installed file half written. A database restore also removes
 /// the log beside the file, which belongs to the newer database.
 pub trait RestoreFiles {
+    /// Hold the state lock over all replacements, never over service calls.
+    fn begin(&self) -> Result<Option<crate::state::StateLock>, PortError> {
+        Ok(None)
+    }
+    /// Keep the candidate in place until the databases are back when
+    /// its presence is the only evidence that installation took effect.
+    fn databases_first(&self) -> bool {
+        false
+    }
     fn restore_binary(&self) -> Result<(), PortError>;
+    /// Preserve later commits if installation never started. Otherwise
+    /// restore the saved database or remove one absent at snapshot time.
     fn restore_database(&self, database: Database) -> Result<(), PortError>;
     fn restore_channel_plugin(&self, plugin: &ChannelPlugin) -> Result<(), PortError>;
 }
@@ -220,6 +239,9 @@ pub trait RestoreFiles {
 ///
 /// `stop` must be harmless on a service that does not run.
 pub trait RestoreServices {
+    fn confirm_running(&self) -> Result<(), PortError> {
+        Ok(())
+    }
     fn stop(&self, service: &ServiceLabel) -> Result<(), PortError>;
     fn is_running(&self, service: &ServiceLabel) -> Result<bool, PortError>;
     fn start(&self, service: &ServiceLabel) -> Result<(), PortError>;
@@ -237,10 +259,9 @@ pub struct RestorePorts<'a> {
 pub enum RestoreOutcome {
     /// Every file is back and every pre-start service runs.
     Restored,
-    /// Nothing was changed.
+    /// No file restore or service operation was attempted.
     Refused(RestoreRefusal),
-    /// The run stopped at `step`; the journal still holds `phase`, the
-    /// copies are kept, and [`resume`] goes on from there.
+    /// The run stopped at `step`. `phase` is the last confirmed phase.
     Incomplete {
         phase: RestorePhase,
         step: RestoreStep,
@@ -248,9 +269,11 @@ pub enum RestoreOutcome {
     },
 }
 
-/// Why a run changed nothing.
+/// Why a run refused to proceed.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RestoreRefusal {
+    #[error("restore requires continuous writer exclusion")]
+    WritersNotExcluded,
     #[error("restore journal could not be read: {reason}")]
     JournalUnreadable { reason: String },
     #[error("restore journal could not be written: {reason}")]
@@ -271,12 +294,15 @@ pub enum RestoreStep {
     /// Writing the journal's next phase.
     Record(RestorePhase),
     StopStarted(ServiceLabel),
+    /// Locking and checking before the first file is put back.
+    PrepareFiles,
     Binary,
     Database(Database),
     ChannelPlugin(ChannelPlugin),
     /// Reading whether a pre-start service runs.
     CheckPreStart(ServiceLabel),
     StartPreStart(ServiceLabel),
+    ConfirmRunning,
 }
 
 impl fmt::Display for RestoreStep {
@@ -284,16 +310,18 @@ impl fmt::Display for RestoreStep {
         match self {
             RestoreStep::Record(phase) => write!(f, "record {phase}"),
             RestoreStep::StopStarted(s) => write!(f, "stop started service {s}"),
+            RestoreStep::PrepareFiles => f.write_str("prepare file restore"),
             RestoreStep::Binary => f.write_str("restore binary"),
             RestoreStep::Database(d) => write!(f, "restore database {d}"),
             RestoreStep::ChannelPlugin(p) => write!(f, "restore channel plugin {p}"),
             RestoreStep::CheckPreStart(s) => write!(f, "check pre-start service {s}"),
+            RestoreStep::ConfirmRunning => f.write_str("confirm restored services"),
             RestoreStep::StartPreStart(s) => write!(f, "start pre-start service {s}"),
         }
     }
 }
 
-fn check(plan: &RestorePlan) -> Result<(), String> {
+pub(super) fn check(plan: &RestorePlan) -> Result<(), String> {
     fn unique<T: Ord + fmt::Display>(what: &str, items: &[T]) -> Result<(), String> {
         let mut seen = BTreeSet::new();
         match items.iter().find(|i| !seen.insert(*i)) {
@@ -319,8 +347,10 @@ fn check(plan: &RestorePlan) -> Result<(), String> {
     Ok(())
 }
 
-/// Begins the restore of `plan`, or goes on with it when the journal already
-/// holds it. Refuses, with nothing changed, a plan the journal does not hold
+/// Begins a new restore attempt of `plan`, or goes on with it when a journal
+/// holds that plan. Integration must use [`resume`] when independent update
+/// evidence says this restore attempt already began; `restore` treats a
+/// missing journal as a new attempt. Refuses a plan the journal does not hold
 /// when it holds another, and an unreadable journal.
 pub fn restore(plan: &RestorePlan, ports: RestorePorts<'_>) -> RestoreOutcome {
     if let Err(reason) = check(plan) {
@@ -355,6 +385,10 @@ pub fn resume(ports: RestorePorts<'_>) -> RestoreOutcome {
 fn journaled(
     ports: &RestorePorts<'_>,
 ) -> Result<Option<(RestorePlan, RestorePhase)>, RestoreRefusal> {
+    // Only the simulated host currently provides continuous writer exclusion.
+    if !cfg!(test) {
+        return Err(RestoreRefusal::WritersNotExcluded);
+    }
     let record = ports
         .journal
         .load()
@@ -405,15 +439,26 @@ impl Run<'_, '_> {
                 self.ports.services.stop(s),
             )?;
         }
-        self.advance(RestorePhase::RestoringFiles)
+        if self.phase == RestorePhase::Stopping {
+            self.advance(RestorePhase::RestoringFiles)?;
+        }
+        Ok(())
     }
 
     fn restore_files(&mut self) -> Result<(), RestoreOutcome> {
+        let _lock;
         if self.plan.copies_complete {
             let files = self.ports.files;
-            self.effect(|| RestoreStep::Binary, files.restore_binary())?;
+            _lock = self.effect(|| RestoreStep::PrepareFiles, files.begin())?;
+            let databases_first = files.databases_first();
+            if !databases_first {
+                self.effect(|| RestoreStep::Binary, files.restore_binary())?;
+            }
             for d in Database::ALL {
                 self.effect(|| RestoreStep::Database(d), files.restore_database(d))?;
+            }
+            if databases_first {
+                self.effect(|| RestoreStep::Binary, files.restore_binary())?;
             }
             for p in &self.plan.channel_plugins {
                 self.effect(
@@ -436,14 +481,22 @@ impl Run<'_, '_> {
                 self.effect(|| RestoreStep::StartPreStart(s.clone()), services.start(s))?;
             }
         }
+        self.effect(|| RestoreStep::ConfirmRunning, services.confirm_running())?;
         self.advance(RestorePhase::Restored)
     }
 }
 
-fn go_on(plan: &RestorePlan, phase: RestorePhase, ports: &RestorePorts<'_>) -> RestoreOutcome {
+pub(super) fn go_on(
+    plan: &RestorePlan,
+    phase: RestorePhase,
+    ports: &RestorePorts<'_>,
+) -> RestoreOutcome {
     let mut run = Run { plan, phase, ports };
     let steps = (|| {
-        if run.phase == RestorePhase::Stopping {
+        if run.phase <= RestorePhase::RestoringFiles {
+            // A crash can leave unit definitions available to login, or a
+            // cooperative manager may start one again before recovery resumes.
+            // Re-stop the saved running set before every file-restore attempt.
             run.stop_started()?;
         }
         if run.phase == RestorePhase::RestoringFiles {
@@ -944,7 +997,8 @@ mod tests {
         host.take_effects();
 
         assert_eq!(resume(host.ports()), RestoreOutcome::Restored);
-        let mut expected = strings(&FILE_RESTORES);
+        let mut expected = strings(&["stop enclos.home.bridge", "stop enclos.home.work.proxy"]);
+        expected.extend(strings(&FILE_RESTORES));
         expected.push("restore channel plugin work/coder".into());
         expected.push("save files_restored".into());
         expected.extend(strings(&STARTS));
@@ -952,7 +1006,7 @@ mod tests {
         assert_eq!(
             host.take_effects(),
             expected,
-            "no stop again, every file again"
+            "re-stop before repeating file restoration"
         );
         assert_restored(&host);
     }
@@ -1036,9 +1090,16 @@ mod tests {
         assert_eq!(resume(host.ports()), RestoreOutcome::Restored);
         let effects = host.take_effects();
         assert_eq!(
-            effects[..4],
-            strings(&FILE_RESTORES),
-            "files again from the copies"
+            effects[..6],
+            strings(&[
+                "stop enclos.home.bridge",
+                "stop enclos.home.work.proxy",
+                "restore binary",
+                "restore state.db",
+                "restore probe-sources.db",
+                "restore app.db",
+            ]),
+            "re-stop then restore all files from the copies"
         );
         assert_restored(&host);
     }
