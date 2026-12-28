@@ -1268,3 +1268,88 @@ impl Effects for OnlyBridge<'_> {
         self.0.sync(file, point)
     }
 }
+
+fn export_before_cleanup(
+    sim: Sim,
+    destination: &Path,
+    after_export: impl FnOnce(&Path, &Path),
+) -> io::Result<()> {
+    use sha2::{Digest, Sha256};
+
+    let captured = fs::read(sim.h.root().join(JOURNAL_FILE))?;
+    let exported = destination.join(JOURNAL_FILE);
+    let receipt = destination.join("receipt.sha256");
+    File::create_new(&exported)?.write_all(&captured)?;
+    let digest = Sha256::digest(fs::read(&exported)?);
+    File::create_new(&receipt)?.write_all(&digest)?;
+    after_export(&exported, &receipt);
+
+    let received = fs::read(&exported)?;
+    if received != captured || fs::read(receipt)? != Sha256::digest(received).as_slice() {
+        return Err(io::Error::from(io::ErrorKind::InvalidData));
+    }
+    sim.h._dir.close()
+}
+
+#[test]
+fn fixture_cleanup_requires_a_verified_export_receipt() {
+    use io::ErrorKind::{AlreadyExists, InvalidData, NotFound};
+
+    #[derive(Clone, Copy, Debug)]
+    enum Case {
+        Success,
+        FailedExport,
+        MissingReceipt,
+        InvalidReceipt,
+        ChangedExport,
+    }
+    use Case::*;
+
+    for case in [
+        Success,
+        FailedExport,
+        MissingReceipt,
+        InvalidReceipt,
+        ChangedExport,
+    ] {
+        let mut s = Sim::failing("serves");
+        // Retention starts here. A panic inside Host::new before it returns is unproved.
+        s.h._dir.disable_cleanup(true);
+        let root = s.h._dir.path().to_owned();
+        assert!(matches!(s.update(), Outcome::RestoredUnconfirmed { .. }));
+        assert_eq!(s.journal().unwrap().phase, Phase::RolledBack);
+        let journal = s.h.root().join(JOURNAL_FILE);
+        let captured = fs::read(&journal).unwrap();
+        let destination = tempfile::tempdir().unwrap();
+        let exported = destination.path().join(JOURNAL_FILE);
+        if matches!(case, FailedExport) {
+            File::create_new(&exported).unwrap();
+        }
+
+        let result = export_before_cleanup(s, destination.path(), |copy, receipt| {
+            assert_eq!(fs::read(copy).unwrap(), captured);
+            match case {
+                MissingReceipt => fs::remove_file(receipt).unwrap(),
+                InvalidReceipt => fs::write(receipt, [0; 32]).unwrap(),
+                ChangedExport => fs::write(copy, b"changed").unwrap(),
+                FailedExport => panic!("export unexpectedly succeeded"),
+                Success => {}
+            }
+        });
+        let expected = match case {
+            Success => {
+                result.unwrap();
+                assert!(!root.try_exists().unwrap());
+                assert_eq!(fs::read(exported).unwrap(), captured);
+                continue;
+            }
+            FailedExport => AlreadyExists,
+            MissingReceipt => NotFound,
+            InvalidReceipt | ChangedExport => InvalidData,
+        };
+        assert_eq!(result.unwrap_err().kind(), expected, "{case:?}");
+        // The Sim has dropped. Only the control may now discard the retained fixture.
+        assert_eq!(fs::read(journal).unwrap(), captured, "{case:?}");
+        fs::remove_dir_all(root).unwrap();
+    }
+}
