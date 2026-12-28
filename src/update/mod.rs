@@ -14,6 +14,7 @@
 mod admission_drain_model;
 pub mod coordinator;
 pub mod host;
+pub mod selection;
 #[cfg(test)]
 mod shared_target_fixture;
 #[cfg(test)]
