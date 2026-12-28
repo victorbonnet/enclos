@@ -35,6 +35,13 @@ struct Sim {
 }
 
 impl Sim {
+    fn retained() -> Self {
+        // A panic inside Host::new can still drop its TempDir before we get it.
+        let mut s = Self::new();
+        s.h._dir.disable_cleanup(true);
+        s
+    }
+
     fn new() -> Self {
         Sim {
             h: Host::new(),
@@ -1266,5 +1273,164 @@ impl Effects for OnlyBridge<'_> {
     }
     fn sync(&self, file: &File, point: Point) -> io::Result<()> {
         self.0.sync(file, point)
+    }
+}
+
+// Each run owns only its unique directory. Keep it for inspection until the
+// test runner's owner removes it or cleans this worktree's target directory.
+fn evidence_dir(case: &str) -> PathBuf {
+    let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/update-reentry-evidence");
+    fs::create_dir_all(&parent).unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix(&format!("{case}-"))
+        .tempdir_in(parent)
+        .unwrap()
+        .keep();
+    eprintln!("retained update evidence: {}", dir.display());
+    dir
+}
+
+#[derive(Debug)]
+struct Evidence {
+    exported: PathBuf,
+    receipt: PathBuf,
+    captured: Vec<u8>,
+}
+
+impl Evidence {
+    fn write(exported: PathBuf, captured: Vec<u8>) -> io::Result<Self> {
+        use sha2::{Digest, Sha256};
+
+        let receipt = exported.with_added_extension("sha256");
+        File::create_new(&exported)?.write_all(&captured)?;
+        File::create_new(&receipt)?.write_all(&Sha256::digest(&captured))?;
+        Ok(Self {
+            exported,
+            receipt,
+            captured,
+        })
+    }
+
+    fn verify(&self) -> io::Result<()> {
+        use sha2::{Digest, Sha256};
+
+        let received = fs::read(&self.exported)?;
+        if received != self.captured
+            || fs::read(&self.receipt)? != Sha256::digest(received).as_slice()
+        {
+            return Err(io::Error::from(io::ErrorKind::InvalidData));
+        }
+        Ok(())
+    }
+}
+
+fn interrupted_wired_install() -> Rc<Sim> {
+    let s = Rc::new(Sim::retained());
+    s.interrupt_after_install.set(true);
+    let interrupted = catch_unwind(AssertUnwindSafe(|| wired(&s, DEV))).unwrap_err();
+    assert_eq!(
+        interrupted.downcast_ref::<&str>(),
+        Some(&"synthetic interruption after replacement")
+    );
+    assert_eq!(Rc::strong_count(&s), 1);
+    assert!(matches!(s.h.record().phase, Phase::Installing { .. }));
+    assert_eq!(fs::read(&s.h.exe).unwrap(), b"new");
+    s
+}
+
+fn export_before_reentry<T>(
+    s: Rc<Sim>,
+    destination: &Path,
+    after_write: impl Fn(&Evidence),
+    reenter: impl FnOnce(Rc<Sim>, [Evidence; 2]) -> T,
+) -> io::Result<T> {
+    let export = |name: &str, source: &Path| -> io::Result<Evidence> {
+        let item = Evidence::write(destination.join(name), fs::read(source)?)?;
+        after_write(&item);
+        item.verify()?;
+        Ok(item)
+    };
+    let installing = export(JOURNAL_FILE, &s.h.root().join(JOURNAL_FILE))?;
+    let replacement = export("installing.bin", &s.h.exe)?;
+    Ok(reenter(s, [installing, replacement]))
+}
+
+#[test]
+fn wired_reentry_requires_verified_installing_journal_and_replacement() {
+    use io::ErrorKind::{AlreadyExists, InvalidData, NotFound};
+
+    #[derive(Clone, Copy, Debug)]
+    enum Failure {
+        FailedExport,
+        MissingReceipt,
+        MissingExport,
+        InvalidReceipt,
+        ChangedExport,
+    }
+    use Failure::*;
+
+    for name in [JOURNAL_FILE, "installing.bin"] {
+        for failure in [
+            FailedExport,
+            MissingReceipt,
+            MissingExport,
+            InvalidReceipt,
+            ChangedExport,
+        ] {
+            let s = interrupted_wired_install();
+            let root = s.h._dir.path().to_owned();
+            let journal = s.h.root().join(JOURNAL_FILE);
+            let captured = fs::read(&journal).unwrap();
+            let exe = s.h.exe.clone();
+            let replacement = fs::read(&exe).unwrap();
+            let steps = s.steps.get();
+            let effects = s.said();
+            let destination = evidence_dir(&format!("wired-{name}-{failure:?}"));
+            let target = destination.join(name);
+            if matches!(failure, FailedExport) {
+                File::create_new(&target).unwrap();
+            }
+
+            let result = export_before_reentry::<()>(
+                Rc::clone(&s),
+                &destination,
+                |item| {
+                    let original = if item.exported == destination.join(JOURNAL_FILE) {
+                        &captured
+                    } else {
+                        &replacement
+                    };
+                    assert_eq!(&item.captured, original, "{name} {failure:?}");
+                    if item.exported != target {
+                        return;
+                    }
+                    match failure {
+                        FailedExport => panic!("export unexpectedly succeeded"),
+                        MissingReceipt => fs::remove_file(&item.receipt).unwrap(),
+                        MissingExport => fs::remove_file(&item.exported).unwrap(),
+                        InvalidReceipt => fs::write(&item.receipt, [0; 32]).unwrap(),
+                        ChangedExport => fs::write(&item.exported, b"changed").unwrap(),
+                    }
+                },
+                |_, _| panic!("unexpected reentry for {name} {failure:?}"),
+            );
+            let expected = match failure {
+                FailedExport => AlreadyExists,
+                MissingReceipt | MissingExport => NotFound,
+                InvalidReceipt | ChangedExport => InvalidData,
+            };
+            assert_eq!(result.unwrap_err().kind(), expected, "{name} {failure:?}");
+            assert_eq!(s.steps.get(), steps, "{name} {failure:?}");
+            assert_eq!(s.said(), effects, "{name} {failure:?}");
+            assert!(matches!(s.h.record().phase, Phase::Installing { .. }));
+            if name == JOURNAL_FILE {
+                assert!(!destination.join("installing.bin").try_exists().unwrap());
+            }
+            drop(Rc::into_inner(s).expect("export released the fixture"));
+            // After Sim drops, both original files must still be intact.
+            assert_eq!(fs::read(journal).unwrap(), captured, "{name} {failure:?}");
+            assert_eq!(fs::read(exe).unwrap(), replacement, "{name} {failure:?}");
+            fs::remove_dir_all(root).unwrap();
+        }
     }
 }
