@@ -3,6 +3,7 @@
 //! makes the inventory unusable.
 use super::*;
 use crate::layout::Layout;
+use crate::service::LABEL_PREFIX;
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -171,6 +172,44 @@ impl Systemd {
             return Err(failed("pending service job"));
         }
         Ok(units)
+    }
+
+    /// A unit of another install whose program is `binary`, if there is one:
+    /// an update replaces the binary under it, and migrates only this
+    /// install's databases. Only this user's unit folder is looked at, and
+    /// only for `binary` as this install spells it.
+    pub(crate) fn update_other_install(
+        &self,
+        layout: &Layout,
+        binary: &Path,
+    ) -> Result<Option<String>, ServiceError> {
+        let own = format!("enclos.{}.", layout.install_id().map_err(failed)?);
+        let exec = format!("ExecStart={} ", quoted(&binary.display().to_string()));
+        for entry in std::fs::read_dir(&self.units_dir).map_err(failed)? {
+            let entry = entry.map_err(failed)?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.starts_with(LABEL_PREFIX)
+                || name.starts_with(&own)
+                || !name.ends_with(".service")
+            {
+                continue;
+            }
+            // One that cannot be read may name it.
+            let mut text = Vec::new();
+            std::fs::File::options()
+                .read(true)
+                .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
+                .open(entry.path())
+                .and_then(|file| file.take(64 * 1024).read_to_end(&mut text))
+                .map_err(|e| failed(format!("{name}: {e}")))?;
+            if String::from_utf8_lossy(&text)
+                .lines()
+                .any(|line| line.starts_with(&exec))
+            {
+                return Ok(Some(name));
+            }
+        }
+        Ok(None)
     }
 
     /// Recovery must validate even definitions currently absent from disk.
@@ -403,6 +442,37 @@ mod tests {
         assert!(valid(&unit, &text));
         assert!(!valid(&unit, &text.replace("\"home\"", "\"other\"")));
     }
+    #[test]
+    fn a_unit_of_another_install_on_the_same_binary_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::at(dir.path().join("enclos"));
+        let units = dir.path().join("units");
+        std::fs::create_dir(&units).unwrap();
+        let manager = Systemd::for_user(&units);
+        let binary = Path::new("/opt/enclos");
+        let other = || manager.update_other_install(&layout, binary);
+        let own = format!("enclos.{}.bridge.service", layout.install_id().unwrap());
+        for (name, program) in [
+            (own.as_str(), "/opt/enclos"),
+            ("enclos.deadbeef.bridge.service", "/opt/enclos-2"),
+            ("someone.service", "/opt/enclos"),
+        ] {
+            std::fs::write(
+                units.join(name),
+                format!("ExecStart=\"{program}\" \"app\"\n"),
+            )
+            .unwrap();
+        }
+        assert_eq!(other().unwrap(), None);
+        let name = "enclos.deadbeef.work.proxy.service";
+        std::fs::write(units.join(name), "ExecStart=\"/opt/enclos\" \"proxy\"\n").unwrap();
+        assert_eq!(other().unwrap().as_deref(), Some(name));
+        // One that cannot be read may name it: refused, not passed over.
+        std::fs::remove_file(units.join(name)).unwrap();
+        std::fs::create_dir(units.join(name)).unwrap();
+        assert!(other().is_err());
+    }
+
     #[test]
     fn interrupted_stage_does_not_block_or_get_reused_by_a_retry() {
         let dir = tempfile::tempdir().unwrap();

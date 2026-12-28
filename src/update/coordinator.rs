@@ -13,8 +13,10 @@
 //!   bytes it checked. [`run`]'s only production caller is [`inert::check`]
 //!   (the hidden `enclos verify-update`), which runs it with ports that
 //!   refuse every effect: it verifies, and cannot apply an update. The
-//!   production journal, installer and services adapters exist in
-//!   [`adapters`], and are still reached by no command.
+//!   production journal and services adapters exist in [`adapters`], and are
+//!   still reached by no command. The hidden `enclos update` does not go
+//!   through [`run`]: `adapters::snapshot::update` has its own transaction,
+//!   over this same verifier.
 //! - **Linux only**: macOS is refused immediately before any journal read,
 //!   verification, or host mutation.
 //! - **Scoped journal**: [`Record`] is this coordinator's own durable
@@ -105,9 +107,9 @@
 //!
 //! The selection only narrows what is taken. It does not authorize an
 //! install or authenticate a candidate, which stays the preflight's job.
-//! Only [`inert::check`], which applies nothing, supplies one, from its
-//! command line, and no selection is persisted yet; [`SelectedTrack`] says
-//! what an integration that applies updates must guarantee.
+//! [`inert::check`], which applies nothing, and `enclos update` take one
+//! from their command line, and no selection is persisted yet;
+//! [`SelectedTrack`] says what another integration must guarantee.
 //! The tests pass fixture selections, which stand for no stored state.
 //!
 //! A refused selection on a resume goes through the same recovery as any
@@ -189,10 +191,12 @@ impl Offered {
 ///
 /// A value of this type is not authority. It neither authorizes an install
 /// nor says anything about a candidate's provenance; it only lets
-/// [`ProductionVerifier`] refuse an offer on another track. Only
-/// [`inert::check`], which applies nothing, supplies one, from its command
-/// line, and no selection is persisted. A future caller that applies updates
-/// must source the current selection from host-owned authoritative state and
+/// [`ProductionVerifier`] refuse an offer on another track. No selection is
+/// persisted. [`inert::check`], which applies nothing, and `enclos update`
+/// each take one from their command line: what the person at the host's
+/// terminal says for that run, and no record of the track the host follows.
+/// A caller that applies updates for anyone else, such as the bridge, must
+/// source the current selection from host-owned authoritative state and
 /// synchronize selection changes with a fresh update's stop/install interval.
 /// Recovery must continue to follow its journaled request and conservative
 /// existing refusal path; it must not be made to depend on a fresh selection

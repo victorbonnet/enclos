@@ -6,7 +6,7 @@
 //! older database when run the same way. Nothing here shows systemd, a
 //! crash, or two real builds.
 
-use super::super::install::{Started, install_with, migrate_with};
+use super::super::install::{Started, install_with, migrate_with, serves_with};
 use super::*;
 use crate::update::coordinator::Installer;
 use crate::update::coordinator::adapters::BinaryInstaller;
@@ -500,6 +500,33 @@ fn an_installed_binary_that_fails_or_hangs_starts_nothing() {
         assert!(h.starts.borrow().is_empty());
         h.assert_kept();
     }
+}
+
+/// The question the installed program is asked, of a script that stands in
+/// for it: only its exit code 0 is a yes, and a program without the command
+/// is a no.
+#[test]
+fn only_an_installed_binary_that_says_so_shows_that_its_services_serve() {
+    let h = Host::new();
+    let units = [h.label("bridge"), h.label("home.proxy")];
+    let labels = units.clone().map(|u| ServiceLabel::parse(&u).unwrap());
+    let ask = |script: &str| {
+        crate::test_scripts::write_script(&h.exe, script);
+        let (wait, steady) = (Duration::from_secs(120), Duration::from_secs(5));
+        serves_with(&h.exe, &h.layout, &labels, wait, steady).map_err(|e| e.what)
+    };
+    let args = format!(
+        "--text update-health --wait 120 --steady 5 --unit {} --unit {}",
+        units[0], units[1]
+    );
+    ask(&format!(
+        "[ \"$*\" = '{args}' ] && [ \"$ENCLOS_HOME\" = '{}' ] && [ -z \"$CARGO_MANIFEST_DIR\" ]",
+        h.layout.data().display()
+    ))
+    .unwrap();
+    let why = ask("echo 'error: the bridge is not ready' >&2; exit 1").unwrap_err();
+    assert!(why.contains("not shown to serve") && why.contains("the bridge is not ready"));
+    assert!(ask("echo 'unrecognized subcommand' >&2; exit 2").is_err());
 }
 
 #[test]

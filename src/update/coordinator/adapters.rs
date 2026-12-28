@@ -14,8 +14,8 @@
 //!   documentation).
 //!
 //! No production caller passes any of them to the coordinator's
-//! [`super::run`]; outside tests only the Linux `snapshot` module, itself
-//! without a caller, constructs one ([`BinaryInstaller`]). `run`
+//! [`super::run`]; outside tests only the Linux `snapshot` module, which
+//! `enclos update` calls, constructs one ([`BinaryInstaller`]). `run`
 //! constructs and uses [`super::ProductionVerifier`]; its one production
 //! caller, [`super::inert::check`], passes its own inert ports, none of
 //! these.
@@ -25,9 +25,9 @@
 //! end-to-end update.
 //!
 //! The separate Linux `snapshot` module takes the per-install writer lock,
-//! prepares durably, and can install, start and recover an interrupted
-//! transaction. No command calls it. Its journal uses the same active
-//! name with a distinct encoding. Neither coordinator resumes the
+//! prepares durably, installs, starts, checks that the services serve and
+//! recovers an interrupted transaction, for the hidden `enclos update`. Its
+//! journal uses the same active name with a distinct encoding. Neither coordinator resumes the
 //! other's transaction. The verification-only CLI still uses inert ports.
 
 use std::fs::File;

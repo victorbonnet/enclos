@@ -1,5 +1,5 @@
-//! The enclos CLI: parse arguments into models, call the engine, print the
-//! result. Commands follow `enclos <noun> <verb>` (design §10).
+// The enclos CLI: parse arguments into models, call the engine, print the
+// result. Commands follow `enclos <noun> <verb>` (design §10).
 
 mod cli;
 
@@ -115,6 +115,12 @@ enum Command {
     /// Exits 0 when the build passed, 1 when it was refused.
     #[command(hide = true)]
     VerifyUpdate(cli::verify_update::VerifyUpdateArgs),
+    /// Replace this install's enclos with a downloaded build, on Linux: check the build, stop the install's services, copy its databases, install, migrate, start the services again and check that they serve.
+    #[command(hide = true)]
+    Update(cli::update::UpdateArgs),
+    /// Say whether services of this install serve; run by an update, of the enclos it installed.
+    #[command(hide = true)]
+    UpdateHealth(cli::update::UpdateHealthArgs),
 }
 
 #[derive(Args)]
@@ -133,12 +139,15 @@ enum AuditVerb {
     Verify,
 }
 
+fn parse(args: impl IntoIterator<Item = std::ffi::OsString>) -> clap::error::Result<(Cli, String)> {
+    let matches = Cli::command().try_get_matches_from(args)?;
+    let name = matches.subcommand_name().unwrap_or_default().to_owned();
+    Cli::from_arg_matches(&matches).map(|cli| (cli, name))
+}
+
 fn main() -> ExitCode {
     use cli::output::Output;
-    let parsed = Cli::command().try_get_matches().and_then(|matches| {
-        let name = matches.subcommand_name().unwrap_or_default().to_owned();
-        Cli::from_arg_matches(&matches).map(|cli| (cli, name))
-    });
+    let parsed = parse(std::env::args_os());
     let (cli, name) = match parsed {
         Ok(parsed) => parsed,
         Err(err) => return usage_error(&err),
@@ -308,12 +317,29 @@ fn say(line: &str) {
 }
 
 fn run(cli: Cli) -> Result<u8> {
+    dispatch(
+        cli,
+        #[cfg(test)]
+        None,
+    )
+}
+
+fn dispatch(cli: Cli, #[cfg(test)] fixture: Option<(Layout, Actor)>) -> Result<u8> {
     let command = match cli.command {
         Command::Relay(args) => return cli::relay::run(args),
         Command::Inside(args) => return cli::inside::run(args),
         Command::Holder(args) => return cli::holder::run(args),
         // Opens nothing of the enclos folder, and applies nothing.
         Command::VerifyUpdate(args) => return cli::verify_update::run(args),
+        // Opens what it needs once it holds the update's own lock.
+        Command::Update(args) => {
+            let confirm = Confirm::from_flags(cli.yes, cli.dry_run);
+            let installed = || -> Result<_> { Ok((Layout::from_env()?, current_actor())) };
+            #[cfg(test)]
+            let installed = || fixture.map_or_else(installed, Ok);
+            let (layout, by) = installed()?;
+            return cli::update::run(&layout, &by, confirm, args);
+        }
         command => command,
     };
     let accepted = match &command {
@@ -382,9 +408,14 @@ fn run(cli: Cli) -> Result<u8> {
         Command::Policy(args) => cli::policy::run(&engine, &current_actor(), confirm, args),
         Command::Net(args) => cli::net::run(&engine, args),
         Command::Proxy(args) => cli::proxy::run(&engine, &current_actor(), args),
-        Command::Relay(_) | Command::Inside(_) | Command::Holder(_) | Command::VerifyUpdate(_) => {
+        Command::Relay(_)
+        | Command::Inside(_)
+        | Command::Holder(_)
+        | Command::VerifyUpdate(_)
+        | Command::Update(_) => {
             unreachable!("run above, before this engine opens")
         }
+        Command::UpdateHealth(args) => cli::update::health(&engine, args),
         Command::Launch(args) => cli::launch::run(&engine, &current_actor(), args),
         Command::Logs(args) => cli::launch::logs(&engine, args),
         Command::Dashboard(args) => cli::dashboard::run(&engine, &current_actor(), args),
@@ -425,6 +456,7 @@ fn ends_on_closed_output(command: &Command) -> bool {
         | Command::Net(_)
         | Command::Prices(_)
         | Command::Status(_)
+        | Command::UpdateHealth(_)
         | Command::VerifyUpdate(_) => true,
         Command::Agent(args) => args.runs_no_program(),
         Command::Connect(_)
@@ -438,6 +470,8 @@ fn ends_on_closed_output(command: &Command) -> bool {
         | Command::Launch(_)
         | Command::Dashboard(_)
         | Command::Usage(_)
+        // A reader that left must not end it between two builds.
+        | Command::Update(_)
         | Command::Logs(_) => false,
     }
 }
@@ -472,6 +506,9 @@ fn writes_wait(command: &Command) -> Wait {
         | Command::Prices(_)
         | Command::Logs(_)
         | Command::App(_)
+        // Writes through an engine of its own.
+        | Command::Update(_)
+        | Command::UpdateHealth(_)
         // Writes nothing; run before any database opens.
         | Command::VerifyUpdate(_) => Wait::Command,
     }

@@ -9,12 +9,14 @@
 //!
 //! 1. [`RestorePhase::Stopping`]: stop every service the attempted update
 //!    started ([`RestorePlan::started`]).
-//! 2. [`RestorePhase::RestoringFiles`]: put back the old binary, then the
-//!    databases `state.db`, `probe-sources.db` and `app.db` ([`Database`]),
-//!    then the old channel plugin of every agent whose plugin the update
-//!    refreshed ([`ChannelPlugin`]). Only when the update's journal said its
-//!    copies were complete ([`RestorePlan::copies_complete`]); before that
-//!    the originals were never touched, and no file is written.
+//! 2. [`RestorePhase::RestoringFiles`]: skip all files unless the copies
+//!    are complete ([`RestorePlan::copies_complete`]). Recover the binary
+//!    and each [`Database`] in the order specified by [`RestoreFiles`], then
+//!    put back each refreshed [`ChannelPlugin`]. The snapshot adapter
+//!    preserves live databases at `Complete` and restores their original
+//!    contents or absence from `Installing` onward. Its preflight refuses
+//!    missing originals at `Complete` and divergent data at `Installing`
+//!    unless the live executable proves the candidate was installed.
 //! 3. [`RestorePhase::FilesRestored`]: written once every file is back. Only
 //!    then does anything start: each pre-start service
 //!    ([`RestorePlan::pre_start`], the services that ran before the update)
@@ -53,7 +55,8 @@
 //!
 //! This executor does not remove restore copies or journal records, verify
 //! that started services remain healthy, or report a failure to a person.
-//! No CLI entry is wired here. No macOS behavior is claimed.
+//! `super::snapshot::update` does those for `enclos update`. No macOS
+//! behavior is claimed.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -209,7 +212,7 @@ pub trait RestoreJournal {
 
 /// Puts the install's files back from the copies the update made.
 ///
-/// Each restore copies from its copy, never moves or changes it, replaces
+/// Each replacement reads its copy, never moves or changes it, replaces
 /// the installed file whole, and returns only after syncing the data
 /// and all affected directories, including log removals. Each
 /// must be safe to repeat any number of times, also after an interruption
@@ -220,7 +223,14 @@ pub trait RestoreFiles {
     fn begin(&self) -> Result<Option<crate::state::StateLock>, PortError> {
         Ok(None)
     }
+    /// Keep the candidate in place until the databases are back when
+    /// its presence is the only evidence that installation took effect.
+    fn databases_first(&self) -> bool {
+        false
+    }
     fn restore_binary(&self) -> Result<(), PortError>;
+    /// Preserve later commits if installation never started. Otherwise
+    /// restore the saved database or remove one absent at snapshot time.
     fn restore_database(&self, database: Database) -> Result<(), PortError>;
     fn restore_channel_plugin(&self, plugin: &ChannelPlugin) -> Result<(), PortError>;
 }
@@ -440,9 +450,15 @@ impl Run<'_, '_> {
         if self.plan.copies_complete {
             let files = self.ports.files;
             _lock = self.effect(|| RestoreStep::PrepareFiles, files.begin())?;
-            self.effect(|| RestoreStep::Binary, files.restore_binary())?;
+            let databases_first = files.databases_first();
+            if !databases_first {
+                self.effect(|| RestoreStep::Binary, files.restore_binary())?;
+            }
             for d in Database::ALL {
                 self.effect(|| RestoreStep::Database(d), files.restore_database(d))?;
+            }
+            if databases_first {
+                self.effect(|| RestoreStep::Binary, files.restore_binary())?;
             }
             for p in &self.plan.channel_plugins {
                 self.effect(

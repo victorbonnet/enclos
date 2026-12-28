@@ -22,5 +22,6 @@ pub mod sandbox;
 pub mod secret;
 pub mod state;
 pub mod status;
+pub mod update;
 pub mod usage;
 pub mod verify_update;

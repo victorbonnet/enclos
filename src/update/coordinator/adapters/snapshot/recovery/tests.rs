@@ -7,6 +7,8 @@ use crate::update::coordinator::{Installer, adapters::BinaryInstaller};
 use std::cell::{Cell, RefCell};
 use std::time::Duration;
 
+mod update;
+
 struct Host {
     _dir: tempfile::TempDir,
     layout: Layout,
@@ -22,7 +24,7 @@ struct Host {
 impl Host {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let layout = Layout::at(dir.path());
+        let layout = Layout::at(dir.path()).with_user_home(dir.path());
         let exe = dir.path().join("enclos");
         fs::write(&exe, b"old").unwrap();
         fs::set_permissions(&exe, fs::Permissions::from_mode(0o751)).unwrap();
