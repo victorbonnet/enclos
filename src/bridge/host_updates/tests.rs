@@ -11,6 +11,22 @@ use super::*;
 use crate::build::Track;
 use crate::update::coordinator::SourceRequirements;
 
+#[cfg(all(target_os = "linux", feature = "test-simulated-host"))]
+impl SelectedTrackSnapshot<'_> {
+    pub(crate) fn check_preview_fixture(
+        self,
+        candidate: Candidate,
+        offer: Offered,
+        installed: u32,
+    ) -> Result<SelectedTrackCheck, SelectedTrackRefusal> {
+        self.check_with(candidate, offer, |asked| {
+            ProductionVerifier::for_preview_fixture(asked.selected, asked.offer.clone(), installed)
+                .verify(&asked.candidate)
+                .map(|verified| (verified.builds(), verified.digest_hex()))
+        })
+    }
+}
+
 /// How often each part of the host was asked.
 #[derive(Default)]
 struct Asked {

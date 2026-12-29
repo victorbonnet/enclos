@@ -42,6 +42,19 @@ use super::*;
 use crate::build::{Build, Track};
 use crate::layout::Os;
 
+// Share only the simulated host facts with the bridge tests. No inert
+// coordinator run or update ports are needed for a read-only preview.
+#[cfg(all(target_os = "linux", feature = "test-simulated-host"))]
+impl super::super::ProductionVerifier {
+    pub(crate) fn for_preview_fixture(
+        selected: super::super::SelectedTrack,
+        offer: super::super::Offered,
+        installed: u32,
+    ) -> Self {
+        Self::simulated_host(selected, offer, installed, "x86_64-unknown-linux-musl")
+    }
+}
+
 const NO_EFFECT_BEFORE_RUN: Attempts = Attempts {
     loads: 0,
     saves: 0,

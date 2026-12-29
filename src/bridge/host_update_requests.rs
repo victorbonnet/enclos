@@ -102,16 +102,37 @@ fn lookup_enabled(layout: &Layout) -> Option<bool> {
 }
 
 fn produce(layout: &Layout) -> Result<Outcome, Refusal> {
-    let installed = crate::build::Build::this()
-        .ok_or(Refusal::UnmarkedBuild)?
-        .number;
+    produce_with(layout, Host::Running, offer::download, || impact(layout))
+}
+
+enum Host {
+    Running,
+    #[cfg(all(test, target_os = "linux", feature = "test-simulated-host"))]
+    Fixture(u32),
+}
+
+fn produce_with(
+    layout: &Layout,
+    host: Host,
+    download: impl FnOnce(SelectedTrack) -> Result<offer::Download, offer::Failure>,
+    impact: impl FnOnce() -> Option<Interrupts>,
+) -> Result<Outcome, Refusal> {
+    let installed = match host {
+        Host::Running => {
+            crate::build::Build::this()
+                .ok_or(Refusal::UnmarkedBuild)?
+                .number
+        }
+        #[cfg(all(test, target_os = "linux", feature = "test-simulated-host"))]
+        Host::Fixture(number) => number,
+    };
     let snapshot =
         SelectedTrackSnapshot::read(layout).map_err(|_| Refusal::SelectionUnavailable)?;
     let selection = snapshot.selection();
     if lookup_enabled(layout) != Some(true) {
         return Err(Refusal::HostNotReady);
     }
-    let download = offer::download(selection.track).map_err(|e| match e {
+    let download = download(selection.track).map_err(|e| match e {
         offer::Failure::Offline => Refusal::SourceUnavailable,
         offer::Failure::Invalid => Refusal::PublicationInvalid,
         offer::Failure::Empty => Refusal::NothingPublished,
@@ -131,16 +152,19 @@ fn produce(layout: &Layout) -> Result<Outcome, Refusal> {
             return Err(Refusal::PublicationInvalid);
         }
     }
-    let checked = snapshot
-        .check(download.candidate, download.offer)
-        .map_err(|e| match e {
-            SelectedTrackRefusal::SelectionChanged => Refusal::SelectionChanged,
-            SelectedTrackRefusal::SelectionUnread(_) => Refusal::SelectionUnavailable,
-            SelectedTrackRefusal::Check(_) => Refusal::BuildRefused,
-        })?;
-    finish(selection, installed, tag, checked.preview, || {
-        impact(layout)
-    })
+    let checked = match host {
+        Host::Running => snapshot.check(download.candidate, download.offer),
+        #[cfg(all(test, target_os = "linux", feature = "test-simulated-host"))]
+        Host::Fixture(_) => {
+            snapshot.check_preview_fixture(download.candidate, download.offer, installed)
+        }
+    }
+    .map_err(|e| match e {
+        SelectedTrackRefusal::SelectionChanged => Refusal::SelectionChanged,
+        SelectedTrackRefusal::SelectionUnread(_) => Refusal::SelectionUnavailable,
+        SelectedTrackRefusal::Check(_) => Refusal::BuildRefused,
+    })?;
+    finish(selection, installed, tag, checked.preview, impact)
 }
 
 fn finish(
@@ -458,6 +482,173 @@ mod tests {
             .err(),
             Some(Refusal::BuildRefused)
         );
+    }
+
+    #[cfg(feature = "test-simulated-host")]
+    #[test]
+    fn signed_dev_publication_reaches_device_through_stored_selection() {
+        use crate::update::publication::{Answer, ListingError};
+
+        const DIGEST: &str = "6612aaa38c8211eea884c4b6f40296ce73600597b24a7fbbe81485b87809b721";
+        const API: &str = "https://api.github.com/repos/victorbonnet/enclos";
+        const LIST: &str = r#"[
+            {"tag_name":"dev-497","draft":false,"prerelease":true,"published_at":"2026-01-01T00:00:00Z"},
+            {"tag_name":"dev-498","draft":false,"prerelease":true,"published_at":"2026-01-02T00:00:00Z"}
+        ]"#;
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/marked-linux-dev-498");
+        let folder = tempfile::tempdir().unwrap();
+        let bridge = bridge(folder.path());
+        let phone = paired(&bridge, "n-pixel");
+        let store = Store::open(&bridge.store).unwrap();
+        store.set_host(PERSON).unwrap();
+        let device = store.device(&phone.id).unwrap().unwrap();
+        let hub = &bridge.hub;
+        let layout = &hub.layout;
+        std::fs::create_dir_all(layout.data()).unwrap();
+        std::fs::set_permissions(layout.data(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(layout.config_file(), "enclos_releases=true").unwrap();
+        let selected = selection::compare_and_set(
+            layout,
+            selection::read(layout).unwrap(),
+            SelectedTrack::Dev,
+        )
+        .unwrap();
+        let of = MessageId::new("signed").unwrap();
+        let interrupts = Interrupts {
+            bridge: true,
+            sandboxes: vec![],
+        };
+
+        // Simulate only the x86_64 Linux host mark/target, HTTP replies and
+        // service impact. The paired store, selection snapshot and rechecks,
+        // discovery, ProductionVerifier (including signature and archive),
+        // device reply and in-memory token are real.
+        use Source::*;
+        #[derive(Clone, Copy)]
+        enum Source {
+            Signed,
+            Offline,
+            Malformed,
+            BadBundle,
+            BadSignature,
+            Changed,
+        }
+        let download = |track, source| {
+            let mut requests = 0;
+            assert_eq!(track, SelectedTrack::Dev);
+            offer::fetch_fixture(track, |ask, _| {
+                requests += 1;
+                let body = match requests {
+                    1 => {
+                        assert_eq!(ask.url, format!("{API}/releases?per_page=100&page=1"));
+                        match source {
+                            Offline => return Err(ListingError::TimedOut),
+                            Malformed => b"[{}]".to_vec(),
+                            _ => LIST.as_bytes().to_vec(),
+                        }
+                    }
+                    2 => {
+                        let name = "enclos-x86_64-unknown-linux-musl.tar.gz";
+                        assert_eq!(
+                            ask.url,
+                            format!(
+                                "https://github.com/victorbonnet/enclos/releases/download/dev-498/{name}"
+                            )
+                        );
+                        std::fs::read(fixtures.join(name)).unwrap()
+                    }
+                    3 => {
+                        assert_eq!(ask.url, format!("{API}/attestations/sha256:{DIGEST}"));
+                        let mut bundle =
+                            std::fs::read_to_string(fixtures.join("attestation.jsonl")).unwrap();
+                        if matches!(source, BadBundle) {
+                            bundle = "{}".to_owned();
+                        } else if matches!(source, BadSignature) {
+                            // Change one base64 character inside the signature scalar.
+                            // The JSON, signed payload and archive remain intact.
+                            let prefix = r#""sig":"MEQCIB"#;
+                            let i = bundle.find(prefix).unwrap() + prefix.len();
+                            assert_eq!(&bundle[i..=i], "G");
+                            bundle.replace_range(i..=i, "H");
+                        }
+                        format!(r#"{{"attestations":[{{"bundle":{bundle}}}]}}"#).into_bytes()
+                    }
+                    _ => panic!("unexpected HTTP request"),
+                };
+                Ok(Answer::new(body))
+            })
+        };
+        let ask = |installed, source| {
+            hub.preview_with(&store, &device, PERSON, of.clone(), Os::Linux, |layout| {
+                produce_with(
+                    layout,
+                    Host::Fixture(installed),
+                    |track| download(track, source),
+                    || {
+                        assert_eq!(installed, 497);
+                        if matches!(source, Changed) {
+                            let release = selection::compare_and_set(
+                                layout,
+                                selected,
+                                SelectedTrack::Release,
+                            )
+                            .unwrap();
+                            selection::compare_and_set(layout, release, SelectedTrack::Dev)
+                                .unwrap();
+                        }
+                        Some(interrupts.clone())
+                    },
+                )
+            })
+        };
+
+        let before = Instant::now();
+        let reply = ask(497, Signed);
+        let after = Instant::now();
+        let ToDevice::HostUpdatePreviewed(reply) = reply else {
+            panic!("expected signed preview, got {reply:?}");
+        };
+        assert_eq!(reply.of, of);
+        assert_eq!(reply.track, Track::Dev);
+        assert_eq!((reply.installed, reply.offered), (497, 498));
+        assert_eq!(reply.tag, "dev-498");
+        assert_eq!(reply.interrupts, interrupts);
+        assert_eq!(reply.expires_in, 300);
+        {
+            let slot = hub.host_preview.lock().unwrap();
+            let held = slot.as_ref().unwrap();
+            assert_eq!(held.token, reply.preview);
+            assert_eq!(held.binding.selection, selected);
+            assert_eq!(held.binding.digest, DIGEST);
+            assert!((before + TTL..=after + TTL).contains(&held.expires));
+        }
+        assert_eq!(
+            ask(498, Signed),
+            ToDevice::HostUpdateUpToDate(UpToDate {
+                of: of.clone(),
+                track: Track::Dev,
+                installed: 498,
+                newest: "dev-498".into(),
+            })
+        );
+        assert!(hub.host_preview.lock().unwrap().is_none());
+        for (source, reason) in [
+            (Offline, Refusal::SourceUnavailable),
+            (Malformed, Refusal::PublicationInvalid),
+            (BadBundle, Refusal::BuildRefused),
+            (BadSignature, Refusal::BuildRefused),
+            (Changed, Refusal::SelectionChanged),
+        ] {
+            assert_eq!(
+                ask(497, source),
+                ToDevice::HostUpdatePreviewRefused {
+                    of: of.clone(),
+                    reason,
+                }
+            );
+            assert!(hub.host_preview.lock().unwrap().is_none());
+        }
     }
 
     #[test]

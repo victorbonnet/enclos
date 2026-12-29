@@ -93,11 +93,10 @@ const ARCHIVE_LIMIT: usize = 64 * 1024 * 1024;
 /// in the host's terminal.
 const PROVENANCE_LIMIT: usize = 4 * 1024 * 1024;
 
-/// A build the host holds in memory, and what it is checked against. Every
-/// part comes from the host, never from a device. No production source of one
-/// exists ([`HostUpdateMissing::OfferSource`],
-/// [`HostUpdateMissing::TrackSelection`]); a source must bound the size of
-/// what it reads, since the limits here apply to bytes already in memory.
+/// The largest build the facade holds in memory, and what it is checked against. Every
+/// part comes from the host, never from a device. This facade has no production source
+/// of one; a source must bound the size of what it reads, since the limits here apply
+/// to bytes already in memory.
 pub struct HostUpdateCandidate {
     /// The exact archive and provenance bytes. Its source requirements are
     /// compared with the offer's, never used as policy.

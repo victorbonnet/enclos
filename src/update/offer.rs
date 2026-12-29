@@ -41,6 +41,14 @@ pub(crate) fn download(track: SelectedTrack) -> Result<Download, Failure> {
     })
 }
 
+#[cfg(all(test, target_os = "linux", feature = "test-simulated-host"))]
+pub(crate) fn fetch_fixture(
+    track: SelectedTrack,
+    get: impl FnMut(Ask<'_>, Duration) -> Result<Answer, ListingError>,
+) -> Result<Download, Failure> {
+    fetch(track, "x86_64", get)
+}
+
 fn inspect(
     track: SelectedTrack,
     p: &publication::Publication,
