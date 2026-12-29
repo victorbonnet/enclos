@@ -216,6 +216,7 @@ impl Control {
                 &mut receipt,
                 initial,
                 &mut interrupt::Child::new(child),
+                MARKER,
                 HOLD / 2,
             );
         }
@@ -845,7 +846,7 @@ mod fake_effects {
     use clap::ValueEnum;
     use serde_json::{Value, json};
 
-    const SHORT: Duration = Duration::from_millis(20);
+    const SHORT: Duration = Duration::from_millis(250);
 
     type Identity = fn(&Plan) -> io::Result<Process>;
 
@@ -883,6 +884,7 @@ mod fake_effects {
         result: io::Result<()>,
         target: Inert,
         /// What the receipt holds after the request, in order.
+        events: Vec<Value>,
         kinds: Vec<String>,
     }
 
@@ -890,6 +892,7 @@ mod fake_effects {
         fn new(
             planned: io::Result<Plan>,
             identity: Identity,
+            wait: Duration,
             hold: Duration,
             coordinator: impl FnOnce(UnixStream) + Send,
         ) -> Self {
@@ -906,13 +909,15 @@ mod fake_effects {
             let result = std::thread::scope(|scope| {
                 scope.spawn(move || coordinator(stream));
                 let file = receipt.as_file_mut();
-                interrupt::supervise(parent, planned, file, initial, &mut target, hold)
+                interrupt::supervise(parent, planned, file, initial, &mut target, wait, hold)
             });
-            let events = super::super::tests::receipt_events(receipt.path());
+            let mut events = super::super::tests::receipt_events(receipt.path());
+            events.remove(0);
             Self {
                 result,
                 target,
-                kinds: events[1..].iter().map(kind).collect(),
+                kinds: events.iter().map(kind).collect(),
+                events,
             }
         }
 
@@ -941,16 +946,13 @@ mod fake_effects {
             .to_owned()
     }
 
-    // The supervisor must close its end without sending anything more.
+    // The supervisor must close its end without sending anything more. It must
+    // also have read all we sent, or closing would reset the stream instead.
     fn silent(mut stream: UnixStream) {
         let mut rest = Vec::new();
         stream.set_read_timeout(Some(HOLD)).unwrap();
-        let end = stream.read_to_end(&mut rest);
+        stream.read_to_end(&mut rest).unwrap();
         assert!(rest.is_empty());
-        // Closing with our bytes still unread resets the stream instead.
-        if let Err(e) = end {
-            assert_eq!(e.kind(), io::ErrorKind::ConnectionReset);
-        }
     }
 
     /// The payload that `host.rs` builds for each case.
@@ -1011,11 +1013,8 @@ mod fake_effects {
     #[test]
     fn every_case_detail_permits_one_fake_request() {
         for &case in Case::value_variants() {
-            let run = Interrupted::new(Ok(fake_plan(case)), same, HOLD, |stream| {
-                // Held, but never continued.
-                accept_plan(stream)
-                    .pause(&"a".repeat(64), detail(case))
-                    .unwrap_err();
+            let run = Interrupted::new(Ok(fake_plan(case)), same, HOLD, HOLD, |stream| {
+                hold_without_continue(accept_plan(stream), detail(case));
             });
             run.result.unwrap();
             assert_eq!((run.target.requests, run.target.waits), (1, 1));
@@ -1031,6 +1030,31 @@ mod fake_effects {
                 ]
             );
         }
+    }
+
+    // Answer the probe, then require the end of the stream, not a continue.
+    fn hold_without_continue(mut session: Session, detail: Value) {
+        let marker = Marker {
+            plan: session.plan,
+            sequence: 1,
+            transaction: "a".repeat(64),
+            challenge: "d".repeat(64),
+            detail,
+        };
+        let bytes = frame(&marker).unwrap();
+        let deadline = Instant::now() + HOLD;
+        send(&mut session.stream, &bytes, deadline).unwrap();
+        assert_eq!(
+            receive_until(&mut session.stream, false, deadline).unwrap(),
+            reply("probe", &marker.plan.nonce, &bytes).unwrap()
+        );
+        send(
+            &mut session.stream,
+            &reply("held", &marker.plan.nonce, &bytes).unwrap(),
+            deadline,
+        )
+        .unwrap();
+        silent(session.stream);
     }
 
     #[test]
@@ -1089,7 +1113,7 @@ mod fake_effects {
             altered.push((case, extra));
         }
         for (case, detail) in altered {
-            Interrupted::new(Ok(fake_plan(case)), same, HOLD, |stream| {
+            Interrupted::new(Ok(fake_plan(case)), same, HOLD, HOLD, |stream| {
                 silent(send_marker(accept_plan(stream), |m| m.detail = detail));
             })
             .assert_refused(1, &["frame", "marker"]);
@@ -1133,7 +1157,7 @@ mod fake_effects {
         };
         assert!(planned(true, |_| ()).is_ok());
         for (both, change) in changes {
-            let run = Interrupted::new(planned(both, change), same, HOLD, silent);
+            let run = Interrupted::new(planned(both, change), same, HOLD, HOLD, silent);
             run.assert_refused(0, &[]);
             assert_eq!(
                 run.result.unwrap_err().to_string(),
@@ -1181,8 +1205,8 @@ mod fake_effects {
             },
         ];
         for identity in identities {
-            Interrupted::new(Ok(fake_plan(Case::Health)), identity, HOLD, silent)
-                .assert_refused(1, &[]);
+            let plan = fake_plan(Case::Health);
+            Interrupted::new(Ok(plan), identity, HOLD, HOLD, silent).assert_refused(1, &[]);
         }
     }
 
@@ -1230,8 +1254,7 @@ mod fake_effects {
         // Nothing, a partial header, then a header with a partial body.
         for sent in [&[][..], &[0], &[0, 0, 0, 9, b'{']] {
             let mut faked = Faked::with(Case::Health, SHORT, |mut session| {
-                // The supervisor may already have given up and closed.
-                let _ = session.stream.write_all(sent);
+                session.stream.write_all(sent).unwrap();
                 silent(session.stream);
             });
             assert_expired(&faked.result);
@@ -1250,10 +1273,28 @@ mod fake_effects {
     }
 
     #[test]
+    fn absent_marker_timeout_requests_nothing() {
+        let plan = fake_plan(Case::Health);
+        let run = Interrupted::new(Ok(plan), same, SHORT, HOLD, |stream| {
+            silent(accept_plan(stream).stream);
+        });
+        // No marker is stored, and the child is not identified again.
+        run.assert_refused(1, &[]);
+        let expired = rustix::io::Errno::AGAIN.raw_os_error();
+        assert_eq!(
+            run.events[0][1],
+            json!(["interrupt-refused", "WouldBlock", expired])
+        );
+        assert_eq!(run.events[1][1], json!(["exit", null, 9]));
+    }
+
+    #[test]
     fn partial_marker_timeout_requests_nothing() {
-        // The hold starts at the first byte, so send at least one.
+        // The hold starts at the first byte, so send at least one. The wait
+        // for that byte is long enough that this write cannot race it.
         for sent in [&[0][..], &[0, 0, 0, 9, b'{']] {
-            let run = Interrupted::new(Ok(fake_plan(Case::Health)), same, SHORT, |stream| {
+            let plan = fake_plan(Case::Health);
+            let run = Interrupted::new(Ok(plan), same, HOLD, SHORT, |stream| {
                 let mut session = accept_plan(stream);
                 session.stream.write_all(sent).unwrap();
                 silent(session.stream);
