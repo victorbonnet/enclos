@@ -176,6 +176,7 @@ pub struct HostUpdateConfirmation {
 
 /// The answer to a confirmation. There is no variant for an update that
 /// started, runs or ended, since none can.
+#[must_use]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostUpdateConfirmResult {
     /// This confirmation started nothing.
