@@ -488,7 +488,16 @@ Each entry has `seq`, `time` (Unix seconds), `user`, `host`, `command`, `target`
 | `host.update.preview` | device | (none) | Ask what updating enclos on this host would do; changes nothing |
 | `host.update.preview_refused` | bridge | `of`, `reason` | No preview was shown, and nothing changed |
 
-Unlike other messages, `host.update.preview` with any field of its own is refused `bad_message`: a device never names a track, build, source or host. For each request that reaches its handler, the host's person and the device's pairing are read again before anything else, and the answer is `host.update.preview_refused`. Its `reason` is `not_allowed` (not the host's person, or a device no longer paired with the same keys), `authority_unavailable` (that could not be read) or `unsupported` (this host cannot show a preview). None of them says whether an update exists, or whether one runs. There is no message for a preview that was shown, and none to confirm an update or ask what became of one. An older bridge answers `unknown_type`.
+Unlike other messages, `host.update.preview` with any field of its own is refused `bad_message`: a device never names a track, build, source or host. An older bridge answers `unknown_type`.
+
+For every request that reaches the handler, the bridge returns `host.update.preview_refused`. It stops at the first failed check.
+
+1. The bridge reads who the host's person is. If that person is unknown or differs from the person asking, the reason is `not_allowed`.
+2. Only after a match does the bridge read the host's person again together with the device's pairing. It rechecks the host's person, then checks that the device is still paired to that person with the same device key and Noise key. A missing record or any mismatch gives `not_allowed`.
+
+If either read fails, the bridge stops with `authority_unavailable`. Only after both authority checks pass does it consider platform support and missing capabilities. The reason is then always `unsupported`.
+
+No refusal reveals whether an update exists or is running. There is no message for a preview that was shown, and none to confirm an update or ask what became of one. This refusal protocol establishes no successful preview, confirmation, production integration or recovery.
 
 A refusal is not promised for every request sent. The connection can end before the request reaches its handler: the device was unpaired, or paired again with another Noise key, the session failed or ended, or the bridge could not read its store. No `host.update.preview_refused` with that request's `of` comes then, and a connection lost later can lose the refusal itself. An app takes a connection that ended, or no answer, as an unconfirmed transport outcome: it does not assume a refusal or a `reason`.
 
