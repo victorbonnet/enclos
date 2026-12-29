@@ -879,6 +879,33 @@ mod tests {
     }
 
     #[test]
+    fn a_decreasing_last_page_is_refused_before_requesting_the_next_page() {
+        let first = |last| page(&dev_builds(1, 100), &[("next", 2), ("last", last)]);
+        let second = || {
+            page(
+                &dev_builds(101, 100),
+                &[("prev", 1), ("next", 3), ("last", 3)],
+            )
+        };
+
+        // Both pages are full and distinct. The same links on page 2 lead
+        // to a complete listing when page 1 also declares page 3 last.
+        let (result, asked) = listed(vec![
+            first(3),
+            second(),
+            page(&dev_builds(201, 1), &[("prev", 2)]),
+        ]);
+        assert_eq!(asked, [1, 2, 3].map(page_url));
+        assert_eq!(result.unwrap().iter().nth(200).unwrap().tag, "dev-201");
+
+        // Only the first declaration changes. Page 3 is still within both
+        // bounds, and listed would fail if it were requested.
+        let (result, asked) = listed(vec![first(4), second()]);
+        assert_eq!(result, Err(Incomplete));
+        assert_eq!(asked, [1, 2].map(page_url));
+    }
+
+    #[test]
     fn a_last_page_that_moves_is_refused() {
         // Whole but for page 2, which goes past the last page of page 1.
         for second in [
