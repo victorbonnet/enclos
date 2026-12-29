@@ -30,6 +30,8 @@ repository.workspace = true
 # (`update::coordinator::inert::check_simulated_host`) with fixed inert ports.
 # `just test` and CI enable it through `--all-features`; archive builds never do.
 test-simulated-host = []
+# Optional test instrumentation; archive builds never enable it.
+test-update-stop-marker = []
 
 [dependencies]
 attestation-verify = "0.1.2"

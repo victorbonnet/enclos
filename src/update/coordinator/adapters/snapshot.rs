@@ -530,6 +530,8 @@ fn prepare_in_turn(
             manager.stop(label)?;
             expected.remove(label.as_str());
             confirm(&expected)?;
+            #[cfg(feature = "test-update-stop-marker")]
+            observe_partial_stop(&record, label, &running);
         }
     }
     let _lock = store.lock().map_err(error)?;
@@ -553,6 +555,27 @@ fn prepare_in_turn(
         labels,
         record,
     })
+}
+
+// Observation only. No pause, acknowledgement or proof of process exit.
+// A missing or unwritable stderr must not turn a stop into an update error.
+#[cfg(feature = "test-update-stop-marker")]
+fn observe_partial_stop(record: &Transaction, label: &ServiceLabel, running: &[ServiceLabel]) {
+    if record.phase != Phase::Stopping
+        || running.len() < 2
+        || &running[0] != label
+        || std::env::var("ENCLOS_TEST_UPDATE_MARKER").as_deref() != Ok("stop-confirmed:1")
+    {
+        return;
+    }
+    let saved = running.iter().map(ServiceLabel::as_str).collect::<Vec<_>>();
+    let line = format!(
+        "enclos-test-update stop-confirmed ordinal=1 label={label} running={} transaction={} pid={} instrumentation=test-update-stop-marker\n",
+        saved.join(","),
+        record.id,
+        std::process::id()
+    );
+    let _ = io::stderr().lock().write_all(line.as_bytes());
 }
 
 fn present(path: &Path) -> Result<bool, PortError> {
