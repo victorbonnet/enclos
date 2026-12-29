@@ -481,14 +481,16 @@ Each entry has `seq`, `time` (Unix seconds), `user`, `host`, `command`, `target`
 
 ### Host update preview
 
-**A request that is always refused** ([ADR 0093](adr/0093-enclos-updates-the-whole-host-and-restores-it-on-failure.md), proposed). No host can show a device what updating enclos would do yet: nothing finds the build it is offered, reads what the update would interrupt, or holds a preview to confirm. No capability announces the request, and an app shows no update from it. It is the same whichever runtimes the host has.
+**A request that no host grants yet** ([ADR 0093](adr/0093-enclos-updates-the-whole-host-and-restores-it-on-failure.md), proposed). No host can show a device what updating enclos would do yet: nothing finds the build it is offered, reads what the update would interrupt, or holds a preview to confirm. No capability announces the request, and an app shows no update from it. It is the same whichever runtimes the host has.
 
 | `type` | From | Fields | Meaning |
 | --- | --- | --- | --- |
 | `host.update.preview` | device | (none) | Ask what updating enclos on this host would do; changes nothing |
 | `host.update.preview_refused` | bridge | `of`, `reason` | No preview was shown, and nothing changed |
 
-Unlike other messages, `host.update.preview` with any field of its own is refused `bad_message`: a device never names a track, build, source or host. The host's person and the device's pairing are read again at each request, before anything else. `reason` is `not_allowed` (not the host's person, or a device no longer paired with the same keys), `authority_unavailable` (that could not be read) or `unsupported` (this host cannot show a preview). None of them says whether an update exists, or whether one runs. There is no message for a preview that was shown, and none to confirm an update or ask what became of one. An older bridge answers `unknown_type`.
+Unlike other messages, `host.update.preview` with any field of its own is refused `bad_message`: a device never names a track, build, source or host. For each request that reaches its handler, the host's person and the device's pairing are read again before anything else, and the answer is `host.update.preview_refused`. Its `reason` is `not_allowed` (not the host's person, or a device no longer paired with the same keys), `authority_unavailable` (that could not be read) or `unsupported` (this host cannot show a preview). None of them says whether an update exists, or whether one runs. There is no message for a preview that was shown, and none to confirm an update or ask what became of one. An older bridge answers `unknown_type`.
+
+A refusal is not promised for every request sent. The connection can end before the request reaches its handler: the device was unpaired, or paired again with another Noise key, the session failed or ended, or the bridge could not read its store. No `host.update.preview_refused` with that request's `of` comes then, and a connection lost later can lose the refusal itself. An app takes a connection that ended, or no answer, as an unconfirmed transport outcome: it does not assume a refusal or a `reason`.
 
 ### Notifications
 
