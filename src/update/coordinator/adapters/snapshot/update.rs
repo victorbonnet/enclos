@@ -143,17 +143,39 @@ pub(in crate::update) fn run(layout: &Layout, by: &Actor, asked: &Asked) -> Outc
         Ok(binary) => binary,
         Err(e) => return refused(format!("cannot find the installed enclos: {e}")),
     };
-    let host = Host {
-        layout,
-        by,
-        request,
-        manager: Systemd::for_user(layout.units_dir()),
+    let dispatch = || {
+        let host = Host {
+            layout,
+            by,
+            request,
+            manager: Systemd::for_user(layout.units_dir()),
+        };
+        #[cfg(not(test))]
+        let effects: &dyn Effects = &host;
+        #[cfg(test)]
+        let effects = simulated.as_ref();
+        run_with(layout, &binary, host.request.is_none(), effects)
     };
-    #[cfg(not(test))]
-    let effects: &dyn Effects = &host;
-    #[cfg(test)]
-    let effects = simulated.as_ref();
-    run_with(layout, &binary, host.request.is_none(), effects)
+    #[cfg(all(feature = "test-update-checkpoints", debug_assertions))]
+    return dispatch_armed(layout, &binary, request.is_none(), dispatch);
+    #[cfg(not(all(feature = "test-update-checkpoints", debug_assertions)))]
+    dispatch()
+}
+
+// The guard spans exactly one dispatch. Tests can substitute an inert body
+// before the writer lock, journal, verification and service operations.
+#[cfg(all(feature = "test-update-checkpoints", debug_assertions))]
+pub(super) fn dispatch_armed(
+    layout: &Layout,
+    binary: &Path,
+    recover: bool,
+    dispatch: impl FnOnce() -> Outcome,
+) -> Outcome {
+    let _session = match checkpoint::arm(layout, binary, recover) {
+        Ok(session) => session,
+        Err(e) => return Outcome::Refused { why: e.what },
+    };
+    dispatch()
 }
 
 /// Keeps a Ctrl-C, a closed terminal or a TERM from ending this process
@@ -503,6 +525,8 @@ impl Run<'_> {
             self.sync,
         )?;
         let running = ran(&prepared.record)?;
+        #[cfg(all(feature = "test-update-checkpoints", debug_assertions))]
+        let transaction = prepared.record.id.clone();
         // Holds the turn too, until the end is recorded.
         let _started = install_with(
             prepared,
@@ -512,6 +536,8 @@ impl Run<'_> {
             |file, point| effects.sync(file, point),
         )?;
         effects.serves(self.binary, &running)?;
+        #[cfg(all(feature = "test-update-checkpoints", debug_assertions))]
+        checkpoint::healthy(&transaction, &running)?;
         self.commit()
     }
 
@@ -761,6 +787,18 @@ fn remove_named(folder: &Path, chosen: impl Fn(&str) -> bool) -> Result<(), Port
         }
     }
     Ok(())
+}
+
+#[cfg(all(test, feature = "test-update-checkpoints", debug_assertions))]
+pub(super) fn check_coordinator_file(layout: &Layout, binary: &Path) {
+    Host {
+        layout,
+        by: &Actor::on_this_host("alice".into()),
+        request: None,
+        manager: Systemd::for_user(layout.units_dir()),
+    }
+    .is_installed(binary)
+    .unwrap();
 }
 
 /// The run itself is tested in `super::recovery::tests::update`, with other

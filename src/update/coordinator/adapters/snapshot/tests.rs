@@ -21,7 +21,7 @@ struct Host {
     fault: Option<&'static str>,
 }
 
-fn verified() -> Verified {
+pub(super) fn verified() -> Verified {
     Verified {
         source: Offered::Dev.source(),
         digest: [7; 32],
@@ -1277,4 +1277,13 @@ fn scripted_systemctl_refusing_a_stop_ends_the_update_without_a_snapshot() {
         assert_eq!(again.what, "host update requires recovery");
         assert_eq!(s.trace(), expected);
     }
+}
+
+#[cfg(all(feature = "test-update-checkpoints", debug_assertions))]
+pub(super) fn checkpoint_stop_fixture() {
+    let h = Host::new();
+    h.sandbox();
+    let prepared = h.run().unwrap();
+    assert_eq!(h.stops.borrow().len(), 2);
+    drop(prepared);
 }

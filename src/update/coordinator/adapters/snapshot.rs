@@ -34,6 +34,10 @@ use crate::update::coordinator::{Builds, Offered, PortError, SourceRequirements,
 
 use crate::service::systemd::UpdateUnit;
 
+#[cfg(all(feature = "test-update-checkpoints", debug_assertions))]
+mod checkpoint;
+#[cfg(all(feature = "test-update-checkpoints", debug_assertions))]
+pub use checkpoint::{checkpoint_capability, supervise};
 mod install;
 mod recovery;
 pub mod update;
@@ -480,6 +484,8 @@ fn prepare_in_turn(
         .filter(|l| units.get(l.as_str()).is_some_and(|unit| unit.running))
         .cloned()
         .collect();
+    #[cfg(all(feature = "test-update-checkpoints", debug_assertions))]
+    checkpoint::check_running(&running)?;
     ready(&verified, &running)?;
     let mut nonce = [0; 32];
     getrandom::fill(&mut nonce).map_err(error)?;
@@ -530,6 +536,10 @@ fn prepare_in_turn(
             manager.stop(label)?;
             expected.remove(label.as_str());
             confirm(&expected)?;
+            #[cfg(all(feature = "test-update-checkpoints", debug_assertions))]
+            if running.first() == Some(label) {
+                checkpoint::unit(checkpoint::Case::Stop, &record, label)?;
+            }
             #[cfg(feature = "test-update-stop-marker")]
             observe_partial_stop(&record, label, &running);
         }
@@ -665,6 +675,8 @@ fn copy_all(record: &Transaction, sync: &SyncFile<'_>) -> Result<[bool; 3], Port
     let exe = folder.join("enclos");
     let mut target = private_new(&exe)?;
     let (mut binary, _) = open_binary(&record.binary.path)?;
+    #[cfg(all(feature = "test-update-checkpoints", debug_assertions))]
+    checkpoint::begin_copy(record, &mut binary, &mut target)?;
     copy_bytes(&mut binary, &mut target).map_err(error)?;
     sync(&target, Point::Copy).map_err(error)?;
     if identify(&exe)?.sha256 != record.binary.sha256

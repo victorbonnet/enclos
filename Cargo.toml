@@ -32,6 +32,8 @@ repository.workspace = true
 test-simulated-host = []
 # Optional test instrumentation; archive builds never enable it.
 test-update-stop-marker = []
+# Linux debug builds only. Requires a private supervisor socket on stdin.
+test-update-checkpoints = []
 
 [dependencies]
 attestation-verify = "0.1.2"
@@ -74,3 +76,8 @@ tempfile = "3.27.0"
 [target.'cfg(target_os = "linux")'.dependencies]
 landlock = "0.4.7"
 seccompiler = { version = "0.5.0", features = ["json"] }
+
+[[example]]
+name = "checkpoint-supervisor"
+path = "src/update/coordinator/adapters/snapshot/checkpoint/example.rs"
+required-features = ["test-update-checkpoints"]

@@ -190,6 +190,8 @@ pub(super) fn install_with(
         if identify(&binary)?.sha256 != record.candidate.executable {
             return Err(refuse("the installed executable is not the update's"));
         }
+        #[cfg(all(feature = "test-update-checkpoints", debug_assertions))]
+        checkpoint::replaced(&record)?;
         record.phase = Phase::Installed { present };
         save(&record)?;
     }
@@ -224,6 +226,10 @@ pub(super) fn install_with(
                 unit: label.to_string(),
             };
             return Err(recorded(&record, failure));
+        }
+        #[cfg(all(feature = "test-update-checkpoints", debug_assertions))]
+        if started.len() == 1 {
+            checkpoint::unit(checkpoint::Case::Start, &record, label)?;
         }
     }
     record.phase = Phase::Started { present };

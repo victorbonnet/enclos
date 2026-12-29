@@ -133,6 +133,9 @@ use crate::build::{Build, Track};
 use crate::layout::Os;
 use crate::service::ServiceLabel;
 
+#[cfg(all(feature = "test-update-checkpoints", not(debug_assertions)))]
+compile_error!("test-update-checkpoints requires a debug build with debug assertions");
+
 pub mod adapters;
 pub mod inert;
 
