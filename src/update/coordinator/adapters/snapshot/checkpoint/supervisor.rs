@@ -1251,25 +1251,23 @@ mod fake_effects {
 
     #[test]
     fn marker_timeout_is_unconfirmed() {
-        // Nothing, a partial header, then a header with a partial body.
-        for sent in [&[][..], &[0], &[0, 0, 0, 9, b'{']] {
-            let mut faked = Faked::with(Case::Health, SHORT, |mut session| {
-                session.stream.write_all(sent).unwrap();
-                silent(session.stream);
-            });
-            assert_expired(&faked.result);
-            assert!(faked.marker.is_none());
-            let observed = faked.settle(0).unwrap();
-            assert_eq!(
-                observed,
-                Observed {
-                    marked: false,
-                    confirmed: false,
-                    code: Some(0),
-                }
-            );
-            assert!(!observed.completed());
-        }
+        // Send nothing. The wait can end before this thread reads the plan, so
+        // a write here could find the stream closed. The buffered plan and the
+        // end of the stream can still be read then. Partial frames are covered
+        // by `partial_marker_timeout_requests_nothing`.
+        let mut faked = Faked::with(Case::Health, SHORT, |session| silent(session.stream));
+        assert_expired(&faked.result);
+        assert!(faked.marker.is_none());
+        let observed = faked.settle(0).unwrap();
+        assert_eq!(
+            observed,
+            Observed {
+                marked: false,
+                confirmed: false,
+                code: Some(0),
+            }
+        );
+        assert!(!observed.completed());
     }
 
     #[test]
