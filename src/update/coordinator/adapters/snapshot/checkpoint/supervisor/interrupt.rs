@@ -41,16 +41,9 @@ impl Target for Child {
     }
 
     fn wait(&mut self) -> io::Result<ExitStatus> {
-        let deadline = Instant::now() + HOLD;
-        loop {
-            if let Some(status) = self.child.try_wait()? {
-                return Ok(status);
-            }
-            if Instant::now() >= deadline {
-                return Err(io::ErrorKind::TimedOut.into());
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        // A refused or failed request can leave the child rolling back
+        // long after the checkpoint hold expires.
+        self.child.wait()
     }
 }
 
@@ -173,6 +166,12 @@ pub(super) fn supervise(
         persist(receipt, &ready)?;
         expected.extend(ready);
         verify(receipt, &expected)?;
+        // Intent alone leaves the effect unknown. The final checks can
+        // still refuse it after this sync.
+        let intent = frame(&(SystemTime::now(), "interrupt-requesting"))?;
+        persist(receipt, &intent)?;
+        expected.extend(intent);
+        verify(receipt, &expected)?;
         // Revalidate after potentially slow I/O. EOF, extra bytes and
         // any error other than an empty live socket revoke the hold.
         if target.identity(&plan)? != plan.process
@@ -234,6 +233,8 @@ pub(super) fn supervise(
 mod tests {
     use super::*;
 
+    const SHORT_HOLD: Duration = Duration::from_millis(500);
+
     #[derive(Clone, Copy, PartialEq)]
     enum Fault {
         None,
@@ -243,6 +244,8 @@ mod tests {
         BadHold,
         Abort,
         Extra,
+        EofAfterHeld,
+        Late,
         Identity,
         Lost,
         Timeout,
@@ -257,13 +260,23 @@ mod tests {
         calls: usize,
         status: i32,
         checks: usize,
+        close_after_held: Option<UnixStream>,
+        receipt: File,
+        waits: usize,
     }
 
     impl Target for Fake {
         fn identity(&mut self, plan: &Plan) -> io::Result<Process> {
             self.checks += 1;
-            if self.fault == Fault::Lost && self.checks == 3 {
-                return Err(invalid());
+            if self.checks == 3 {
+                if let Some(peer) = self.close_after_held.take() {
+                    peer.shutdown(std::net::Shutdown::Write)?;
+                }
+                match self.fault {
+                    Fault::Lost => return Err(invalid()),
+                    Fault::Late => std::thread::sleep(SHORT_HOLD),
+                    _ => {}
+                }
             }
             let mut actual = plan.process.clone();
             if self.fault == Fault::Identity && self.checks == 2 {
@@ -275,6 +288,10 @@ mod tests {
         fn request(&mut self) -> io::Result<()> {
             assert_eq!(self.checks, 3);
             self.calls += 1;
+            use std::os::unix::fs::FileExt;
+            let mut stored = vec![0; self.receipt.metadata()?.len() as usize];
+            self.receipt.read_exact_at(&mut stored, 0)?;
+            assert!(stored.ends_with(br#""interrupt-requesting"]"#));
             if self.fault == Fault::Effect {
                 return Err(invalid());
             }
@@ -282,6 +299,7 @@ mod tests {
         }
 
         fn wait(&mut self) -> io::Result<ExitStatus> {
+            self.waits += 1;
             if self.fault == Fault::Wait {
                 return Err(io::ErrorKind::TimedOut.into());
             }
@@ -298,12 +316,6 @@ mod tests {
             binary: "/fixture/enclos".into(),
             data: "/fixture/data".into(),
         };
-        let mut fake = Fake {
-            fault,
-            calls: 0,
-            status,
-            checks: 0,
-        };
         let mut receipt = tempfile::tempfile().unwrap();
         let request = serde_json::json!([VERSION, "interrupt-requested", plan.nonce]);
         let initial = frame(&(SystemTime::now(), &request)).unwrap();
@@ -315,6 +327,15 @@ mod tests {
             receipt = File::open(format!("/proc/self/fd/{}", receipt.as_raw_fd())).unwrap();
         }
         let (parent, mut peer) = UnixStream::pair().unwrap();
+        let mut fake = Fake {
+            fault,
+            calls: 0,
+            status,
+            checks: 0,
+            close_after_held: (fault == Fault::EofAfterHeld).then(|| peer.try_clone().unwrap()),
+            receipt: receipt.try_clone().unwrap(),
+            waits: 0,
+        };
         let result = std::thread::scope(|scope| {
             scope.spawn(move || {
                 let deadline = Instant::now() + HOLD;
@@ -324,7 +345,6 @@ mod tests {
                 match fault {
                     Fault::Missing => return,
                     Fault::Invalid => return mark(session, |m| m.sequence += 1),
-                    Fault::Abort => return mark(session, |_| ()),
                     _ => {}
                 }
                 let Session { mut stream, plan } = session;
@@ -349,6 +369,9 @@ mod tests {
                     receive_until(&mut stream, false, deadline).unwrap(),
                     reply("probe", &nonce, &bytes).unwrap()
                 );
+                if fault == Fault::Abort {
+                    return;
+                }
                 let kind = if fault == Fault::BadHold {
                     "abort"
                 } else {
@@ -361,14 +384,18 @@ mod tests {
                 send(&mut stream, &held, deadline).unwrap();
                 assert!(receive_until(&mut stream, false, deadline).is_err());
             });
-            let hold = if fault == Fault::Timeout {
-                Duration::ZERO
-            } else {
-                HOLD
+            let hold = match fault {
+                Fault::Timeout => Duration::ZERO,
+                Fault::Late => SHORT_HOLD,
+                _ => HOLD,
             };
             supervise(parent, Ok(plan), &mut receipt, initial, &mut fake, hold)
         });
+        assert_eq!(fake.waits, 1);
         assert_eq!(fake.calls, calls);
+        if matches!(fault, Fault::EofAfterHeld | Fault::Late) {
+            assert_eq!(fake.checks, 3);
+        }
         assert_eq!(result.is_ok(), success);
         receipt.rewind().unwrap();
         let mut bytes = vec![];
@@ -401,6 +428,19 @@ mod tests {
                 assert!(receipt.contains("TimedOut"));
             }
         }
+    }
+
+    #[test]
+    fn refuses_eof_after_held() {
+        let receipt = run(Fault::EofAfterHeld, 0, 0, false);
+        assert!(receipt.contains("interrupt-refused"));
+        assert!(!receipt.contains("TimedOut"));
+    }
+
+    #[test]
+    fn refuses_expired_final_check() {
+        let receipt = run(Fault::Late, 0, 0, false);
+        assert!(receipt.contains(r#"["interrupt-refused","TimedOut""#));
     }
 
     #[test]
