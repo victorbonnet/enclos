@@ -138,6 +138,7 @@ compile_error!("test-update-checkpoints requires a debug build with debug assert
 
 pub mod adapters;
 pub mod inert;
+pub mod offer_source;
 
 /// The repository both tracks are published from. It must stay equal to
 /// `build::archive`'s constant; the preflight enforces its own pinned copy of
