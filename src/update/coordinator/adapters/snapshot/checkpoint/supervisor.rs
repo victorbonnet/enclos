@@ -225,7 +225,7 @@ impl Control {
         let mut marker = None;
         let (plan, result) = match planned {
             Ok(plan) => {
-                let result = coordinate(parent, &plan, &mut receipt, &mut marker);
+                let result = coordinate(parent, &plan, &mut receipt, &mut marker, MARKER);
                 (Some(plan), result)
             }
             Err(e) => {
@@ -382,10 +382,11 @@ fn coordinate(
     plan: &Plan,
     receipt: &mut File,
     marker: &mut Option<Vec<u8>>,
+    wait: Duration,
 ) -> io::Result<()> {
     let start = Instant::now();
     send(&mut stream, &frame(plan)?, start + PLAN)?;
-    let bytes = receive_until(&mut stream, false, Instant::now() + MARKER)?;
+    let bytes = receive_until(&mut stream, false, Instant::now() + wait)?;
     store_marker(plan, receipt, marker, bytes, start)?;
     let bytes = marker.as_deref().ok_or_else(invalid)?;
     resume(&mut stream, plan, bytes)
@@ -537,30 +538,42 @@ struct Faked {
 }
 
 #[cfg(test)]
+fn fake_plan(case: Case) -> Plan {
+    Plan {
+        version: VERSION.into(),
+        case,
+        nonce: "b".repeat(64),
+        process: process(std::process::id(), &"c".repeat(64)).unwrap(),
+        binary: "/fixture/enclos".into(),
+        data: "/fixture/data".into(),
+    }
+}
+
+#[cfg(test)]
+fn accept_plan(mut stream: UnixStream) -> Session {
+    let sent = receive_until(&mut stream, false, Instant::now() + PLAN).unwrap();
+    let plan = serde_json::from_slice(&sent[4..]).unwrap();
+    Session { stream, plan }
+}
+
+#[cfg(test)]
 impl Faked {
     // A thread plays the coordinator on the other end of the socket. No
     // process is started, and every exit status below is a made-up value.
     fn new(coordinator: impl FnOnce(Session) + Send) -> Self {
-        let plan = Plan {
-            version: VERSION.into(),
-            case: Case::Health,
-            nonce: "b".repeat(64),
-            process: process(std::process::id(), &"c".repeat(64)).unwrap(),
-            binary: "/fixture/enclos".into(),
-            data: "/fixture/data".into(),
-        };
+        Self::with(Case::Health, MARKER, coordinator)
+    }
+
+    fn with(case: Case, wait: Duration, coordinator: impl FnOnce(Session) + Send) -> Self {
+        let plan = fake_plan(case);
         let request = serde_json::json!([VERSION, "requested", "b".repeat(64)]);
         let mut receipt = tempfile::tempfile().unwrap();
         record(&mut receipt, &request).unwrap();
-        let (parent, mut stream) = UnixStream::pair().unwrap();
+        let (parent, stream) = UnixStream::pair().unwrap();
         let mut marker = None;
         let result = std::thread::scope(|scope| {
-            scope.spawn(move || {
-                let sent = receive_until(&mut stream, false, Instant::now() + PLAN).unwrap();
-                let plan = serde_json::from_slice(&sent[4..]).unwrap();
-                coordinator(Session { stream, plan });
-            });
-            coordinate(parent, &plan, &mut receipt, &mut marker)
+            scope.spawn(move || coordinator(accept_plan(stream)));
+            coordinate(parent, &plan, &mut receipt, &mut marker, wait)
         });
         Self {
             receipt,
@@ -611,7 +624,12 @@ fn pause(session: Session) {
 
 // Send a marker, then leave without answering the probe.
 #[cfg(test)]
-fn mark(mut session: Session, change: impl FnOnce(&mut Marker)) {
+fn mark(session: Session, change: impl FnOnce(&mut Marker)) {
+    drop(send_marker(session, change));
+}
+
+#[cfg(test)]
+fn send_marker(mut session: Session, change: impl FnOnce(&mut Marker)) -> UnixStream {
     let mut marker = Marker {
         plan: session.plan,
         sequence: 1,
@@ -622,6 +640,7 @@ fn mark(mut session: Session, change: impl FnOnce(&mut Marker)) {
     change(&mut marker);
     let bytes = frame(&marker).unwrap();
     send(&mut session.stream, &bytes, Instant::now() + HOLD).unwrap();
+    session.stream
 }
 
 #[test]
@@ -816,4 +835,431 @@ fn refusal_precedes_receipt_and_dispatch() {
         io::ErrorKind::AlreadyExists
     );
     assert_eq!(fs::read(&control.receipt).unwrap(), bytes);
+}
+
+/// Fake effects only. No updater, child process or signal is involved, so
+/// these say nothing about a real interruption or its recovery.
+#[cfg(test)]
+mod fake_effects {
+    use super::*;
+    use clap::ValueEnum;
+    use serde_json::{Value, json};
+
+    const SHORT: Duration = Duration::from_millis(20);
+
+    type Identity = fn(&Plan) -> io::Result<Process>;
+
+    // Counts requests and waits in place of a child.
+    struct Inert {
+        identity: Identity,
+        checks: usize,
+        requests: usize,
+        waits: usize,
+    }
+
+    impl interrupt::Target for Inert {
+        fn identity(&mut self, plan: &Plan) -> io::Result<Process> {
+            self.checks += 1;
+            (self.identity)(plan)
+        }
+
+        fn request(&mut self) -> io::Result<()> {
+            self.requests += 1;
+            Ok(())
+        }
+
+        fn wait(&mut self) -> io::Result<ExitStatus> {
+            use std::os::unix::process::ExitStatusExt;
+            self.waits += 1;
+            Ok(ExitStatus::from_raw(9))
+        }
+    }
+
+    fn same(plan: &Plan) -> io::Result<Process> {
+        Ok(plan.process.clone())
+    }
+
+    struct Interrupted {
+        result: io::Result<()>,
+        target: Inert,
+        /// What the receipt holds after the request, in order.
+        kinds: Vec<String>,
+    }
+
+    impl Interrupted {
+        fn new(
+            planned: io::Result<Plan>,
+            identity: Identity,
+            hold: Duration,
+            coordinator: impl FnOnce(UnixStream) + Send,
+        ) -> Self {
+            let mut receipt = tempfile::NamedTempFile::new().unwrap();
+            let initial = frame(&(SystemTime::now(), "interrupt-requested")).unwrap();
+            persist(receipt.as_file_mut(), &initial).unwrap();
+            let mut target = Inert {
+                identity,
+                checks: 0,
+                requests: 0,
+                waits: 0,
+            };
+            let (parent, stream) = UnixStream::pair().unwrap();
+            let result = std::thread::scope(|scope| {
+                scope.spawn(move || coordinator(stream));
+                let file = receipt.as_file_mut();
+                interrupt::supervise(parent, planned, file, initial, &mut target, hold)
+            });
+            let events = super::super::tests::receipt_events(receipt.path());
+            Self {
+                result,
+                target,
+                kinds: events[1..].iter().map(kind).collect(),
+            }
+        }
+
+        fn assert_refused(&self, checks: usize, marker: &[&str]) {
+            assert!(self.result.is_err());
+            assert_eq!(self.target.requests, 0);
+            assert_eq!(self.target.checks, checks);
+            assert_eq!(self.target.waits, 1);
+            assert_eq!(
+                self.kinds,
+                [marker, &["interrupt-refused", "exit"]].concat()
+            );
+        }
+    }
+
+    // The marker itself is the only frame that is not a timed event.
+    fn kind(event: &Value) -> String {
+        if event.is_object() {
+            return "frame".into();
+        }
+        let event = &event[1];
+        event
+            .as_str()
+            .or_else(|| event[0].as_str())
+            .unwrap()
+            .to_owned()
+    }
+
+    // The supervisor must close its end without sending anything more.
+    fn silent(mut stream: UnixStream) {
+        let mut rest = Vec::new();
+        stream.set_read_timeout(Some(HOLD)).unwrap();
+        let end = stream.read_to_end(&mut rest);
+        assert!(rest.is_empty());
+        // Closing with our bytes still unread resets the stream instead.
+        if let Err(e) = end {
+            assert_eq!(e.kind(), io::ErrorKind::ConnectionReset);
+        }
+    }
+
+    /// The payload that `host.rs` builds for each case.
+    fn detail(case: Case) -> Value {
+        let labels = ["enclos.bridge", "enclos.home.proxy"];
+        let (old, new) = ("1".repeat(64), "2".repeat(64));
+        let id = |path: &str, sha256: &String| BinaryIdentity {
+            path: path.into(),
+            device: 1,
+            inode: 2,
+            size: 3,
+            modified_ns: 4,
+            sha256: sha256.clone(),
+        };
+        let live = "/fixture/enclos";
+        match case {
+            Case::Stop => json!({"ordinal": 1, "confirmed": [labels[0]], "running": labels}),
+            Case::Start => json!({"ordinal": 1, "confirmed": [labels[1]], "running": labels}),
+            Case::CopyBinary => json!({
+                "source": id(live, &old), "written": 2, "synced": false,
+                "target": "/fixture/backup/enclos", "device": 1,
+                "inode": 5, "length": 2
+            }),
+            Case::Replace => json!({
+                "old": id(live, &old), "candidate": new, "live": id(live, &new)
+            }),
+            Case::Health => json!({"serves": true, "running": labels}),
+            Case::RestoreBinary => json!({
+                "source": id("/fixture/backup/enclos", &old),
+                "stage": id("/fixture/stage", &old),
+                "live": id(live, &new), "synced": true
+            }),
+        }
+    }
+
+    #[test]
+    fn every_case_detail_is_stored_as_sent() {
+        for &case in Case::value_variants() {
+            let sent = detail(case);
+            for confirmed in [true, false] {
+                let mut faked = Faked::with(case, MARKER, |session| {
+                    if confirmed {
+                        session.pause(&"a".repeat(64), sent.clone()).unwrap();
+                    } else {
+                        mark(session, |m| m.detail = sent.clone());
+                    }
+                });
+                assert_eq!(faked.result.is_ok(), confirmed, "{sent}");
+                let observed = faked.settle(0).unwrap();
+                assert!(observed.marked);
+                assert_eq!(observed.completed(), confirmed);
+                let stored = faked.remove_marker();
+                assert_eq!(check_marker(&stored, &faked.plan).unwrap(), sent);
+            }
+        }
+    }
+
+    #[test]
+    fn every_case_detail_permits_one_fake_request() {
+        for &case in Case::value_variants() {
+            let run = Interrupted::new(Ok(fake_plan(case)), same, HOLD, |stream| {
+                // Held, but never continued.
+                accept_plan(stream)
+                    .pause(&"a".repeat(64), detail(case))
+                    .unwrap_err();
+            });
+            run.result.unwrap();
+            assert_eq!((run.target.requests, run.target.waits), (1, 1));
+            assert_eq!(
+                run.kinds,
+                [
+                    "frame",
+                    "marker",
+                    "interrupt-ready",
+                    "interrupt-requesting",
+                    "effect-accepted",
+                    "exit"
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn altered_case_detail_is_refused_before_probe() {
+        let other = "3".repeat(64);
+        let changes = [
+            (Case::Stop, "/ordinal", json!(2)),
+            (Case::Stop, "/confirmed", json!([])),
+            (
+                Case::Stop,
+                "/confirmed",
+                detail(Case::Stop)["running"].clone(),
+            ),
+            (Case::Stop, "/confirmed/0", json!("enclos.other")),
+            (Case::Stop, "/running", json!(["enclos.bridge"])),
+            (Case::Start, "/confirmed", json!("enclos.home.proxy")),
+            (Case::Start, "/running/0", json!("enclos.home.proxy")),
+            (Case::Start, "/running/0", json!("")),
+            (Case::CopyBinary, "/written", json!(0)),
+            (Case::CopyBinary, "/source/size", json!(2)),
+            (Case::CopyBinary, "/source/path", json!("/fixture/other")),
+            (Case::CopyBinary, "/source/sha256", json!("1")),
+            (Case::CopyBinary, "/length", json!(1)),
+            (Case::CopyBinary, "/synced", json!(true)),
+            (Case::CopyBinary, "/target", json!("backup/enclos")),
+            (Case::CopyBinary, "/device", json!("1")),
+            (Case::CopyBinary, "/inode", json!(-1)),
+            (Case::Replace, "/candidate", json!(other)),
+            (Case::Replace, "/live/sha256", json!(other)),
+            (Case::Replace, "/live/path", json!("/fixture/other")),
+            (Case::Replace, "/old/path", json!("/fixture/other")),
+            (Case::Health, "/serves", json!(false)),
+            (Case::Health, "/running/1", json!("enclos.bridge")),
+            (Case::RestoreBinary, "/synced", json!(false)),
+            (Case::RestoreBinary, "/stage/sha256", json!(other)),
+            (Case::RestoreBinary, "/source/path", json!("enclos")),
+            (Case::RestoreBinary, "/live/path", json!("/fixture/other")),
+        ];
+        let mut altered: Vec<_> = changes
+            .into_iter()
+            .map(|(case, pointer, value)| {
+                let mut detail = detail(case);
+                *detail.pointer_mut(pointer).unwrap() = value;
+                (case, detail)
+            })
+            .collect();
+        for &case in Case::value_variants() {
+            let whole = detail(case);
+            for key in whole.as_object().unwrap().keys() {
+                let mut missing = whole.clone();
+                missing.as_object_mut().unwrap().remove(key);
+                altered.push((case, missing));
+            }
+            let mut extra = whole;
+            extra["extra"] = json!(true);
+            altered.push((case, extra));
+        }
+        for (case, detail) in altered {
+            Interrupted::new(Ok(fake_plan(case)), same, HOLD, |stream| {
+                silent(send_marker(accept_plan(stream), |m| m.detail = detail));
+            })
+            .assert_refused(1, &["frame", "marker"]);
+        }
+    }
+
+    #[test]
+    fn invalid_plan_is_never_sent() {
+        // Whether the expected values change along with the plan. If they do,
+        // the value itself is refused rather than the mismatch.
+        type Change = fn(&mut Plan);
+        let changes: [(bool, Change); 18] = [
+            (true, |p| p.version = "enclos-checkpoint-v1".into()),
+            (true, |p| p.nonce = "0".repeat(64)),
+            (true, |p| p.nonce = "b".repeat(63)),
+            (true, |p| p.case = Case::RestoreBinary),
+            (true, |p| p.process.boot.clear()),
+            (true, |p| p.process.ticks = 0),
+            (true, |p| p.process.uid ^= 1),
+            (true, |p| p.binary = "enclos".into()),
+            (true, |p| p.data = "data".into()),
+            (false, |p| p.process.pid ^= 1),
+            (false, |p| p.process.parent ^= 1),
+            (false, |p| p.process.boot.push('0')),
+            (false, |p| p.process.ticks += 1),
+            (false, |p| p.process.device ^= 1),
+            (false, |p| p.process.inode ^= 1),
+            (false, |p| p.process.sha256 = "d".repeat(64)),
+            (false, |p| p.binary = "/fixture/other".into()),
+            (false, |p| p.data = "/fixture/other".into()),
+        ];
+        let planned = |both: bool, change: Change| {
+            let mut plan = fake_plan(Case::Health);
+            let mut expected = fake_plan(Case::Health);
+            change(&mut plan);
+            if both {
+                change(&mut expected);
+            }
+            plan.validate(&expected.process, &expected.binary, &expected.data, false)
+                .map(|()| plan)
+        };
+        assert!(planned(true, |_| ()).is_ok());
+        for (both, change) in changes {
+            let run = Interrupted::new(planned(both, change), same, HOLD, silent);
+            run.assert_refused(0, &[]);
+            assert_eq!(
+                run.result.unwrap_err().to_string(),
+                "invalid updater checkpoint"
+            );
+        }
+
+        // Without an interruption, exit zero is still not a completion.
+        use std::os::unix::process::ExitStatusExt;
+        let request = json!([VERSION, "requested"]);
+        let mut receipt = tempfile::tempfile().unwrap();
+        record(&mut receipt, &request).unwrap();
+        let result = planned(false, |p| p.process.ticks += 1).map(drop);
+        let status = ExitStatus::from_raw(0);
+        let observed = settle(&mut receipt, &request, None, None, &result, status).unwrap();
+        assert_eq!(
+            observed,
+            Observed {
+                marked: false,
+                confirmed: false,
+                code: Some(0),
+            }
+        );
+        assert!(!observed.completed());
+    }
+
+    #[test]
+    fn unverified_child_never_receives_the_plan() {
+        let identities: [Identity; 4] = [
+            |_| Err(io::ErrorKind::PermissionDenied.into()),
+            |p| {
+                let mut actual = p.process.clone();
+                actual.ticks += 1;
+                Ok(actual)
+            },
+            |p| {
+                let mut actual = p.process.clone();
+                actual.parent ^= 1;
+                Ok(actual)
+            },
+            |p| {
+                let mut actual = p.process.clone();
+                actual.inode ^= 1;
+                Ok(actual)
+            },
+        ];
+        for identity in identities {
+            Interrupted::new(Ok(fake_plan(Case::Health)), identity, HOLD, silent)
+                .assert_refused(1, &[]);
+        }
+    }
+
+    #[test]
+    fn unusable_paths_precede_receipt_and_spawn() {
+        let dir = tempfile::tempdir().unwrap();
+        // Not executable, so even a regression could not start it.
+        let path = dir.path().join("inert");
+        fs::write(&path, b"inert").unwrap();
+        let mut control = Control {
+            executable: path.clone(),
+            sha256: "0".repeat(64),
+            data: dir.path().into(),
+            case: Case::RestoreBinary,
+            receipt: dir.path().join("receipt"),
+            interrupt: false,
+            installed: Some("enclos".into()),
+            options: vec![],
+        };
+        let launch = |control: &Control| {
+            control
+                .launch_pinned(path.clone(), File::open(&path).unwrap(), &[])
+                .unwrap_err()
+        };
+        assert_eq!(launch(&control).to_string(), "invalid updater checkpoint");
+        assert!(!control.receipt.exists());
+        control.installed = None;
+        control.data = dir.path().join("missing");
+        assert_eq!(launch(&control).kind(), io::ErrorKind::NotFound);
+        assert!(!control.receipt.exists());
+    }
+
+    // A read that blocks until the deadline reports WouldBlock on Linux. One
+    // that starts after it is refused with TimedOut. An early close is neither.
+    fn assert_expired(result: &io::Result<()>) {
+        let kind = result.as_ref().unwrap_err().kind();
+        assert!(
+            matches!(kind, io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut),
+            "{kind:?}"
+        );
+    }
+
+    #[test]
+    fn marker_timeout_is_unconfirmed() {
+        // Nothing, a partial header, then a header with a partial body.
+        for sent in [&[][..], &[0], &[0, 0, 0, 9, b'{']] {
+            let mut faked = Faked::with(Case::Health, SHORT, |mut session| {
+                // The supervisor may already have given up and closed.
+                let _ = session.stream.write_all(sent);
+                silent(session.stream);
+            });
+            assert_expired(&faked.result);
+            assert!(faked.marker.is_none());
+            let observed = faked.settle(0).unwrap();
+            assert_eq!(
+                observed,
+                Observed {
+                    marked: false,
+                    confirmed: false,
+                    code: Some(0),
+                }
+            );
+            assert!(!observed.completed());
+        }
+    }
+
+    #[test]
+    fn partial_marker_timeout_requests_nothing() {
+        // The hold starts at the first byte, so send at least one.
+        for sent in [&[0][..], &[0, 0, 0, 9, b'{']] {
+            let run = Interrupted::new(Ok(fake_plan(Case::Health)), same, SHORT, |stream| {
+                let mut session = accept_plan(stream);
+                session.stream.write_all(sent).unwrap();
+                silent(session.stream);
+            });
+            run.assert_refused(1, &[]);
+            assert_expired(&run.result);
+        }
+    }
 }
