@@ -14,6 +14,17 @@ pub use supervisor::supervise;
 mod tests;
 
 const VERSION: &str = "enclos-checkpoint-v2";
+const PROBE: &str = "--test-update-checkpoint-capability";
+
+/// Answer only a standalone probe, before CLI setup or command dispatch.
+pub fn checkpoint_capability() -> bool {
+    if !std::env::args_os().skip(1).eq([PROBE]) {
+        return false;
+    }
+    println!("{VERSION}");
+    true
+}
+
 const LIMIT: usize = 64 * 1024;
 const SELECTOR: &str = "ENCLOS_TEST_UPDATE_CHECKPOINT";
 const PLAN: Duration = Duration::from_secs(60);

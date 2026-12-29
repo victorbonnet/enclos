@@ -147,6 +147,14 @@ fn parse(args: impl IntoIterator<Item = std::ffi::OsString>) -> clap::error::Res
 
 fn main() -> ExitCode {
     use cli::output::Output;
+    #[cfg(all(
+        target_os = "linux",
+        feature = "test-update-checkpoints",
+        debug_assertions
+    ))]
+    if enclos::update::coordinator::adapters::snapshot::checkpoint_capability() {
+        return ExitCode::SUCCESS;
+    }
     let parsed = parse(std::env::args_os());
     let (cli, name) = match parsed {
         Ok(parsed) => parsed,

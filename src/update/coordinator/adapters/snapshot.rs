@@ -37,7 +37,7 @@ use crate::service::systemd::UpdateUnit;
 #[cfg(all(feature = "test-update-checkpoints", debug_assertions))]
 mod checkpoint;
 #[cfg(all(feature = "test-update-checkpoints", debug_assertions))]
-pub use checkpoint::supervise;
+pub use checkpoint::{checkpoint_capability, supervise};
 mod install;
 mod recovery;
 pub mod update;

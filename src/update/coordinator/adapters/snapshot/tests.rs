@@ -21,7 +21,7 @@ struct Host {
     fault: Option<&'static str>,
 }
 
-fn verified() -> Verified {
+pub(super) fn verified() -> Verified {
     Verified {
         source: Offered::Dev.source(),
         digest: [7; 32],

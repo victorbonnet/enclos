@@ -143,22 +143,39 @@ pub(in crate::update) fn run(layout: &Layout, by: &Actor, asked: &Asked) -> Outc
         Ok(binary) => binary,
         Err(e) => return refused(format!("cannot find the installed enclos: {e}")),
     };
-    #[cfg(all(feature = "test-update-checkpoints", debug_assertions, not(test)))]
-    let _session = match checkpoint::arm(layout, &binary, request.is_none()) {
+    let dispatch = || {
+        let host = Host {
+            layout,
+            by,
+            request,
+            manager: Systemd::for_user(layout.units_dir()),
+        };
+        #[cfg(not(test))]
+        let effects: &dyn Effects = &host;
+        #[cfg(test)]
+        let effects = simulated.as_ref();
+        run_with(layout, &binary, host.request.is_none(), effects)
+    };
+    #[cfg(all(feature = "test-update-checkpoints", debug_assertions))]
+    return dispatch_armed(layout, &binary, request.is_none(), dispatch);
+    #[cfg(not(all(feature = "test-update-checkpoints", debug_assertions)))]
+    dispatch()
+}
+
+// The guard spans exactly one dispatch. Tests can substitute an inert body
+// before the writer lock, journal, verification and service operations.
+#[cfg(all(feature = "test-update-checkpoints", debug_assertions))]
+pub(super) fn dispatch_armed(
+    layout: &Layout,
+    binary: &Path,
+    recover: bool,
+    dispatch: impl FnOnce() -> Outcome,
+) -> Outcome {
+    let _session = match checkpoint::arm(layout, binary, recover) {
         Ok(session) => session,
-        Err(e) => return refused(e.what),
+        Err(e) => return Outcome::Refused { why: e.what },
     };
-    let host = Host {
-        layout,
-        by,
-        request,
-        manager: Systemd::for_user(layout.units_dir()),
-    };
-    #[cfg(not(test))]
-    let effects: &dyn Effects = &host;
-    #[cfg(test)]
-    let effects = simulated.as_ref();
-    run_with(layout, &binary, host.request.is_none(), effects)
+    dispatch()
 }
 
 /// Keeps a Ctrl-C, a closed terminal or a TERM from ending this process
