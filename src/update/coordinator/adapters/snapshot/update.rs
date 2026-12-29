@@ -143,6 +143,11 @@ pub(in crate::update) fn run(layout: &Layout, by: &Actor, asked: &Asked) -> Outc
         Ok(binary) => binary,
         Err(e) => return refused(format!("cannot find the installed enclos: {e}")),
     };
+    #[cfg(all(feature = "test-update-checkpoints", debug_assertions, not(test)))]
+    let _session = match checkpoint::arm(layout, &binary, request.is_none()) {
+        Ok(session) => session,
+        Err(e) => return refused(e.what),
+    };
     let host = Host {
         layout,
         by,
@@ -503,6 +508,8 @@ impl Run<'_> {
             self.sync,
         )?;
         let running = ran(&prepared.record)?;
+        #[cfg(all(feature = "test-update-checkpoints", debug_assertions))]
+        let transaction = prepared.record.id.clone();
         // Holds the turn too, until the end is recorded.
         let _started = install_with(
             prepared,
@@ -512,6 +519,8 @@ impl Run<'_> {
             |file, point| effects.sync(file, point),
         )?;
         effects.serves(self.binary, &running)?;
+        #[cfg(all(feature = "test-update-checkpoints", debug_assertions))]
+        checkpoint::healthy(&transaction, &running)?;
         self.commit()
     }
 
@@ -761,6 +770,18 @@ fn remove_named(folder: &Path, chosen: impl Fn(&str) -> bool) -> Result<(), Port
         }
     }
     Ok(())
+}
+
+#[cfg(all(test, feature = "test-update-checkpoints", debug_assertions))]
+pub(super) fn check_coordinator_file(layout: &Layout, binary: &Path) {
+    Host {
+        layout,
+        by: &Actor::on_this_host("alice".into()),
+        request: None,
+        manager: Systemd::for_user(layout.units_dir()),
+    }
+    .is_installed(binary)
+    .unwrap();
 }
 
 /// The run itself is tested in `super::recovery::tests::update`, with other

@@ -477,6 +477,10 @@ impl Files<'_> {
                 }
             }
             (self.sync)(&out, Point::RestoreFile).map_err(error)?;
+            #[cfg(all(feature = "test-update-checkpoints", debug_assertions))]
+            if binary {
+                checkpoint::restored_stage(self.services.transaction, source, &stage, target)?;
+            }
             // Keep the live database and its logs together until the
             // replacement has passed integrity checking and file sync.
             if !binary {
