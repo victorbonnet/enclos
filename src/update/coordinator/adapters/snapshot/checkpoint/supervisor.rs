@@ -193,9 +193,10 @@ impl Control {
         // Always reap the child before returning, even when receipt persistence
         // fails after the checkpoint. The socket is dropped here or by
         // `coordinate`, so a failed exchange cannot leave a hidden hold.
+        let mut marker = None;
         let (plan, result) = match planned {
             Ok(plan) => {
-                let result = coordinate(parent, &plan, &mut receipt);
+                let result = coordinate(parent, &plan, &mut receipt, &mut marker);
                 (Some(plan), result)
             }
             Err(e) => {
@@ -206,9 +207,16 @@ impl Control {
         let status = child.wait().inspect_err(|e| {
             let _ = failure(&mut receipt, "wait-failed", e);
         })?;
-        let observed = settle(&mut receipt, &request, plan.as_ref(), &result, status);
+        let observed = settle(
+            &mut receipt,
+            &request,
+            plan.as_ref(),
+            marker.as_deref(),
+            &result,
+            status,
+        )?;
         result?;
-        if !observed?.completed() {
+        if !observed.completed() {
             return Err(io::Error::other(status.to_string()));
         }
         Ok(())
@@ -239,6 +247,7 @@ fn settle(
     receipt: &mut File,
     request: &serde_json::Value,
     plan: Option<&Plan>,
+    marker: Option<&[u8]>,
     result: &io::Result<()>,
     status: ExitStatus,
 ) -> io::Result<Observed> {
@@ -252,8 +261,8 @@ fn settle(
     receipt.rewind()?;
     let mut bytes = Vec::new();
     receipt.read_to_end(&mut bytes)?;
-    let observed = account(&bytes, request, plan)?;
-    if observed.confirmed != result.is_ok() || observed.code != status.code() {
+    let (observed, stored) = account(&bytes, request, plan)?;
+    if stored != marker || observed.confirmed != result.is_ok() || observed.code != status.code() {
         return Err(invalid());
     }
     Ok(observed)
@@ -261,11 +270,11 @@ fn settle(
 
 // Accept only a whole receipt for this request and plan, in order and with
 // nothing repeated. A marker without a plan to check it against is refused.
-fn account(
-    mut bytes: &[u8],
+fn account<'a>(
+    mut bytes: &'a [u8],
     request: &serde_json::Value,
     plan: Option<&Plan>,
-) -> io::Result<Observed> {
+) -> io::Result<(Observed, Option<&'a [u8]>)> {
     let mut frames = Vec::new();
     while !bytes.is_empty() {
         let header = bytes.first_chunk().ok_or_else(invalid)?;
@@ -287,8 +296,8 @@ fn account(
     if event(requested)? != *request {
         return Err(invalid());
     }
-    let marked = match middle {
-        [] => false,
+    let stored = match middle {
+        [] => None,
         [marker, recorded] => {
             check_marker(marker, plan.ok_or_else(invalid)?)?;
             let (kind, digest, _): (String, String, Duration) =
@@ -296,14 +305,14 @@ fn account(
             if kind != "marker" || digest != hex(&Sha256::digest(marker)) {
                 return Err(invalid());
             }
-            true
+            Some(*marker)
         }
         _ => return Err(invalid()),
     };
     let outcome = event(outcome)?;
     let confirmed = outcome == "continue-confirmed";
     if confirmed {
-        if !marked {
+        if stored.is_none() {
             return Err(invalid());
         }
     } else {
@@ -316,11 +325,14 @@ fn account(
     if kind != "exit" {
         return Err(invalid());
     }
-    Ok(Observed {
-        marked,
-        confirmed,
-        code,
-    })
+    Ok((
+        Observed {
+            marked: stored.is_some(),
+            confirmed,
+            code,
+        },
+        stored,
+    ))
 }
 
 fn check_marker(bytes: &[u8], plan: &Plan) -> io::Result<()> {
@@ -336,18 +348,25 @@ fn check_marker(bytes: &[u8], plan: &Plan) -> io::Result<()> {
     Ok(())
 }
 
-fn coordinate(mut stream: UnixStream, plan: &Plan, receipt: &mut File) -> io::Result<()> {
+fn coordinate(
+    mut stream: UnixStream,
+    plan: &Plan,
+    receipt: &mut File,
+    marker: &mut Option<Vec<u8>>,
+) -> io::Result<()> {
     let start = Instant::now();
     send(&mut stream, &frame(plan)?, start + PLAN)?;
     let bytes = receive_until(&mut stream, false, Instant::now() + MARKER)?;
     check_marker(&bytes, plan)?;
+    // Keep the validated frame even if persistence or the exchange fails.
+    let bytes = marker.insert(bytes).as_slice();
     plan.recheck()?;
-    receipt.write_all(&bytes)?;
+    receipt.write_all(bytes)?;
     record(
         receipt,
-        ("marker", hex(&Sha256::digest(&bytes)), start.elapsed()),
+        ("marker", hex(&Sha256::digest(bytes)), start.elapsed()),
     )?;
-    resume(&mut stream, plan, &bytes)
+    resume(&mut stream, plan, bytes)
 }
 
 pub(super) fn resume(stream: &mut UnixStream, plan: &Plan, bytes: &[u8]) -> io::Result<()> {
@@ -469,6 +488,7 @@ struct Faked {
     receipt: File,
     request: serde_json::Value,
     plan: Plan,
+    marker: Option<Vec<u8>>,
     result: io::Result<()>,
 }
 
@@ -489,18 +509,20 @@ impl Faked {
         let mut receipt = tempfile::tempfile().unwrap();
         record(&mut receipt, &request).unwrap();
         let (parent, mut stream) = UnixStream::pair().unwrap();
+        let mut marker = None;
         let result = std::thread::scope(|scope| {
             scope.spawn(move || {
                 let sent = receive_until(&mut stream, false, Instant::now() + PLAN).unwrap();
                 let plan = serde_json::from_slice(&sent[4..]).unwrap();
                 coordinator(Session { stream, plan });
             });
-            coordinate(parent, &plan, &mut receipt)
+            coordinate(parent, &plan, &mut receipt, &mut marker)
         });
         Self {
             receipt,
             request,
             plan,
+            marker,
             result,
         }
     }
@@ -511,6 +533,7 @@ impl Faked {
             &mut self.receipt,
             &self.request,
             Some(&self.plan),
+            self.marker.as_deref(),
             &self.result,
             ExitStatus::from_raw(wait_status),
         )
@@ -521,6 +544,17 @@ impl Faked {
         self.receipt.rewind().unwrap();
         self.receipt.read_to_end(&mut bytes).unwrap();
         bytes
+    }
+
+    fn remove_marker(&mut self) -> Vec<u8> {
+        let bytes = self.bytes();
+        let start = 4 + u32::from_be_bytes(*bytes.first_chunk().unwrap()) as usize;
+        let len = 4 + u32::from_be_bytes(*bytes[start..].first_chunk().unwrap()) as usize;
+        let marker = bytes[start..start + len].to_vec();
+        check_marker(&marker, &self.plan).unwrap();
+        self.receipt.set_len(start as u64).unwrap();
+        self.receipt.seek(io::SeekFrom::End(0)).unwrap();
+        marker
     }
 }
 
@@ -590,6 +624,47 @@ fn lost_or_misidentified_coordinator_is_unconfirmed() {
                 }
             );
             assert!(!observed.completed());
+        }
+    }
+}
+
+#[test]
+fn substituted_same_plan_marker_is_refused() {
+    for substitute in [false, true] {
+        let mut faked = Faked::new(pause);
+        assert!(faked.result.is_ok());
+        let mut bytes = faked.remove_marker();
+        if substitute {
+            let mut marker: Marker = serde_json::from_slice(&bytes[4..]).unwrap();
+            marker.transaction = "e".repeat(64);
+            bytes = frame(&marker).unwrap();
+            check_marker(&bytes, &faked.plan).unwrap();
+        }
+        faked.receipt.write_all(&bytes).unwrap();
+        record(
+            &mut faked.receipt,
+            ("marker", hex(&Sha256::digest(&bytes)), Duration::ZERO),
+        )
+        .unwrap();
+        if substitute {
+            faked.settle(0).unwrap_err();
+        } else {
+            assert!(faked.settle(0).unwrap().completed());
+        }
+    }
+}
+
+#[test]
+fn unconfirmed_exchange_requires_observed_marker() {
+    for remove in [false, true] {
+        let mut faked = Faked::new(|session| mark(session, |_| ()));
+        assert!(faked.result.is_err());
+        if remove {
+            faked.remove_marker();
+            faked.settle(0).unwrap_err();
+        } else {
+            let observed = faked.settle(0).unwrap();
+            assert!(observed.marked && !observed.confirmed);
         }
     }
 }
