@@ -4,9 +4,10 @@
 //!    with the real [`super::super::run`], so that the inert ports can be
 //!    counted. Real files, the real request builder, the real `run`, and
 //!    the real [`ProductionVerifier::new`] it builds. A `cargo test` binary
-//!    carries no workflow mark, so every candidate that reaches the
-//!    coordinator is refused at the verifier's host-mark check, before
-//!    `build::archive::preflight` runs. These tests prove the entry's own
+//!    carries no workflow mark, so on Linux the verifier refuses it at
+//!    the host-mark check. On macOS the coordinator refuses the platform
+//!    before reading the journal. Neither reaches the archive preflight.
+//!    These tests prove the entry's own
 //!    refusals and that the real path ends with no effect; they do not show
 //!    which preflight check would refuse a candidate on a marked build.
 //! 2. **Real checks, substituted host facts** (`real_checks_*`): the
@@ -17,11 +18,10 @@
 //!    root, with the installed build number and the platform target given
 //!    instead of read from the running binary. The signed inputs are the
 //!    recorded macOS Dev build 483 archive and its GitHub build provenance
-//!    (`tests/fixtures/marked-macos-dev-483`), used as downloaded. The
-//!    repository's other genuine signed fixture, Linux Dev build 498
-//!    (`tests/fixtures/marked-linux-dev-498`), is not used here but by the
-//!    `verify-update` command's simulated-host tests
-//!    (`src/cli/verify_update.rs`). Nothing is signed here: changed copies
+//!    (`tests/fixtures/marked-macos-dev-483`), used as downloaded with
+//!    the coordinator set to Linux and the archive target set to macOS.
+//!    The `verify-update` simulated-host tests (`src/cli/verify_update.rs`)
+//!    use the signed Linux Dev 498 archive and bundle instead. Changed copies
 //!    and the synthetic Release-shaped archive of the tag test carry no
 //!    signature of their own. This shows the real checks accepting and
 //!    refusing through the coordinator and the inert ports, but not the
