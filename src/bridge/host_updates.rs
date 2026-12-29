@@ -1,15 +1,21 @@
 //! The contract by which a paired device would ask for an update of the whole
-//! host (ADR 0093, proposed; its slice 5). **Inert: not wired to the bridge.**
+//! host (ADR 0093, proposed; its slice 5). **Only a preview's refusal is
+//! wired to the bridge.**
 //!
-//! Nothing in the bridge's server uses this module, no message carries its
-//! types (none is serializable), and no capability announces it. It cannot
-//! update a host: it holds no way to start [`crate::update::host::run`], and
-//! [`HostUpdateConfirmResult`] has no variant that says an update started.
-//! It is not the runtime update of ADR 0074 and shares nothing with it.
+//! A device can send `host.update.preview`, which no capability announces,
+//! and [`answer_preview`] always refuses it. A confirmation or a status has no
+//! message the bridge reads. This module cannot update a host: it holds no way
+//! to start [`crate::update::host::run`], and [`HostUpdateConfirmResult`] has
+//! no variant that says an update started. It is not the runtime update of
+//! ADR 0074 and shares nothing with it.
 //!
 //! # What works
 //!
-//! [`check_candidate`] runs Stage 4's [`ProductionVerifier`] over bytes the
+//! [`answer_preview`] tells one who may not ask from a host that cannot show a
+//! preview. It returns a refusal and nothing else, so a preview the host has
+//! no evidence for cannot be sent by mistake.
+//!
+//! [`check_candidate`], which no message reaches, runs Stage 4's [`ProductionVerifier`] over bytes the
 //! host already holds, on Linux. It reads no file, opens no connection,
 //! writes nothing and stops nothing. What it accepts is that archive, against
 //! that offer, that track and the build number the running program states of
@@ -55,7 +61,9 @@ pub enum HostUpdateMissing {
     /// What finds the build this host is offered, and its archive and
     /// provenance. A device never names them.
     OfferSource,
-    /// The update track the host follows, stored on the host.
+    /// The update track the host follows, tied to the offer it selects.
+    /// [`crate::update::selection`] stores one, and nothing here reads it:
+    /// without an offer it decides nothing.
     TrackSelection,
     /// What reads what an update would interrupt, to be read again when it is
     /// confirmed.
@@ -73,6 +81,15 @@ pub enum HostUpdateMissing {
 /// What a preview for a device lacks.
 const PREVIEW_LACKS: &[HostUpdateMissing] = &[
     HostUpdateMissing::AuthorityAdapter,
+    HostUpdateMissing::OfferSource,
+    HostUpdateMissing::TrackSelection,
+    HostUpdateMissing::InterruptionReading,
+    HostUpdateMissing::PreviewToken,
+];
+
+/// What a preview the bridge was asked for lacks, once the bridge checked who
+/// asks.
+const ASKED_PREVIEW_LACKS: &[HostUpdateMissing] = &[
     HostUpdateMissing::OfferSource,
     HostUpdateMissing::TrackSelection,
     HostUpdateMissing::InterruptionReading,
@@ -233,6 +250,41 @@ pub fn reconcile(evidence: HostUpdateEvidence) -> Result<HostUpdateStatus, HostU
     }
 }
 
+/// The bridge's answer to `host.update.preview`, from what its own check said
+/// of the one who asks. Always a refusal: this build has no offer to show, nor
+/// what installing one would interrupt. Reads nothing.
+pub(super) fn answer_preview(authority: HostUpdateAuthority) -> HostUpdateRefusal {
+    answer_preview_on(Os::current(), authority)
+}
+
+/// [`answer_preview`] on `os`. Who asks comes first, so that one who may not
+/// learns nothing of the host.
+fn answer_preview_on(os: Os, authority: HostUpdateAuthority) -> HostUpdateRefusal {
+    match (allowed(authority, PREVIEW_LACKS), os) {
+        (Err(refusal), _) => refusal,
+        (Ok(()), Os::MacOs) => HostUpdateRefusal::Unsupported {
+            missing: &[HostUpdateMissing::Platform],
+        },
+        (Ok(()), Os::Linux) => HostUpdateRefusal::Unsupported {
+            missing: ASKED_PREVIEW_LACKS,
+        },
+    }
+}
+
+/// Whether `authority` lets a request go on. `lacks` is what the request
+/// lacks where nothing answers who asks.
+fn allowed(
+    authority: HostUpdateAuthority,
+    lacks: &'static [HostUpdateMissing],
+) -> Result<(), HostUpdateRefusal> {
+    match authority {
+        HostUpdateAuthority::HostPerson => Ok(()),
+        HostUpdateAuthority::NotAllowed => Err(HostUpdateRefusal::NotAllowed),
+        HostUpdateAuthority::Unread => Err(HostUpdateRefusal::AuthorityUnread),
+        HostUpdateAuthority::NotWired => Err(HostUpdateRefusal::Unsupported { missing: lacks }),
+    }
+}
+
 /// Checks `candidate` with Stage 4's production verifier, and does nothing
 /// else. See the module documentation for what an accepted one does not say.
 pub fn check_candidate(
@@ -364,11 +416,6 @@ impl HostUpdates {
     }
 
     fn allowed(&self, lacks: &'static [HostUpdateMissing]) -> Result<(), HostUpdateRefusal> {
-        match self.host.authority() {
-            HostUpdateAuthority::HostPerson => Ok(()),
-            HostUpdateAuthority::NotAllowed => Err(HostUpdateRefusal::NotAllowed),
-            HostUpdateAuthority::Unread => Err(HostUpdateRefusal::AuthorityUnread),
-            HostUpdateAuthority::NotWired => Err(HostUpdateRefusal::Unsupported { missing: lacks }),
-        }
+        allowed(self.host.authority(), lacks)
     }
 }

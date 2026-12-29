@@ -126,6 +126,40 @@ fn the_unwired_contract_supports_no_request() {
     );
 }
 
+/// Both systems are named here: no macOS is tested.
+#[test]
+fn an_asked_preview_is_refused_for_who_asks_then_for_what_is_missing() {
+    for os in [Os::Linux, Os::MacOs] {
+        for (authority, refusal) in [
+            (
+                HostUpdateAuthority::NotAllowed,
+                HostUpdateRefusal::NotAllowed,
+            ),
+            (
+                HostUpdateAuthority::Unread,
+                HostUpdateRefusal::AuthorityUnread,
+            ),
+            (
+                HostUpdateAuthority::NotWired,
+                HostUpdateRefusal::Unsupported {
+                    missing: PREVIEW_LACKS,
+                },
+            ),
+        ] {
+            assert_eq!(answer_preview_on(os, authority), refusal, "{os:?}");
+        }
+    }
+    for (os, missing) in [
+        (Os::Linux, ASKED_PREVIEW_LACKS),
+        (Os::MacOs, &[HostUpdateMissing::Platform][..]),
+    ] {
+        assert_eq!(
+            answer_preview_on(os, HostUpdateAuthority::HostPerson),
+            HostUpdateRefusal::Unsupported { missing }
+        );
+    }
+}
+
 #[test]
 fn one_who_may_not_ask_is_refused_before_anything_is_read() {
     for (authority, refusal) in [
