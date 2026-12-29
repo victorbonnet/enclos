@@ -1,4 +1,4 @@
-//! Continue-only control for an explicitly pinned Linux debug build.
+//! Checkpoint control for an explicitly pinned Linux debug build.
 #[cfg(target_os = "linux")]
 fn main() -> std::io::Result<()> {
     enclos::update::coordinator::adapters::snapshot::supervise()
