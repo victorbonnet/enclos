@@ -163,6 +163,10 @@ impl Manager for Host {
         assert_eq!(record.candidate.digest, "07".repeat(32));
         assert!(!record.backup.exists());
         self.stops.borrow_mut().push(label.to_string());
+        #[cfg(feature = "test-update-stop-marker")]
+        if std::env::var_os("ENCLOS_STOP_MARKER_TEST_TRACE").is_some() {
+            eprintln!("enclos-test-update manager-stop label={label}");
+        }
         if self.fault != Some("still running") {
             self.units.borrow_mut().remove(label.as_str());
         }
@@ -417,6 +421,164 @@ fn contention_and_existing_restore_refuse_before_effects() {
     fs::write(h.root().join("host-restore.json"), b"unfinished").unwrap();
     assert!(h.run().is_err());
     assert!(h.stops.borrow().is_empty());
+}
+
+// Isolate the selector and capture the actual marker without mutating the
+// test runner's environment. Only the temporary fixture's fake manager runs.
+#[cfg(feature = "test-update-stop-marker")]
+#[test]
+fn confirmed_partial_stop_marker() {
+    const CHILD: &str = "ENCLOS_STOP_MARKER_TEST_CHILD";
+    const SELECTOR: &str = "ENCLOS_TEST_UPDATE_MARKER";
+    const TRACE: &str = "ENCLOS_STOP_MARKER_TEST_TRACE";
+    if std::env::var_os(CHILD).is_some() {
+        if let Ok(fault) = std::env::var("ENCLOS_STOP_MARKER_TEST_FAULT") {
+            let mut h = Host::new();
+            h.sandbox();
+            h.fault = Some(match fault.as_str() {
+                "after effect" => "after effect",
+                "still running" => "still running",
+                "pending" => "pending",
+                _ => panic!("unknown marker fault {fault}"),
+            });
+            assert!(h.run().is_err());
+            return;
+        }
+        let h = Host::new();
+        h.sandbox();
+        h.seed("home.holder", false);
+        let prepared = h.run().unwrap();
+        let bridge = h.label("bridge");
+        let proxy = h.label("home.proxy");
+        assert_eq!(*h.stops.borrow(), [bridge.clone(), proxy.clone()]);
+        println!(
+            "\nenclos-test-update expectation running={bridge},{proxy} transaction={} pid={} instrumentation=test-update-stop-marker",
+            prepared.record.id,
+            std::process::id()
+        );
+        // A completed snapshot must not emit a second stop marker.
+        let running = [bridge, proxy].map(|s| ServiceLabel::parse(&s).unwrap());
+        observe_partial_stop(&prepared.record, &running[0], &running);
+
+        // A single running service is not a partial-stop boundary.
+        let _single = Host::new().run().unwrap();
+        return;
+    }
+
+    for selector in [
+        None,
+        Some("copy:1"),
+        Some("stop-confirmed:2"),
+        Some(""),
+        Some("stop-confirmed:1"),
+    ] {
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env(TRACE, "1")
+            .env_remove(SELECTOR);
+        if let Some(value) = selector {
+            command.env(SELECTOR, value);
+        }
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("1 passed; 0 failed"), "{stdout}");
+        let lines: Vec<_> = String::from_utf8(output.stderr)
+            .unwrap()
+            .lines()
+            .filter(|line| line.starts_with("enclos-test-update "))
+            .map(str::to_owned)
+            .collect();
+        let markers: Vec<_> = lines
+            .iter()
+            .filter(|line| line.contains("stop-confirmed ordinal=1"))
+            .collect();
+        if selector == Some("stop-confirmed:1") {
+            assert_eq!(markers.len(), 1, "{lines:?}");
+            assert!(lines[0].starts_with("enclos-test-update manager-stop label="));
+            assert!(lines[1].contains("stop-confirmed ordinal=1"), "{lines:?}");
+            assert!(lines[2].starts_with("enclos-test-update manager-stop label="));
+            let first_label = lines[0].split("label=").nth(1).unwrap();
+            let second_label = lines[2].split("label=").nth(1).unwrap();
+            assert!(lines[1].contains(&format!("label={first_label} ")));
+            let expectation = stdout
+                .lines()
+                .find(|line| line.starts_with("enclos-test-update expectation "))
+                .unwrap();
+            let expected_fields = expectation
+                .strip_prefix("enclos-test-update expectation ")
+                .unwrap();
+            assert!(
+                lines[1].contains(expected_fields),
+                "{lines:?} {expectation}"
+            );
+            assert!(
+                lines[1].contains(&format!("running={first_label},{second_label}")),
+                "{lines:?}"
+            );
+            assert!(
+                lines[1].contains("pid=")
+                    && lines[1].contains("instrumentation=test-update-stop-marker")
+            );
+        } else {
+            assert!(markers.is_empty(), "{selector:?}: {lines:?}");
+        }
+    }
+
+    for fault in ["after effect", "still running", "pending"] {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env(SELECTOR, "stop-confirmed:1")
+            .env(TRACE, "1")
+            .env("ENCLOS_STOP_MARKER_TEST_FAULT", fault)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{fault}: {output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("1 passed; 0 failed"), "{fault}: {stdout}");
+        let lines: Vec<_> = String::from_utf8(output.stderr)
+            .unwrap()
+            .lines()
+            .filter(|line| line.starts_with("enclos-test-update "))
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(lines.len(), 1, "{fault}: {lines:?}");
+        assert!(
+            lines[0].starts_with("enclos-test-update manager-stop label="),
+            "{fault}: {lines:?}"
+        );
+    }
+
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    let full = File::options().write(true).open("/dev/full").unwrap();
+    command
+        .args([
+            "--exact",
+            std::thread::current().name().unwrap(),
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .env(SELECTOR, "stop-confirmed:1")
+        .env_remove(TRACE)
+        .stderr(std::process::Stdio::from(full));
+    let output = command.output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
 }
 
 #[test]
