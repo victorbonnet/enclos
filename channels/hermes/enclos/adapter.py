@@ -1437,7 +1437,7 @@ class EnclosAdapter(BasePlatformAdapter):
             raise OSError("Hermes did not accept the held-question result")
 
     async def _send_files(self, chat_id: str, paths: list[tuple[str, Optional[str]]], text: str,
-                          reply_to: Optional[str]) -> SendResult:
+                          reply_to: Optional[str], routine: Optional[dict[str, Any]] = None) -> SendResult:
         # A file whose caption is a silence marker goes without the marker.
         if protocol.is_silence(text):
             text = ""
@@ -1450,12 +1450,13 @@ class EnclosAdapter(BasePlatformAdapter):
             text, [n or os.path.basename(p) for p, n, a in staged if not a])
         # Hermes delivers a reply's files apart from its text, without saying
         # what they answer: within minutes of the person's message, they answer
-        # it; otherwise (a cron job's) they come on their own.
-        if reply_to is None and chat_id in self._last_in:
+        # it; otherwise (a cron job's) they come on their own. A routine's report
+        # says what it is, and never answers the person's message.
+        if reply_to is None and routine is None and chat_id in self._last_in:
             last, at = self._last_in[chat_id]
             if asyncio.get_running_loop().time() - at < self.FILES_ANSWER_SECONDS:
                 reply_to = last
-        message = protocol.message_out(chat_id, text, reply_to, files)
+        message = protocol.message_out(chat_id, text, reply_to, files, routine=routine)
         pending_replies = suggested_replies.peek(self, chat_id, reply_to)
         replies = pending_replies.replies if pending_replies else []
         if replies:
@@ -1635,14 +1636,14 @@ class EnclosAdapter(BasePlatformAdapter):
                 sendable[path] = found
             return found is not None
 
-        # A routine's report keeps its images in its text: sent as files, it could
-        # become an answer to the person's last message and lose its routine.
-        rest, images = (content, []) if literal_approval or routine else protocol.local_images(content, take)
-        files = [(sendable[p], None) for _, p in images]
-        if files:
-            return await self._send_files(chat_id, files, rest, reply_to)
+        # A routine's report that may show an image is not said a plain success,
+        # whether the image goes as a file or stays in the text.
         if routine and protocol.may_show_image(content):
             routine = routines.without_success(routine)
+        rest, images = (content, []) if literal_approval else protocol.local_images(content, take)
+        files = [(sendable[p], None) for _, p in images]
+        if files:
+            return await self._send_files(chat_id, files, rest, reply_to, routine=routine)
         # Hermes about itself (gateway online, shutting down), or about a message that
         # came while a turn runs, whose reply is still to come: a quiet line.
         notice = False if literal_approval or routine else (

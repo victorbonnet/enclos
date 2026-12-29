@@ -962,21 +962,44 @@ class AdapterTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(self.adapter._local_image(chart))
         return chart
 
-    async def test_a_cron_report_with_an_image_mark_keeps_its_text_and_routine_and_is_no_plain_success(self):
+    async def test_a_cron_report_with_a_simple_local_image_attaches_it_and_keeps_its_routine(self):
+        reader, writer = await self.bridge()
+        await self.hello(reader, writer)
+        chart = self.sendable_chart()
+        # The person wrote just before: the report does not become the answer to it.
+        self.adapter._last_in["c-1"] = ("m1", asyncio.get_running_loop().time())
+        for text, rest in (
+                (f"Report\n\n![chart]({chart})", "Report"),
+                (f"Report\n\n![chart]({chart})\n\n\n\nEnd\n", "Report\n\nEnd"),
+                # `local_images` does not tell code from text, here as in any message.
+                (f"Use `![chart]({chart})` here.", "Use `` here."),
+                (f"```\n![chart]({chart})\n```", "```\n\n```"),
+                (f"- ```\n  example\n\n![chart]({chart})", "- ```\n  example")):
+            for success, expected in [(True, None), (False, False), (None, None)]:
+                with self.subTest(text, success=success):
+                    message = await self.cron_report(reader, text, success)
+                    self.assertEqual([a["name"] for a in message.get("attachments", [])], ["chart.png"])
+                    self.assertEqual((message["kind"], message["text"]), ("notify", rest))
+                    self.assertNotIn("reply_to", message)
+                    self.assertEqual(message["routine"]["id"], "job")
+                    self.assertIs(message["routine"].get("success"), expected)
+        writer.close()
+        await writer.wait_closed()
+
+    async def test_a_cron_report_with_any_other_image_mark_keeps_its_text_and_routine_and_is_no_plain_success(self):
         reader, writer = await self.bridge()
         await self.hello(reader, writer)
         chart = self.sendable_chart()
         # The person wrote just before: no report becomes the answer to it.
         self.adapter._last_in["c-1"] = ("m1", asyncio.get_running_loop().time())
         for text in (
-                f"Report\n\n![chart]({chart})\n\n\n\nEnd\n", f'![chart]({chart} "Q3")', f"![chart](<{chart}>)",
+                f'![chart]({chart} "Q3")', f"![chart](<{chart}>)",
                 "Report\n\n![chart](gone.png)", f"![chart [draft]]({chart})",
                 # By reference: a label over two quoted lines, a parenthesis in the address.
                 f"![chart][q3]\n\n[q3]: {chart}", f"![chart][]\n\n[chart]: {chart}", f"![chart]\n\n[chart]: {chart}",
                 f"> ![chart][sales\n> chart]\n\n[sales chart]: {chart}", "![chart][id]\n\n[id]: <)chart.png>",
-                # In code, and after a fence that its list ends.
-                f'Example:\n\n    ![chart]({chart} "title")', f"Use `![chart]({chart})` here.",
-                f"```\n![chart]({chart})\n```", f"- ```\n  example\n\n![chart]({chart})",
+                # In code.
+                f'Example:\n\n    ![chart]({chart} "title")',
                 # No local image, or none at all: in doubt, no plain success either.
                 "![chart](https://x.y/a.png)", "Done![1]"):
             for success, expected in [(True, None), (False, False), (None, None)]:
@@ -1012,6 +1035,17 @@ class AdapterTest(unittest.IsolatedAsyncioTestCase):
         message = json.loads(await asyncio.wait_for(reader.readline(), 5))
         self.assertEqual((message["kind"], message["text"], message["reply_to"]), ("reply", "Here:", "m1"))
         self.assertEqual([a["name"] for a in message["attachments"]], ["chart.png"])
+        # Without saying what it answers: the person's message when they just wrote, none otherwise.
+        now = asyncio.get_running_loop().time()
+        for at, kind, reply_to in ((now, "reply", "m1"),
+                                   (now - self.adapter.FILES_ANSWER_SECONDS - 1, "notify", None)):
+            with self.subTest(kind):
+                self.adapter._last_in["c-1"] = ("m1", at)
+                await self.adapter.send("c-1", f"Here:\n\n![chart]({chart})")
+                message = json.loads(await asyncio.wait_for(reader.readline(), 5))
+                self.assertEqual((message["kind"], message.get("reply_to")), (kind, reply_to))
+                self.assertEqual(len(message["attachments"]), 1)
+                self.assertNotIn("routine", message)
         for text in (f'Example:\n\n    ![chart]({chart} "title")', f'![chart]({chart} "Q3")',
                      f"![chart][q3]\n\n[q3]: {chart}", f'```\n![chart]({chart} "title")\n```',
                      "![chart](https://x.y/a.png)"):
