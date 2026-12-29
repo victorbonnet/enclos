@@ -1,5 +1,8 @@
-//! Every host here is a fake, apart from [`HostUpdates::unwired`] and one run
-//! of the production verifier over bytes in memory.
+//! Every host here is a fake, apart from [`HostUpdates::unwired`], two runs of
+//! the production verifier over bytes in memory, and the stored selection of a
+//! temporary install. A verifier passed as a parameter is a mock: that it
+//! accepts says nothing of the production preflight, which no test here
+//! passes.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -336,9 +339,228 @@ fn a_verifiers_refusal_keeps_its_reason_and_drops_the_hosts_text() {
     }
 }
 
-/// The module's code, comments aside, names nothing that runs an update or
-/// reaches a service, a program, a file or the bridge's server. A guard
-/// against wiring it by accident, not a proof.
+/// The verifier copies what it is given, so it is not given this.
+#[test]
+fn oversized_bytes_are_refused_before_the_verifier_copies_them() {
+    let zeros = |len: usize| vec![0; len].into_boxed_slice();
+    let mut archive = candidate();
+    archive.candidate.archive = zeros(ARCHIVE_LIMIT + 1);
+    let mut provenance = candidate();
+    provenance.candidate.provenance = zeros(PROVENANCE_LIMIT + 1);
+    for (oversized, reason) in [
+        (archive, HostUpdateCandidateRefusal::MalformedArchive),
+        (provenance, HostUpdateCandidateRefusal::Provenance),
+    ] {
+        assert_eq!(
+            check_on(Os::Linux, &oversized, |_| panic!("the verifier ran")),
+            Ok(HostUpdatePreview::CandidateRefused(reason))
+        );
+    }
+}
+
+#[test]
+fn bytes_at_the_limits_reach_the_verifier() {
+    let mut largest = candidate();
+    largest.candidate.archive = vec![0; ARCHIVE_LIMIT].into_boxed_slice();
+    largest.candidate.provenance = vec![0; PROVENANCE_LIMIT].into_boxed_slice();
+    assert!(matches!(
+        check_on(Os::Linux, &largest, |_| Ok((BUILDS, "ab".repeat(32)))),
+        Ok(HostUpdatePreview::CandidateVerified(_))
+    ));
+}
+
+/// The selection is a real record in a temporary install. It is supported on
+/// Linux alone.
+#[cfg(target_os = "linux")]
+mod selected_track {
+    use std::fs::{self, Permissions};
+    use std::os::unix::fs::PermissionsExt;
+
+    use tempfile::TempDir;
+
+    use super::*;
+
+    const RECORD: &str = "host-update-selection.json";
+
+    /// An install with no selection stored, which means Release.
+    fn install() -> (TempDir, Layout) {
+        let root = tempfile::tempdir().unwrap();
+        fs::set_permissions(root.path(), Permissions::from_mode(0o700)).unwrap();
+        let layout = Layout::at(root.path());
+        (root, layout)
+    }
+
+    fn select(layout: &Layout, track: SelectedTrack) -> Selection {
+        selection::compare_and_set(layout, selection::read(layout).unwrap(), track).unwrap()
+    }
+
+    /// Every file of the install, by name, with its bytes.
+    fn files(root: &TempDir) -> Vec<(std::ffi::OsString, Vec<u8>)> {
+        let mut files: Vec<_> = fs::read_dir(root.path())
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .map(|entry| (entry.file_name(), fs::read(entry.path()).unwrap()))
+            .collect();
+        files.sort();
+        files
+    }
+
+    /// A mock verifier's acceptance: no archive is checked.
+    fn mock_accepts(_: &HostUpdateCandidate) -> Result<(Builds, String), Refusal> {
+        Ok((BUILDS, "ab".repeat(32)))
+    }
+
+    #[test]
+    fn a_mock_verifier_is_given_the_stored_track_and_the_exact_candidate() {
+        let (root, layout) = install();
+        let stored = select(&layout, SelectedTrack::Dev);
+        let before = files(&root);
+        let snapshot = SelectedTrackSnapshot::read(&layout).unwrap();
+        assert_eq!(snapshot.selection(), stored);
+        let sent = candidate().candidate;
+        let bytes = sent.archive.as_ptr();
+        let checked = snapshot.check_with(sent, Offered::Dev, |asked| {
+            assert_eq!(asked.selected, SelectedTrack::Dev);
+            assert_eq!(asked.offer, Offered::Dev);
+            assert_eq!(asked.candidate, candidate().candidate);
+            assert_eq!(asked.candidate.archive.as_ptr(), bytes, "copied");
+            mock_accepts(asked)
+        });
+        assert_eq!(
+            checked,
+            Ok(SelectedTrackCheck {
+                selection: stored,
+                preview: HostUpdatePreview::CandidateVerified(HostUpdateSummary {
+                    offer: Offered::Dev,
+                    builds: BUILDS,
+                    digest: "ab".repeat(32),
+                }),
+            })
+        );
+        assert_eq!(files(&root), before);
+    }
+
+    #[test]
+    fn a_mock_verifiers_refusal_of_the_other_track_is_kept() {
+        let (_root, layout) = install();
+        let snapshot = SelectedTrackSnapshot::read(&layout).unwrap();
+        let selection = snapshot.selection();
+        assert_eq!(selection.track, SelectedTrack::Release);
+        assert_eq!(
+            snapshot.check_with(candidate().candidate, Offered::Dev, |asked| {
+                Err(Refusal::SelectionMismatch {
+                    selected: asked.selected,
+                    offer: Track::Dev,
+                })
+            }),
+            Ok(SelectedTrackCheck {
+                selection,
+                preview: HostUpdatePreview::CandidateRefused(
+                    HostUpdateCandidateRefusal::OtherTrack
+                ),
+            })
+        );
+    }
+
+    /// The production verifier itself, over bytes that are no build. A test
+    /// program without a workflow mark is refused for that, before the
+    /// preflight; only with one does the preflight refuse the bytes.
+    #[test]
+    fn the_production_verifier_refuses_no_build_for_the_stored_track() {
+        let (root, layout) = install();
+        let selection = select(&layout, SelectedTrack::Dev);
+        let before = files(&root);
+        let reason = match crate::build::Build::this() {
+            None => HostUpdateCandidateRefusal::HostUnmarked,
+            Some(_) => HostUpdateCandidateRefusal::MalformedArchive,
+        };
+        assert_eq!(
+            SelectedTrackSnapshot::read(&layout)
+                .unwrap()
+                .check(candidate().candidate, Offered::Dev),
+            Ok(SelectedTrackCheck {
+                selection,
+                preview: HostUpdatePreview::CandidateRefused(reason),
+            })
+        );
+        assert_eq!(files(&root), before);
+    }
+
+    #[test]
+    fn an_unreadable_selection_gives_no_snapshot_and_is_not_repaired() {
+        let (root, layout) = install();
+        select(&layout, SelectedTrack::Dev);
+        fs::write(root.path().join(RECORD), b"{}").unwrap();
+        let before = files(&root);
+        assert_eq!(
+            SelectedTrackSnapshot::read(&layout).unwrap_err(),
+            SelectedTrackRefusal::SelectionUnread(SelectionError::Invalid)
+        );
+        assert_eq!(files(&root), before);
+
+        let missing = Layout::at(root.path().join("missing"));
+        assert_eq!(
+            SelectedTrackSnapshot::read(&missing).unwrap_err(),
+            SelectedTrackRefusal::SelectionUnread(SelectionError::Io)
+        );
+        assert!(!missing.data().exists());
+    }
+
+    /// Changed while the offer is sought, or while the verifier runs, and
+    /// changed back: the track alone would not tell.
+    #[test]
+    fn a_selection_changed_since_the_snapshot_drops_an_accepted_candidate() {
+        for back in [false, true] {
+            let change = |layout: &Layout| {
+                select(layout, SelectedTrack::Release);
+                if back {
+                    select(layout, SelectedTrack::Dev);
+                }
+            };
+            for during in [false, true] {
+                let (_root, layout) = install();
+                select(&layout, SelectedTrack::Dev);
+                let snapshot = SelectedTrackSnapshot::read(&layout).unwrap();
+                if !during {
+                    change(&layout);
+                }
+                let checked = snapshot.check_with(candidate().candidate, Offered::Dev, |asked| {
+                    if during {
+                        change(&layout);
+                    }
+                    mock_accepts(asked)
+                });
+                assert_eq!(
+                    checked,
+                    Err(SelectedTrackRefusal::SelectionChanged),
+                    "back: {back}, during: {during}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_selection_unreadable_after_the_check_drops_an_accepted_candidate() {
+        let (root, layout) = install();
+        select(&layout, SelectedTrack::Dev);
+        let snapshot = SelectedTrackSnapshot::read(&layout).unwrap();
+        let checked = snapshot.check_with(candidate().candidate, Offered::Dev, |asked| {
+            fs::write(root.path().join(RECORD), b"{").unwrap();
+            mock_accepts(asked)
+        });
+        assert_eq!(
+            checked,
+            Err(SelectedTrackRefusal::SelectionUnread(
+                SelectionError::Invalid
+            ))
+        );
+    }
+}
+
+/// The module's code, comments aside, names nothing that runs an update,
+/// changes the selected track, or reaches a service, a program, the network
+/// or the bridge's server. The one file it reads is the selection's, through
+/// its own module. A guard against wiring it by accident, not a proof.
 #[test]
 fn the_code_names_no_way_to_run_an_update() {
     let code: String = include_str!("../host_updates.rs")
@@ -361,6 +583,7 @@ fn the_code_names_no_way_to_run_an_update() {
         "std::net",
         "std::thread",
         "Serialize",
+        "compare_and_set",
     ] {
         assert!(!code.contains(name), "{name}");
     }
