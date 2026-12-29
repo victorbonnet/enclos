@@ -194,10 +194,10 @@ impl Offered {
 /// default: it has no `Default` and no conversion from those types.
 ///
 /// A value of this type is not authority. It neither authorizes an install
-/// nor says anything about a candidate's provenance; it only lets
-/// [`ProductionVerifier`] refuse an offer on another track. No selection is
-/// persisted. [`inert::check`], which applies nothing, and `enclos update`
-/// each take one from their command line: what the person at the host's
+/// nor says anything about a candidate's provenance; the offer-source parser
+/// uses it to select publication rules, and [`ProductionVerifier`] refuses an
+/// offer on another track. No selection is persisted. [`inert::check`], which
+/// applies nothing, and `enclos update` each take one from their command line:
 /// terminal says for that run, and no record of the track the host follows.
 /// A caller that applies updates for anyone else, such as the bridge, must
 /// source the current selection from host-owned authoritative state and
