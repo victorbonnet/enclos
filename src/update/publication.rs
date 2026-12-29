@@ -27,9 +27,11 @@
 //! - `GET /repos/{owner}/{repo}/releases` takes `per_page` up to 100 and
 //!   `page` from 1, and leaves drafts out for a caller who is not signed in.
 //!   A draft that is listed is kept, marked as one.
-//! - A `Link` header names the `next` and `last` pages, at the address asked
-//!   or at `/repositories/<number>/releases`. Only the page number is read
-//!   from it: the next request always goes to an address made here.
+//! - A `Link` header names the `next`, `last`, `prev` and `first` pages, at
+//!   the address asked or at `/repositories/<number>/releases`. Only page
+//!   numbers are read from it, and must agree with the page asked: the next
+//!   request always goes to an address made here.
+//! - Only the last page has fewer than `per_page` releases.
 //! - A rate limit is a 429, or a 403 with `retry-after` or with
 //!   `x-ratelimit-remaining: 0`.
 //!
@@ -39,27 +41,29 @@
 //! GitHub reported whole, not proof that a release does not exist.
 
 use std::collections::HashSet;
+use std::fmt;
 use std::io::Read;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use serde::Deserialize;
-use serde::de::IgnoredAny;
+use serde::de::{Error as _, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 use ureq::http::{HeaderMap, Response};
 
 use crate::model::Timestamp;
 
 const ORIGIN: &str = "https://api.github.com/";
 const RELEASES: &str = "repos/victorbonnet/enclos/releases";
+/// The releases asked for on a page, and the most read from one.
 const PER_PAGE: usize = 100;
 
 /// The longest one request may take, and all of them together.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
+/// With `PER_PAGE`, this also bounds the releases kept.
 const MAX_PAGES: u32 = 10;
 /// The largest page read. Each release carries its notes and its six files.
 const MAX_PAGE_BYTES: usize = 4 * 1024 * 1024;
-const MAX_RELEASES: usize = 1000;
 const MAX_TAG_BYTES: usize = 255;
 
 /// What GitHub says of one release. Not a verified identity.
@@ -189,8 +193,10 @@ fn list_with(
         if answer.body().len() > MAX_PAGE_BYTES {
             return Err(TooLarge);
         }
-        let links = links(answer.headers(), page)?;
-        let records: Vec<Record> = serde_json::from_slice(answer.body()).map_err(|_| Malformed)?;
+        let links = links(answer.headers(), page, promised)?;
+        // Checked here because serde_json does not check the text it ignores.
+        let body = std::str::from_utf8(answer.body()).map_err(|_| Malformed)?;
+        let Records(records) = serde_json::from_str(body).map_err(|_| Malformed)?;
 
         let was_promised = page <= promised;
         promised = promised
@@ -204,14 +210,18 @@ fn list_with(
                 Err(Incomplete)
             };
         }
-        if promised > MAX_PAGES || publications.len() + records.len() > MAX_RELEASES {
+        if promised > MAX_PAGES {
             return Err(TooMany);
         }
         // Only a repository without releases has an empty page.
         if records.is_empty() && promised > 1 {
             return Err(Incomplete);
         }
-        let full = records.len() >= PER_PAGE;
+        let full = records.len() == PER_PAGE;
+        // Only the last page may be short: this one lacks a release.
+        if !full && links.next.is_some() {
+            return Err(Incomplete);
+        }
         for record in records {
             let publication = record.publication()?;
             // A release published meanwhile moves the others down a page.
@@ -246,16 +256,114 @@ fn check_status(answer: &Answer) -> Result<(), ListingError> {
     }
 }
 
-#[derive(Deserialize)]
+/// The releases on one page: at most `PER_PAGE`, or the page is refused.
+struct Records(Vec<Record>);
+
+impl<'de> Deserialize<'de> for Records {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct PageVisitor;
+
+        impl<'de> Visitor<'de> for PageVisitor {
+            type Value = Records;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "at most {PER_PAGE} releases")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Records, A::Error> {
+                let mut records = Vec::new();
+                while records.len() < PER_PAGE {
+                    match seq.next_element()? {
+                        Some(record) => records.push(record),
+                        None => return Ok(Records(records)),
+                    }
+                }
+                match seq.next_element::<IgnoredAny>()? {
+                    Some(_) => Err(A::Error::invalid_length(PER_PAGE + 1, &self)),
+                    None => Ok(Records(records)),
+                }
+            }
+        }
+
+        deserializer.deserialize_seq(PageVisitor)
+    }
+}
+
+/// What is read of one release. The rest, its notes and files among it, is
+/// skipped without being kept.
 struct Record {
     tag_name: String,
     draft: bool,
     prerelease: bool,
     published_at: Option<Timestamp>,
-    // The rest is ignored. Flattening it also makes serde refuse an array in
-    // place of the object, which it otherwise reads by position.
-    #[serde(flatten)]
-    _rest: IgnoredAny,
+}
+
+#[derive(Deserialize)]
+#[serde(field_identifier, rename_all = "snake_case")]
+enum Field {
+    TagName,
+    Draft,
+    Prerelease,
+    PublishedAt,
+    #[serde(other)]
+    Other,
+}
+
+// Written out because a derived one also reads an array, by position.
+impl<'de> Deserialize<'de> for Record {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct RecordVisitor;
+
+        impl<'de> Visitor<'de> for RecordVisitor {
+            type Value = Record;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a release")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Record, A::Error> {
+                let mut tag_name = None;
+                let mut draft = None;
+                let mut prerelease = None;
+                // The outer `Option` is whether the field is there, the
+                // inner one whether it is null.
+                let mut published_at: Option<Option<Timestamp>> = None;
+                while let Some(field) = map.next_key()? {
+                    match field {
+                        Field::TagName => once(&mut tag_name, "tag_name", &mut map)?,
+                        Field::Draft => once(&mut draft, "draft", &mut map)?,
+                        Field::Prerelease => once(&mut prerelease, "prerelease", &mut map)?,
+                        Field::PublishedAt => once(&mut published_at, "published_at", &mut map)?,
+                        Field::Other => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                let missing = A::Error::missing_field;
+                Ok(Record {
+                    tag_name: tag_name.ok_or_else(|| missing("tag_name"))?,
+                    draft: draft.ok_or_else(|| missing("draft"))?,
+                    prerelease: prerelease.ok_or_else(|| missing("prerelease"))?,
+                    published_at: published_at.flatten(),
+                })
+            }
+        }
+
+        deserializer.deserialize_map(RecordVisitor)
+    }
+}
+
+/// Reads the value of the field `name` into `slot`, unless it already has one.
+fn once<'de, T: Deserialize<'de>, A: MapAccess<'de>>(
+    slot: &mut Option<T>,
+    name: &'static str,
+    map: &mut A,
+) -> Result<(), A::Error> {
+    if slot.is_some() {
+        return Err(A::Error::duplicate_field(name));
+    }
+    *slot = Some(map.next_value()?);
+    Ok(())
 }
 
 impl Record {
@@ -281,11 +389,27 @@ impl Record {
 struct Links {
     next: Option<u32>,
     last: Option<u32>,
+    prev: Option<u32>,
+    first: Option<u32>,
+}
+
+impl Links {
+    /// Whether the pages named agree with each other and with `page`, asked
+    /// when GitHub had said there are `promised` pages. A page past those may
+    /// name the one before it as the last.
+    fn agree(&self, page: u32, promised: u32) -> bool {
+        self.next.is_none_or(|next| next == page + 1)
+            && self.prev.is_none_or(|prev| prev == page - 1)
+            && self.first.is_none_or(|first| first == 1)
+            && self
+                .last
+                .is_none_or(|last| last >= self.next.unwrap_or(page.min(promised)))
+    }
 }
 
 /// The links of the answer for `page`. Anything but the form GitHub uses is
 /// refused: a `next` read as none would end the listing early.
-fn links(headers: &HeaderMap, page: u32) -> Result<Links, ListingError> {
+fn links(headers: &HeaderMap, page: u32, promised: u32) -> Result<Links, ListingError> {
     let mut values = headers.get_all("link").iter();
     let Some(value) = values.next() else {
         return Ok(Links::default());
@@ -298,9 +422,7 @@ fn links(headers: &HeaderMap, page: u32) -> Result<Links, ListingError> {
         .ok()
         .and_then(parse_links)
         .ok_or(Pagination)?;
-    if links.next.is_some_and(|next| next != page + 1)
-        || matches!((links.next, links.last), (Some(next), Some(last)) if last < next)
-    {
+    if !links.agree(page, promised) {
         return Err(Pagination);
     }
     Ok(links)
@@ -308,7 +430,7 @@ fn links(headers: &HeaderMap, page: u32) -> Result<Links, ListingError> {
 
 /// Reads `<address>; rel="name"` entries, separated by commas.
 fn parse_links(value: &str) -> Option<Links> {
-    let (mut next, mut last, mut prev, mut first) = (None, None, None, None);
+    let mut links = Links::default();
     let mut rest = Some(value);
     while let Some(entry) = rest {
         let (url, after) = entry.trim_start().strip_prefix('<')?.split_once('>')?;
@@ -318,17 +440,17 @@ fn parse_links(value: &str) -> Option<Links> {
         };
         rest = others;
         let slot = match parameters.trim().strip_prefix(';')?.trim_start() {
-            r#"rel="next""# => &mut next,
-            r#"rel="last""# => &mut last,
-            r#"rel="prev""# => &mut prev,
-            r#"rel="first""# => &mut first,
+            r#"rel="next""# => &mut links.next,
+            r#"rel="last""# => &mut links.last,
+            r#"rel="prev""# => &mut links.prev,
+            r#"rel="first""# => &mut links.first,
             _ => return None,
         };
         if slot.replace(linked_page(url)?).is_some() {
             return None;
         }
     }
-    Some(Links { next, last })
+    Some(links)
 }
 
 /// The page number in `url`, when it is this listing's address on GitHub's
@@ -468,6 +590,78 @@ mod tests {
             refused(vec![full(), page("[]", &[("last", 2)])]),
             Incomplete
         );
+
+        // The page past the end may name the real last page, and no other.
+        let past = |last| page("[]", &[("prev", 1), ("last", last), ("first", 1)]);
+        assert!(listed(vec![full(), past(1)]).0.is_ok());
+        assert_eq!(refused(vec![full(), past(3)]), Incomplete);
+    }
+
+    #[test]
+    fn a_page_with_more_than_was_asked_is_refused() {
+        let over = || dev_builds(1, PER_PAGE + 1);
+        assert_eq!(refused(vec![page(&over(), &[])]), Malformed);
+        let more = page(&over(), &[("next", 2), ("last", 2)]);
+        assert_eq!(refused(vec![more]), Malformed);
+        // Whatever the one too many is.
+        let null = over().replace(&record("dev-101", true), "null");
+        assert_eq!(refused(vec![page(&null, &[])]), Malformed);
+        // On a later page too.
+        let first = page(&dev_builds(200, 100), &[("next", 2), ("last", 2)]);
+        let last = page(&over(), &[("prev", 1), ("first", 1)]);
+        assert_eq!(refused(vec![first, last]), Malformed);
+    }
+
+    #[test]
+    fn a_short_page_with_a_next_one_is_refused() {
+        for count in [1, PER_PAGE - 1] {
+            let short = || dev_builds(1, count);
+            assert_eq!(refused(vec![page(&short(), &[("next", 2)])]), Incomplete);
+            let with_last = page(&short(), &[("next", 2), ("last", 2)]);
+            assert_eq!(refused(vec![with_last]), Incomplete);
+            // On a later page too.
+            let first = page(&dev_builds(200, 100), &[("next", 2), ("last", 3)]);
+            let middle = page(&short(), &[("prev", 1), ("next", 3), ("last", 3)]);
+            assert_eq!(refused(vec![first, middle]), Incomplete);
+        }
+    }
+
+    #[test]
+    fn contradictory_links_are_refused() {
+        let first = || page(&dev_builds(1, 100), &[("next", 2), ("last", 3)]);
+        for links in [
+            &[("prev", 7), ("first", 4), ("last", 1)][..],
+            &[("prev", 7)],
+            &[("prev", 2)],
+            &[("prev", 3)],
+            &[("prev", u32::MAX)],
+            &[("first", 2)],
+            &[("first", 4)],
+            &[("last", 1)],
+            &[("next", 3), ("last", 2)],
+            &[("prev", 1), ("next", 2)],
+            // One wrong link among right ones.
+            &[("prev", 1), ("next", 3), ("last", 3), ("first", 2)],
+            &[("prev", 2), ("next", 3), ("last", 3), ("first", 1)],
+        ] {
+            let second = page(&dev_builds(101, 100), links);
+            assert_eq!(refused(vec![first(), second]), Pagination, "{links:?}");
+        }
+        // Nothing comes before page 1.
+        for links in [&[("prev", 1)][..], &[("first", 2)]] {
+            let sent = page(&dev_builds(1, 1), links);
+            assert_eq!(refused(vec![sent]), Pagination, "{links:?}");
+        }
+        // The page asked past the end is held to the same.
+        let full = page(&dev_builds(1, 100), &[]);
+        let past = page("[]", &[("prev", 2), ("last", 1)]);
+        assert_eq!(refused(vec![full, past]), Pagination);
+    }
+
+    #[test]
+    fn the_only_page_may_name_itself_first_and_last() {
+        let only = page(&dev_builds(1, 3), &[("first", 1), ("last", 1)]);
+        assert_eq!(listed(vec![only]).0.unwrap().iter().count(), 3);
     }
 
     #[test]
@@ -477,6 +671,19 @@ mod tests {
         let only = publications.iter().next().unwrap();
         assert!(only.draft);
         assert_eq!(only.published_at, None);
+
+        let absent = body.replace(r#","published_at":null"#, "");
+        assert_ne!(absent, body);
+        assert_eq!(listed(vec![page(&absent, &[])]).0.unwrap(), publications);
+    }
+
+    #[test]
+    fn what_is_not_read_of_a_release_is_ignored() {
+        let plain = record("v1.0.0", false);
+        let notes = r#"{"body":"\"tag_name\":\"v9\"","author":{"tag_name":"v8","draft":true},"assets":[[],{}],"body":1,"#;
+        let full = plain.replacen('{', notes, 1);
+        let read = |body: &str| listed(vec![page(&format!("[{body}]"), &[])]).0.unwrap();
+        assert_eq!(read(&full), read(&plain));
     }
 
     /// What a caller could do with a listing today. It can tell which
@@ -512,12 +719,10 @@ mod tests {
     #[test]
     fn a_consumer_filters_its_track_and_still_offers_nothing() {
         let answers = || {
-            let first = format!(
-                "[{},{},{}]",
-                record("dev-12", true),
-                record("v0.8.0-rc.1", true),
-                record("v0.7.0", false)
-            );
+            let mut first = vec![record("dev-12", true), record("v0.7.0", false)];
+            // On neither track.
+            first.extend((1..=98).map(|n| record(&format!("v0.8.0-rc.{n}"), true)));
+            let first = format!("[{}]", first.join(","));
             vec![
                 page(&first, &[("next", 2), ("last", 2)]),
                 page(&dev_builds(11, 1), &[("prev", 1), ("first", 1)]),
@@ -561,7 +766,13 @@ mod tests {
             r#"[{"tag_name":7,"draft":false,"prerelease":false}]"#,
             r#"[{"tag_name":"v1.0.0","draft":"no","prerelease":false}]"#,
             r#"[{"tag_name":"v1.0.0","draft":false,"prerelease":false,"published_at":"soon"}]"#,
+            r#"[{"tag_name":null,"draft":false,"prerelease":false}]"#,
             r#"[{"tag_name":"v1.0.0","tag_name":"v2.0.0","draft":false,"prerelease":false}]"#,
+            r#"[{"tag_name":"v1.0.0","draft":false,"draft":false,"prerelease":false}]"#,
+            r#"[{"tag_name":"v1.0.0","draft":false,"prerelease":false,"prerelease":false}]"#,
+            r#"[{"tag_name":"v1.0.0","draft":false,"prerelease":false,"published_at":null,"published_at":null}]"#,
+            // A field that is not read is still JSON.
+            r#"[{"tag_name":"v1.0.0","draft":false,"prerelease":false,"body":}]"#,
             &format!("[{}]", record("", false)),
             &format!("[{}]", record("v1 0", false)),
             &format!("[{}]", record("v1\\n", false)),
@@ -571,6 +782,12 @@ mod tests {
         ] {
             assert_eq!(refused(vec![page(body, &[])]), Malformed, "{body}");
         }
+
+        // Text that is not UTF-8, in a field that is not read.
+        let mut sent = page(&format!("[{good}]").replace(r#""a""#, r#""?""#), &[]);
+        let at = sent.body().iter().position(|b| *b == b'?').unwrap();
+        sent.body_mut()[at] = 0xff;
+        assert_eq!(refused(vec![sent]), Malformed);
     }
 
     #[test]
@@ -582,7 +799,7 @@ mod tests {
             parse_links(&next(&own)),
             Some(Links {
                 next: Some(2),
-                last: None
+                ..Links::default()
             })
         );
         for link in [
@@ -667,7 +884,7 @@ mod tests {
         assert_eq!(refused(vec![left]), Status(403));
 
         // On a later page too: what was read before it is not returned.
-        let first = page(&body, &[("next", 2), ("last", 2)]);
+        let first = page(&dev_builds(1, 100), &[("next", 2), ("last", 2)]);
         assert_eq!(refused(vec![first, answer(429, &[], "")]), RateLimited);
     }
 
@@ -694,20 +911,15 @@ mod tests {
     }
 
     #[test]
-    fn pages_bytes_and_releases_are_bounded() {
+    fn pages_and_bytes_are_bounded() {
         // Refused at once when GitHub says there are too many pages.
         let many = page(&dev_builds(1, 100), &[("next", 2), ("last", MAX_PAGES + 1)]);
         assert_eq!(refused(vec![many]), TooMany);
         // And at the last page allowed when it does not.
         let endless = (1..=MAX_PAGES)
-            .map(|n| page(&dev_builds(n as usize, 1), &[("next", n + 1)]))
+            .map(|n| page(&dev_builds(n as usize * 100, 100), &[("next", n + 1)]))
             .collect();
         assert_eq!(refused(endless), TooMany);
-
-        assert_eq!(
-            refused(vec![page(&dev_builds(1, MAX_RELEASES + 1), &[])]),
-            TooMany
-        );
 
         let spaces = |count| format!("[]{}", " ".repeat(count - 2));
         assert!(listed(vec![page(&spaces(MAX_PAGE_BYTES), &[])]).0.is_ok());
