@@ -198,8 +198,9 @@ impl Offered {
 /// uses it to select publication rules, and [`ProductionVerifier`] refuses an
 /// offer on another track. No selection is persisted. [`inert::check`], which
 /// applies nothing, and `enclos update` each take one from their command line:
-/// terminal says for that run, and no record of the track the host follows.
-/// A caller that applies updates for anyone else, such as the bridge, must
+/// what the person at the host's terminal says for that run, and no record of
+/// the track the host follows. A caller that applies updates for anyone else,
+/// such as the bridge, must
 /// source the current selection from host-owned authoritative state and
 /// synchronize selection changes with a fresh update's stop/install interval.
 /// Recovery must continue to follow its journaled request and conservative
