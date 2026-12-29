@@ -340,6 +340,7 @@ struct Hub {
     watch: Option<AgentWatch>,
     provisioning: Option<Host>,
     provisioning_busy: Mutex<HashSet<String>>,
+    host_preview: Mutex<Option<host_update_requests::Held>>,
     /// Runtime updates previewed and running for devices (ADR 0074).
     runtime_updates: Mutex<runtime_updates::RuntimeUpdates>,
     /// Host pause/resume seam (slice A wire).
@@ -969,6 +970,7 @@ impl Hub {
             watch: None,
             provisioning: None,
             provisioning_busy: Mutex::new(HashSet::new()),
+            host_preview: Mutex::new(None),
             runtime_updates: Mutex::new(Default::default()),
             pausing: None,
             pausing_busy: AtomicBool::new(false),
@@ -7104,7 +7106,7 @@ mod connection_end_tests {
         }
     }
 
-    fn bridge(folder: &Path) -> Bridge {
+    pub(super) fn bridge(folder: &Path) -> Bridge {
         bridge_with(folder, SILENCE)
     }
 

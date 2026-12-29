@@ -149,18 +149,19 @@ fn an_asked_preview_is_refused_for_who_asks_then_for_what_is_missing() {
                 },
             ),
         ] {
-            assert_eq!(answer_preview_on(os, authority), refusal, "{os:?}");
+            assert_eq!(preview_allowed(os, authority), Err(refusal), "{os:?}");
         }
     }
-    for (os, missing) in [
-        (Os::Linux, ASKED_PREVIEW_LACKS),
-        (Os::MacOs, &[HostUpdateMissing::Platform][..]),
-    ] {
-        assert_eq!(
-            answer_preview_on(os, HostUpdateAuthority::HostPerson),
-            HostUpdateRefusal::Unsupported { missing }
-        );
-    }
+    assert_eq!(
+        preview_allowed(Os::Linux, HostUpdateAuthority::HostPerson),
+        Ok(())
+    );
+    assert_eq!(
+        preview_allowed(Os::MacOs, HostUpdateAuthority::HostPerson),
+        Err(HostUpdateRefusal::Unsupported {
+            missing: &[HostUpdateMissing::Platform]
+        })
+    );
 }
 
 #[test]

@@ -1,56 +1,6 @@
-//! The contract by which a paired device would ask for an update of the whole
-//! host (ADR 0093, proposed; its slice 5). **Only a preview's refusal is
-//! wired to the bridge.**
-//!
-//! A device can send `host.update.preview`, which no capability announces,
-//! and [`answer_preview`] always refuses it. A confirmation or a status has no
-//! message the bridge reads. This module cannot update a host: it holds no way
-//! to start [`crate::update::host::run`], and [`HostUpdateConfirmResult`] has
-//! no variant that says an update started. It is not the runtime update of
-//! ADR 0074 and shares nothing with it.
-//!
-//! # What works
-//!
-//! [`answer_preview`] tells one who may not ask from a host that cannot show a
-//! preview. It returns a refusal and nothing else, so a preview the host has
-//! no evidence for cannot be sent by mistake.
-//!
-//! [`check_candidate`], which no message reaches, runs Stage 4's [`ProductionVerifier`] over bytes the
-//! host already holds, on Linux. It reads no file, opens no connection,
-//! writes nothing and stops nothing. What it accepts is that archive, against
-//! that offer, that track and the build number the running program states of
-//! itself. It does not say that the offer is the one this host should have,
-//! that the program running is the one installed, what an update would
-//! interrupt, or that confirming would be safe.
-//!
-//! [`SelectedTrackSnapshot`], which no message reaches either, does that check
-//! for the track this host's person selected, as the host stores it, and not
-//! for one its caller names. It refuses when the selection cannot be read, or
-//! is not the same after the check as before the offer was sought. It only
-//! reads the selection.
-//!
-//! # What does not, and why
-//!
-//! **Nothing in enclos finds the build a host is offered.** There is no
-//! source of an [`Offered`], nor a bounded download of its archive and
-//! provenance. [`SelectedTrackSnapshot::check`] takes both from its caller,
-//! makes up neither, and has no caller outside the tests. Until such a source
-//! exists there is no preview to show.
-//!
-//! [`HostUpdates::unwired`] is the only constructor outside this module's
-//! tests, and it answers every request with
-//! [`HostUpdateRefusal::Unsupported`]. Each [`HostUpdateMissing`] names a part
-//! that does not exist yet. Two limits follow:
-//!
-//! - **A stale confirmation cannot be told from a fresh one.** That takes a
-//!   preview the bridge issued, held for one device, one use and a limited
-//!   time. None is issued, so every confirmation is refused.
-//! - **A repeated confirmation is not recognized.** That takes a durable
-//!   receipt. Nothing runs twice only because nothing runs at all.
-//!
-//! Once each part exists, the host's person has to be checked again at the
-//! preview, the confirmation and the result, as here, and a receipt has to be
-//! durable before the update starts.
+//! Verification and authority for the read-only paired preview (proposed ADR 0093).
+//! The request handler discovers bytes for a SelectedTrackSnapshot. The
+//! separate HostUpdates facade remains unwired for confirmation and status.
 
 use enclos_protocol::MessageId;
 
@@ -94,15 +44,6 @@ pub enum HostUpdateMissing {
 /// What a preview for a device lacks.
 const PREVIEW_LACKS: &[HostUpdateMissing] = &[
     HostUpdateMissing::AuthorityAdapter,
-    HostUpdateMissing::OfferSource,
-    HostUpdateMissing::TrackSelection,
-    HostUpdateMissing::InterruptionReading,
-    HostUpdateMissing::PreviewToken,
-];
-
-/// What a preview the bridge was asked for lacks, once the bridge checked who
-/// asks.
-const ASKED_PREVIEW_LACKS: &[HostUpdateMissing] = &[
     HostUpdateMissing::OfferSource,
     HostUpdateMissing::TrackSelection,
     HostUpdateMissing::InterruptionReading,
@@ -208,8 +149,8 @@ pub enum HostUpdateCandidateRefusal {
 pub struct HostUpdateConfirmation {
     /// The message that confirms, which would name the operation.
     pub operation: MessageId,
-    /// The preview it says it was shown. No preview has a token yet, so any
-    /// value is only a claim.
+    /// The preview it says it was shown. This unwired facade treats any
+    /// value as only a claim.
     pub preview: String,
 }
 
@@ -272,24 +213,17 @@ pub fn reconcile(evidence: HostUpdateEvidence) -> Result<HostUpdateStatus, HostU
     }
 }
 
-/// The bridge's answer to `host.update.preview`, from what its own check said
-/// of the one who asks. Always a refusal: this build has no offer to show, nor
-/// what installing one would interrupt. Reads nothing.
-pub(super) fn answer_preview(authority: HostUpdateAuthority) -> HostUpdateRefusal {
-    answer_preview_on(Os::current(), authority)
-}
-
-/// [`answer_preview`] on `os`. Who asks comes first, so that one who may not
-/// learns nothing of the host.
-fn answer_preview_on(os: Os, authority: HostUpdateAuthority) -> HostUpdateRefusal {
-    match (allowed(authority, PREVIEW_LACKS), os) {
-        (Err(refusal), _) => refusal,
-        (Ok(()), Os::MacOs) => HostUpdateRefusal::Unsupported {
+/// Authority precedes even the platform check.
+pub(super) fn preview_allowed(
+    os: Os,
+    authority: HostUpdateAuthority,
+) -> Result<(), HostUpdateRefusal> {
+    allowed(authority, PREVIEW_LACKS)?;
+    match os {
+        Os::MacOs => Err(HostUpdateRefusal::Unsupported {
             missing: &[HostUpdateMissing::Platform],
-        },
-        (Ok(()), Os::Linux) => HostUpdateRefusal::Unsupported {
-            missing: ASKED_PREVIEW_LACKS,
-        },
+        }),
+        Os::Linux => Ok(()),
     }
 }
 
