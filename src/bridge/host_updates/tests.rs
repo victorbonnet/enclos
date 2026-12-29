@@ -212,7 +212,7 @@ fn a_device_that_comes_back_is_told_only_what_the_records_show() {
         ),
     ] {
         let (before, _) = fake(HostUpdateAuthority::HostPerson, evidence);
-        before.confirm(&confirmation("p-1"));
+        let _ = before.confirm(&confirmation("p-1"));
         drop(before);
         let (after, asked) = fake(HostUpdateAuthority::HostPerson, evidence);
         assert_eq!(after.status(&operation()), told, "{evidence:?}");
