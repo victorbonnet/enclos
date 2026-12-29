@@ -23,7 +23,19 @@
 //! that the program running is the one installed, what an update would
 //! interrupt, or that confirming would be safe.
 //!
+//! [`SelectedTrackSnapshot`], which no message reaches either, does that check
+//! for the track this host's person selected, as the host stores it, and not
+//! for one its caller names. It refuses when the selection cannot be read, or
+//! is not the same after the check as before the offer was sought. It only
+//! reads the selection.
+//!
 //! # What does not, and why
+//!
+//! **Nothing in enclos finds the build a host is offered.** There is no
+//! source of an [`Offered`], nor a bounded download of its archive and
+//! provenance. [`SelectedTrackSnapshot::check`] takes both from its caller,
+//! makes up neither, and has no caller outside the tests. Until such a source
+//! exists there is no preview to show.
 //!
 //! [`HostUpdates::unwired`] is the only constructor outside this module's
 //! tests, and it answers every request with
@@ -42,10 +54,11 @@
 
 use enclos_protocol::MessageId;
 
-use crate::layout::Os;
+use crate::layout::{Layout, Os};
 use crate::update::coordinator::{
     Builds, Candidate, Offered, ProductionVerifier, Refusal, SelectedTrack, Verifier,
 };
+use crate::update::selection::{self, Selection, SelectionError};
 
 #[cfg(test)]
 mod tests;
@@ -62,7 +75,7 @@ pub enum HostUpdateMissing {
     /// provenance. A device never names them.
     OfferSource,
     /// The update track the host follows, tied to the offer it selects.
-    /// [`crate::update::selection`] stores one, and nothing here reads it:
+    /// [`SelectedTrackSnapshot`] can tie them, but no request reaches it:
     /// without an offer it decides nothing.
     TrackSelection,
     /// What reads what an update would interrupt, to be read again when it is
@@ -130,11 +143,20 @@ pub enum HostUpdateRefusal {
     },
 }
 
+/// The largest archive handed to the verifier, which copies it before its
+/// preflight refuses a larger one. Equal to the preflight's own limit, which
+/// still decides: a difference here can only refuse more.
+const ARCHIVE_LIMIT: usize = 64 * 1024 * 1024;
+
+/// The largest build provenance handed to the verifier, as for a build given
+/// in the host's terminal.
+const PROVENANCE_LIMIT: usize = 4 * 1024 * 1024;
+
 /// A build the host holds in memory, and what it is checked against. Every
 /// part comes from the host, never from a device. No production source of one
 /// exists ([`HostUpdateMissing::OfferSource`],
 /// [`HostUpdateMissing::TrackSelection`]); a source must bound the size of
-/// what it reads.
+/// what it reads, since the limits here apply to bytes already in memory.
 pub struct HostUpdateCandidate {
     /// The exact archive and provenance bytes. Its source requirements are
     /// compared with the offer's, never used as policy.
@@ -290,11 +312,14 @@ fn allowed(
 pub fn check_candidate(
     candidate: &HostUpdateCandidate,
 ) -> Result<HostUpdatePreview, HostUpdateRefusal> {
-    check_on(Os::current(), candidate, |asked| {
-        ProductionVerifier::new(asked.offer.clone(), asked.selected)
-            .verify(&asked.candidate)
-            .map(|verified| (verified.builds(), verified.digest_hex()))
-    })
+    check_on(Os::current(), candidate, verify_production)
+}
+
+/// Stage 4's production verifier, with its archive preflight.
+fn verify_production(asked: &HostUpdateCandidate) -> Result<(Builds, String), Refusal> {
+    ProductionVerifier::new(asked.offer.clone(), asked.selected)
+        .verify(&asked.candidate)
+        .map(|verified| (verified.builds(), verified.digest_hex()))
 }
 
 /// [`check_candidate`] on `os`, with the verifier as a parameter for tests.
@@ -309,6 +334,16 @@ fn check_on(
         return Err(HostUpdateRefusal::Unsupported {
             missing: &[HostUpdateMissing::Platform],
         });
+    }
+    if candidate.candidate.archive.len() > ARCHIVE_LIMIT {
+        return Ok(HostUpdatePreview::CandidateRefused(
+            HostUpdateCandidateRefusal::MalformedArchive,
+        ));
+    }
+    if candidate.candidate.provenance.len() > PROVENANCE_LIMIT {
+        return Ok(HostUpdatePreview::CandidateRefused(
+            HostUpdateCandidateRefusal::Provenance,
+        ));
     }
     Ok(match verify(candidate) {
         Ok((builds, digest)) => HostUpdatePreview::CandidateVerified(HostUpdateSummary {
@@ -339,6 +374,92 @@ fn candidate_refusal(refusal: &Refusal) -> HostUpdateCandidateRefusal {
         | Refusal::JournalUnits { .. }
         | Refusal::JournalUnreadable { .. }
         | Refusal::JournalUnwritable { .. } => HostUpdateCandidateRefusal::Unexpected,
+    }
+}
+
+/// The track this host's person selected, read from the host's own record
+/// before an offer is sought, and what a candidate is then checked against.
+///
+/// There is no other way to make one, so the selection is never a caller's.
+/// It serves one check. It holds no lock: see [`Self::check`].
+#[derive(Debug)]
+pub struct SelectedTrackSnapshot<'a> {
+    layout: &'a Layout,
+    selection: Selection,
+}
+
+/// What the check of a candidate said, and the selection it was made for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectedTrackCheck {
+    pub selection: Selection,
+    pub preview: HostUpdatePreview,
+}
+
+/// Why a candidate has no result for the selected track. Nothing changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectedTrackRefusal {
+    /// The selection could not be read, or is not valid. No track is assumed.
+    SelectionUnread(SelectionError),
+    /// The selection is not the one the offer was sought for. What the
+    /// verifier said is dropped.
+    SelectionChanged,
+    /// The check itself was refused.
+    Check(HostUpdateRefusal),
+}
+
+impl<'a> SelectedTrackSnapshot<'a> {
+    /// Reads the selection of `layout`'s install. Creates nothing.
+    pub fn read(layout: &'a Layout) -> Result<Self, SelectedTrackRefusal> {
+        let selection = selection::read(layout).map_err(SelectedTrackRefusal::SelectionUnread)?;
+        Ok(Self { layout, selection })
+    }
+
+    /// The selection to seek an offer for.
+    pub fn selection(&self) -> Selection {
+        self.selection
+    }
+
+    /// Checks `candidate` against `offer` and the selected track with Stage
+    /// 4's production verifier, then reads the selection again.
+    ///
+    /// Both come from the host, never from a device. **No source of either
+    /// exists yet** ([`HostUpdateMissing::OfferSource`]). An offer on the
+    /// other track is refused, never replaced.
+    ///
+    /// The result holds for the second reading and no later: the selection
+    /// can change right after, so an update must read it again when it starts.
+    /// It is no preview a device could confirm.
+    pub fn check(
+        self,
+        candidate: Candidate,
+        offer: Offered,
+    ) -> Result<SelectedTrackCheck, SelectedTrackRefusal> {
+        self.check_with(candidate, offer, verify_production)
+    }
+
+    /// [`Self::check`], with the verifier as a parameter for tests.
+    fn check_with(
+        self,
+        candidate: Candidate,
+        offer: Offered,
+        verify: impl FnOnce(&HostUpdateCandidate) -> Result<(Builds, String), Refusal>,
+    ) -> Result<SelectedTrackCheck, SelectedTrackRefusal> {
+        let asked = HostUpdateCandidate {
+            candidate,
+            offer,
+            selected: self.selection.track,
+        };
+        let preview =
+            check_on(Os::current(), &asked, verify).map_err(SelectedTrackRefusal::Check)?;
+        // The generation too: a track changed and changed back is a new choice.
+        let now = selection::read(self.layout).map_err(SelectedTrackRefusal::SelectionUnread)?;
+        if now != self.selection {
+            return Err(SelectedTrackRefusal::SelectionChanged);
+        }
+        Ok(SelectedTrackCheck {
+            selection: self.selection,
+            preview,
+        })
     }
 }
 
