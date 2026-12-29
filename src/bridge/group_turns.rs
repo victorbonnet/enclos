@@ -260,15 +260,6 @@ impl Hub {
             };
         }
         drop(groups);
-        // The runtime's answer to the bridge's /stop: the "Stopped" line says it.
-        if reply_to.is_some_and(|r| {
-            self.stops
-                .lock()
-                .unwrap_or_else(crate::bridge::poisoned)
-                .remove(r)
-        }) {
-            return None;
-        }
         // A reply to no running turn of its own: what the member said, kept,
         // unless the person stopped that turn, or it is a pass. Its turn
         // ended with its first message; the others it sends for the same
@@ -516,10 +507,9 @@ impl Hub {
         let host =
             store.host_person().map_err(|e| e.to_string())?.as_deref() == Some(person.as_str());
         let mut out = out.lock().unwrap_or_else(crate::bridge::poisoned);
-        if text != "/stop"
-            && store
-                .deletion_started(conversation.as_str())
-                .map_err(|e| e.to_string())?
+        if store
+            .deletion_started(conversation.as_str())
+            .map_err(|e| e.to_string())?
         {
             return Err("This conversation is being deleted.".into());
         }
