@@ -48,6 +48,8 @@ mod group_turns;
 mod held_attachments;
 #[path = "held_tasks.rs"]
 mod held_tasks;
+#[path = "host_update_requests.rs"]
+mod host_update_requests;
 #[path = "incoming.rs"]
 mod incoming;
 #[path = "models.rs"]
@@ -4835,6 +4837,9 @@ fn run_session_for_route(
                     Err(error) => link.send(ToDevice::Error(error))?,
                 }
             }
+            FromDevice::HostUpdatePreview(_) => {
+                link.send(hub.host_update_preview(store, device, person, message.id))?;
+            }
             FromDevice::Pause {
                 revision,
                 sandboxes,
@@ -7033,6 +7038,7 @@ mod connection_end_tests {
 
     #[path = "../../artefacts_tests.rs"]
     mod artefacts_tests;
+    mod host_update_tests;
     mod incoming_tests;
     mod restart_tests;
     mod runtime_update_tests;

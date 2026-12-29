@@ -220,6 +220,11 @@ pub enum FromDevice {
         sandbox: String,
         operation: MessageId,
     },
+    /// Asks what updating enclos on this host would do, and changes nothing
+    /// (ADR 0093, proposed). No capability announces it, and every one is
+    /// refused.
+    #[serde(rename = "host.update.preview")]
+    HostUpdatePreview(host_update_v1::PreviewRequest),
     /// Pause the named sandboxes, or every sandbox of this host when
     /// `sandboxes` is absent. Live and correlated; never queued offline.
     #[serde(rename = "pause")]
@@ -509,6 +514,7 @@ pub const FROM_DEVICE_TYPES: &[&str] = &[
     "runtime.update.preview",
     RUNTIME_UPDATE,
     "runtime.update.status",
+    "host.update.preview",
     "pause",
     "resume",
     "audit",
@@ -752,6 +758,14 @@ pub enum ToDevice {
     /// the host took it, once it ended, and for each status asked.
     #[serde(rename = "runtime.update.state")]
     RuntimeUpdateState(RuntimeUpdateState),
+    /// The host showed no preview of an update of itself, and changed
+    /// nothing. There is no message for one it did show.
+    #[serde(rename = "host.update.preview_refused")]
+    HostUpdatePreviewRefused {
+        of: MessageId,
+        #[serde(deserialize_with = "host_update_v1::string_enum")]
+        reason: host_update_v1::Refusal,
+    },
     /// Canonical host pause state, sent to devices that declared `pause` at
     /// `sync` and after a pause/resume the bridge ran. Carries no `of`.
     #[serde(rename = "pause.state")]
@@ -959,6 +973,7 @@ pub const TO_DEVICE_TYPES: &[&str] = &[
     "runtime.installed",
     "runtime.update.previewed",
     "runtime.update.state",
+    "host.update.preview_refused",
     "pause.state",
     "pause.result",
     "conversation",
@@ -1192,10 +1207,18 @@ pub struct RuntimeRelease {
     pub checked: bool,
 }
 
-/// Inert v1 wire shapes. Kept out of both device dispatch tables until
-/// the host can support the full exchange.
+/// The v1 wire shapes of a host update. Only the preview request and its
+/// refusal are in the device dispatch tables. Confirmation and status stay out
+/// of them until the host can support the full exchange.
 pub mod host_update_v1 {
     use super::*;
+
+    /// The body of `host.update.preview`: nothing. Unlike other messages, it
+    /// is refused with any field, so that a device cannot name a track,
+    /// target or source and believe the host took it.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct PreviewRequest {}
 
     /// Opaque wire value only. Parsing says nothing about validity on a host.
     #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1251,7 +1274,14 @@ pub mod host_update_v1 {
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(rename_all = "snake_case")]
     pub enum Refusal {
+        /// This host cannot show a preview. It says nothing of whether an
+        /// update exists.
         Unsupported,
+        /// The one who asks is not the host's person, or the device is no
+        /// longer paired with the same keys.
+        NotAllowed,
+        /// Whether they may ask could not be read, so they may not.
+        AuthorityUnavailable,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1261,7 +1291,7 @@ pub mod host_update_v1 {
     }
 
     // Serde also accepts object-shaped unit variants. Only strings are on the wire.
-    fn string_enum<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+    pub(super) fn string_enum<'de, D, T>(deserializer: D) -> Result<T, D::Error>
     where
         D: serde::Deserializer<'de>,
         T: serde::de::DeserializeOwned,
@@ -1648,35 +1678,112 @@ mod tests {
     use super::*;
 
     #[test]
-    fn host_update_v1_fixtures_stay_out_of_device_dispatch() {
+    fn only_the_host_update_preview_and_its_refusal_are_in_device_dispatch() {
         use host_update_v1::*;
-        for fixture in [
-            r#"{"v":1,"id":"req-1","type":"host.update.preview"}"#,
-            r#"{"v":1,"id":"op-1","type":"host.update.confirm","preview":"opaque"}"#,
-            r#"{"v":1,"id":"req-2","type":"host.update.status","operation":"op-1"}"#,
+        for (fixture, dispatched) in [
+            (
+                r#"{"v":1,"id":"req-1","type":"host.update.preview"}"#,
+                Some(FromDevice::HostUpdatePreview(PreviewRequest {})),
+            ),
+            (
+                r#"{"v":1,"id":"op-1","type":"host.update.confirm","preview":"opaque"}"#,
+                None,
+            ),
+            (
+                r#"{"v":1,"id":"req-2","type":"host.update.status","operation":"op-1"}"#,
+                None,
+            ),
         ] {
             let bytes = fixture.as_bytes();
+            let line = format!("{fixture}\n");
             let request = decode_request(bytes).unwrap();
-            assert_eq!(encode_line(&request), format!("{fixture}\n").as_bytes());
+            assert_eq!(encode_line(&request), line.as_bytes());
             assert!(decode_response(bytes).is_err());
-            assert!(matches!(
-                decode_from_device(bytes),
-                Err(DecodeError::UnknownType { .. })
-            ));
+            match (decode_from_device(bytes), dispatched) {
+                (Ok(message), Some(body)) => {
+                    assert_eq!(encode_line(&message), line.as_bytes());
+                    assert_eq!(message.body, body);
+                }
+                (Err(DecodeError::UnknownType { .. }), None) => {}
+                (read, _) => panic!("{fixture}: {read:?}"),
+            }
         }
-        for fixture in [
-            r#"{"v":1,"id":"reply-1","type":"host.update.preview_refused","of":"req-1","reason":"unsupported"}"#,
-            r#"{"v":1,"id":"reply-2","type":"host.update.state","of":"op-1","operation":"op-1","state":"unknown"}"#,
-            r#"{"v":1,"id":"reply-3","type":"host.update.state","of":"req-2","operation":"op-1","state":"unknown"}"#,
+        let refused = |reason| {
+            Some(ToDevice::HostUpdatePreviewRefused {
+                of: MessageId::new("req-1").unwrap(),
+                reason,
+            })
+        };
+        for (fixture, dispatched) in [
+            (
+                r#"{"v":1,"id":"reply-1","type":"host.update.preview_refused","of":"req-1","reason":"unsupported"}"#,
+                refused(Refusal::Unsupported),
+            ),
+            (
+                r#"{"v":1,"id":"reply-1","type":"host.update.preview_refused","of":"req-1","reason":"not_allowed"}"#,
+                refused(Refusal::NotAllowed),
+            ),
+            (
+                r#"{"v":1,"id":"reply-1","type":"host.update.preview_refused","of":"req-1","reason":"authority_unavailable"}"#,
+                refused(Refusal::AuthorityUnavailable),
+            ),
+            (
+                r#"{"v":1,"id":"reply-2","type":"host.update.state","of":"op-1","operation":"op-1","state":"unknown"}"#,
+                None,
+            ),
+            (
+                r#"{"v":1,"id":"reply-3","type":"host.update.state","of":"req-2","operation":"op-1","state":"unknown"}"#,
+                None,
+            ),
         ] {
             let bytes = fixture.as_bytes();
+            let line = format!("{fixture}\n");
             let response = decode_response(bytes).unwrap();
-            assert_eq!(encode_line(&response), format!("{fixture}\n").as_bytes());
+            assert_eq!(encode_line(&response), line.as_bytes());
             assert!(decode_request(bytes).is_err());
-            assert!(matches!(
-                decode_to_device(bytes),
-                Err(DecodeError::UnknownType { .. })
-            ));
+            match (decode_to_device(bytes), dispatched) {
+                (Ok(message), Some(body)) => {
+                    assert_eq!(encode_line(&message), line.as_bytes());
+                    assert_eq!(message.body, body);
+                }
+                (Err(DecodeError::UnknownType { .. }), None) => {}
+                (read, _) => panic!("{fixture}: {read:?}"),
+            }
+        }
+        // No message says that a preview was shown.
+        assert!(matches!(
+            decode_to_device(
+                br#"{"v":1,"id":"r","type":"host.update.previewed","of":"req-1","preview":"p"}"#
+            ),
+            Err(DecodeError::UnknownType { .. })
+        ));
+    }
+
+    #[test]
+    fn a_dispatched_host_update_preview_carries_no_field_of_the_devices() {
+        for field in [
+            r#""track":"dev""#,
+            r#""target":"v9.9.9""#,
+            r#""source":"https://example.com""#,
+            r#""path":"/tmp/enclos""#,
+            r#""digest":"ab""#,
+            r#""host":"mine""#,
+            r#""impact":[]"#,
+        ] {
+            let request = format!(r#"{{"v":1,"id":"r","type":"host.update.preview",{field}}}"#);
+            assert!(
+                matches!(
+                    decode_from_device(request.as_bytes()),
+                    Err(DecodeError::Bad { id: Some(id), .. }) if id == "r"
+                ),
+                "{field}"
+            );
+        }
+        for reason in [r#"{"unsupported":null}"#, r#""ready""#, "null"] {
+            let refusal = format!(
+                r#"{{"v":1,"id":"r","type":"host.update.preview_refused","of":"q","reason":{reason}}}"#
+            );
+            assert!(decode_to_device(refusal.as_bytes()).is_err(), "{reason}");
         }
     }
 
