@@ -129,6 +129,7 @@ pub(super) fn supervise(
     receipt: &mut File,
     mut expected: Vec<u8>,
     target: &mut impl Target,
+    wait: Duration,
     hold: Duration,
 ) -> io::Result<()> {
     use rustix::net::{RecvFlags, recv};
@@ -143,7 +144,7 @@ pub(super) fn supervise(
         send(&mut stream, &frame(&plan)?, start + PLAN)?;
         // Allow preparation time, then bound the entire frame, persistence
         // and handshake together, reserving half the coordinator's hold.
-        stream.set_read_timeout(Some(MARKER))?;
+        stream.set_read_timeout(Some(wait))?;
         if recv(&stream, &mut [0u8; 1], RecvFlags::PEEK)?.1 == 0 {
             return Err(invalid());
         }
@@ -389,7 +390,15 @@ mod tests {
                 Fault::Late => SHORT_HOLD,
                 _ => HOLD,
             };
-            supervise(parent, Ok(plan), &mut receipt, initial, &mut fake, hold)
+            supervise(
+                parent,
+                Ok(plan),
+                &mut receipt,
+                initial,
+                &mut fake,
+                HOLD,
+                hold,
+            )
         });
         assert_eq!(fake.waits, 1);
         assert_eq!(fake.calls, calls);
