@@ -1,6 +1,6 @@
-//! Verification and authority for the read-only paired preview (proposed ADR 0093).
-//! The request handler discovers bytes for a SelectedTrackSnapshot. The
-//! separate HostUpdates facade remains unwired for confirmation and status.
+//! Verification and authority for the read-only paired update preview (proposed ADR 0093).
+//! Candidate discovery is bound to the stored selected track; the separate
+//! HostUpdates facade remains unwired for confirmation and status.
 
 use enclos_protocol::MessageId;
 
