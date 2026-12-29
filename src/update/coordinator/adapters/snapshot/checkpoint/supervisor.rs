@@ -1,8 +1,9 @@
 use super::*;
 use clap::Parser;
+use std::io::Seek;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::time::SystemTime;
 
 /// Launch a pinned instrumented coordinator and continue one checkpoint.
@@ -139,22 +140,21 @@ impl Control {
         let nonce = hex(&nonce);
         let mut receipt = File::options()
             .create_new(true)
+            .read(true)
             .write(true)
             .mode(0o600)
             .open(&self.receipt)?;
-        record(
-            &mut receipt,
-            (
-                VERSION,
-                "requested",
-                &path,
-                &self.sha256,
-                args,
-                &data,
-                self.case,
-                &nonce,
-            ),
-        )?;
+        let request = serde_json::to_value((
+            VERSION,
+            "requested",
+            &path,
+            &self.sha256,
+            args,
+            &data,
+            self.case,
+            &nonce,
+        ))?;
+        record(&mut receipt, &request)?;
         File::open(self.receipt.canonicalize()?.parent().ok_or_else(invalid)?)?.sync_all()?;
 
         let (parent, child) = UnixStream::pair()?;
@@ -167,7 +167,7 @@ impl Control {
             .inspect_err(|e| {
                 let _ = failure(&mut receipt, "spawn-failed", e);
             })?;
-        let result = (|| {
+        let planned = (|| {
             let process = process(child.id(), &self.sha256)?;
             if process.parent != std::process::id()
                 || (process.device, process.inode) != (meta.dev(), meta.ino())
@@ -188,33 +188,142 @@ impl Control {
                 &plan.data,
                 self.case == Case::RestoreBinary,
             )?;
-            coordinate(parent, &plan, &mut receipt)
+            Ok(plan)
         })();
         // Always reap the child before returning, even when receipt persistence
-        // fails after the checkpoint. The socket is dropped by `coordinate` on
-        // every outcome, so a failed exchange cannot leave a hidden hold.
+        // fails after the checkpoint. The socket is dropped here or by
+        // `coordinate`, so a failed exchange cannot leave a hidden hold.
+        let (plan, result) = match planned {
+            Ok(plan) => {
+                let result = coordinate(parent, &plan, &mut receipt);
+                (Some(plan), result)
+            }
+            Err(e) => {
+                drop(parent);
+                (None, Err(e))
+            }
+        };
         let status = child.wait().inspect_err(|e| {
             let _ = failure(&mut receipt, "wait-failed", e);
         })?;
-        let outcome_record = match &result {
-            Ok(()) => record(&mut receipt, "continue-confirmed"),
-            Err(e) => failure(&mut receipt, "checkpoint-unconfirmed", e),
-        };
-        let exit_record = record(&mut receipt, ("exit", status.to_string()));
+        let observed = settle(&mut receipt, &request, plan.as_ref(), &result, status);
         result?;
-        outcome_record?;
-        exit_record?;
-        if !status.success() {
+        if !observed?.completed() {
             return Err(io::Error::other(status.to_string()));
         }
         Ok(())
     }
 }
 
-fn coordinate(mut stream: UnixStream, plan: &Plan, receipt: &mut File) -> io::Result<()> {
-    let start = Instant::now();
-    send(&mut stream, &frame(plan)?, start + PLAN)?;
-    let bytes = receive_until(&mut stream, false, Instant::now() + MARKER)?;
+/// What the supervisor saw of one checkpoint and its child. It does not say
+/// whether an update or a recovery succeeded.
+#[derive(Debug, PartialEq, Eq)]
+struct Observed {
+    /// A marker matching the plan was recorded.
+    marked: bool,
+    /// The coordinator confirmed that it accepted the continue.
+    confirmed: bool,
+    /// None when the child ended without an exit code.
+    code: Option<i32>,
+}
+
+impl Observed {
+    fn completed(&self) -> bool {
+        self.confirmed && self.code == Some(0)
+    }
+}
+
+// Record the end, then account for it from the stored receipt. An outcome
+// counts only if the receipt agrees with what this process observed.
+fn settle(
+    receipt: &mut File,
+    request: &serde_json::Value,
+    plan: Option<&Plan>,
+    result: &io::Result<()>,
+    status: ExitStatus,
+) -> io::Result<Observed> {
+    let outcome = match result {
+        Ok(()) => record(receipt, "continue-confirmed"),
+        Err(e) => failure(receipt, "checkpoint-unconfirmed", e),
+    };
+    let exit = record(receipt, ("exit", status.code(), status.to_string()));
+    outcome?;
+    exit?;
+    receipt.rewind()?;
+    let mut bytes = Vec::new();
+    receipt.read_to_end(&mut bytes)?;
+    let observed = account(&bytes, request, plan)?;
+    if observed.confirmed != result.is_ok() || observed.code != status.code() {
+        return Err(invalid());
+    }
+    Ok(observed)
+}
+
+// Accept only a whole receipt for this request and plan, in order and with
+// nothing repeated. A marker without a plan to check it against is refused.
+fn account(
+    mut bytes: &[u8],
+    request: &serde_json::Value,
+    plan: Option<&Plan>,
+) -> io::Result<Observed> {
+    let mut frames = Vec::new();
+    while !bytes.is_empty() {
+        let header = bytes.first_chunk().ok_or_else(invalid)?;
+        let len = u32::from_be_bytes(*header) as usize;
+        if !(1..=LIMIT).contains(&len) {
+            return Err(invalid());
+        }
+        let (whole, rest) = bytes.split_at_checked(4 + len).ok_or_else(invalid)?;
+        frames.push(whole);
+        bytes = rest;
+    }
+    let event = |frame: &[u8]| -> io::Result<serde_json::Value> {
+        let (_, event): (SystemTime, _) = serde_json::from_slice(&frame[4..])?;
+        Ok(event)
+    };
+    let [requested, middle @ .., outcome, exit] = frames.as_slice() else {
+        return Err(invalid());
+    };
+    if event(requested)? != *request {
+        return Err(invalid());
+    }
+    let marked = match middle {
+        [] => false,
+        [marker, recorded] => {
+            check_marker(marker, plan.ok_or_else(invalid)?)?;
+            let (kind, digest, _): (String, String, Duration) =
+                serde_json::from_value(event(recorded)?)?;
+            if kind != "marker" || digest != hex(&Sha256::digest(marker)) {
+                return Err(invalid());
+            }
+            true
+        }
+        _ => return Err(invalid()),
+    };
+    let outcome = event(outcome)?;
+    let confirmed = outcome == "continue-confirmed";
+    if confirmed {
+        if !marked {
+            return Err(invalid());
+        }
+    } else {
+        let (kind, _, _): (String, String, Option<i32>) = serde_json::from_value(outcome)?;
+        if kind != "checkpoint-unconfirmed" {
+            return Err(invalid());
+        }
+    }
+    let (kind, code, _): (String, Option<i32>, String) = serde_json::from_value(event(exit)?)?;
+    if kind != "exit" {
+        return Err(invalid());
+    }
+    Ok(Observed {
+        marked,
+        confirmed,
+        code,
+    })
+}
+
+fn check_marker(bytes: &[u8], plan: &Plan) -> io::Result<()> {
     let marker: Marker = serde_json::from_slice(&bytes[4..])?;
     if marker.plan != *plan
         || marker.sequence != 1
@@ -224,6 +333,14 @@ fn coordinate(mut stream: UnixStream, plan: &Plan, receipt: &mut File) -> io::Re
     {
         return Err(invalid());
     }
+    Ok(())
+}
+
+fn coordinate(mut stream: UnixStream, plan: &Plan, receipt: &mut File) -> io::Result<()> {
+    let start = Instant::now();
+    send(&mut stream, &frame(plan)?, start + PLAN)?;
+    let bytes = receive_until(&mut stream, false, Instant::now() + MARKER)?;
+    check_marker(&bytes, plan)?;
     plan.recheck()?;
     receipt.write_all(&bytes)?;
     record(
@@ -345,6 +462,191 @@ fn capability_requires_exact_success() {
         output.stdout = wrong;
         assert!(validate_capability(&output).is_err());
     }
+}
+
+#[cfg(test)]
+struct Faked {
+    receipt: File,
+    request: serde_json::Value,
+    plan: Plan,
+    result: io::Result<()>,
+}
+
+#[cfg(test)]
+impl Faked {
+    // A thread plays the coordinator on the other end of the socket. No
+    // process is started, and every exit status below is a made-up value.
+    fn new(coordinator: impl FnOnce(Session) + Send) -> Self {
+        let plan = Plan {
+            version: VERSION.into(),
+            case: Case::Health,
+            nonce: "b".repeat(64),
+            process: process(std::process::id(), &"c".repeat(64)).unwrap(),
+            binary: "/fixture/enclos".into(),
+            data: "/fixture/data".into(),
+        };
+        let request = serde_json::json!([VERSION, "requested", "b".repeat(64)]);
+        let mut receipt = tempfile::tempfile().unwrap();
+        record(&mut receipt, &request).unwrap();
+        let (parent, mut stream) = UnixStream::pair().unwrap();
+        let result = std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let sent = receive_until(&mut stream, false, Instant::now() + PLAN).unwrap();
+                let plan = serde_json::from_slice(&sent[4..]).unwrap();
+                coordinator(Session { stream, plan });
+            });
+            coordinate(parent, &plan, &mut receipt)
+        });
+        Self {
+            receipt,
+            request,
+            plan,
+            result,
+        }
+    }
+
+    fn settle(&mut self, wait_status: i32) -> io::Result<Observed> {
+        use std::os::unix::process::ExitStatusExt;
+        settle(
+            &mut self.receipt,
+            &self.request,
+            Some(&self.plan),
+            &self.result,
+            ExitStatus::from_raw(wait_status),
+        )
+    }
+
+    fn bytes(&mut self) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        self.receipt.rewind().unwrap();
+        self.receipt.read_to_end(&mut bytes).unwrap();
+        bytes
+    }
+}
+
+#[cfg(test)]
+fn pause(session: Session) {
+    session
+        .pause(&"a".repeat(64), serde_json::json!({}))
+        .unwrap();
+}
+
+// Send a marker, then leave without answering the probe.
+#[cfg(test)]
+fn mark(mut session: Session, change: impl FnOnce(&mut Marker)) {
+    let mut marker = Marker {
+        plan: session.plan,
+        sequence: 1,
+        transaction: "a".repeat(64),
+        challenge: "d".repeat(64),
+        detail: serde_json::json!({}),
+    };
+    change(&mut marker);
+    let bytes = frame(&marker).unwrap();
+    send(&mut session.stream, &bytes, Instant::now() + HOLD).unwrap();
+}
+
+#[test]
+fn accounts_for_confirmation_and_exit_separately() {
+    for (wait_status, code, completed) in [(0, Some(0), true), (3 << 8, Some(3), false)] {
+        let mut faked = Faked::new(pause);
+        let observed = faked.settle(wait_status).unwrap();
+        assert_eq!(
+            observed,
+            Observed {
+                marked: true,
+                confirmed: true,
+                code,
+            }
+        );
+        assert_eq!(observed.completed(), completed);
+    }
+}
+
+#[test]
+fn lost_or_misidentified_coordinator_is_unconfirmed() {
+    type Fake = fn(Session);
+    let fakes: [(Fake, bool); 6] = [
+        (|session| drop(session), false),
+        (|session| mark(session, |_| ()), true),
+        (|s| mark(s, |m| m.plan.nonce = "e".repeat(64)), false),
+        (|s| mark(s, |m| m.plan.process.ticks += 1), false),
+        (|s| mark(s, |m| m.plan.case = Case::Start), false),
+        (|s| mark(s, |m| m.sequence = 2), false),
+    ];
+    for (fake, marked) in fakes {
+        // Exit zero must not hide the missing confirmation. The other value
+        // has no exit code, as when a child is interrupted.
+        for (wait_status, code) in [(0, Some(0)), (9, None)] {
+            let mut faked = Faked::new(fake);
+            assert!(faked.result.is_err());
+            let observed = faked.settle(wait_status).unwrap();
+            assert_eq!(
+                observed,
+                Observed {
+                    marked,
+                    confirmed: false,
+                    code,
+                }
+            );
+            assert!(!observed.completed());
+        }
+    }
+}
+
+#[test]
+fn incomplete_or_foreign_receipt_is_refused() {
+    let mut faked = Faked::new(pause);
+    faked.settle(0).unwrap();
+    let bytes = faked.bytes();
+    let (request, plan) = (faked.request.clone(), &mut faked.plan);
+    account(&bytes, &request, Some(plan)).unwrap();
+    for len in 0..bytes.len() {
+        assert!(account(&bytes[..len], &request, Some(plan)).is_err());
+    }
+    assert!(account(&bytes, &request, None).is_err());
+    assert!(account(&bytes, &serde_json::json!([VERSION]), Some(plan)).is_err());
+    plan.process.inode += 1;
+    assert!(account(&bytes, &request, Some(plan)).is_err());
+    plan.process.inode -= 1;
+
+    let mut frames = Vec::new();
+    let mut rest = bytes.as_slice();
+    while !rest.is_empty() {
+        let len = u32::from_be_bytes(*rest.first_chunk().unwrap()) as usize;
+        let (whole, tail) = rest.split_at(4 + len);
+        frames.push(whole);
+        rest = tail;
+    }
+    // Request, marker, its digest, outcome, exit.
+    for order in [
+        &[0, 1, 2, 3][..],
+        &[0, 1, 2, 4],
+        &[0, 1, 3, 4],
+        &[0, 2, 3, 4],
+        &[0, 3, 4],
+        &[1, 2, 3, 4],
+        &[0, 1, 2, 4, 3],
+        &[0, 2, 1, 3, 4],
+        &[0, 1, 2, 3, 3, 4],
+        &[0, 1, 2, 3, 4, 4],
+    ] {
+        let changed: Vec<_> = order.iter().flat_map(|i| frames[*i]).copied().collect();
+        assert!(
+            account(&changed, &request, Some(plan)).is_err(),
+            "{order:?}"
+        );
+    }
+    let wrong = frame(&(
+        SystemTime::now(),
+        ("marker", "f".repeat(64), Duration::ZERO),
+    ));
+    let changed = [frames[0], frames[1], &wrong.unwrap(), frames[3], frames[4]].concat();
+    assert!(account(&changed, &request, Some(plan)).is_err());
+
+    // A second end cannot be added to a receipt that already has one.
+    faked.receipt.seek(io::SeekFrom::End(0)).unwrap();
+    assert!(faked.settle(0).is_err());
 }
 
 #[test]
