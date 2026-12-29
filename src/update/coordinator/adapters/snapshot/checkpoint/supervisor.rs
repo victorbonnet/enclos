@@ -6,7 +6,9 @@ use std::os::unix::process::CommandExt;
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::SystemTime;
 
-/// Launch a pinned instrumented coordinator and continue one checkpoint.
+mod interrupt;
+
+/// Launch a pinned instrumented coordinator and supervise one checkpoint.
 /// Supply the update options after --. The supervisor supplies --yes update.
 #[derive(Parser)]
 struct Control {
@@ -23,6 +25,9 @@ struct Control {
     /// New receipt in an existing private directory.
     #[arg(long)]
     receipt: PathBuf,
+    /// Request SIGKILL of the held child instead of continuing it.
+    #[arg(long)]
+    interrupt: bool,
     /// Installed target when recovering from a separate executable.
     #[arg(long)]
     installed: Option<PathBuf>,
@@ -76,7 +81,11 @@ pub(super) fn hash(mut file: File) -> io::Result<String> {
 }
 
 fn record(file: &mut File, event: impl Serialize) -> io::Result<()> {
-    file.write_all(&frame(&(SystemTime::now(), event))?)?;
+    persist(file, &frame(&(SystemTime::now(), event))?)
+}
+
+fn persist(file: &mut File, bytes: &[u8]) -> io::Result<()> {
+    file.write_all(bytes)?;
     file.sync_all()
 }
 
@@ -129,6 +138,10 @@ impl Control {
     }
 
     fn launch_pinned(&self, path: PathBuf, exe: File, args: &[String]) -> io::Result<()> {
+        #[cfg(test)]
+        if self.interrupt {
+            return Err(invalid());
+        }
         let meta = exe.metadata()?;
         let binary = self.installed.clone().unwrap_or_else(|| path.clone());
         if !binary.is_absolute() {
@@ -146,7 +159,11 @@ impl Control {
             .open(&self.receipt)?;
         let request = serde_json::to_value((
             VERSION,
-            "requested",
+            if self.interrupt {
+                "interrupt-requested"
+            } else {
+                "requested"
+            },
             &path,
             &self.sha256,
             args,
@@ -154,7 +171,8 @@ impl Control {
             self.case,
             &nonce,
         ))?;
-        record(&mut receipt, &request)?;
+        let initial = frame(&(SystemTime::now(), &request))?;
+        persist(&mut receipt, &initial)?;
         File::open(self.receipt.canonicalize()?.parent().ok_or_else(invalid)?)?.sync_all()?;
 
         let (parent, child) = UnixStream::pair()?;
@@ -190,6 +208,17 @@ impl Control {
             )?;
             Ok(plan)
         })();
+        #[cfg(not(test))]
+        if self.interrupt {
+            return interrupt::supervise(
+                parent,
+                planned,
+                &mut receipt,
+                initial,
+                &mut interrupt::Child::new(child),
+                HOLD / 2,
+            );
+        }
         // Always reap the child before returning, even when receipt persistence
         // fails after the checkpoint. The socket is dropped here or by
         // `coordinate`, so a failed exchange cannot leave a hidden hold.
@@ -335,7 +364,7 @@ fn account<'a>(
     ))
 }
 
-fn check_marker(bytes: &[u8], plan: &Plan) -> io::Result<()> {
+fn check_marker(bytes: &[u8], plan: &Plan) -> io::Result<serde_json::Value> {
     let marker: Marker = serde_json::from_slice(&bytes[4..])?;
     if marker.plan != *plan
         || marker.sequence != 1
@@ -345,7 +374,7 @@ fn check_marker(bytes: &[u8], plan: &Plan) -> io::Result<()> {
     {
         return Err(invalid());
     }
-    Ok(())
+    Ok(marker.detail)
 }
 
 fn coordinate(
@@ -357,26 +386,40 @@ fn coordinate(
     let start = Instant::now();
     send(&mut stream, &frame(plan)?, start + PLAN)?;
     let bytes = receive_until(&mut stream, false, Instant::now() + MARKER)?;
-    check_marker(&bytes, plan)?;
+    store_marker(plan, receipt, marker, bytes, start)?;
+    let bytes = marker.as_deref().ok_or_else(invalid)?;
+    resume(&mut stream, plan, bytes)
+}
+
+fn store_marker(
+    plan: &Plan,
+    receipt: &mut File,
+    marker: &mut Option<Vec<u8>>,
+    bytes: Vec<u8>,
+    start: Instant,
+) -> io::Result<(Vec<u8>, serde_json::Value)> {
+    let detail = check_marker(&bytes, plan)?;
     // Keep the validated frame even if persistence or the exchange fails.
     let bytes = marker.insert(bytes).as_slice();
     plan.recheck()?;
-    receipt.write_all(bytes)?;
-    record(
-        receipt,
-        ("marker", hex(&Sha256::digest(bytes)), start.elapsed()),
-    )?;
-    resume(&mut stream, plan, bytes)
+    let event = ("marker", hex(&Sha256::digest(bytes)), start.elapsed());
+    let stored = [bytes, &frame(&(SystemTime::now(), event))?].concat();
+    persist(receipt, &stored)?;
+    Ok((stored, detail))
+}
+
+fn probe(stream: &mut UnixStream, plan: &Plan, bytes: &[u8], deadline: Instant) -> io::Result<()> {
+    send(stream, &reply("probe", &plan.nonce, bytes)?, deadline)?;
+    if receive_until(stream, false, deadline)? != reply("held", &plan.nonce, bytes)? {
+        return Err(invalid());
+    }
+    plan.recheck()
 }
 
 pub(super) fn resume(stream: &mut UnixStream, plan: &Plan, bytes: &[u8]) -> io::Result<()> {
     let deadline = Instant::now() + HOLD;
     let message = |kind| reply(kind, &plan.nonce, bytes);
-    send(stream, &message("probe")?, deadline)?;
-    if receive_until(stream, false, deadline)? != message("held")? {
-        return Err(invalid());
-    }
-    plan.recheck()?;
+    probe(stream, plan, bytes, deadline)?;
     send(stream, &message("continue")?, deadline)?;
     stream.shutdown(Shutdown::Write)?;
     if receive_until(stream, true, deadline)? != message("continued")? {
@@ -399,6 +442,7 @@ pub(super) fn fixture(
         data: executable.parent().unwrap().into(),
         case,
         receipt,
+        interrupt: false,
         installed: None,
         options: vec![],
     };
@@ -735,6 +779,7 @@ fn refusal_precedes_receipt_and_dispatch() {
         data: dir.path().into(),
         case: Case::RestoreBinary,
         receipt: dir.path().join("receipt"),
+        interrupt: false,
         installed: None,
         options: vec![],
     };
