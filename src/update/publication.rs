@@ -29,8 +29,9 @@
 //!   A draft that is listed is kept, marked as one.
 //! - A `Link` header names the `next`, `last`, `prev` and `first` pages, at
 //!   the address asked or at `/repositories/<number>/releases`. Only page
-//!   numbers are read from it, and must agree with the page asked: the next
-//!   request always goes to an address made here.
+//!   numbers are read from it, and must agree with the page asked and with
+//!   the last page named before: the next request always goes to an address
+//!   made here.
 //! - Only the last page has fewer than `per_page` releases.
 //! - A rate limit is a 429, or a 403 with `retry-after` or with
 //!   `x-ratelimit-remaining: 0`.
@@ -180,6 +181,8 @@ fn list_with(
     let mut publications = Vec::new();
     // The highest page GitHub has said there is.
     let mut promised = 1;
+    // The last page, once GitHub has named one.
+    let mut declared_last = None;
     for page in 1..=MAX_PAGES {
         let left = total.saturating_sub(started.elapsed());
         if left.is_zero() {
@@ -197,6 +200,15 @@ fn list_with(
         // Checked here because serde_json does not check the text it ignores.
         let body = std::str::from_utf8(answer.body()).map_err(|_| Malformed)?;
         let Records(records) = serde_json::from_str(body).map_err(|_| Malformed)?;
+
+        // Another last page, or one after it: the list changed meanwhile.
+        if let Some(declared) = declared_last
+            && (links.last.is_some_and(|last| last != declared)
+                || links.next.is_some_and(|next| next > declared))
+        {
+            return Err(Incomplete);
+        }
+        declared_last = declared_last.or(links.last);
 
         let was_promised = page <= promised;
         promised = promised
@@ -864,6 +876,39 @@ mod tests {
         let moved = page(&dev_builds(100, 5), &[("prev", 1), ("first", 1)]);
         let first = page(&dev_builds(1, 100), &[("next", 2), ("last", 2)]);
         assert_eq!(refused(vec![first, moved]), Incomplete);
+    }
+
+    #[test]
+    fn a_last_page_that_moves_is_refused() {
+        // Whole but for page 2, which goes past the last page of page 1.
+        for second in [
+            &[("prev", 1), ("first", 1), ("next", 3), ("last", 3)][..],
+            &[("prev", 1), ("first", 1), ("next", 3)],
+        ] {
+            let mut answers = vec![
+                page(&dev_builds(102, 100), &[("next", 2), ("last", 2)]),
+                page(&dev_builds(2, 100), second),
+                page(&dev_builds(1, 1), &[("prev", 2), ("first", 1)]),
+            ]
+            .into_iter();
+            let result = list_with(TOTAL_TIMEOUT, |_, _| Ok(answers.next().unwrap()));
+            assert_eq!(result, Err(Incomplete), "{second:?}");
+            // Refused at page 2: page 3 is not asked for.
+            assert_eq!(answers.count(), 1, "{second:?}");
+        }
+
+        // Nor may it move back.
+        let first = page(&dev_builds(101, 100), &[("next", 2), ("last", 3)]);
+        let second = page(&dev_builds(1, 100), &[("prev", 1), ("last", 2)]);
+        assert_eq!(refused(vec![first, second]), Incomplete);
+
+        // The page asked past the end may name the same one again.
+        let whole = listed(vec![
+            page(&dev_builds(101, 100), &[("next", 2), ("last", 2)]),
+            page(&dev_builds(1, 100), &[("prev", 1), ("first", 1)]),
+            page("[]", &[("prev", 2), ("last", 2), ("first", 1)]),
+        ]);
+        assert_eq!(whole.0.unwrap().iter().count(), 200);
     }
 
     #[test]
