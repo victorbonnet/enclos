@@ -16,15 +16,28 @@ use crate::update::{
 use enclos_protocol::device::host_update_v1::{
     Interrupts, Preview, Previewed, Refusal, Track, TrackPreviewed, UpToDate,
 };
+use enclos_protocol::host_update_verified::{
+    Confirmation, Platform, Target, VerifiedArchive, VerifiedPreviewed,
+};
 use service::Receipt;
 pub use service::run_paired_update;
 use std::time::{Duration, Instant};
 
 const TTL: Duration = Duration::from_secs(300);
 
-/// Host-only result of the authority checks. Strict v1 peers receive only
-/// the existing correlated reply. No evidence survives a refusal or a
-/// current-build result.
+/// Which reply an offered build is given in. A refusal and an up-to-date
+/// answer are the same in both.
+#[derive(Clone, Copy)]
+enum Shape {
+    /// Without the archive's facts, as every device reads it.
+    V1,
+    /// With them, for a device that named the capability.
+    Verified,
+}
+
+/// Host-only result of the authority checks. A v1 reply leaves the
+/// verification out. No evidence survives a refusal or a current-build
+/// result.
 struct PreviewResponse {
     reply: ToDevice,
     verification: PreviewVerification,
@@ -47,11 +60,103 @@ impl PreviewResponse {
         }
     }
 
+    /// `reply` offers a build, which the check that gave `digest` and
+    /// `provenance` accepted.
+    fn offered(
+        reply: ToDevice,
+        digest: String,
+        provenance: CheckedProvenance,
+        shape: Shape,
+    ) -> Result<Self, Refusal> {
+        let reply = match shape {
+            Shape::V1 => reply,
+            Shape::Verified => verified_reply(reply, &digest, &provenance)?,
+        };
+        if !fits_device(&reply) {
+            return Err(Refusal::ImpactUnavailable);
+        }
+        Ok(Self {
+            reply,
+            verification: PreviewVerification::ArchiveDigestAndSignedProvenanceChecked {
+                digest,
+                provenance,
+            },
+        })
+    }
+
     fn into_wire(self) -> ToDevice {
-        // No negotiated wire representation for verified archive facts.
+        // Host-only: a `Shape::Verified` reply already holds what it may say.
         drop(self.verification);
         self.reply
     }
+}
+
+/// The offer of a v1 `reply` with the facts of the archive it was checked
+/// from. Facts that are not of one build are never sent.
+fn verified_reply(
+    reply: ToDevice,
+    digest: &str,
+    provenance: &CheckedProvenance,
+) -> Result<ToDevice, Refusal> {
+    let archive = VerifiedArchive {
+        sha256: digest.to_owned(),
+        commit: provenance.commit.clone(),
+        workflow: match provenance.workflow {
+            crate::build::Track::Release => Track::Release,
+            crate::build::Track::Dev => Track::Dev,
+        },
+        platform: match provenance.target.as_str() {
+            "x86_64-unknown-linux-musl" => Platform::LinuxX86_64,
+            "aarch64-unknown-linux-musl" => Platform::LinuxAarch64,
+            _ => return Err(Refusal::Internal),
+        },
+    };
+    let body = match reply {
+        ToDevice::HostUpdatePreviewed(offer) => VerifiedPreviewed {
+            of: offer.of,
+            target: Target::Followed,
+            track: offer.track,
+            tag: offer.tag,
+            installed: offer.installed,
+            offered: offer.offered,
+            interrupts: offer.interrupts,
+            archive,
+            confirm: Some(Confirmation {
+                preview: offer.preview,
+                expires_in: offer.expires_in,
+            }),
+        },
+        ToDevice::HostUpdateTrackPreviewed(offer) => VerifiedPreviewed {
+            of: offer.of,
+            target: match offer.track {
+                Track::Release => Target::Release,
+                Track::Dev => Target::Dev,
+            },
+            track: offer.track,
+            tag: offer.tag,
+            installed: offer.installed,
+            offered: offer.offered,
+            interrupts: offer.interrupts,
+            archive,
+            confirm: None,
+        },
+        _ => return Err(Refusal::Internal),
+    };
+    body.check().map_err(|_| Refusal::Internal)?;
+    Ok(ToDevice::HostUpdateVerifiedPreviewed(body))
+}
+
+/// The host update capabilities announced to the host's person on a host
+/// that can update, given what the device's `auth` named.
+pub(super) fn capabilities(device: &[Capability]) -> Vec<String> {
+    use enclos_protocol::device::{
+        HOST_UPDATE, HOST_UPDATE_TRACK_PREVIEW, HOST_UPDATE_VERIFIED_PREVIEW_V1,
+    };
+    let mut words = vec![HOST_UPDATE, HOST_UPDATE_TRACK_PREVIEW];
+    if device.contains(&Capability::HostUpdateVerifiedPreviewV1) {
+        words.push(HOST_UPDATE_VERIFIED_PREVIEW_V1);
+    }
+    words.into_iter().map(str::to_owned).collect()
 }
 
 #[derive(PartialEq, Eq)]
@@ -600,6 +705,43 @@ impl Hub {
         self.track_preview_with(caller, of, Os::current(), track, inspect_track)
     }
 
+    /// Either preview, with the archive's facts. The same gates, lookup and
+    /// token as the preview it stands for: only the reply differs.
+    /// `negotiated` is whether this connection's `auth` named the capability;
+    /// without it nothing is looked up and no token held is dropped.
+    pub(super) fn host_update_verified_preview(
+        &self,
+        caller: (&Store, &Device, &str),
+        of: MessageId,
+        target: Target,
+        negotiated: bool,
+    ) -> ToDevice {
+        if !negotiated {
+            return ToDevice::Error(ErrorBody {
+                of: Some(of),
+                code: ErrorCode::Unsupported,
+                message: "This device did not declare host.update.verified_preview.v1.".to_owned(),
+            });
+        }
+        let os = Os::current();
+        let named = |track| {
+            self.track_preview_as(
+                caller,
+                of.clone(),
+                os,
+                track,
+                Shape::Verified,
+                inspect_track,
+            )
+        };
+        match target {
+            Target::Followed => self.preview_as(caller, of, os, Shape::Verified, produce),
+            Target::Release => named(Track::Release),
+            Target::Dev => named(Track::Dev),
+        }
+        .into_wire()
+    }
+
     /// The gates of [`Self::preview_with`], apart from the stored selection,
     /// which has no part in the answer. No token is made, and the one held
     /// for an earlier preview is dropped as any other preview drops it, so
@@ -622,6 +764,18 @@ impl Hub {
         of: MessageId,
         os: Os,
         track: Track,
+        prepare: impl FnOnce(&Layout, SelectedTrack) -> Result<Facts, Refusal>,
+    ) -> PreviewResponse {
+        self.track_preview_as(caller, of, os, track, Shape::V1, prepare)
+    }
+
+    fn track_preview_as(
+        &self,
+        caller: (&Store, &Device, &str),
+        of: MessageId,
+        os: Os,
+        track: Track,
+        shape: Shape,
         prepare: impl FnOnce(&Layout, SelectedTrack) -> Result<Facts, Refusal>,
     ) -> PreviewResponse {
         let answer = || {
@@ -661,16 +815,7 @@ impl Hub {
                 offered: offer.build,
                 interrupts: offer.interrupts,
             });
-            if !fits_device(&reply) {
-                return Err(Refusal::ImpactUnavailable);
-            }
-            Ok(PreviewResponse {
-                reply,
-                verification: PreviewVerification::ArchiveDigestAndSignedProvenanceChecked {
-                    digest: offer.digest,
-                    provenance: offer.provenance,
-                },
-            })
+            PreviewResponse::offered(reply, offer.digest, offer.provenance, shape)
         };
         answer().unwrap_or_else(|reason| {
             PreviewResponse::unavailable(ToDevice::HostUpdatePreviewRefused { of, reason })
@@ -716,7 +861,19 @@ impl Hub {
         os: Os,
         prepare: impl FnOnce(&Layout) -> Result<Outcome, Refusal>,
     ) -> PreviewResponse {
-        let authorize = || self.preview_authority((store, device, person), os);
+        self.preview_as((store, device, person), of, os, Shape::V1, prepare)
+    }
+
+    fn preview_as(
+        &self,
+        caller: (&Store, &Device, &str),
+        of: MessageId,
+        os: Os,
+        shape: Shape,
+        prepare: impl FnOnce(&Layout) -> Result<Outcome, Refusal>,
+    ) -> PreviewResponse {
+        let (_, device, _) = caller;
+        let authorize = || self.preview_authority(caller, os);
         let answer = || {
             authorize()?;
             let mut slot = self.host_preview.try_lock().map_err(|_| Refusal::Busy)?;
@@ -760,15 +917,13 @@ impl Hub {
                         expires_in: TTL.as_secs(),
                         preview: token.clone(),
                     };
-                    let reply = ToDevice::HostUpdatePreviewed(reply);
-                    if !fits_device(&reply) {
-                        return Err(Refusal::ImpactUnavailable);
-                    }
-                    let verification =
-                        PreviewVerification::ArchiveDigestAndSignedProvenanceChecked {
-                            digest: binding.digest.clone(),
-                            provenance: binding.provenance.clone(),
-                        };
+                    // Before the token is held: one that is not sent is not kept.
+                    let response = PreviewResponse::offered(
+                        ToDevice::HostUpdatePreviewed(reply),
+                        binding.digest.clone(),
+                        binding.provenance.clone(),
+                        shape,
+                    )?;
                     *slot = Some(Held {
                         device: device.id.clone(),
                         person: device.person.clone(),
@@ -778,10 +933,7 @@ impl Hub {
                         expires: Instant::now() + TTL,
                         binding,
                     });
-                    Ok(PreviewResponse {
-                        reply,
-                        verification,
-                    })
+                    Ok(response)
                 }
             }
         };
@@ -794,6 +946,10 @@ impl Hub {
 #[cfg(all(test, target_os = "linux"))]
 #[path = "host_update_track_tests.rs"]
 mod track_tests;
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "host_update_verified_tests.rs"]
+mod verified_tests;
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
@@ -1119,8 +1275,9 @@ mod tests {
                 Ok(Answer::new(body))
             })
         };
-        let ask = |installed, source| {
-            hub.preview_response(&store, &device, PERSON, of.clone(), Os::Linux, |layout| {
+        let ask_as = |shape, installed, source| {
+            let caller = (&store, &device, PERSON);
+            hub.preview_as(caller, of.clone(), Os::Linux, shape, |layout| {
                 refresh_with(
                     layout,
                     Host::Fixture(installed),
@@ -1143,6 +1300,26 @@ mod tests {
                 .map(|(outcome, _)| outcome)
             })
         };
+        let ask = |installed, source| ask_as(Shape::V1, installed, source);
+
+        // The same signed bytes, with the facts their signature established.
+        let ToDevice::HostUpdateVerifiedPreviewed(verified) =
+            ask_as(Shape::Verified, 497, Signed).into_wire()
+        else {
+            panic!("expected a verified preview");
+        };
+        assert_eq!(verified.of, of);
+        assert_eq!(
+            (verified.target, verified.track),
+            (Target::Followed, Track::Dev)
+        );
+        assert_eq!(verified.tag, "dev-498");
+        assert_eq!((verified.installed, verified.offered), (497, 498));
+        assert_eq!(verified.archive, signed_archive());
+        assert_eq!(
+            verified.confirm.unwrap().preview,
+            hub.host_preview.lock().unwrap().as_ref().unwrap().token
+        );
 
         let before = Instant::now();
         let response = ask(497, Signed);
@@ -1227,18 +1404,41 @@ mod tests {
             (BadSignature, Refusal::BuildRefused),
             (BadArchive, Refusal::BuildRefused),
             (WrongTarget, Refusal::BuildRefused),
-            (Changed, Refusal::SelectionChanged),
         ] {
-            let response = ask(497, source);
-            assert_eq!(response.verification, PreviewVerification::Unavailable);
-            assert_eq!(
-                response.into_wire(),
-                ToDevice::HostUpdatePreviewRefused {
-                    of: of.clone(),
-                    reason,
-                }
-            );
-            assert!(hub.host_preview.lock().unwrap().is_none());
+            for shape in [Shape::V1, Shape::Verified] {
+                let response = ask_as(shape, 497, source);
+                assert_eq!(response.verification, PreviewVerification::Unavailable);
+                assert_eq!(
+                    response.into_wire(),
+                    ToDevice::HostUpdatePreviewRefused {
+                        of: of.clone(),
+                        reason,
+                    }
+                );
+                assert!(hub.host_preview.lock().unwrap().is_none());
+            }
+        }
+        // Once, as the change expects the selection as it was stored.
+        let response = ask(497, Changed);
+        assert_eq!(response.verification, PreviewVerification::Unavailable);
+        assert_eq!(
+            response.into_wire(),
+            ToDevice::HostUpdatePreviewRefused {
+                of,
+                reason: Refusal::SelectionChanged,
+            }
+        );
+        assert!(hub.host_preview.lock().unwrap().is_none());
+    }
+
+    /// What the signature over the fixture build `dev-498` establishes.
+    #[cfg(feature = "test-simulated-host")]
+    fn signed_archive() -> VerifiedArchive {
+        VerifiedArchive {
+            sha256: "6612aaa38c8211eea884c4b6f40296ce73600597b24a7fbbe81485b87809b721".into(),
+            commit: "ed08350c91d916e9ebc18cb789b76c59b6cff756".into(),
+            workflow: Track::Dev,
+            platform: Platform::LinuxX86_64,
         }
     }
 
@@ -1320,12 +1520,13 @@ mod tests {
                 Ok(Answer::new(body))
             })
         };
-        let ask = |track, installed, source| {
-            hub.track_preview_response(
+        let ask_as = |shape, track, installed, source| {
+            hub.track_preview_as(
                 (&store, &device, PERSON),
                 of.clone(),
                 Os::Linux,
                 track,
+                shape,
                 |layout, asked| {
                     inspect_track_with(
                         layout,
@@ -1337,6 +1538,24 @@ mod tests {
                 },
             )
         };
+
+        let ask = |track, installed, source| ask_as(Shape::V1, track, installed, source);
+
+        assert_eq!(
+            ask_as(Shape::Verified, Track::Dev, 497, Signed).into_wire(),
+            ToDevice::HostUpdateVerifiedPreviewed(VerifiedPreviewed {
+                of: of.clone(),
+                target: Target::Dev,
+                track: Track::Dev,
+                tag: "dev-498".into(),
+                installed: 497,
+                offered: 498,
+                interrupts: interrupts.clone(),
+                archive: signed_archive(),
+                confirm: None,
+            })
+        );
+        assert!(hub.host_preview.lock().unwrap().is_none());
 
         // Host follows Release (no stored selection) while device asks for Dev.
         let response = ask(Track::Dev, 497, Signed);
@@ -1380,16 +1599,18 @@ mod tests {
             (Track::Dev, Malformed, Refusal::PublicationInvalid),
             (Track::Dev, Offline, Refusal::SourceUnavailable),
         ] {
-            let response = ask(track, 497, source);
-            assert_eq!(response.verification, PreviewVerification::Unavailable);
-            assert_eq!(
-                response.into_wire(),
-                ToDevice::HostUpdatePreviewRefused {
-                    of: of.clone(),
-                    reason,
-                }
-            );
-            assert!(hub.host_preview.lock().unwrap().is_none());
+            for shape in [Shape::V1, Shape::Verified] {
+                let response = ask_as(shape, track, 497, source);
+                assert_eq!(response.verification, PreviewVerification::Unavailable);
+                assert_eq!(
+                    response.into_wire(),
+                    ToDevice::HostUpdatePreviewRefused {
+                        of: of.clone(),
+                        reason,
+                    }
+                );
+                assert!(hub.host_preview.lock().unwrap().is_none());
+            }
         }
         assert!(!layout.host_update_selection().exists());
     }

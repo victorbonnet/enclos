@@ -3542,6 +3542,9 @@ struct Link {
     /// Whether this authenticated host session negotiated `held_tasks.sync.v1`.
     held_tasks_sync: bool,
     held_task_attachments: bool,
+    /// Whether the device declared `host.update.verified_preview.v1` in its
+    /// `auth`: it reads that reply. Who may ask is checked at each request.
+    verified_preview: bool,
 }
 
 impl Link {
@@ -3889,6 +3892,7 @@ fn connection(
         pause_subset: false,
         held_tasks_sync: false,
         held_task_attachments: false,
+        verified_preview: false,
     };
     let known = store
         .device_by_noise_key(&noise_key)
@@ -4042,9 +4046,9 @@ fn connection(
             || host_update_requests::ready(&hub.layout),
         )
     {
-        capabilities.push(enclos_protocol::device::HOST_UPDATE.to_owned());
-        capabilities.push(enclos_protocol::device::HOST_UPDATE_TRACK_PREVIEW.to_owned());
+        capabilities.extend(host_update_requests::capabilities(&device_capabilities));
     }
+    link.verified_preview = device_capabilities.contains(&Capability::HostUpdateVerifiedPreviewV1);
     let held_tasks_sync = is_host && device_capabilities.contains(&Capability::HeldTasksSyncV1);
     if held_tasks_sync {
         capabilities.push(enclos_protocol::device::HELD_TASKS_SYNC_V1.to_owned());
@@ -4881,6 +4885,14 @@ fn run_session_for_route(
                     (store, device, person),
                     message.id,
                     request.track,
+                ))?;
+            }
+            FromDevice::HostUpdateVerifiedPreview(request) => {
+                link.send(hub.host_update_verified_preview(
+                    (store, device, person),
+                    message.id,
+                    request.target,
+                    link.verified_preview,
                 ))?;
             }
             FromDevice::Pause {
@@ -11237,6 +11249,52 @@ printf '%s\n' '{"sandbox":"lab","runtime":"hermes","installed":true,"login":"enc
             (ErrorCode::Version, Some("v-2".to_owned()))
         );
         assert_eq!(device.receive(), None);
+    }
+
+    #[test]
+    fn a_verified_preview_request_over_its_size_is_refused_by_its_id() {
+        let folder = tempfile::tempdir().unwrap();
+        let bridge = bridge(folder.path());
+        let phone = paired(&bridge, "n-pixel");
+        Store::open(&bridge.store)
+            .unwrap()
+            .set_host(PERSON)
+            .unwrap();
+        let (mut device, first) = connect(&bridge, &phone);
+        assert!(matches!(first, Some(ToDevice::Authenticated { .. })));
+        let filled = |id: &str, size: usize| {
+            let request = format!(
+                r#"{{"v":1,"id":"{id}","type":"host.update.verified_preview","target":"dev"}}"#
+            );
+            request.clone() + &" ".repeat(size - request.len())
+        };
+        // Read, then refused for the capability this device did not name
+        device.send_raw(filled("size-1", 4096).as_bytes());
+        assert_eq!(
+            error_of(device.receive()),
+            (ErrorCode::Unsupported, Some("size-1".to_owned()))
+        );
+        device.send_raw(filled("size-2", 4097).as_bytes());
+        let Some(ToDevice::Error(error)) = device.receive() else {
+            panic!("not an error");
+        };
+        assert_eq!(
+            serde_json::to_value(&error).unwrap(),
+            serde_json::json!({
+                "of": "size-2",
+                "code": "bad_message",
+                "message": "bad message: host update message exceeds 4096 bytes",
+            })
+        );
+        // An id that is not one a message can have is not given back
+        device.send_raw(filled(&"x".repeat(129), 4097).as_bytes());
+        assert_eq!(error_of(device.receive()), (ErrorCode::BadMessage, None));
+        // The connection goes on
+        device.send_raw(filled("size-3", 4096).as_bytes());
+        assert_eq!(
+            error_of(device.receive()),
+            (ErrorCode::Unsupported, Some("size-3".to_owned()))
+        );
     }
 
     #[test]

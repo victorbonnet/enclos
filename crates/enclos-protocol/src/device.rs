@@ -228,6 +228,11 @@ pub enum FromDevice {
     /// The host's own choice is neither read nor changed.
     #[serde(rename = "host.update.track_preview")]
     HostUpdateTrackPreview(host_update_v1::TrackPreviewRequest),
+    /// Asks either of the two, with what the host verified of the offered
+    /// archive. Only from a device that named
+    /// [`HOST_UPDATE_VERIFIED_PREVIEW_V1`] in its `auth`.
+    #[serde(rename = "host.update.verified_preview")]
+    HostUpdateVerifiedPreview(crate::host_update_verified::VerifiedPreviewRequest),
     #[serde(rename = "host.update.confirm")]
     HostUpdateConfirm(host_update_v1::Confirm),
     #[serde(rename = "host.update.status")]
@@ -449,6 +454,9 @@ pub const HOST_UPDATE: &str = "host.update";
 /// The host answers `host.update.track_preview`: a preview of the track the
 /// device names, which nothing can confirm.
 pub const HOST_UPDATE_TRACK_PREVIEW: &str = "host.update.track_preview";
+/// The host answers `host.update.verified_preview`, offered only to a device
+/// that names the same word in its `auth`.
+pub const HOST_UPDATE_VERIFIED_PREVIEW_V1: &str = "host.update.verified_preview.v1";
 
 /// Every word a bridge may put in `authenticated`'s `capabilities`: the
 /// host capabilities. docs/protocol.md's table of them is checked against
@@ -476,6 +484,7 @@ pub const HOST_CAPABILITIES: &[&str] = &[
     RUNTIME_UPDATE,
     HOST_UPDATE,
     HOST_UPDATE_TRACK_PREVIEW,
+    HOST_UPDATE_VERIFIED_PREVIEW_V1,
     PAUSE,
     PAUSE_SUBSET,
     HELD_TASKS_SYNC_V1,
@@ -492,6 +501,7 @@ pub const DEVICE_CAPABILITIES: &[Capability] = &[
     Capability::PauseSubset,
     Capability::HeldTasksSyncV1,
     Capability::HeldTaskAttachmentsV1,
+    Capability::HostUpdateVerifiedPreviewV1,
 ];
 
 pub const FROM_DEVICE_TYPES: &[&str] = &[
@@ -530,6 +540,7 @@ pub const FROM_DEVICE_TYPES: &[&str] = &[
     "runtime.update.status",
     "host.update.preview",
     HOST_UPDATE_TRACK_PREVIEW,
+    "host.update.verified_preview",
     "host.update.confirm",
     "host.update.status",
     "pause",
@@ -783,6 +794,10 @@ pub enum ToDevice {
     /// be confirmed.
     #[serde(rename = "host.update.track_previewed")]
     HostUpdateTrackPreviewed(host_update_v1::TrackPreviewed),
+    /// The checked build a `host.update.verified_preview` asked for, with
+    /// what the host verified of its archive.
+    #[serde(rename = "host.update.verified_previewed")]
+    HostUpdateVerifiedPreviewed(crate::host_update_verified::VerifiedPreviewed),
     /// The track asked about, the host's own unless the device named one,
     /// has no newer build.
     #[serde(rename = "host.update.up_to_date")]
@@ -1011,6 +1026,7 @@ pub const TO_DEVICE_TYPES: &[&str] = &[
     "runtime.update.state",
     "host.update.previewed",
     "host.update.track_previewed",
+    "host.update.verified_previewed",
     "host.update.up_to_date",
     "host.update.preview_refused",
     "host.update.state",
@@ -1472,7 +1488,7 @@ pub mod host_update_v1 {
     }
 
     // Serde also accepts object-shaped unit variants. Only strings are on the wire.
-    pub(super) fn string_enum<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+    pub(crate) fn string_enum<'de, D, T>(deserializer: D) -> Result<T, D::Error>
     where
         D: serde::Deserializer<'de>,
         T: serde::de::DeserializeOwned,
@@ -1865,11 +1881,18 @@ pub fn decode_from_device(bytes: &[u8]) -> Result<Envelope<FromDevice>, DecodeEr
         // The shared decoder goes through Value, which collapses duplicate fields.
         host_update_v1::decode_request(bytes)?;
     }
+    if matches!(message.body, FromDevice::HostUpdateVerifiedPreview(_)) {
+        crate::host_update_verified::recheck_request(bytes)?;
+    }
     Ok(message)
 }
 
 pub fn decode_to_device(bytes: &[u8]) -> Result<Envelope<ToDevice>, DecodeError> {
-    decode(bytes, TO_DEVICE_TYPES)
+    let message = decode(bytes, TO_DEVICE_TYPES)?;
+    if matches!(message.body, ToDevice::HostUpdateVerifiedPreviewed(_)) {
+        crate::host_update_verified::recheck_answer(bytes)?;
+    }
+    Ok(message)
 }
 
 #[cfg(test)]
