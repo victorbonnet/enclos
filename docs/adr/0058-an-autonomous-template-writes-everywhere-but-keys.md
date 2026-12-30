@@ -1,5 +1,5 @@
 ---
-status: accepted
+status: proposed
 ---
 
 # An `autonomous` template writes everywhere but keys and enclos's own paths

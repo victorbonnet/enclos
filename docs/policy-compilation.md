@@ -51,7 +51,7 @@ The compiled policy does not hold the network allowlist. It only sends every con
 
 ## The templates
 
-A sandbox starts from a template, named when it is created (`--template`) and kept in `extends`. Change `extends` with `enclos policy edit <sandbox>` to move it to another. `minimal` and `assistant` differ only in what the sandbox reaches on the network; `autonomous` also writes everywhere ([ADR 0058](adr/0058-an-autonomous-template-writes-everywhere-but-keys.md)):
+A sandbox starts from a template, named when it is created (`--template`) and kept in `extends`. Change `extends` with `enclos policy edit <sandbox>` to move it to another. `minimal` and `assistant` differ only in what the sandbox reaches on the network; `autonomous` also writes everywhere ([ADR 0058](adr/0058-an-autonomous-template-writes-everywhere-but-keys.md), proposed):
 
 | Can it… | `minimal` | `assistant` | `autonomous` (Seatbelt only) |
 | --- | --- | --- | --- |
@@ -108,24 +108,24 @@ env_add = { TELEGRAM_BOT_TOKEN = "secret:lab/main-telegram" }
 
 | Setting | Accepts | Notes |
 | --- | --- | --- |
-| `extends` | `minimal`, `assistant`, `autonomous` | Required. The template this policy builds on ([the templates](#the-templates)). |
+| `extends` | `minimal`, `assistant`, `autonomous` (proposed) | Required. The template this policy builds on ([the templates](#the-templates)). |
 
 **`[filesystem]`.** A path starts with `/`, `~`, `{home}` or `{tmp}`, and may not hold `"` or `\`. While sessions run, a change waits as the pending policy until `enclos policy apply` restarts the sandbox into it.
 
 | Setting | Accepts | Default | Notes |
 | --- | --- | --- | --- |
-| `write` | a list of paths | `["{home}"]`; `autonomous` is `["/"]` | Replaces the folders the sandbox may write. The home stays writable either way. `/` grants the whole filesystem but `/dev` ([ADR 0058](adr/0058-an-autonomous-template-writes-everywhere-but-keys.md)), with enclos's own files and program, the deny list, `read_only` and every link on the way to them still kept after it. Only Seatbelt builds that: bubblewrap cannot keep a path unchanged inside a folder the sandbox writes yet, so it refuses `/`, and a grant that holds enclos's program, for now. |
+| `write` | a list of paths | `["{home}"]`; `autonomous` is `["/"]` | Replaces the folders the sandbox may write. The home stays writable either way. `/` grants the whole filesystem but `/dev` (proposed in [ADR 0058](adr/0058-an-autonomous-template-writes-everywhere-but-keys.md)), with enclos's own files and program, the deny list, `read_only` and every link on the way to them still kept after it. Only Seatbelt builds that: bubblewrap cannot keep a path unchanged inside a folder the sandbox writes yet, so it refuses `/`, and a grant that holds enclos's program, for now. |
 | `write_add` | a list of paths | none | Adds folders. Each must exist before the sandbox uses it. Refused: enclos's own folders, and a folder inside the home or another workspace. Malformed: a folder at or inside a deny-list path. |
 | `write_remove` | a list of paths | none | Takes these entries out of the list the layers below set (the template's or the built-in defaults'), and leaves the rest inherited. Each is compared as written; one the list does not hold removes nothing. The phone's policy page writes it when the host's person removes an inherited folder ([ADR 0047](adr/0047-the-hosts-person-manages-sandbox-policy-from-the-phone.md)). |
 | `read_deny` | a list of paths | the built-in sensitive list | Replaces the list, and must keep every built-in entry, so use `read_deny_add`. |
 | `read_deny_add` | a list of paths | none | Adds paths the sandbox may neither read nor write. |
 | `read_deny_remove` | a list of paths | none | Takes entries out of the list, as `write_remove` does. A built-in entry cannot go: the policy is then refused, as a `read_deny` that leaves one out is, and the phone shows built-in entries locked. |
-| `read_only` | a list of paths | none; `autonomous` lists the shell's startup and logout files | Replaces the paths the sandbox may read but never change, remove, rename or create, although a write grant covers them ([ADR 0058](adr/0058-an-autonomous-template-writes-everywhere-but-keys.md)). Malformed: one holding a write grant, which could then change nothing. On bubblewrap, one inside a folder the sandbox writes is refused for now. |
+| `read_only` | a list of paths | none; `autonomous` lists the shell's startup and logout files | Replaces the paths the sandbox may read but never change, remove, rename or create, although a write grant covers them, proposed in [ADR 0058](adr/0058-an-autonomous-template-writes-everywhere-but-keys.md). Malformed: one holding a write grant, which could then change nothing. On bubblewrap, one inside a folder the sandbox writes is refused for now. |
 | `read_only_add` | a list of paths | none | Adds to that list. |
 
 There is no `read_only_remove`: a `read_only` entry the template sets goes only by replacing the list.
 
-There is no `read` list ([ADR 0015](adr/0015-broad-reads-narrow-writes.md)). Reads are open except `read_deny`, since agents and the tools they install read paths nobody can list upfront. Writes are closed except `write`, and a `read_deny` path refuses writes too; `read_only` keeps paths unchanged inside a grant as broad as `autonomous`'s ([ADR 0058](adr/0058-an-autonomous-template-writes-everywhere-but-keys.md)).
+There is no `read` list ([ADR 0015](adr/0015-broad-reads-narrow-writes.md)). Reads are open except `read_deny`, since agents and the tools they install read paths nobody can list upfront. Writes are closed except `write`, and a `read_deny` path refuses writes too; `read_only` keeps paths unchanged inside a grant as broad as `autonomous`'s ([ADR 0058](adr/0058-an-autonomous-template-writes-everywhere-but-keys.md), proposed).
 
 **OpenClaw host state.** The built-in sensitive list hides `~/.openclaw` and `~/.openclaw-dev`, while a sandbox can use its own `.openclaw` folder under `{home}`. Filesystem paths are literal, so `~/.openclaw-*` does not hide named profiles. Before using host state from another [OpenClaw profile](https://github.com/openclaw/openclaw/blob/v2026.11.2/src/cli/profile-utils.ts), add its exact root (for example `~/.openclaw-work`) to every sandbox's `read_deny_add`. Also name any host state/configuration relocated with `OPENCLAW_STATE_DIR`, `OPENCLAW_CONFIG_PATH` or `OPENCLAW_HOME`; enclos does not discover those paths. After upgrading enclos for these new defaults, run `enclos policy refresh <sandbox>` for existing sandboxes and apply the restart if needed: an immutable active snapshot does not gain the new entries automatically ([ADR 0018](adr/0018-immutable-policy-snapshots.md)).
 
@@ -134,7 +134,7 @@ There is no `read` list ([ADR 0015](adr/0015-broad-reads-narrow-writes.md)). Rea
 | Setting | Accepts | Default | Notes |
 | --- | --- | --- | --- |
 | `mode` | `public`, `allowlist` | from the template: `assistant` and `autonomous` are `public`, `minimal` is `allowlist` | `public` reaches any public address on ports 80 and 443 (on any port with `public_ports = "any"`), as well as what is listed. `allowlist` reaches only what is listed. |
-| `public_ports` | `web`, `any` | `web`; `autonomous` is `any` | The ports `public` mode opens to any public address ([ADR 0058](adr/0058-an-autonomous-template-writes-everywhere-but-keys.md)): `web`, 80 and 443, or `any`. Loopback, link-local and metadata addresses stay closed either way, and private ones open only per host through `private`. Outside `public` mode it opens nothing, and is stored as `web`. A runtime adapter may not set it. The proxy holds it, on either backend. |
+| `public_ports` | `web`, `any` | `web`; `autonomous` is `any` | The ports `public` mode opens to any public address, proposed in [ADR 0058](adr/0058-an-autonomous-template-writes-everywhere-but-keys.md): `web`, 80 and 443, or `any`. Loopback, link-local and metadata addresses stay closed either way, and private ones open only per host through `private`. Outside `public` mode it opens nothing, and is stored as `web`. A runtime adapter may not set it. The proxy holds it, on either backend. |
 | `allow` | a list of destinations | none | Replaces the list, the runtime adapter's endpoints too, so its install, login and model calls may stop working. Prefer `allow_add`. |
 | `allow_add` | a list of destinations | none | Adds destinations, as `enclos policy allow` does. |
 | `allow_remove` | a list of destinations | none | Takes destinations out of the list the layers below set, the template's or the runtime adapter's, compared as written, before the list is normalized, and leaves the rest inherited. The phone's policy page writes it when the host's person removes an inherited destination (ADR 0047). |
@@ -172,7 +172,7 @@ A variable granted to the whole sandbox cannot also be granted to an agent. An `
 | # | Layer | Where it comes from | What it may set |
 | --- | --- | --- | --- |
 | 1 | Built-in defaults | `src/policy/templates/defaults.toml`, compiled into enclos | everything: `write = ["{home}"]`, the sensitive read-deny list, `mode = "allowlist"`, `log = "metadata"` |
-| 2 | Template | `src/policy/templates/<name>.toml`, compiled into enclos: `minimal`, `assistant` and `autonomous` | everything but `extends` (a template cannot extend another) |
+| 2 | Template | `src/policy/templates/<name>.toml`, compiled into enclos: `minimal`, `assistant` and `autonomous` (proposed) | everything but `extends` (a template cannot extend another) |
 | 3 | Runtime adapter's endpoints | the installed runtime's adapter (`RuntimeAdapter::endpoints`) | only `[network] allow_add` and `listen` ([ADR 0028](adr/0028-a-runtime-listens-and-its-sessions-reach-its-service.md), proposed); anything else is refused |
 | 4 | The sandbox's `policy.toml` | `~/.enclos/sandboxes/<name>/policy.toml` | everything; `extends` names the template, and a file without it is an error (`names no template`) |
 

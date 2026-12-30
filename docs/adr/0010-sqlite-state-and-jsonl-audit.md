@@ -4,7 +4,7 @@ status: accepted
 
 # State in SQLite, audit in hash-chained JSON Lines
 
-Amended for Seatbelt by [0058](0058-an-autonomous-template-writes-everywhere-but-keys.md): the `autonomous` template's `write = ["/"]` grant is allowed at validation instead of rejected, relying on trailing deny rules and unmovable ancestor folders to keep enclos's protected paths unwritable and unreadable.
+[0058](0058-an-autonomous-template-writes-everywhere-but-keys.md) proposes to amend the validation rule for Seatbelt to allow the `autonomous` template’s `write = ["/"]` grant. The proposal relies on trailing deny rules and unmovable ancestor folders to protect enclos’s paths.
 
 Sandbox records, policy snapshots, sessions and their members, the network log and denials live in a SQLite database. The audit log is a separate append-only JSON Lines file with one entry per state-changing command, where each entry holds the SHA-256 of the previous one, and `enclos audit verify` checks the chain. Both live under `~/.enclos/` (`$XDG_DATA_HOME/enclos` on Linux).
 
