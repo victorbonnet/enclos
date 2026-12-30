@@ -685,7 +685,7 @@ fn preflight_refuses_corrupt_database_before_stop() {
 }
 
 #[test]
-fn preflight_reads_alongside_a_writer_without_checkpointing() {
+fn wal_preflight_reads_alongside_a_writer_without_checkpointing() {
     let h = Host::new();
     let path = h.layout.app_store();
     let writer = Connection::open(&path).unwrap();

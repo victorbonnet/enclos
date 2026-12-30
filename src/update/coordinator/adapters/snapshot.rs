@@ -635,9 +635,11 @@ fn database_present(path: &Path) -> Result<bool, PortError> {
 }
 
 // Read the current SQLite view, including committed WAL frames, without
-// checkpointing or reserving a writer. This cannot rule out later races,
-// busy databases, insufficient space, or copy, sync or journal failures.
-// The post-stop reservation and integrity check of the copy are still needed.
+// checkpointing or reserving a writer. SQLite may create WAL shared-memory
+// bookkeeping, and this read can delay rollback-mode writers. A hot rollback
+// journal cannot be recovered read-only and may be refused. This early check
+// cannot rule out later races, busy databases, insufficient space, or copy,
+// sync or journal failures. The post-stop reservation and copy check remain.
 fn preflight_database(path: &Path) -> Result<(), PortError> {
     if !database_present(path)? {
         return Ok(());
