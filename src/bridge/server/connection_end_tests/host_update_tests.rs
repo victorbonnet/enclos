@@ -7,6 +7,16 @@ use enclos_protocol::device::host_update_v1::{PreviewRequest, Refusal};
 
 const OTHER: &str = "another@example.com";
 
+fn unavailable() -> Refusal {
+    if cfg!(target_os = "macos") {
+        Refusal::Unsupported
+    } else if crate::build::Build::this().is_none() {
+        Refusal::UnmarkedBuild
+    } else {
+        Refusal::SelectionUnavailable
+    }
+}
+
 fn ask(device: &mut PhoneLink, id: &str) {
     device.send(id, FromDevice::HostUpdatePreview(PreviewRequest {}));
 }
@@ -40,13 +50,13 @@ fn hosted(folder: &Path) -> (Bridge, Store, Phone, PhoneLink) {
 }
 
 #[test]
-fn the_hosts_person_is_told_that_no_preview_is_supported() {
+fn the_hosts_person_is_told_why_no_preview_is_available() {
     let folder = tempfile::tempdir().unwrap();
     let (_bridge, _store, _phone, mut device) = hosted(folder.path());
     // Asked again, it is answered alike: nothing is held or used up.
     for id in ["h-1", "h-2", "h-2"] {
         ask(&mut device, id);
-        assert_refused(&mut device, id, Refusal::Unsupported);
+        assert_refused(&mut device, id, unavailable());
     }
     // Neither the track selection nor an update's folder was made.
     let layout = crate::layout::Layout::at(folder.path().join("enclos"));
@@ -72,7 +82,7 @@ fn a_person_who_is_not_or_no_longer_the_hosts_is_not_allowed() {
     ask(&mut device, "h-1");
     assert_refused(&mut device, "h-1", Refusal::NotAllowed);
     ask(&mut guest_device, "g-2");
-    assert_refused(&mut guest_device, "g-2", Refusal::Unsupported);
+    assert_refused(&mut guest_device, "g-2", unavailable());
 }
 
 #[test]
@@ -137,5 +147,5 @@ fn what_a_device_adds_or_sends_beyond_a_preview_is_not_read() {
         );
     }
     ask(&mut device, "h-1");
-    assert_refused(&mut device, "h-1", Refusal::Unsupported);
+    assert_refused(&mut device, "h-1", unavailable());
 }

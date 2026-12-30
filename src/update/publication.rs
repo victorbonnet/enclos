@@ -53,14 +53,15 @@ use ureq::http::{HeaderMap, Response};
 
 use crate::model::Timestamp;
 
-const ORIGIN: &str = "https://api.github.com/";
+pub(super) const ORIGIN: &str = "https://api.github.com/";
+pub(super) const REPOSITORY: &str = "victorbonnet/enclos";
 const RELEASES: &str = "repos/victorbonnet/enclos/releases";
 /// The releases asked for on a page, and the most read from one.
 const PER_PAGE: usize = 100;
 
 /// The longest one request may take, and all of them together.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
-const TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
 /// With `PER_PAGE`, this also bounds the releases kept.
 const MAX_PAGES: u32 = 10;
 /// The largest page read. Each release carries its notes and its six files.
@@ -115,16 +116,32 @@ use ListingError::{
     Unreachable,
 };
 
-type Answer = Response<Vec<u8>>;
+pub(crate) type Answer = Response<Vec<u8>>;
+
+pub(crate) struct Ask<'a> {
+    pub url: &'a str,
+    pub accept: &'static str,
+    pub limit: usize,
+}
+
+impl<'a> Ask<'a> {
+    pub(crate) fn page(url: &'a str) -> Self {
+        Self {
+            url,
+            accept: "application/vnd.github+json",
+            limit: MAX_PAGE_BYTES,
+        }
+    }
+}
 
 /// Lists every release of the official repository, within the bounds above.
 pub fn list() -> Result<Publications, ListingError> {
     let agent = agent();
-    list_with(TOTAL_TIMEOUT, |url, timeout| get(&agent, url, timeout))
+    list_with(TOTAL_TIMEOUT, |url, timeout| get_page(&agent, url, timeout))
 }
 
 /// HTTPS only, and a redirect is an answer like any other, never followed.
-fn agent() -> ureq::Agent {
+pub(crate) fn agent() -> ureq::Agent {
     #[allow(deprecated)] // As for push (`bridge::push`): enclos pins ring.
     let provider = rustls::crypto::ring::default_provider();
     let tls = ureq::tls::TlsConfig::builder()
@@ -143,14 +160,18 @@ fn agent() -> ureq::Agent {
         .into()
 }
 
-fn get(agent: &ureq::Agent, url: &str, timeout: Duration) -> Result<Answer, ListingError> {
+pub(crate) fn get(
+    agent: &ureq::Agent,
+    ask: Ask<'_>,
+    timeout: Duration,
+) -> Result<Answer, ListingError> {
     let failed = |error| match error {
         ureq::Error::Timeout(_) => TimedOut,
         error => Unreachable(error.to_string()),
     };
     let answer = agent
-        .get(url)
-        .header("Accept", "application/vnd.github+json")
+        .get(ask.url)
+        .header("Accept", ask.accept)
         .config()
         .timeout_global(Some(timeout))
         .build()
@@ -158,12 +179,15 @@ fn get(agent: &ureq::Agent, url: &str, timeout: Duration) -> Result<Answer, List
         .map_err(failed)?;
     let (parts, body) = answer.into_parts();
     let mut bytes = Vec::new();
-    // One byte past the bound, so that `list_with` sees it was passed.
     body.into_reader()
-        .take(MAX_PAGE_BYTES as u64 + 1)
+        .take(ask.limit as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|error| failed(error.into()))?;
     Ok(Response::from_parts(parts, bytes))
+}
+
+fn get_page(agent: &ureq::Agent, url: &str, timeout: Duration) -> Result<Answer, ListingError> {
+    get(agent, Ask::page(url), timeout)
 }
 
 fn page_url(page: u32) -> String {
@@ -172,7 +196,7 @@ fn page_url(page: u32) -> String {
 
 /// Asks `get` for each page in turn. `get` is given the address and the
 /// longest it may take.
-fn list_with(
+pub(crate) fn list_with(
     total: Duration,
     mut get: impl FnMut(&str, Duration) -> Result<Answer, ListingError>,
 ) -> Result<Publications, ListingError> {
@@ -254,7 +278,7 @@ fn list_with(
     Err(TooMany)
 }
 
-fn check_status(answer: &Answer) -> Result<(), ListingError> {
+pub(crate) fn check_status(answer: &Answer) -> Result<(), ListingError> {
     let headers = answer.headers();
     let limited = headers.contains_key("retry-after")
         || headers
@@ -394,6 +418,12 @@ impl Record {
             published_at: self.published_at,
         })
     }
+}
+
+pub(crate) fn parse_one(bytes: &[u8]) -> Result<Publication, ListingError> {
+    serde_json::from_slice::<Record>(bytes)
+        .map_err(|_| Malformed)?
+        .publication()
 }
 
 /// The pages a `Link` header names.

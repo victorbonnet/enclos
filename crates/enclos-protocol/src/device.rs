@@ -221,8 +221,7 @@ pub enum FromDevice {
         operation: MessageId,
     },
     /// Asks what updating enclos on this host would do, and changes nothing
-    /// (ADR 0093, proposed). No capability announces it, and every one is
-    /// refused.
+    /// (ADR 0093, proposed). No capability announces it.
     #[serde(rename = "host.update.preview")]
     HostUpdatePreview(host_update_v1::PreviewRequest),
     /// Pause the named sandboxes, or every sandbox of this host when
@@ -758,8 +757,15 @@ pub enum ToDevice {
     /// the host took it, once it ended, and for each status asked.
     #[serde(rename = "runtime.update.state")]
     RuntimeUpdateState(RuntimeUpdateState),
+    /// The update of itself the host would install, checked, and what it
+    /// would interrupt. Nothing was changed, and no message confirms it.
+    #[serde(rename = "host.update.previewed")]
+    HostUpdatePreviewed(host_update_v1::Previewed),
+    /// The host's track has no newer build.
+    #[serde(rename = "host.update.up_to_date")]
+    HostUpdateUpToDate(host_update_v1::UpToDate),
     /// The host showed no preview of an update of itself, and changed
-    /// nothing. There is no message for one it did show.
+    /// nothing.
     #[serde(rename = "host.update.preview_refused")]
     HostUpdatePreviewRefused {
         of: MessageId,
@@ -973,6 +979,8 @@ pub const TO_DEVICE_TYPES: &[&str] = &[
     "runtime.installed",
     "runtime.update.previewed",
     "runtime.update.state",
+    "host.update.previewed",
+    "host.update.up_to_date",
     "host.update.preview_refused",
     "pause.state",
     "pause.result",
@@ -1208,8 +1216,8 @@ pub struct RuntimeRelease {
 }
 
 /// The v1 wire shapes of a host update. Only the preview request and its
-/// refusal are in the device dispatch tables. Confirmation and status stay out
-/// of them until the host can support the full exchange.
+/// three answers are in the device dispatch tables. Confirmation and status
+/// stay out of them until the host can support the full exchange.
 pub mod host_update_v1 {
     use super::*;
 
@@ -1253,9 +1261,76 @@ pub mod host_update_v1 {
         Status { operation: MessageId },
     }
 
+    /// The update track a host follows (ADR 0092, proposed).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum Track {
+        Release,
+        Dev,
+    }
+
+    /// The body of `host.update.previewed`: the one build the host checked,
+    /// and what installing it would interrupt, as read then.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Previewed {
+        /// The `host.update.preview` answered.
+        pub of: MessageId,
+        /// Names this preview on the host: for this device alone, once.
+        pub preview: Preview,
+        /// For how many seconds the host keeps it.
+        pub expires_in: u64,
+        #[serde(deserialize_with = "string_enum")]
+        pub track: Track,
+        /// The tag the build is published under.
+        pub tag: String,
+        /// The build numbers of the enclos that runs and of the one offered.
+        pub installed: u32,
+        pub offered: u32,
+        pub interrupts: Interrupts,
+    }
+
+    /// What an update would stop, and start again.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Interrupts {
+        /// Whether the bridge's own service is among it: each device loses
+        /// its connection.
+        pub bridge: bool,
+        /// Only the sandboxes with a service that runs.
+        pub sandboxes: Vec<InterruptedSandbox>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct InterruptedSandbox {
+        pub sandbox: String,
+        /// How many of its services run.
+        pub services: u32,
+        /// How many of its agents reported work in progress: none when the
+        /// host cannot tell, which is not zero.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub activity: Option<u64>,
+    }
+
+    /// The body of `host.update.up_to_date`: the newest build of the track is
+    /// not newer than the enclos that runs.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct UpToDate {
+        /// The `host.update.preview` answered.
+        pub of: MessageId,
+        #[serde(deserialize_with = "string_enum")]
+        pub track: Track,
+        /// The build number of the enclos that runs.
+        pub installed: u32,
+        /// The tag of the track's newest build.
+        pub newest: String,
+    }
+
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(tag = "type", deny_unknown_fields)]
     pub enum Response {
+        #[serde(rename = "host.update.previewed")]
+        Previewed(Previewed),
+        #[serde(rename = "host.update.up_to_date")]
+        UpToDate(UpToDate),
         #[serde(rename = "host.update.preview_refused")]
         PreviewRefused {
             of: MessageId,
@@ -1271,7 +1346,8 @@ pub mod host_update_v1 {
         },
     }
 
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    /// Why no preview was shown. None says that the host is up to date.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(rename_all = "snake_case")]
     pub enum Refusal {
         /// This host cannot show a preview. It says nothing of whether an
@@ -1282,6 +1358,31 @@ pub mod host_update_v1 {
         NotAllowed,
         /// Whether they may ask could not be read, so they may not.
         AuthorityUnavailable,
+        /// The host is preparing another preview.
+        Busy,
+        /// The enclos that runs was not built by enclos's own workflows, so
+        /// it is offered no update.
+        UnmarkedBuild,
+        /// The track the host follows could not be read. None is assumed.
+        SelectionUnavailable,
+        /// The track was changed while the preview was prepared.
+        SelectionChanged,
+        /// Where builds are published could not be reached, did not answer
+        /// in time or limits how often it is asked.
+        SourceUnavailable,
+        /// Nothing is published on the host's track.
+        NothingPublished,
+        /// What is published is incomplete, malformed or contradicts itself.
+        PublicationInvalid,
+        /// The build failed a check: its provenance, its archive or its
+        /// platform.
+        BuildRefused,
+        /// What the update would interrupt could not be read.
+        ImpactUnavailable,
+        /// Host configuration prevents looking up a build.
+        HostNotReady,
+        /// The host failed.
+        Internal,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1301,19 +1402,22 @@ pub mod host_update_v1 {
     }
 
     pub fn decode_request(bytes: &[u8]) -> Result<Envelope<Request>, DecodeError> {
-        decode_v1(bytes)
+        decode_v1(bytes, 4096)
     }
 
+    /// Bounded as any device message is: a preview lists sandboxes.
     pub fn decode_response(bytes: &[u8]) -> Result<Envelope<Response>, DecodeError> {
-        decode_v1(bytes)
+        decode_v1(bytes, MAX_NOISE_MESSAGE)
     }
 
-    fn decode_v1<B: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<Envelope<B>, DecodeError> {
-        const MAX_HOST_UPDATE_MESSAGE_BYTES: usize = 4096;
-        if bytes.len() > MAX_HOST_UPDATE_MESSAGE_BYTES {
+    fn decode_v1<B: serde::de::DeserializeOwned>(
+        bytes: &[u8],
+        limit: usize,
+    ) -> Result<Envelope<B>, DecodeError> {
+        if bytes.len() > limit {
             return Err(DecodeError::Bad {
                 id: None,
-                reason: "host update message exceeds 4096 bytes".into(),
+                reason: format!("host update message exceeds {limit} bytes"),
             });
         }
         // Inspect only the standard envelope fields first, matching the shared
@@ -1349,6 +1453,8 @@ pub mod host_update_v1 {
             "host.update.preview"
                 | "host.update.confirm"
                 | "host.update.status"
+                | "host.update.previewed"
+                | "host.update.up_to_date"
                 | "host.update.preview_refused"
                 | "host.update.state"
         );
@@ -1678,7 +1784,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_the_host_update_preview_and_its_refusal_are_in_device_dispatch() {
+    fn only_the_host_update_preview_and_its_answers_are_in_device_dispatch() {
         use host_update_v1::*;
         for (fixture, dispatched) in [
             (
@@ -1714,7 +1820,48 @@ mod tests {
                 reason,
             })
         };
+        let previewed = |activity| {
+            Some(ToDevice::HostUpdatePreviewed(Previewed {
+                of: MessageId::new("req-1").unwrap(),
+                preview: Preview::try_from("opaque".to_owned()).unwrap(),
+                expires_in: 300,
+                track: Track::Dev,
+                tag: "dev-9".into(),
+                installed: 7,
+                offered: 9,
+                interrupts: Interrupts {
+                    bridge: true,
+                    sandboxes: vec![InterruptedSandbox {
+                        sandbox: "home".into(),
+                        services: 3,
+                        activity,
+                    }],
+                },
+            }))
+        };
         for (fixture, dispatched) in [
+            (
+                r#"{"v":1,"id":"reply-1","type":"host.update.previewed","of":"req-1","preview":"opaque","expires_in":300,"track":"dev","tag":"dev-9","installed":7,"offered":9,"interrupts":{"bridge":true,"sandboxes":[{"sandbox":"home","services":3,"activity":0}]}}"#,
+                previewed(Some(0)),
+            ),
+            // Not told is not zero.
+            (
+                r#"{"v":1,"id":"reply-1","type":"host.update.previewed","of":"req-1","preview":"opaque","expires_in":300,"track":"dev","tag":"dev-9","installed":7,"offered":9,"interrupts":{"bridge":true,"sandboxes":[{"sandbox":"home","services":3}]}}"#,
+                previewed(None),
+            ),
+            (
+                r#"{"v":1,"id":"reply-1","type":"host.update.up_to_date","of":"req-1","track":"release","installed":7,"newest":"v0.7.0"}"#,
+                Some(ToDevice::HostUpdateUpToDate(UpToDate {
+                    of: MessageId::new("req-1").unwrap(),
+                    track: Track::Release,
+                    installed: 7,
+                    newest: "v0.7.0".into(),
+                })),
+            ),
+            (
+                r#"{"v":1,"id":"reply-1","type":"host.update.preview_refused","of":"req-1","reason":"source_unavailable"}"#,
+                refused(Refusal::SourceUnavailable),
+            ),
             (
                 r#"{"v":1,"id":"reply-1","type":"host.update.preview_refused","of":"req-1","reason":"unsupported"}"#,
                 refused(Refusal::Unsupported),
@@ -1750,13 +1897,20 @@ mod tests {
                 (read, _) => panic!("{fixture}: {read:?}"),
             }
         }
-        // No message says that a preview was shown.
-        assert!(matches!(
-            decode_to_device(
-                br#"{"v":1,"id":"r","type":"host.update.previewed","of":"req-1","preview":"p"}"#
-            ),
-            Err(DecodeError::UnknownType { .. })
-        ));
+        // A preview without what it would do is none, nor is one without
+        // what it would interrupt.
+        for part in [
+            "",
+            r#","expires_in":300,"track":"dev","tag":"dev-9","installed":7,"offered":9"#,
+        ] {
+            let fixture = format!(
+                r#"{{"v":1,"id":"r","type":"host.update.previewed","of":"req-1","preview":"p"{part}}}"#
+            );
+            assert!(matches!(
+                decode_to_device(fixture.as_bytes()),
+                Err(DecodeError::Bad { .. })
+            ));
+        }
     }
 
     #[test]

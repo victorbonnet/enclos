@@ -14,6 +14,7 @@
 mod admission_drain_model;
 pub mod coordinator;
 pub mod host;
+pub(crate) mod offer;
 pub mod publication;
 pub mod selection;
 #[cfg(test)]
