@@ -1,6 +1,6 @@
 use super::*;
-use crate::bridge::store::HeldAttachmentAdmission;
-use enclos_protocol::held_task::HeldTaskAttachmentSnapshot;
+use crate::bridge::store::{HeldAttachmentAdmission, HeldAttachmentBase};
+use enclos_protocol::held_task::{DecisionOwner, HeldTaskAttachmentSnapshot};
 
 static ATTACHMENT_INTAKE: Mutex<()> = Mutex::new(());
 
@@ -142,16 +142,16 @@ impl Hub {
             .unwrap_or_else(crate::bridge::poisoned);
         let card = store
             .held_task(agent, submission.task.as_str())
-            .map_err(|_| (ErrorCode::Internal, "Could not read the held task.".into()))?
-            .ok_or((ErrorCode::Conflict, CHANGED.into()))?;
+            .map_err(|_| (ErrorCode::Internal, "Could not read the held task.".into()))?;
         // A reconnect can repeat a submission whose commit outlived its ack.
         // Compare the producer's identity before consulting this connection's
         // baseline or opening any staged file.
-        if let Some(task) = submission
-            .snapshot
-            .tasks
-            .iter()
-            .find(|task| task.task == submission.task)
+        if card.is_some()
+            && let Some(task) = submission
+                .snapshot
+                .tasks
+                .iter()
+                .find(|task| task.task == submission.task)
             && let Some(episode) = task.episode()
             && let Some(ask) = task.ask.clone().and_then(|ask| ask.normalized())
             && ask.asked.is_some()
@@ -178,6 +178,33 @@ impl Hub {
         {
             return Err((ErrorCode::Conflict, CHANGED.into()));
         }
+        let base = match card {
+            None => HeldAttachmentBase::Absent,
+            Some(card)
+                if matches!(
+                    card.info.state,
+                    HeldTaskState::Held | HeldTaskState::Answered
+                ) && matches!(
+                    card.decision_owner,
+                    Some(DecisionOwner::Person | DecisionOwner::Team)
+                ) =>
+            {
+                HeldAttachmentBase::Active {
+                    card_revision: card.info.revision,
+                }
+            }
+            Some(card)
+                if card.info.state == HeldTaskState::Released
+                    || card.info.state == HeldTaskState::Resumed
+                    || (card.info.state == HeldTaskState::Expired
+                        && card.decision_owner.is_none()) =>
+            {
+                HeldAttachmentBase::Ended {
+                    card_revision: card.info.revision,
+                }
+            }
+            Some(_) => return Err((ErrorCode::Conflict, CHANGED.into())),
+        };
         let directory = held_attachments::directory(self);
         let copies = held_attachments::stage(
             store,
@@ -195,7 +222,7 @@ impl Hub {
                 base_revision: submission.base_revision,
                 admission: HeldAttachmentAdmission {
                     task: &submission.task,
-                    card_revision: card.info.revision,
+                    base,
                 },
                 attachments: copies
                     .iter()

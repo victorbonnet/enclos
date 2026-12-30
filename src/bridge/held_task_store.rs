@@ -52,9 +52,19 @@ pub struct HeldAlertAdmission<'a> {
     pub invalid_episodes: Option<&'a std::collections::HashSet<HeldTaskId>>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeldAttachmentBase {
+    /// No card row exists yet for this task.
+    Absent,
+    /// A historical card row exists from an ended hold.
+    Ended { card_revision: u64 },
+    /// An active person-owned or team-owned card row exists.
+    Active { card_revision: u64 },
+}
+
 pub struct HeldAttachmentAdmission<'a> {
     pub task: &'a HeldTaskId,
-    pub card_revision: u64,
+    pub base: HeldAttachmentBase,
 }
 
 // Held IDs are only recorded inside a held ask. Ordinary IDs are only
@@ -761,10 +771,19 @@ impl Store {
         {
             return Err(rusqlite::Error::QueryReturnedNoRows);
         }
+        let mut applied_files = false;
         for task in tasks {
             listed.insert(task.task.as_str());
             let current = card_in(&tx, agent, task.task.as_str())?;
             let replacing_files = files.as_ref().filter(|files| files.task == &task.task);
+            let person = owner.as_deref().filter(|_| {
+                task.decision_owner == Some(DecisionOwner::Person)
+                    && alert.as_ref().is_some_and(|alert| {
+                        !alert
+                            .invalid_episodes
+                            .is_some_and(|invalid| invalid.contains(&task.task))
+                    })
+            });
             let mut projected = task.clone();
             if let Some(ask) = &mut projected.ask {
                 let before = current.as_ref().filter(|card| {
@@ -786,28 +805,83 @@ impl Store {
                 });
                 if let Some(files) = replacing_files {
                     if ask.settled
-                        || !before.is_some_and(|card| {
-                            card.info.revision == files.card_revision
-                                && card.runtime_revision == task.revision
-                                && !card.prior_answer_unresolved
-                                && matches!(
-                                    card.info.state,
-                                    HeldTaskState::Held | HeldTaskState::Answered
-                                )
-                        })
+                        || ask.asked.is_none()
+                        || person.is_none()
+                        || task.episode().is_none()
+                        || truncated
                     {
                         return Err(rusqlite::Error::QueryReturnedNoRows);
                     }
-                    let old_body: String = tx.query_row(
-                        "SELECT body FROM held_tasks WHERE agent=?1 AND task=?2",
-                        params![agent, task.task.as_str()],
-                        |row| row.get(0),
-                    )?;
-                    let old: HeldTask = serde_json::from_str(&old_body)
-                        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
-                    if old.ask.is_some_and(|old| old.asked == ask.asked) {
-                        return Err(rusqlite::Error::QueryReturnedNoRows);
+                    match (files.base, current.as_ref()) {
+                        (HeldAttachmentBase::Absent, None) => {
+                            let raw_exists: bool = tx.query_row(
+                                "SELECT EXISTS(SELECT 1 FROM held_tasks WHERE agent=?1 AND task=?2)",
+                                params![agent, task.task.as_str()],
+                                |row| row.get(0),
+                            )?;
+                            if raw_exists {
+                                return Err(rusqlite::Error::QueryReturnedNoRows);
+                            }
+                        }
+                        (HeldAttachmentBase::Ended { card_revision }, Some(card)) => {
+                            let ended = card.info.state == HeldTaskState::Released
+                                || (card.info.state == HeldTaskState::Resumed
+                                    && card.runtime_revision != task.revision)
+                                || (card.info.state == HeldTaskState::Expired
+                                    && card.decision_owner.is_none());
+                            if !ended || card.info.revision != card_revision {
+                                return Err(rusqlite::Error::QueryReturnedNoRows);
+                            }
+                            let old_body: String = tx.query_row(
+                                "SELECT body FROM held_tasks WHERE agent=?1 AND task=?2",
+                                params![agent, task.task.as_str()],
+                                |row| row.get(0),
+                            )?;
+                            let old: HeldTask = serde_json::from_str(&old_body).map_err(|e| {
+                                rusqlite::Error::ToSqlConversionFailure(Box::new(e))
+                            })?;
+                            if old.ask.is_some_and(|old| old.asked == ask.asked) {
+                                return Err(rusqlite::Error::QueryReturnedNoRows);
+                            }
+                        }
+                        (HeldAttachmentBase::Active { card_revision }, Some(card)) => {
+                            let valid_owner = match card.decision_owner {
+                                Some(DecisionOwner::Person) => before.is_some(),
+                                Some(DecisionOwner::Team) => {
+                                    card.info.conversation.as_str() == home
+                                        && person.is_some_and(|person| card.visible_to(person))
+                                        && card.episode.as_ref().zip(task.episode()).is_some_and(
+                                            |(a, b)| a.id == b.id && a.started_at == b.started_at,
+                                        )
+                                }
+                                Some(DecisionOwner::Unknown) | None => false,
+                            };
+                            if !valid_owner
+                                || card.info.revision != card_revision
+                                || card.runtime_revision != task.revision
+                                || card.prior_answer_unresolved
+                                || !matches!(
+                                    card.info.state,
+                                    HeldTaskState::Held | HeldTaskState::Answered
+                                )
+                            {
+                                return Err(rusqlite::Error::QueryReturnedNoRows);
+                            }
+                            let old_body: String = tx.query_row(
+                                "SELECT body FROM held_tasks WHERE agent=?1 AND task=?2",
+                                params![agent, task.task.as_str()],
+                                |row| row.get(0),
+                            )?;
+                            let old: HeldTask = serde_json::from_str(&old_body).map_err(|e| {
+                                rusqlite::Error::ToSqlConversionFailure(Box::new(e))
+                            })?;
+                            if old.ask.is_some_and(|old| old.asked == ask.asked) {
+                                return Err(rusqlite::Error::QueryReturnedNoRows);
+                            }
+                        }
+                        _ => return Err(rusqlite::Error::QueryReturnedNoRows),
                     }
+                    applied_files = true;
                 } else if !ask.settled
                     && before.is_some_and(|card| card.info.state == HeldTaskState::Held)
                 {
@@ -836,14 +910,6 @@ impl Store {
                     params![agent, task.task.as_str()],
                     |row| row.get::<_, bool>(0),
                 )?;
-            let person = owner.as_deref().filter(|_| {
-                task.decision_owner == Some(DecisionOwner::Person)
-                    && alert.as_ref().is_some_and(|alert| {
-                        !alert
-                            .invalid_episodes
-                            .is_some_and(|invalid| invalid.contains(&task.task))
-                    })
-            });
             let previous = current.as_ref().filter(|card| {
                 card.info.conversation.as_str() == home
                     && person.is_some_and(|person| card.person_decision(person))
@@ -1125,6 +1191,9 @@ impl Store {
                     write_alert_fence(&tx, agent, card.info.task.as_str(), Some(&release))?;
                 }
             }
+        }
+        if files.is_some() && !applied_files {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
         }
         tx.commit()?;
         Ok(changes)
