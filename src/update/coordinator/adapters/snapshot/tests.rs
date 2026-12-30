@@ -885,7 +885,7 @@ elif got --user list-units --all --plain --full --no-legend --no-pager --type=se
     if [ "$load" = loaded ]; then echo "${file##*/} loaded $active scripted"; fi
   done
 elif got --user list-jobs --no-legend --no-pager --full "$prefix*.service"; then
-  :
+  if [ -f "$0.refuse-list-jobs" ]; then exit 1; fi
 elif got --user stop "$a3"; then
   must_be_loaded "$a3"
   if [ "$a3" = "$failing" ]; then echo 'scripted refusal' >&2; exit 1; fi
@@ -1236,6 +1236,32 @@ fn scripted_systemctl_stops_running_units_in_order_then_snapshots() {
             .unwrap(),
         41000
     );
+}
+
+#[test]
+fn scripted_systemctl_inventory_failure_aborts_before_stop_or_snapshot() {
+    let s = Scripted::new(None);
+    fs::write(s.script.with_extension("refuse-list-jobs"), b"").unwrap();
+    let installed = s.installed();
+    let loaded = Scripted::definitions(&s.loaded);
+
+    let error = s.run().err().unwrap();
+    assert_eq!(
+        error.what,
+        "host update preparation failed: cannot establish update service scope: systemctl query failed"
+    );
+    assert_eq!(
+        s.trace(),
+        s.inventory(&["bridge", "home.holder", "home.proxy"])
+    );
+    assert_eq!(s.installed(), installed);
+    assert_eq!(Scripted::definitions(&s.loaded), loaded);
+    assert!(read_record(&s.host.root()).unwrap().is_none());
+    for entry in fs::read_dir(s.host.root()).unwrap() {
+        let name = entry.unwrap().file_name();
+        assert!(!name.as_encoded_bytes().starts_with(b"backup-"), "{name:?}");
+    }
+    assert_eq!(fs::read(&s.host.exe).unwrap(), b"old executable");
 }
 
 #[test]
