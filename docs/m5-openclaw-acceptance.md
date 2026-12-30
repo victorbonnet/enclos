@@ -189,6 +189,7 @@ SDK deprecations, with compatibility stated through 2026-12-31; these were
 maintenance leads, not proven breaks in the enclos channel. This was a scoped
 review, not exhaustive. Evidence: `~/org/reports/scheduled/runtimes/2026-12-27.md`.
 
+### Historical OpenClaw 2026.12.13 checked-release record
 
 On 2026-12-17, `org-runtime-check openclaw latest --enclos <worktree>` passed
 against OpenClaw 2026.12.13 on Linux with enclos candidate
