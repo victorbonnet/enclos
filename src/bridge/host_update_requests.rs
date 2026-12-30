@@ -3,17 +3,17 @@
 mod service;
 use super::*;
 use crate::bridge::host_updates::{
-    self, HostUpdateAuthority, HostUpdateCandidateRefusal, HostUpdatePreview, HostUpdateRefusal,
-    SelectedTrackRefusal, SelectedTrackSnapshot,
+    self, HostUpdateAuthority, HostUpdateCandidate, HostUpdateCandidateRefusal, HostUpdatePreview,
+    HostUpdateRefusal, SelectedTrackRefusal, SelectedTrackSnapshot,
 };
 use crate::layout::{Layout, Os};
 use crate::update::{
-    coordinator::SelectedTrack,
+    coordinator::{Offered, SelectedTrack},
     offer,
     selection::{self, Selection},
 };
 use enclos_protocol::device::host_update_v1::{
-    Interrupts, Preview, Previewed, Refusal, Track, UpToDate,
+    Interrupts, Preview, Previewed, Refusal, Track, TrackPreviewed, UpToDate,
 };
 use service::Receipt;
 pub use service::run_paired_update;
@@ -71,6 +71,29 @@ impl Held {
     }
 }
 
+/// What the lookup and the check of one track established. Nothing of it
+/// comes from a device but the choice of the track.
+struct Facts {
+    track: SelectedTrack,
+    installed: u32,
+    tag: String,
+    /// None when the track's newest build is not newer than the one running.
+    offer: Option<Offer>,
+}
+
+struct Offer {
+    build: u32,
+    digest: String,
+    interrupts: Interrupts,
+}
+
+fn wire_track(track: SelectedTrack) -> Track {
+    match track {
+        SelectedTrack::Release => Track::Release,
+        SelectedTrack::Dev => Track::Dev,
+    }
+}
+
 enum Outcome {
     Current {
         selection: Selection,
@@ -119,38 +142,38 @@ enum Host {
     Fixture(u32),
 }
 
-fn refresh_with(
-    layout: &Layout,
-    host: Host,
-    download: impl FnOnce(SelectedTrack) -> Result<offer::Download, offer::Failure>,
-    impact: impl FnOnce() -> Option<Interrupts>,
-) -> Result<(Outcome, crate::update::coordinator::Candidate), Refusal> {
-    let installed = match host {
-        Host::Running => {
-            crate::build::Build::this()
+impl Host {
+    /// The build number the running enclos is marked with.
+    fn installed(&self) -> Result<u32, Refusal> {
+        match self {
+            Host::Running => Ok(crate::build::Build::this()
                 .ok_or(Refusal::UnmarkedBuild)?
-                .number
+                .number),
+            #[cfg(all(test, target_os = "linux", feature = "test-simulated-host"))]
+            Host::Fixture(number) => Ok(*number),
         }
-        #[cfg(all(test, target_os = "linux", feature = "test-simulated-host"))]
-        Host::Fixture(number) => number,
-    };
-    let snapshot =
-        SelectedTrackSnapshot::read(layout).map_err(|_| Refusal::SelectionUnavailable)?;
-    let selection = snapshot.selection();
+    }
+}
+
+/// The newest publication of `track`, unless the host turned lookups off.
+fn discover(
+    layout: &Layout,
+    track: SelectedTrack,
+    download: impl FnOnce(SelectedTrack) -> Result<offer::Download, offer::Failure>,
+) -> Result<offer::Download, Refusal> {
     if lookup_enabled(layout) != Some(true) {
         return Err(Refusal::HostNotReady);
     }
-    let download = download(selection.track).map_err(|e| match e {
+    let download = download(track).map_err(|e| match e {
         offer::Failure::Offline => Refusal::SourceUnavailable,
         offer::Failure::Invalid => Refusal::PublicationInvalid,
         offer::Failure::Empty => Refusal::NothingPublished,
         offer::Failure::Unsupported => Refusal::Unsupported,
     })?;
-    let tag = download.tag;
     // NotNewer follows authentication but does not carry the checked number.
     // Require the very same canonical Dev filename even on that path.
-    if selection.track == SelectedTrack::Dev {
-        let prefix = format!("enclos-v1-{tag}-");
+    if track == SelectedTrack::Dev {
+        let prefix = format!("enclos-v1-{}-", download.tag);
         if !download
             .candidate
             .archive
@@ -160,6 +183,54 @@ fn refresh_with(
             return Err(Refusal::PublicationInvalid);
         }
     }
+    Ok(download)
+}
+
+/// The facts of a track a device named. The host's stored selection plays no
+/// part: it is neither read nor changed, and what is found is checked against
+/// `track` by the same production verifier. The checked bytes are dropped
+/// here, so nothing can stage them.
+fn inspect_track(layout: &Layout, track: SelectedTrack) -> Result<Facts, Refusal> {
+    inspect_track_with(layout, Host::Running, track, offer::download, || {
+        impact(layout)
+    })
+}
+
+fn inspect_track_with(
+    layout: &Layout,
+    host: Host,
+    track: SelectedTrack,
+    download: impl FnOnce(SelectedTrack) -> Result<offer::Download, offer::Failure>,
+    impact: impl FnOnce() -> Option<Interrupts>,
+) -> Result<Facts, Refusal> {
+    let installed = host.installed()?;
+    let download = discover(layout, track, download)?;
+    let candidate = HostUpdateCandidate {
+        candidate: download.candidate,
+        offer: download.offer,
+        selected: track,
+    };
+    let checked = match host {
+        Host::Running => host_updates::check_candidate(&candidate),
+        #[cfg(all(test, target_os = "linux", feature = "test-simulated-host"))]
+        Host::Fixture(_) => candidate.check_preview_fixture(installed),
+    }
+    .map_err(|_| Refusal::BuildRefused)?;
+    establish(track, installed, download.tag, checked, impact)
+}
+
+fn refresh_with(
+    layout: &Layout,
+    host: Host,
+    download: impl FnOnce(SelectedTrack) -> Result<offer::Download, offer::Failure>,
+    impact: impl FnOnce() -> Option<Interrupts>,
+) -> Result<(Outcome, crate::update::coordinator::Candidate), Refusal> {
+    let installed = host.installed()?;
+    let snapshot =
+        SelectedTrackSnapshot::read(layout).map_err(|_| Refusal::SelectionUnavailable)?;
+    let selection = snapshot.selection();
+    let download = discover(layout, selection.track, download)?;
+    let tag = download.tag;
     let (checked, candidate) = match host {
         Host::Running => snapshot.check_retaining(download.candidate, download.offer),
         #[cfg(all(test, target_os = "linux", feature = "test-simulated-host"))]
@@ -185,33 +256,60 @@ fn finish(
     checked: HostUpdatePreview,
     impact: impl FnOnce() -> Option<Interrupts>,
 ) -> Result<Outcome, Refusal> {
-    match checked {
-        HostUpdatePreview::CandidateRefused(HostUpdateCandidateRefusal::NotNewer) => {
-            Ok(Outcome::Current {
-                selection,
-                installed,
-                tag,
-            })
-        }
-        HostUpdatePreview::CandidateRefused(_) => Err(Refusal::BuildRefused),
+    let facts = establish(selection.track, installed, tag, checked, impact)?;
+    Ok(match facts.offer {
+        None => Outcome::Current {
+            selection,
+            installed,
+            tag: facts.tag,
+        },
+        Some(offer) => Outcome::Offer(Binding {
+            selection,
+            installed,
+            offered: offer.build,
+            tag: facts.tag,
+            digest: offer.digest,
+            interrupts: offer.interrupts,
+        }),
+    })
+}
+
+/// Holds what the verifier said against the track asked for, the tag found
+/// and the build that runs. Anything that does not match is refused.
+fn establish(
+    track: SelectedTrack,
+    installed: u32,
+    tag: String,
+    checked: HostUpdatePreview,
+    impact: impl FnOnce() -> Option<Interrupts>,
+) -> Result<Facts, Refusal> {
+    let offer = match checked {
+        HostUpdatePreview::CandidateRefused(HostUpdateCandidateRefusal::NotNewer) => None,
+        HostUpdatePreview::CandidateRefused(_) => return Err(Refusal::BuildRefused),
         HostUpdatePreview::CandidateVerified(summary) => {
-            let offered = summary.builds.candidate;
-            if summary.builds.installed != installed
-                || !summary.builds.newer()
-                || (selection.track == SelectedTrack::Dev && tag != format!("dev-{offered}"))
+            let build = summary.builds.candidate;
+            let same_publication = match (track, &summary.offer) {
+                (SelectedTrack::Release, Offered::Release(checked)) => *checked == tag,
+                (SelectedTrack::Dev, Offered::Dev) => tag == format!("dev-{build}"),
+                _ => false,
+            };
+            if summary.builds.installed != installed || !summary.builds.newer() || !same_publication
             {
                 return Err(Refusal::PublicationInvalid);
             }
-            Ok(Outcome::Offer(Binding {
-                selection,
-                installed,
-                offered,
-                tag,
+            Some(Offer {
+                build,
                 digest: summary.digest,
                 interrupts: impact().ok_or(Refusal::ImpactUnavailable)?,
-            }))
+            })
         }
-    }
+    };
+    Ok(Facts {
+        track,
+        installed,
+        tag,
+        offer,
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -452,6 +550,88 @@ impl Hub {
         self.preview_with(store, device, person, of, Os::current(), produce)
     }
 
+    /// Answers for the track the device names, whichever one the host follows.
+    pub(super) fn host_update_track_preview(
+        &self,
+        caller: (&Store, &Device, &str),
+        of: MessageId,
+        track: Track,
+    ) -> ToDevice {
+        self.track_preview_with(caller, of, Os::current(), track, inspect_track)
+    }
+
+    /// The gates of [`Self::preview_with`], apart from the stored selection,
+    /// which has no part in the answer. No token is made, and the one held
+    /// for an earlier preview is dropped as any other preview drops it, so
+    /// none can be confirmed once these facts are shown.
+    fn track_preview_with(
+        &self,
+        caller: (&Store, &Device, &str),
+        of: MessageId,
+        os: Os,
+        track: Track,
+        prepare: impl FnOnce(&Layout, SelectedTrack) -> Result<Facts, Refusal>,
+    ) -> ToDevice {
+        let answer = || {
+            self.preview_authority(caller, os)?;
+            let mut slot = self.host_preview.try_lock().map_err(|_| Refusal::Busy)?;
+            *slot = None;
+            if !paired_ready(&self.layout) {
+                return Err(Refusal::HostNotReady);
+            }
+            let asked = match track {
+                Track::Release => SelectedTrack::Release,
+                Track::Dev => SelectedTrack::Dev,
+            };
+            let result = prepare(&self.layout, asked);
+            self.preview_authority(caller, os)?;
+            let facts = result?;
+            if facts.track != asked {
+                return Err(Refusal::Internal);
+            }
+            let of = of.clone();
+            let track = wire_track(facts.track);
+            let Some(offer) = facts.offer else {
+                return Ok(ToDevice::HostUpdateUpToDate(UpToDate {
+                    of,
+                    track,
+                    installed: facts.installed,
+                    newest: facts.tag,
+                }));
+            };
+            let reply = ToDevice::HostUpdateTrackPreviewed(TrackPreviewed {
+                of,
+                track,
+                tag: facts.tag,
+                installed: facts.installed,
+                offered: offer.build,
+                interrupts: offer.interrupts,
+            });
+            if !fits_device(&reply) {
+                return Err(Refusal::ImpactUnavailable);
+            }
+            Ok(reply)
+        };
+        answer().unwrap_or_else(|reason| ToDevice::HostUpdatePreviewRefused { of, reason })
+    }
+
+    fn preview_authority(
+        &self,
+        (store, device, person): (&Store, &Device, &str),
+        os: Os,
+    ) -> Result<(), Refusal> {
+        let authority = match self.host_authority(store, device, person) {
+            Ok(()) => HostUpdateAuthority::HostPerson,
+            Err((ErrorCode::NotAllowed, _)) => HostUpdateAuthority::NotAllowed,
+            Err(_) => HostUpdateAuthority::Unread,
+        };
+        host_updates::preview_allowed(os, authority).map_err(|e| match e {
+            HostUpdateRefusal::NotAllowed => Refusal::NotAllowed,
+            HostUpdateRefusal::AuthorityUnread => Refusal::AuthorityUnavailable,
+            _ => Refusal::Unsupported,
+        })
+    }
+
     fn preview_with(
         &self,
         store: &Store,
@@ -461,18 +641,7 @@ impl Hub {
         os: Os,
         prepare: impl FnOnce(&Layout) -> Result<Outcome, Refusal>,
     ) -> ToDevice {
-        let authorize = || {
-            let authority = match self.host_authority(store, device, person) {
-                Ok(()) => HostUpdateAuthority::HostPerson,
-                Err((ErrorCode::NotAllowed, _)) => HostUpdateAuthority::NotAllowed,
-                Err(_) => HostUpdateAuthority::Unread,
-            };
-            host_updates::preview_allowed(os, authority).map_err(|e| match e {
-                HostUpdateRefusal::NotAllowed => Refusal::NotAllowed,
-                HostUpdateRefusal::AuthorityUnread => Refusal::AuthorityUnavailable,
-                _ => Refusal::Unsupported,
-            })
-        };
+        let authorize = || self.preview_authority((store, device, person), os);
         let answer = || {
             authorize()?;
             let mut slot = self.host_preview.try_lock().map_err(|_| Refusal::Busy)?;
@@ -491,10 +660,7 @@ impl Hub {
             {
                 return Err(Refusal::SelectionChanged);
             }
-            let track = match selected.track {
-                SelectedTrack::Release => Track::Release,
-                SelectedTrack::Dev => Track::Dev,
-            };
+            let track = wire_track(selected.track);
             match outcome {
                 Outcome::Current { installed, tag, .. } => {
                     Ok(ToDevice::HostUpdateUpToDate(UpToDate {
@@ -541,11 +707,15 @@ impl Hub {
 }
 
 #[cfg(all(test, target_os = "linux"))]
+#[path = "host_update_track_tests.rs"]
+mod track_tests;
+
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::super::connection_end_tests::{PERSON, bridge, paired};
     use super::*;
     use crate::bridge::host_updates::HostUpdateSummary;
-    use crate::update::coordinator::{Builds, Offered};
+    use crate::update::coordinator::Builds;
     use enclos_protocol::device::host_update_v1::State;
     use std::os::unix::fs::PermissionsExt;
 

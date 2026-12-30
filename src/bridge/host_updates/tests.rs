@@ -27,6 +27,21 @@ impl SelectedTrackSnapshot<'_> {
     }
 }
 
+#[cfg(all(target_os = "linux", feature = "test-simulated-host"))]
+impl HostUpdateCandidate {
+    /// [`check_candidate`] with the real verifier, for a simulated host.
+    pub(crate) fn check_preview_fixture(
+        &self,
+        installed: u32,
+    ) -> Result<HostUpdatePreview, HostUpdateRefusal> {
+        check_on(Os::current(), self, |asked| {
+            ProductionVerifier::for_preview_fixture(asked.selected, asked.offer.clone(), installed)
+                .verify(&asked.candidate)
+                .map(|verified| (verified.builds(), verified.digest_hex()))
+        })
+    }
+}
+
 /// How often each part of the host was asked.
 #[derive(Default)]
 struct Asked {

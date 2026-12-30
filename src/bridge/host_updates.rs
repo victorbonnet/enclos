@@ -1,6 +1,8 @@
 //! Verification and authority for paired host updates (proposed ADR 0093).
-//! Candidate discovery is bound to the stored selected track; the separate
-//! HostUpdates facade remains unwired for confirmation and status.
+//! What can be confirmed is bound to the stored selected track by
+//! [`SelectedTrackSnapshot`]. A preview of a track a device names goes through
+//! [`check_candidate`] instead, reads no selection and cannot be confirmed.
+//! The separate HostUpdates facade remains unwired for confirmation and status.
 
 use enclos_protocol::MessageId;
 
