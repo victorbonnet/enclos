@@ -118,6 +118,7 @@ fn interrupts() -> Interrupts {
 
 fn verified(offer: Offered) -> HostUpdatePreview {
     HostUpdatePreview::CandidateVerified(HostUpdateSummary {
+        provenance: crate::build::archive::CheckedProvenance::fixture(offer.track()),
         offer,
         builds: Builds {
             installed: 7,
@@ -138,6 +139,44 @@ fn newest(track: SelectedTrack) -> (Offered, &'static str) {
 fn found(track: SelectedTrack) -> Result<Facts, Refusal> {
     let (offer, tag) = newest(track);
     establish(track, 7, tag.into(), verified(offer), || Some(interrupts()))
+}
+
+#[test]
+fn track_provenance_stays_internal_and_requires_the_verified_workflow() {
+    let test = hosted();
+    let ask = |workflow| {
+        test.bridge.hub.track_preview_response(
+            (&test.store, &test.device, PERSON),
+            of(),
+            Os::Linux,
+            Track::Release,
+            |_, track| {
+                let (offer, tag) = newest(track);
+                let mut checked = verified(offer);
+                let HostUpdatePreview::CandidateVerified(summary) = &mut checked else {
+                    unreachable!()
+                };
+                summary.provenance.workflow = workflow;
+                establish(track, 7, tag.into(), checked, || Some(interrupts()))
+            },
+        )
+    };
+    let response = ask(crate::build::Track::Release);
+    assert_eq!(
+        response.verification,
+        PreviewVerification::ArchiveDigestAndSignedProvenanceChecked {
+            digest: "a".repeat(64),
+            provenance: CheckedProvenance::fixture(crate::build::Track::Release),
+        }
+    );
+    assert_eq!(
+        serde_json::to_string(&response.into_wire()).unwrap(),
+        r#"{"type":"host.update.track_previewed","of":"t-1","track":"release","tag":"v0.9.0","installed":7,"offered":9,"interrupts":{"bridge":true,"sandboxes":[]}}"#
+    );
+    let wrong = ask(crate::build::Track::Dev);
+    assert_eq!(wrong.verification, PreviewVerification::Unavailable);
+    assert_eq!(wrong.into_wire(), refused(Refusal::PublicationInvalid));
+    assert!(test.holds_no_token());
 }
 
 /// The verifier's answer and the interruption reading are given.

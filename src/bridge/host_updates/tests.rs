@@ -21,8 +21,7 @@ impl SelectedTrackSnapshot<'_> {
     ) -> Result<(SelectedTrackCheck, Candidate), SelectedTrackRefusal> {
         self.check_retaining_with(candidate, offer, |asked| {
             ProductionVerifier::for_preview_fixture(asked.selected, asked.offer.clone(), installed)
-                .verify(&asked.candidate)
-                .map(|verified| (verified.builds(), verified.digest_hex()))
+                .verify_preview(&asked.candidate)
         })
     }
 }
@@ -36,8 +35,7 @@ impl HostUpdateCandidate {
     ) -> Result<HostUpdatePreview, HostUpdateRefusal> {
         check_on(Os::current(), self, |asked| {
             ProductionVerifier::for_preview_fixture(asked.selected, asked.offer.clone(), installed)
-                .verify(&asked.candidate)
-                .map(|verified| (verified.builds(), verified.digest_hex()))
+                .verify_preview(&asked.candidate)
         })
     }
 }
@@ -77,7 +75,13 @@ impl Host for Fake {
         candidate: &HostUpdateCandidate,
     ) -> Result<HostUpdatePreview, HostUpdateRefusal> {
         bump(&self.asked.checks);
-        check_on(Os::Linux, candidate, |_| Ok((BUILDS, "ab".repeat(32))))
+        check_on(Os::Linux, candidate, |_| {
+            Ok((
+                BUILDS,
+                "ab".repeat(32),
+                CheckedProvenance::fixture(Track::Dev),
+            ))
+        })
     }
 
     fn evidence(&self, _: &MessageId) -> HostUpdateEvidence {
@@ -299,6 +303,7 @@ fn a_verified_candidate_is_summed_up_as_its_offer_builds_and_digest() {
             offer: Offered::Dev,
             builds: BUILDS,
             digest: "ab".repeat(32),
+            provenance: CheckedProvenance::fixture(Track::Dev),
         }))
     );
     assert_eq!(asked.counts(), [1, 1, 0]);
@@ -396,7 +401,11 @@ fn bytes_at_the_limits_reach_the_verifier() {
     largest.candidate.archive = vec![0; ARCHIVE_LIMIT].into_boxed_slice();
     largest.candidate.provenance = vec![0; PROVENANCE_LIMIT].into_boxed_slice();
     assert!(matches!(
-        check_on(Os::Linux, &largest, |_| Ok((BUILDS, "ab".repeat(32)))),
+        check_on(Os::Linux, &largest, |_| Ok((
+            BUILDS,
+            "ab".repeat(32),
+            CheckedProvenance::fixture(Track::Dev)
+        ))),
         Ok(HostUpdatePreview::CandidateVerified(_))
     ));
 }
@@ -438,8 +447,14 @@ mod selected_track {
     }
 
     /// A mock verifier's acceptance: no archive is checked.
-    fn mock_accepts(_: &HostUpdateCandidate) -> Result<(Builds, String), Refusal> {
-        Ok((BUILDS, "ab".repeat(32)))
+    fn mock_accepts(
+        asked: &HostUpdateCandidate,
+    ) -> Result<(Builds, String, CheckedProvenance), Refusal> {
+        Ok((
+            BUILDS,
+            "ab".repeat(32),
+            CheckedProvenance::fixture(asked.offer.track()),
+        ))
     }
 
     #[test]
@@ -471,6 +486,7 @@ mod selected_track {
                         offer,
                         builds: BUILDS,
                         digest: "ab".repeat(32),
+                        provenance: CheckedProvenance::fixture(track.track()),
                     }),
                 })
             );

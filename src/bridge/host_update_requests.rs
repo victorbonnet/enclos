@@ -6,6 +6,7 @@ use crate::bridge::host_updates::{
     self, HostUpdateAuthority, HostUpdateCandidate, HostUpdateCandidateRefusal, HostUpdatePreview,
     HostUpdateRefusal, SelectedTrackRefusal, SelectedTrackSnapshot,
 };
+use crate::build::archive::CheckedProvenance;
 use crate::layout::{Layout, Os};
 use crate::update::{
     coordinator::{Offered, SelectedTrack},
@@ -21,12 +22,45 @@ use std::time::{Duration, Instant};
 
 const TTL: Duration = Duration::from_secs(300);
 
+/// Host-only result of the authority checks. Strict v1 peers receive only
+/// the existing correlated reply. No evidence survives a refusal or a
+/// current-build result.
+struct PreviewResponse {
+    reply: ToDevice,
+    verification: PreviewVerification,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PreviewVerification {
+    Unavailable,
+    ArchiveDigestAndSignedProvenanceChecked {
+        digest: String,
+        provenance: CheckedProvenance,
+    },
+}
+
+impl PreviewResponse {
+    fn unavailable(reply: ToDevice) -> Self {
+        Self {
+            reply,
+            verification: PreviewVerification::Unavailable,
+        }
+    }
+
+    fn into_wire(self) -> ToDevice {
+        // No negotiated wire representation for verified archive facts.
+        drop(self.verification);
+        self.reply
+    }
+}
+
 #[derive(PartialEq, Eq)]
 struct Binding {
     selection: Selection,
     tag: String,
     installed: u32,
     offered: u32,
+    provenance: CheckedProvenance,
     digest: String,
     interrupts: Interrupts,
 }
@@ -85,6 +119,7 @@ struct Offer {
     build: u32,
     digest: String,
     interrupts: Interrupts,
+    provenance: CheckedProvenance,
 }
 
 fn wire_track(track: SelectedTrack) -> Track {
@@ -270,6 +305,7 @@ fn finish(
             tag: facts.tag,
             digest: offer.digest,
             interrupts: offer.interrupts,
+            provenance: offer.provenance,
         }),
     })
 }
@@ -293,7 +329,10 @@ fn establish(
                 (SelectedTrack::Dev, Offered::Dev) => tag == format!("dev-{build}"),
                 _ => false,
             };
-            if summary.builds.installed != installed || !summary.builds.newer() || !same_publication
+            if summary.builds.installed != installed
+                || !summary.builds.newer()
+                || !same_publication
+                || summary.provenance.workflow != track.track()
             {
                 return Err(Refusal::PublicationInvalid);
             }
@@ -301,6 +340,7 @@ fn establish(
                 build,
                 digest: summary.digest,
                 interrupts: impact().ok_or(Refusal::ImpactUnavailable)?,
+                provenance: summary.provenance,
             })
         }
     };
@@ -572,6 +612,18 @@ impl Hub {
         track: Track,
         prepare: impl FnOnce(&Layout, SelectedTrack) -> Result<Facts, Refusal>,
     ) -> ToDevice {
+        self.track_preview_response(caller, of, os, track, prepare)
+            .into_wire()
+    }
+
+    fn track_preview_response(
+        &self,
+        caller: (&Store, &Device, &str),
+        of: MessageId,
+        os: Os,
+        track: Track,
+        prepare: impl FnOnce(&Layout, SelectedTrack) -> Result<Facts, Refusal>,
+    ) -> PreviewResponse {
         let answer = || {
             self.preview_authority(caller, os)?;
             let mut slot = self.host_preview.try_lock().map_err(|_| Refusal::Busy)?;
@@ -592,12 +644,14 @@ impl Hub {
             let of = of.clone();
             let track = wire_track(facts.track);
             let Some(offer) = facts.offer else {
-                return Ok(ToDevice::HostUpdateUpToDate(UpToDate {
-                    of,
-                    track,
-                    installed: facts.installed,
-                    newest: facts.tag,
-                }));
+                return Ok(PreviewResponse::unavailable(ToDevice::HostUpdateUpToDate(
+                    UpToDate {
+                        of,
+                        track,
+                        installed: facts.installed,
+                        newest: facts.tag,
+                    },
+                )));
             };
             let reply = ToDevice::HostUpdateTrackPreviewed(TrackPreviewed {
                 of,
@@ -610,9 +664,17 @@ impl Hub {
             if !fits_device(&reply) {
                 return Err(Refusal::ImpactUnavailable);
             }
-            Ok(reply)
+            Ok(PreviewResponse {
+                reply,
+                verification: PreviewVerification::ArchiveDigestAndSignedProvenanceChecked {
+                    digest: offer.digest,
+                    provenance: offer.provenance,
+                },
+            })
         };
-        answer().unwrap_or_else(|reason| ToDevice::HostUpdatePreviewRefused { of, reason })
+        answer().unwrap_or_else(|reason| {
+            PreviewResponse::unavailable(ToDevice::HostUpdatePreviewRefused { of, reason })
+        })
     }
 
     fn preview_authority(
@@ -641,6 +703,19 @@ impl Hub {
         os: Os,
         prepare: impl FnOnce(&Layout) -> Result<Outcome, Refusal>,
     ) -> ToDevice {
+        self.preview_response(store, device, person, of, os, prepare)
+            .into_wire()
+    }
+
+    fn preview_response(
+        &self,
+        store: &Store,
+        device: &Device,
+        person: &str,
+        of: MessageId,
+        os: Os,
+        prepare: impl FnOnce(&Layout) -> Result<Outcome, Refusal>,
+    ) -> PreviewResponse {
         let authorize = || self.preview_authority((store, device, person), os);
         let answer = || {
             authorize()?;
@@ -662,14 +737,14 @@ impl Hub {
             }
             let track = wire_track(selected.track);
             match outcome {
-                Outcome::Current { installed, tag, .. } => {
-                    Ok(ToDevice::HostUpdateUpToDate(UpToDate {
+                Outcome::Current { installed, tag, .. } => Ok(PreviewResponse::unavailable(
+                    ToDevice::HostUpdateUpToDate(UpToDate {
                         of: of.clone(),
                         installed,
                         track,
                         newest: tag,
-                    }))
-                }
+                    }),
+                )),
                 Outcome::Offer(binding) => {
                     let mut random = [0; 32];
                     getrandom::fill(&mut random).map_err(|_| Refusal::Internal)?;
@@ -689,6 +764,11 @@ impl Hub {
                     if !fits_device(&reply) {
                         return Err(Refusal::ImpactUnavailable);
                     }
+                    let verification =
+                        PreviewVerification::ArchiveDigestAndSignedProvenanceChecked {
+                            digest: binding.digest.clone(),
+                            provenance: binding.provenance.clone(),
+                        };
                     *slot = Some(Held {
                         device: device.id.clone(),
                         person: device.person.clone(),
@@ -698,11 +778,16 @@ impl Hub {
                         expires: Instant::now() + TTL,
                         binding,
                     });
-                    Ok(reply)
+                    Ok(PreviewResponse {
+                        reply,
+                        verification,
+                    })
                 }
             }
         };
-        answer().unwrap_or_else(|reason| ToDevice::HostUpdatePreviewRefused { of, reason })
+        answer().unwrap_or_else(|reason| {
+            PreviewResponse::unavailable(ToDevice::HostUpdatePreviewRefused { of, reason })
+        })
     }
 }
 
@@ -871,6 +956,7 @@ mod tests {
                 },
                 digest: "a".repeat(64),
                 offer: Offered::Dev,
+                provenance: CheckedProvenance::fixture(crate::build::Track::Dev),
             }),
             || {
                 readable.then(|| {
@@ -973,6 +1059,8 @@ mod tests {
             Malformed,
             BadBundle,
             BadSignature,
+            BadArchive,
+            WrongTarget,
             Changed,
         }
         let download = |track, source| {
@@ -997,10 +1085,21 @@ mod tests {
                                 "https://github.com/victorbonnet/enclos/releases/download/dev-498/{name}"
                             )
                         );
-                        std::fs::read(fixtures.join(name)).unwrap()
+                        let mut bytes = std::fs::read(fixtures.join(name)).unwrap();
+                        match source {
+                            BadArchive => bytes[0] = 0,
+                            WrongTarget => {
+                                let at = bytes.windows(6).position(|w| w == b"x86_64").unwrap();
+                                bytes[at] = b'y';
+                            }
+                            _ => {}
+                        }
+                        bytes
                     }
                     3 => {
-                        assert_eq!(ask.url, format!("{API}/attestations/sha256:{DIGEST}"));
+                        if !matches!(source, BadArchive | WrongTarget) {
+                            assert_eq!(ask.url, format!("{API}/attestations/sha256:{DIGEST}"));
+                        }
                         let mut bundle =
                             std::fs::read_to_string(fixtures.join("attestation.jsonl")).unwrap();
                         if matches!(source, BadBundle) {
@@ -1021,7 +1120,7 @@ mod tests {
             })
         };
         let ask = |installed, source| {
-            hub.preview_with(&store, &device, PERSON, of.clone(), Os::Linux, |layout| {
+            hub.preview_response(&store, &device, PERSON, of.clone(), Os::Linux, |layout| {
                 refresh_with(
                     layout,
                     Host::Fixture(installed),
@@ -1046,8 +1145,22 @@ mod tests {
         };
 
         let before = Instant::now();
-        let reply = ask(497, Signed);
+        let response = ask(497, Signed);
         let after = Instant::now();
+        let PreviewVerification::ArchiveDigestAndSignedProvenanceChecked { digest, provenance } =
+            &response.verification
+        else {
+            panic!("missing signed archive facts")
+        };
+        assert_eq!(digest, DIGEST);
+        assert_eq!(
+            provenance.commit,
+            "ed08350c91d916e9ebc18cb789b76c59b6cff756"
+        );
+        assert_eq!(provenance.workflow, crate::build::Track::Dev);
+        assert_eq!(provenance.target, "x86_64-unknown-linux-musl");
+        let reply = response.reply;
+        let wire = serde_json::to_string(&reply).unwrap();
         let ToDevice::HostUpdatePreviewed(reply) = reply else {
             panic!("expected signed preview, got {reply:?}");
         };
@@ -1057,12 +1170,20 @@ mod tests {
         assert_eq!(reply.tag, "dev-498");
         assert_eq!(reply.interrupts, interrupts);
         assert_eq!(reply.expires_in, 300);
+        assert_eq!(
+            wire,
+            format!(
+                r#"{{"type":"host.update.previewed","of":"signed","preview":{},"expires_in":300,"track":"dev","tag":"dev-498","installed":497,"offered":498,"interrupts":{{"bridge":true,"sandboxes":[]}}}}"#,
+                serde_json::to_string(&reply.preview).unwrap()
+            )
+        );
         {
             let slot = hub.host_preview.lock().unwrap();
             let held = slot.as_ref().unwrap();
             assert_eq!(held.token, reply.preview);
             assert_eq!(held.binding.selection, selected);
             assert_eq!(held.binding.digest, DIGEST);
+            assert_eq!(&held.binding.provenance, provenance);
             assert!((before + TTL..=after + TTL).contains(&held.expires));
         }
         // Confirm the real token with a second signed discovery. Only the
@@ -1087,8 +1208,10 @@ mod tests {
             },
         )
         .unwrap();
+        let current = ask(498, Signed);
+        assert_eq!(current.verification, PreviewVerification::Unavailable);
         assert_eq!(
-            ask(498, Signed),
+            current.into_wire(),
             ToDevice::HostUpdateUpToDate(UpToDate {
                 of: of.clone(),
                 track: Track::Dev,
@@ -1102,10 +1225,14 @@ mod tests {
             (Malformed, Refusal::PublicationInvalid),
             (BadBundle, Refusal::BuildRefused),
             (BadSignature, Refusal::BuildRefused),
+            (BadArchive, Refusal::BuildRefused),
+            (WrongTarget, Refusal::BuildRefused),
             (Changed, Refusal::SelectionChanged),
         ] {
+            let response = ask(497, source);
+            assert_eq!(response.verification, PreviewVerification::Unavailable);
             assert_eq!(
-                ask(497, source),
+                response.into_wire(),
                 ToDevice::HostUpdatePreviewRefused {
                     of: of.clone(),
                     reason,
@@ -1346,6 +1473,7 @@ mod tests {
             };
             let reply = ask(
                 HostUpdatePreview::CandidateVerified(HostUpdateSummary {
+                    provenance: CheckedProvenance::fixture(offer.track()),
                     offer,
                     builds: Builds {
                         installed: 7,
@@ -1424,10 +1552,10 @@ mod tests {
                 prepared(selected, 9, true)
             })
         };
-        let Ok(Outcome::Offer(mut current)) = prepared(selected, 9, true) else {
-            panic!()
-        };
-        for case in 0..4 {
+        for case in 0..10 {
+            let Ok(Outcome::Offer(mut current)) = prepared(selected, 9, true) else {
+                panic!()
+            };
             let ToDevice::HostUpdatePreviewed(reply) = ask(&device) else {
                 panic!()
             };
@@ -1445,11 +1573,16 @@ mod tests {
                 now - Duration::from_millis(1)
             ));
             device.id.pop();
-            if case == 2 {
-                current.selection.generation += 1
-            }
-            if case == 3 {
-                current.digest.push('b')
+            match case {
+                2 => current.selection.generation += 1,
+                3 => current.digest = "b".repeat(64),
+                4 => current.provenance.commit = "b".repeat(40),
+                5 => current.provenance.workflow = crate::build::Track::Release,
+                6 => current.provenance.target = "aarch64-unknown-linux-musl".into(),
+                7 => current.installed += 1,
+                8 => current.tag = "dev-10".into(),
+                9 => current.selection.track = SelectedTrack::Release,
+                _ => {}
             }
             assert_eq!(
                 Held::consume(&mut slot, &device, &reply.preview, &current, now),
@@ -1462,7 +1595,6 @@ mod tests {
                 &current,
                 now
             ));
-            current.selection = selected;
         }
         assert_eq!(
             hub.preview_with(&store, &device, PERSON, of.clone(), Os::Linux, |_| {
