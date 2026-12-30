@@ -713,7 +713,7 @@ impl Run<'_> {
         match served {
             Err(e) => Readiness::Unconfirmed {
                 notes: vec![format!(
-                    "the services were started again, but {e}. What is left of the copies stays in {} until `enclos update --recover` finds that the services serve, or the next update removes it",
+                    "the services were started again, but {e}. What is left of the copies stays in {} until `enclos --yes update --recover` finds that the services serve, or the next update removes it",
                     t.backup.display()
                 )],
             },
@@ -767,7 +767,7 @@ impl Run<'_> {
         };
         removed().map_err(|e| {
             refuse(format!(
-                "the copies the update made, in {}, could not all be removed ({e}): `enclos update --recover` tries again",
+                "the copies the update made, in {}, could not all be removed ({e}): `enclos --yes update --recover` tries again",
                 root.display()
             ))
         })

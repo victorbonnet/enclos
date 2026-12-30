@@ -1098,6 +1098,10 @@ fn services_that_do_not_serve_after_a_restore_are_told_and_keep_the_copies() {
         "{notes:?}"
     );
     assert!(notes[0].contains(t.backup.to_str().unwrap()), "{notes:?}");
+    assert!(
+        notes[0].contains("`enclos --yes update --recover`"),
+        "{notes:?}"
+    );
     s.is_old();
     // What the services wrote since stays: nothing is restored again.
     fs::write(s.h.layout.app_store(), b"accepted").unwrap();
@@ -1155,6 +1159,10 @@ fn an_earlier_update_restored_without_serving_is_not_told_as_recovered() {
             notes.len() == 1 && notes[0].contains("serves failed"),
             "{notes:?}"
         );
+        assert!(
+            notes[0].contains("`enclos --yes update --recover`"),
+            "{notes:?}"
+        );
         assert_eq!(s.said().last().unwrap(), "note update ended: failed");
         s.is_old();
         s.mend();
@@ -1176,7 +1184,7 @@ fn copies_that_cannot_be_removed_do_not_change_what_the_update_is() {
         panic!("not updated");
     };
     assert!(
-        notes.len() == 1 && notes[0].contains("--recover"),
+        notes.len() == 1 && notes[0].contains("`enclos --yes update --recover`"),
         "{notes:?}"
     );
     assert_eq!(s.journal().unwrap().phase, Phase::Committed);
