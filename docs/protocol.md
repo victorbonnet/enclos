@@ -488,14 +488,14 @@ This exchange follows [ADR 0092](adr/0092-a-host-follows-one-update-track-and-ne
 | `host.update.preview` | device | (none) | Ask what updating enclos on this host would interrupt, on the host's stored track |
 | `host.update.track_preview` | device | `track` | Ask what updating enclos on the named Release or Dev track would interrupt; no update can be confirmed from this reply |
 | `host.update.previewed` | bridge | `of`, `track`, `installed`, `offered`, `tag`, `interrupts`, `preview`, `expires_in` | A verified newer build and the services it would stop and restart |
-| `host.update.track_previewed` | bridge | `of`, `track`, `installed`, `offered`, `tag`, `digest`, `interrupts` | Verified facts for the named track, without a confirmation token |
+| `host.update.track_previewed` | bridge | `of`, `track`, `installed`, `offered`, `tag`, `interrupts` | Verified facts for the named track, without a confirmation token |
 | `host.update.up_to_date` | bridge | `of`, `track`, `installed`, `newest` | The newest publication on this track has no higher build number |
 | `host.update.preview_refused` | bridge | `of`, `reason` | The bridge cannot show a preview |
 | `host.update.confirm` | device | `preview` | Spend this preview once. The request ID names the operation |
 | `host.update.status` | device | `operation` | Read the outcome for this pairing and confirm ID |
 | `host.update.state` | bridge | `of`, `operation`, `state` | Answer a confirm or status request |
 
-A preview request with any field of its own, or a confirm or status with missing, duplicate or extra fields, gives `bad_message`. Host update requests are limited to 4096 bytes. `host.update.preview` asks for the host's stored track; `host.update.track_preview` may name `release` or `dev`, and neither request supplies a source, build or version. An older bridge may answer `unknown_type` or `unsupported`. Each answer names the request ID in `of`. A lost connection or missing reply leaves the result unknown.
+`host.update.preview` has no request fields; `host.update.track_preview` requires the single `track` field with `release` or `dev`. A confirm or status with missing, duplicate or extra fields gives `bad_message`. Host update requests are limited to 4096 bytes. `host.update.preview` asks for the host's stored track; `host.update.track_preview` may name `release` or `dev`, and neither request supplies a source, build or version. An older bridge may answer `unknown_type` or `unsupported`. Each answer names the request ID in `of`. A lost connection or missing reply leaves the result unknown.
 
 The bridge checks the host's person, then reads that person together with the device's pairing and compares both device and Noise keys. It checks again after preparing the answer. A mismatch or missing pairing gives `not_allowed`, a failed read gives `authority_unavailable`. Only then can the device learn about platform support. macOS answers `unsupported` before reading the track or contacting GitHub.
 
