@@ -7,8 +7,12 @@
 //!
 //! [`HOST_UPDATE_VERIFIED_PREVIEW_V1`]: crate::device::HOST_UPDATE_VERIFIED_PREVIEW_V1
 
-use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::marker::PhantomData;
+
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{DeserializeOwned, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::device::MAX_DEVICE_MESSAGE;
 use crate::device::host_update_v1::{Interrupts, Preview, Track, string_enum};
@@ -117,9 +121,45 @@ struct Unchecked {
     installed: u32,
     offered: u32,
     interrupts: Interrupts,
+    #[serde(deserialize_with = "object")]
     archive: VerifiedArchive,
-    #[serde(default)]
+    /// Absent or an object: `null` is neither.
+    #[serde(default, deserialize_with = "some_object")]
     confirm: Option<Confirmation>,
+}
+
+/// Reads a struct from a JSON object alone: a derived one also takes an
+/// array of its fields in order. The object goes to `T` as it is read, so
+/// that `T` still refuses a field given twice.
+fn object<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct Object<T>(PhantomData<T>);
+
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for Object<T> {
+        type Value = T;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("an object")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+            T::deserialize(MapAccessDeserializer::new(map))
+        }
+    }
+
+    deserializer.deserialize_map(Object(PhantomData))
+}
+
+/// [`object`] for a field that may be absent.
+fn some_object<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    object(deserializer).map(Some)
 }
 
 impl TryFrom<Unchecked> for VerifiedPreviewed {
@@ -428,6 +468,87 @@ mod tests {
                 .to_string()
                 .replacen(r#""offered":9"#, r#""offered":8,"offered":9"#, 1);
         assert!(decode_to_device(twice.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn a_confirmation_is_an_object_for_the_followed_track_and_absent_for_a_named_one() {
+        let confirm = json!({"preview": "opaque", "expires_in": 300});
+        for target in ["release", "dev"] {
+            let mut named = answer(target);
+            assert!(named.get("confirm").is_none());
+            assert_eq!(read(&named).unwrap().confirm, None, "{target}");
+            named["confirm"] = Value::Null;
+            assert_not_an_object(&named);
+            named["confirm"] = confirm.clone();
+            assert!(
+                matches!(
+                    read(&named),
+                    Err(DecodeError::Bad { reason, .. }) if reason.contains("can be confirmed")
+                ),
+                "{target}"
+            );
+        }
+
+        let mut followed = answer("followed");
+        assert_eq!(followed["confirm"], confirm);
+        assert_eq!(read(&followed).unwrap().confirm.unwrap().expires_in, 300);
+        followed["confirm"] = Value::Null;
+        assert_not_an_object(&followed);
+        followed.as_object_mut().unwrap().remove("confirm");
+        assert!(matches!(
+            read(&followed),
+            Err(DecodeError::Bad { reason, .. }) if reason.contains("can be confirmed")
+        ));
+    }
+
+    #[test]
+    fn an_archive_or_a_confirmation_is_not_read_from_an_array() {
+        for target in ["followed", "release", "dev"] {
+            let mut changed = answer(target);
+            assert!(read(&changed).is_ok(), "{target}");
+            // Its values in the order the struct declares them.
+            let archive = &changed["archive"];
+            changed["archive"] = json!([
+                archive["sha256"],
+                archive["commit"],
+                archive["workflow"],
+                archive["platform"],
+            ]);
+            assert_not_an_object(&changed);
+        }
+        let mut changed = answer("followed");
+        changed["confirm"] = json!(["opaque", 300]);
+        assert_not_an_object(&changed);
+    }
+
+    #[test]
+    fn a_nested_field_given_twice_is_refused() {
+        let text = answer("followed").to_string();
+        assert!(decode_to_device(text.as_bytes()).is_ok());
+        for (once, twice) in [
+            (r#""expires_in":300"#, r#""expires_in":1,"expires_in":300"#),
+            (
+                r#""workflow":"dev""#,
+                r#""workflow":"release","workflow":"dev""#,
+            ),
+        ] {
+            let changed = text.replacen(once, twice, 1);
+            assert_ne!(changed, text);
+            assert!(decode_to_device(changed.as_bytes()).is_err(), "{once}");
+        }
+    }
+
+    /// Refused for its shape, not for what its fields say.
+    fn assert_not_an_object(answer: &Value) {
+        let refused = read(answer);
+        assert!(
+            matches!(
+                &refused,
+                Err(DecodeError::Bad { id: Some(_), reason })
+                    if reason.contains("expected an object")
+            ),
+            "{answer}: {refused:?}"
+        );
     }
 
     #[test]
