@@ -8264,6 +8264,63 @@ fn an_audit_failure_after_the_first_phase_leaves_no_destination_in_force() {
     }
 }
 
+/// Closing the audit entry that records the runtime fails once the install
+/// is done: the runtime and the policy with its destinations stay, and the
+/// error says so with the audit log's own.
+#[test]
+fn an_audit_failure_after_recording_the_runtime_says_the_install_was_recorded() {
+    let _turn = HOST_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut lab = Lab::new();
+    let runtime = TestOpenClaw::new(lab._dir.path());
+    let before = lab.engine.policy(&lab.name).unwrap().version.version;
+    lab.engine.audit = Box::new(FinishFailingAudit {
+        inner: crate::audit::jsonl::JsonlAuditLog::new(lab.engine.layout.audit_log()),
+        failed: "runtime installed",
+        entry: std::cell::Cell::new(None),
+        done: std::cell::Cell::new(false),
+    });
+    let err = lab
+        .engine
+        .install_runtime_with(&alice(), &lab.name, &runtime, Confirm::Yes)
+        .unwrap_err();
+
+    // The installer ran, and what it installed is recorded and in force.
+    assert!(lab.home.join(".local/share/openclaw").exists());
+    assert_eq!(lab.runtime(), Some(RuntimeKind::OpenClaw));
+    assert!(lab.engine.policy(&lab.name).unwrap().version.version > before);
+    assert!(lab.allows("registry.npmjs.org"));
+    assert!(!lab.engine.fresh_install_record(&lab.name).exists());
+    let entries = lab.engine.audit(None).unwrap();
+    let installed = entries
+        .iter()
+        .rfind(|e| e.intent.command == "runtime installed")
+        .expect("an audit entry for recording it");
+    assert!(installed.finished.is_none(), "the entry was not closed");
+    assert!(
+        !entries
+            .iter()
+            .any(|e| e.intent.command == "runtime install failed"),
+        "nothing was undone"
+    );
+
+    let Error::FailedAfter { error, done } = &err else {
+        panic!("not said as done: {err}");
+    };
+    assert!(matches!(**error, Error::Audit(_)), "{error}");
+    assert!(
+        error.to_string().contains("injected audit finish failure"),
+        "{error}"
+    );
+    assert!(
+        done.contains("recording openclaw as installed in sandbox home"),
+        "{done}"
+    );
+    assert!(
+        done.contains("a policy with openclaw's destinations in force"),
+        "{done}"
+    );
+}
+
 /// Makes the active policy of `lab`'s sandbox, which has no runtime
 /// recorded, one resolved with OpenClaw's layer, as an install of an earlier
 /// enclos left it when it stopped before it could take its destinations
