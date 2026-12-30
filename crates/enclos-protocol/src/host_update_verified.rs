@@ -15,7 +15,7 @@ use serde::de::{DeserializeOwned, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::device::MAX_DEVICE_MESSAGE;
-use crate::device::host_update_v1::{Interrupts, Preview, Track, string_enum};
+use crate::device::host_update_v1::{InterruptedSandbox, Interrupts, Preview, Track, string_enum};
 use crate::envelope::{DecodeError, Envelope};
 use crate::ids::MessageId;
 
@@ -120,12 +120,34 @@ struct Unchecked {
     tag: String,
     installed: u32,
     offered: u32,
-    interrupts: Interrupts,
+    #[serde(deserialize_with = "object")]
+    interrupts: UncheckedInterrupts,
     #[serde(deserialize_with = "object")]
     archive: VerifiedArchive,
     /// Absent or an object: `null` is neither.
     #[serde(default, deserialize_with = "some_object")]
     confirm: Option<Confirmation>,
+}
+
+/// [`Interrupts`] with each sandbox read from an object alone. The type
+/// itself is version 1's, whose reading stays as it is.
+#[derive(Deserialize)]
+struct UncheckedInterrupts {
+    bridge: bool,
+    sandboxes: Vec<UncheckedSandbox>,
+}
+
+#[derive(Deserialize)]
+#[serde(transparent)]
+struct UncheckedSandbox(#[serde(deserialize_with = "object")] InterruptedSandbox);
+
+impl From<UncheckedInterrupts> for Interrupts {
+    fn from(read: UncheckedInterrupts) -> Self {
+        Self {
+            bridge: read.bridge,
+            sandboxes: read.sandboxes.into_iter().map(|read| read.0).collect(),
+        }
+    }
 }
 
 /// Reads a struct from a JSON object alone: a derived one also takes an
@@ -173,7 +195,7 @@ impl TryFrom<Unchecked> for VerifiedPreviewed {
             tag: read.tag,
             installed: read.installed,
             offered: read.offered,
-            interrupts: read.interrupts,
+            interrupts: read.interrupts.into(),
             archive: read.archive,
             confirm: read.confirm,
         };
@@ -463,6 +485,20 @@ mod tests {
         let mut unconfirmable = answer("followed");
         unconfirmable.as_object_mut().unwrap().remove("confirm");
         assert!(read(&unconfirmable).is_err());
+
+        let mut array_interrupts = answer("dev");
+        array_interrupts["interrupts"] = json!([true, []]);
+        assert_not_an_object(&array_interrupts);
+
+        let mut array_sandbox = answer("dev");
+        array_sandbox["interrupts"]["sandboxes"] = json!([["home", 1, null]]);
+        assert_not_an_object(&array_sandbox);
+
+        let mut active = answer("dev");
+        active["interrupts"]["sandboxes"][0]["activity"] = json!(2);
+        let sandboxes = read(&active).unwrap().interrupts.sandboxes;
+        assert_eq!(sandboxes[0].activity, Some(2));
+
         let twice =
             answer("dev")
                 .to_string()
@@ -531,6 +567,8 @@ mod tests {
                 r#""workflow":"dev""#,
                 r#""workflow":"release","workflow":"dev""#,
             ),
+            (r#""bridge":true"#, r#""bridge":false,"bridge":true"#),
+            (r#""services":3"#, r#""services":1,"services":3"#),
         ] {
             let changed = text.replacen(once, twice, 1);
             assert_ne!(changed, text);
