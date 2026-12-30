@@ -4,7 +4,7 @@ status: accepted
 
 # No daemon: sandboxes run as launchd or systemd user services
 
-Amended by [0039](0039-a-bubblewrap-sandbox-has-one-network-namespace-its-sessions-join.md) and [0042](0042-a-bridge-on-each-host-serves-the-mobile-app.md): on Linux each running sandbox also installs a namespace holder user unit (`enclos.<install>.<sandbox>.holder`), and hosts using the mobile app run a long-running bridge (`enclos app serve`) as an ordinary user service.
+Amended by [0039](0039-a-bubblewrap-sandbox-has-one-network-namespace-its-sessions-join.md) and [0042](0042-a-bridge-on-each-host-serves-the-mobile-app.md): on Linux each running sandbox also installs a namespace holder user unit (`enclos.<install>.<sandbox>.holder`), and hosts using the mobile app run one long-running bridge per install (planned as an ordinary user service `enclos.<install>.bridge`, currently run in the foreground via `enclos app serve`).
 
 There is no enclos daemon. The CLI is a thin layer over a core library, and a running sandbox is a set of ordinary user services that the core installs: one for the sandbox's proxy (`enclos.<install>.<sandbox>.proxy`) and one per background service its runtime declares (`enclos.<install>.<sandbox>.<service>`; [0021](0021-one-runtime-service-per-sandbox.md) moved these from one per agent to the runtime's own), managed by launchd on macOS and systemd user units on Linux. The operating system already restarts, logs and starts these at login, so enclos does not need a long-running process of its own. Interactive sessions (`enclos connect`, `enclos exec`) run in the user's terminal and use the same proxy service.
 
