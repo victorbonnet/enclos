@@ -44,6 +44,7 @@ const CHECKED_RELEASES: &[&str] = &[
     "2026.12.12",
     "2026.12.13",
     "2026.12.21",
+    "2026.12.24",
 ];
 const CONFIG: &str = ".openclaw/openclaw.json";
 /// The sandbox-wide setting a fresh install turns off: OpenClaw's legacy
@@ -1176,6 +1177,7 @@ mod tests {
         };
         assert!(matches!(advisory("2026.12.13"), crate::engine::Fact::Known(ref r) if r.checked));
         assert!(matches!(advisory("2026.12.21"), crate::engine::Fact::Known(ref r) if r.checked));
+        assert!(matches!(advisory("2026.12.24"), crate::engine::Fact::Known(ref r) if r.checked));
         assert!(matches!(advisory("2026.12.20"), crate::engine::Fact::Known(ref r) if !r.checked));
     }
 
