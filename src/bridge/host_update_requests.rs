@@ -1126,6 +1126,103 @@ mod tests {
         assert_eq!(launches.get(), 1);
     }
 
+    /// The candidate check and the interruption reading are given here. The
+    /// paired device, the stored selection and the reply are real.
+    #[test]
+    fn a_preview_names_the_hosts_selected_track_and_changes_no_file() {
+        let folder = tempfile::tempdir().unwrap();
+        let bridge = bridge(folder.path());
+        let phone = paired(&bridge, "n-pixel");
+        let store = Store::open(&bridge.store).unwrap();
+        store.set_host(PERSON).unwrap();
+        let device = store.device(&phone.id).unwrap().unwrap();
+        let hub = &bridge.hub;
+        let layout = &hub.layout;
+        std::fs::create_dir_all(layout.data()).unwrap();
+        std::fs::set_permissions(layout.data(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let files = || {
+            std::fs::read_dir(layout.data())
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .map(|path| (path.clone(), std::fs::read(path).ok()))
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let of = MessageId::new("req").unwrap();
+        let interrupts = Interrupts {
+            bridge: true,
+            sandboxes: vec![],
+        };
+        for (selected, track, offer, tag) in [
+            // No stored record: the host follows Release.
+            (
+                SelectedTrack::Release,
+                Track::Release,
+                Offered::Release("v0.9.0".into()),
+                "v0.9.0",
+            ),
+            (SelectedTrack::Dev, Track::Dev, Offered::Dev, "dev-9"),
+        ] {
+            let mut selection = selection::read(layout).unwrap();
+            if selection.track != selected {
+                selection = selection::compare_and_set(layout, selection, selected).unwrap();
+            }
+            let before = files();
+            let ask = |checked| {
+                hub.preview_with(&store, &device, PERSON, of.clone(), Os::Linux, |_| {
+                    finish(selection, 7, tag.into(), checked, || {
+                        Some(interrupts.clone())
+                    })
+                })
+            };
+            let reply = ask(HostUpdatePreview::CandidateVerified(HostUpdateSummary {
+                offer,
+                builds: Builds {
+                    installed: 7,
+                    candidate: 9,
+                },
+                digest: "a".repeat(64),
+            }));
+            let ToDevice::HostUpdatePreviewed(reply) = reply else {
+                panic!("expected a {track:?} preview, got {reply:?}");
+            };
+            assert_eq!(reply.track, track);
+            assert_eq!(reply.tag, tag);
+            assert_eq!((reply.installed, reply.offered), (7, 9));
+            assert_eq!(reply.interrupts, interrupts);
+            assert_eq!(
+                ask(HostUpdatePreview::CandidateRefused(
+                    HostUpdateCandidateRefusal::NotNewer
+                )),
+                ToDevice::HostUpdateUpToDate(UpToDate {
+                    of: of.clone(),
+                    track,
+                    installed: 7,
+                    newest: tag.into(),
+                })
+            );
+            assert_eq!(files(), before);
+        }
+
+        // A selection that became unreadable is neither guessed nor repaired.
+        let selected = selection::read(layout).unwrap();
+        let reply = hub.preview_with(&store, &device, PERSON, of.clone(), Os::Linux, |_| {
+            std::fs::write(layout.host_update_selection(), b"{}").unwrap();
+            prepared(selected, 9, true)
+        });
+        assert_eq!(
+            reply,
+            ToDevice::HostUpdatePreviewRefused {
+                of,
+                reason: Refusal::SelectionUnavailable,
+            }
+        );
+        assert!(hub.host_preview.lock().unwrap().is_none());
+        assert_eq!(
+            std::fs::read(layout.host_update_selection()).unwrap(),
+            b"{}"
+        );
+    }
+
     #[test]
     fn authorized_preview_is_ephemeral_exact_and_single_use() {
         let folder = tempfile::tempdir().unwrap();
