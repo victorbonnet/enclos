@@ -751,13 +751,17 @@ impl Engine {
         Ok(record.runtime)
     }
 
-    /// Installs `kind` in the sandbox (ADR 0020): its destinations join the
-    /// policy, its installer is downloaded on the host, as the runtime serves
-    /// it then (ADR 0029), and run inside the sandbox, through the proxy, in
-    /// this terminal. The audit entry names the installer's SHA-256. The runtime is recorded as installed only when the
-    /// installer exits 0; otherwise the record keeps the runtime it had and
+    /// Installs `kind` in the sandbox (ADR 0020): its installer is downloaded
+    /// on the host, as the runtime serves it then (ADR 0029), and run inside
+    /// the sandbox, through the proxy, in this terminal. The audit entry names
+    /// the installer's SHA-256. A first install runs without adding the
+    /// runtime adapter's destinations to the policy beforehand (a reinstall
+    /// keeps the recorded runtime's destinations); the runtime is recorded as
+    /// installed and its adapter's destinations are resolved into the active
+    /// policy (and any pending policy) only once the installer exits 0 and its
+    /// receipt checks out. Otherwise the record keeps the runtime it had and
     /// the policy is resolved again from `policy.toml` with that runtime's
-    /// destinations. Files written in the home stay either way.
+    /// destinations. Files written in the sandbox home stay either way.
     pub fn install_runtime(
         &self,
         by: &Actor,

@@ -56,7 +56,14 @@ enum PolicyVerb {
         accept_unenforced: Vec<UnenforcedField>,
     },
     /// Restart the sandbox into its pending policy.
-    Apply { sandbox: SandboxName },
+    Apply {
+        sandbox: SandboxName,
+        /// Run with this field not applied where this host does not enforce
+        /// it, such as `memory` without the memory controller; recorded in
+        /// the audit log, and kept until the field's value changes.
+        #[arg(long, value_name = "FIELD")]
+        accept_unenforced: Vec<UnenforcedField>,
+    },
     /// Drop the pending policy, and any edit of policy.toml not applied.
     Discard { sandbox: SandboxName },
     /// List every version of the sandbox's policy.
@@ -112,6 +119,9 @@ enum PolicyVerb {
 pub fn accepted_unenforced(args: &PolicyArgs) -> Vec<UnenforcedField> {
     match &args.verb {
         PolicyVerb::Edit {
+            accept_unenforced, ..
+        }
+        | PolicyVerb::Apply {
             accept_unenforced, ..
         }
         | PolicyVerb::Rollback {
@@ -185,7 +195,7 @@ pub fn run(engine: &Engine, by: &Actor, confirm: Confirm, args: PolicyArgs) -> R
             );
         }
         PolicyVerb::Edit { sandbox, .. } => return edit(engine, by, &sandbox, confirm),
-        PolicyVerb::Apply { sandbox } => {
+        PolicyVerb::Apply { sandbox, .. } => {
             return match engine.policy_apply(by, &sandbox, confirm)? {
                 Planned::DryRun(plan) => {
                     output::show_plan(&plan);
@@ -489,5 +499,35 @@ fn print_discarded(sandbox: &SandboxName, planned: Planned<Discarded>) {
             "The edit `policy edit` kept is moved to {}.",
             edit.display()
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn policy_apply_accepts_unenforced_memory_and_rejects_exec() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: PolicyArgs,
+        }
+
+        let applied =
+            Wrapper::try_parse_from(["policy", "apply", "home", "--accept-unenforced", "memory"])
+                .unwrap();
+        assert_eq!(
+            accepted_unenforced(&applied.args),
+            vec![UnenforcedField::Memory]
+        );
+
+        let err =
+            Wrapper::try_parse_from(["policy", "apply", "home", "--accept-unenforced", "exec"])
+                .err()
+                .unwrap();
+        assert_eq!(err.exit_code(), 2);
     }
 }

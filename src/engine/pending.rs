@@ -466,7 +466,11 @@ impl Engine {
         let services = self.has_services(name)?;
         match confirm {
             Confirm::DryRun => {
-                self.check_pending_file(name, pending)?;
+                let checked = self.check_pending_file(name, pending)?;
+                let record = self.record(name)?;
+                self.checked_limits(&record, &checked.policy)?;
+                let apply = format!("enclos policy apply {name}");
+                self.accepted_gaps(name, record.backend, &checked.policy, Some(&apply))?;
                 let mut changes = Vec::new();
                 if self.stops_to_restart(name)? {
                     changes.push(format!(
@@ -519,14 +523,16 @@ impl Engine {
         pending: &PendingPolicy,
     ) -> Result<Restarted> {
         // Before anything stops, and again under the lock below.
-        self.check_pending_file(name, pending)?;
+        let snapshot = self.check_pending_file(name, pending)?;
         // Nor is a policy put in force whose limits enclos could not set
-        // (above its own hard limit or kern.maxfilesperproc): refused here,
-        // before anything stops, as `sandbox start` refuses it before
+        // (above its own hard limit or kern.maxfilesperproc), or with a field
+        // this host does not enforce that was not accepted (ADR 0038): refused
+        // here, before anything stops, as `sandbox start` refuses it before
         // anything is removed.
-        if let Some((_, snapshot)) = self.state.pending_policy(name)? {
-            self.launch_limits(&self.record(name)?, &snapshot.policy)?;
-        }
+        let record = self.record(name)?;
+        self.checked_limits(&record, &snapshot.policy)?;
+        let apply = format!("enclos policy apply {name}");
+        self.accepted_gaps(name, record.backend, &snapshot.policy, Some(&apply))?;
         let services = self.has_services(name)?;
         let stopped = match self.stops_to_restart(name)? {
             true => match self.stop_sandbox(by, name, Confirm::Yes) {
@@ -580,7 +586,7 @@ impl Engine {
                 Some(name.to_string()),
                 |v: &PolicyVersion| format!("policy v{}", v.version),
                 |lock| {
-                    self.check_pending_file(name, pending)?;
+                    let snapshot = self.check_pending_file(name, pending)?;
                     // A session started since the stop runs under the policy
                     // in force, which it would keep: the change waits.
                     let started = self.sessions_under_rules(name)?;
@@ -597,11 +603,18 @@ impl Engine {
                             ),
                         });
                     }
-                    self.state
+                    let record = self.record(name)?;
+                    self.checked_limits(&record, &snapshot.policy)?;
+                    self.accepted_gaps(name, record.backend, &snapshot.policy, Some(&apply))?;
+                    let version = self
+                        .state
                         .apply_pending(lock, name, &pending.snapshot, by)?
                         .ok_or_else(|| Error::PendingChanged {
                             sandbox: name.to_string(),
-                        })
+                        })?;
+                    let at = format!("at policy v{}", version.version);
+                    self.record_acceptances(lock, by, name, &snapshot.policy, &at)?;
+                    Ok(version)
                 },
             )
             .map_err(|error| match &stopped {
@@ -635,7 +648,11 @@ impl Engine {
     /// file holds the pending text while a change waits). Otherwise the
     /// policy in force would be one the file does not describe, and the
     /// next change, which resolves the file, would drop what it lacks.
-    fn check_pending_file(&self, name: &SandboxName, pending: &PendingPolicy) -> Result<()> {
+    fn check_pending_file(
+        &self,
+        name: &SandboxName,
+        pending: &PendingPolicy,
+    ) -> Result<PolicySnapshot> {
         let Some((_, snapshot)) = self
             .state
             .pending_policy(name)?
@@ -654,7 +671,7 @@ impl Engine {
             Err(source) => return Err(io(&file)(source)),
         };
         match holds {
-            true => Ok(()),
+            true => Ok(snapshot),
             false => Err(Error::PendingFileDiffers {
                 sandbox: name.to_string(),
                 file,

@@ -10,12 +10,12 @@ use crate::layout::LayoutError;
 use crate::lifecycle::stop::{GRACE, Stopped, Survivor, stop};
 use crate::model::audit::Actor;
 use crate::model::plan::{Confirm, Plan, Planned};
-use crate::model::policy::{PendingPolicy, PolicyVersion, TemplateName};
+use crate::model::policy::{PendingPolicy, PolicySnapshot, PolicyVersion, Resources, TemplateName};
 use crate::model::sandbox::{
     BackendKind, PORT_FIRST, PORT_LAST, SandboxName, SandboxRecord, SandboxState,
 };
 use crate::model::secret::SecretRecord;
-use crate::model::session::{Member, SessionId, SessionRecord};
+use crate::model::session::{Member, SessionId, SessionKind, SessionRecord};
 use crate::model::{count, now};
 use crate::policy;
 use crate::secrets::SecretError;
@@ -59,8 +59,8 @@ pub struct SessionView {
     pub session: SessionRecord,
     /// The members found now.
     pub members: Vec<Member>,
-    /// Whether its file and program rules differ from the active
-    /// snapshot's, so that only a restart applies them (design §8).
+    /// Whether its file, program or resource rules differ from the active
+    /// snapshot's, so that only a restart applies them (design §8, ADR 0019).
     pub needs_restart: bool,
 }
 
@@ -87,6 +87,9 @@ pub struct StopReport {
     pub services: Vec<ServiceLabel>,
     /// Sessions whose members it stopped.
     pub stopped: Vec<SessionId>,
+    /// Interactive sessions among `stopped`, which cannot be restarted for
+    /// the user (ADR 0019).
+    pub stopped_interactive: Vec<SessionId>,
     /// Sessions of which nothing ran any more, whose end it recorded.
     pub gone: Vec<SessionId>,
     pub survivors: Vec<(SessionId, Vec<Survivor>)>,
@@ -242,6 +245,7 @@ impl Engine {
                         },
                     });
                 }
+                self.record_acceptances(lock, by, &spec.name, &snapshot.policy, "at policy v1")?;
                 Ok(record)
             },
         )?;
@@ -364,28 +368,28 @@ impl Engine {
             || record.created_from.clone(),
             |(_, snapshot)| snapshot.inputs.template.clone(),
         );
-        let policy = active.map(|(v, _)| v);
         let pending = self.state.pending_policy(&record.name)?.map(|(p, _)| p);
         let compiled = self.active_compiled(&record);
-        let active = compiled.as_ref().ok().map(PathBuf::as_path);
+        let active_compiled = compiled.as_ref().ok().map(PathBuf::as_path);
+        let active_snapshot = active.as_ref().map(|(_, s)| s);
         let open = self.state.sessions(&record.name, true)?;
         let look = self.look_open(&record.name, &open)?;
-        let sessions = open
-            .into_iter()
-            .map(|session| {
-                let members = look
-                    .members(&session)
-                    .into_iter()
-                    .map(|found| found.member)
-                    .collect();
-                let needs_restart = needs_restart(&session, active);
-                SessionView {
-                    session,
-                    members,
-                    needs_restart,
-                }
-            })
-            .collect();
+        let mut sessions = Vec::with_capacity(open.len());
+        for session in open {
+            let members = look
+                .members(&session)
+                .into_iter()
+                .map(|found| found.member)
+                .collect();
+            let needs_restart =
+                self.session_needs_restart(&session, active_compiled, active_snapshot)?;
+            sessions.push(SessionView {
+                session,
+                members,
+                needs_restart,
+            });
+        }
+        let policy = active.map(|(v, _)| v);
         let pause = self.read_sandbox_pause(&record);
         Ok(SandboxView {
             record,
@@ -396,6 +400,41 @@ impl Engine {
             sessions,
             pause,
         })
+    }
+
+    /// Whether `session` needs a restart to run under the active policy: its
+    /// compiled policy file differs from `active_compiled`, or its `[resources]`
+    /// differ from `active_snapshot`'s (ADR 0019). The proxy has no compiled
+    /// file and applies network rules live, so it never does.
+    pub(super) fn session_needs_restart(
+        &self,
+        session: &SessionRecord,
+        active_compiled: Option<&Path>,
+        active_snapshot: Option<&PolicySnapshot>,
+    ) -> Result<bool> {
+        if session.compiled.is_none() {
+            return Ok(false);
+        }
+        if needs_restart(session, active_compiled, None, None) {
+            return Ok(true);
+        }
+        let Some(active) = active_snapshot else {
+            return Ok(false);
+        };
+        if session.snapshot == active.id {
+            return Ok(false);
+        }
+        let session_resources = self
+            .state
+            .policy_version(&session.sandbox, session.version)?
+            .filter(|(_, s)| s.id == session.snapshot)
+            .map(|(_, s)| s.policy.resources);
+        Ok(needs_restart(
+            session,
+            active_compiled,
+            session_resources.as_ref(),
+            Some(&active.policy.resources),
+        ))
     }
 
     /// Stops every session of the sandbox. Members that survive are
@@ -580,6 +619,7 @@ impl Engine {
                 let mut report = StopReport {
                     services: services.clone(),
                     stopped: Vec::new(),
+                    stopped_interactive: Vec::new(),
                     gone: Vec::new(),
                     survivors: Vec::new(),
                 };
@@ -596,7 +636,12 @@ impl Engine {
                         Ok(Stopped::Gone) if !ran.contains(&session.id) => {
                             report.gone.push(session.id)
                         }
-                        Ok(Stopped::Gone | Stopped::Clean) => report.stopped.push(session.id),
+                        Ok(Stopped::Gone | Stopped::Clean) => {
+                            report.stopped.push(session.id);
+                            if session.kind == SessionKind::Interactive {
+                                report.stopped_interactive.push(session.id);
+                            }
+                        }
                         Ok(Stopped::Survivors(left)) => report.survivors.push((session.id, left)),
                         // Without a listing, nothing shows the members are
                         // gone: this session and those after it stay open.
@@ -880,6 +925,7 @@ impl Engine {
             return Ok(StopReport {
                 services,
                 stopped: Vec::new(),
+                stopped_interactive: Vec::new(),
                 gone: Vec::new(),
                 survivors: Vec::new(),
             });
@@ -915,6 +961,7 @@ impl Engine {
                 let mut report = StopReport {
                     services: services.clone(),
                     stopped: Vec::new(),
+                    stopped_interactive: Vec::new(),
                     gone: Vec::new(),
                     survivors: Vec::new(),
                 };
@@ -925,7 +972,12 @@ impl Engine {
                         Ok(Stopped::Gone) if !ran.contains(&session.id) => {
                             report.gone.push(session.id)
                         }
-                        Ok(Stopped::Gone | Stopped::Clean) => report.stopped.push(session.id),
+                        Ok(Stopped::Gone | Stopped::Clean) => {
+                            report.stopped.push(session.id);
+                            if session.kind == SessionKind::Interactive {
+                                report.stopped_interactive.push(session.id);
+                            }
+                        }
                         Ok(Stopped::Survivors(left)) => report.survivors.push((session.id, left)),
                         Err(e) => {
                             cannot_look = Some(e);
@@ -1219,11 +1271,24 @@ pub(super) fn compile_refused(compiled: &Result<PathBuf>) -> Option<String> {
 }
 
 /// Whether a running session needs a restart to run under the active
-/// policy: it started under another compiled file. The proxy has none and
-/// applies network rules live, so it never does.
-pub(super) fn needs_restart(session: &SessionRecord, active: Option<&Path>) -> bool {
-    match (&session.compiled, active) {
-        (Some(at_launch), Some(active)) => Path::new(at_launch) != active,
+/// policy: it started under another compiled file, or under different
+/// resource limits (`[resources]` is applied at launch and not encoded in
+/// the compiled policy file; ADR 0019). The proxy has none and applies
+/// network rules live, so it never does.
+pub(super) fn needs_restart(
+    session: &SessionRecord,
+    active_compiled: Option<&Path>,
+    session_resources: Option<&Resources>,
+    active_resources: Option<&Resources>,
+) -> bool {
+    let Some(at_launch) = &session.compiled else {
+        return false;
+    };
+    if active_compiled.is_some_and(|active| Path::new(at_launch) != active) {
+        return true;
+    }
+    match (session_resources, active_resources) {
+        (Some(at_launch), Some(active)) => at_launch != active,
         _ => false,
     }
 }

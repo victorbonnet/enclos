@@ -344,3 +344,319 @@ fn doctor_lists_each_field_not_enforced_with_its_acceptance() {
     assert!(matches!(&kept.accepted, Accepted::Kept(a) if a.value == "1G"));
     assert!(!problems);
 }
+
+/// A fake backend that always reports `resources.memory = 1G` as not enforced
+/// on this host (even for a template whose own policy sets no memory), so
+/// `sandbox create`'s acceptance check and recording can be exercised directly.
+struct CreateMemoryGapBackend(FakeBackend);
+
+impl crate::backend::Backend for CreateMemoryGapBackend {
+    fn kind(&self) -> BackendKind {
+        self.0.kind()
+    }
+
+    fn probe(&self) -> crate::backend::Probe {
+        self.0.probe()
+    }
+
+    fn try_run(&self) -> crate::backend::Probe {
+        self.0.try_run()
+    }
+
+    fn not_enforced_here(
+        &self,
+        _policy: &crate::model::policy::Policy,
+    ) -> Vec<crate::model::unenforced::NotEnforcedHere> {
+        vec![crate::model::unenforced::NotEnforcedHere {
+            field: UnenforcedField::Memory,
+            value: "1G".to_owned(),
+            why: NO_CONTROLLER.to_owned(),
+        }]
+    }
+
+    fn own_places(&self) -> crate::policy::own_places::OwnPlaces {
+        self.0.own_places()
+    }
+
+    fn capabilities(&self) -> crate::backend::Capabilities {
+        self.0.capabilities()
+    }
+
+    fn compile(
+        &self,
+        policy: &crate::model::policy::Policy,
+        ctx: &crate::backend::SandboxContext,
+    ) -> std::result::Result<crate::backend::Compiled, crate::backend::CompileError> {
+        self.0.compile(policy, ctx)
+    }
+
+    fn wrap(
+        &self,
+        compiled: &std::path::Path,
+        ctx: &crate::backend::SandboxContext,
+        launch: &crate::backend::Launch,
+    ) -> std::result::Result<std::process::Command, crate::backend::WrapError> {
+        self.0.wrap(compiled, ctx, launch)
+    }
+
+    fn own_probes(
+        &self,
+        compiled: Option<&str>,
+    ) -> std::result::Result<Box<dyn crate::probes::OwnProbes>, String> {
+        self.0.own_probes(compiled)
+    }
+}
+
+/// `sandbox create` refuses a policy with an unenforced host-dependent field
+/// when `--accept-unenforced memory` is absent, and records + audits the
+/// acceptance when passed (ADR 0038).
+#[test]
+fn sandbox_create_refuses_unenforced_memory_without_flag_and_records_acceptance_with_it() {
+    let (_dir, engine) = engine_with(vec![Box::new(CreateMemoryGapBackend(not_held()))]);
+    done(engine.init(&alice(), Confirm::Yes).unwrap());
+    let name: SandboxName = "home".parse().unwrap();
+    let make_spec = || crate::engine::SandboxSpec {
+        name: name.clone(),
+        backend: BackendKind::Bubblewrap,
+        template: "assistant".parse().unwrap(),
+    };
+
+    // Dry-run and real create both refuse without `--accept-unenforced memory`.
+    for confirm in [Confirm::DryRun, Confirm::Yes] {
+        let err = engine
+            .create_sandbox(&alice(), make_spec(), confirm)
+            .unwrap_err();
+        assert_eq!(err.exit_code(), 2, "{err}");
+        let said = err.to_string();
+        assert!(said.contains("resources.memory = 1G"), "{said}");
+        assert!(said.contains(NO_CONTROLLER), "{said}");
+        assert!(said.contains("--accept-unenforced memory"), "{said}");
+    }
+    assert!(engine.state.get(&name).unwrap().is_none());
+    assert!(!engine.layout.sandbox_dir(name.as_str()).exists());
+    assert!(entries(&engine, "accept-unenforced").is_empty());
+
+    // With `--accept-unenforced memory`, dry-run plans and create records + audits it.
+    let engine = accepting(engine);
+    assert!(matches!(
+        engine
+            .create_sandbox(&alice(), make_spec(), Confirm::DryRun)
+            .unwrap(),
+        Planned::DryRun(_)
+    ));
+    done(
+        engine
+            .create_sandbox(&alice(), make_spec(), Confirm::Yes)
+            .unwrap(),
+    );
+    let kept = engine.state.acceptances(&name).unwrap();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(
+        (kept[0].field, kept[0].value.as_str(), kept[0].why.as_str()),
+        (UnenforcedField::Memory, "1G", NO_CONTROLLER)
+    );
+    let accepted = entries(&engine, "accept-unenforced");
+    assert_eq!(accepted.len(), 1);
+    assert_eq!(accepted[0].intent.target.as_deref(), Some("home"));
+    let message = &accepted[0].finished.as_ref().unwrap().outcome.message;
+    for part in [
+        "resources.memory = 1G",
+        "sandbox home",
+        "policy v1",
+        NO_CONTROLLER,
+    ] {
+        assert!(message.contains(part), "{part}: {message}");
+    }
+    assert!(engine.verify_audit().unwrap().broken.is_none());
+}
+
+/// `sandbox restart` refuses before stopping when `memory` is unenforced and
+/// unaccepted, and with `--accept-unenforced memory` stops, starts, records and
+/// audits the acceptance (ADR 0038).
+#[test]
+fn sandbox_restart_refuses_unenforced_memory_before_stopping_and_accepts_with_flag() {
+    let (_dir, mut engine, _fake, name) = sandbox_with_services_on(held(), None);
+    edit_memory(&engine, &name, "1G").unwrap();
+    engine.start_sandbox(&alice(), &name).unwrap();
+
+    // Host loses the memory controller; restart check refuses without the flag.
+    engine.backends = vec![Box::new(not_held())];
+    let err = engine.check_start_limits(&name).unwrap_err();
+    assert_eq!(err.exit_code(), 2, "{err}");
+    let said = err.to_string();
+    assert!(said.contains("resources.memory = 1G"), "{said}");
+    assert!(said.contains(NO_CONTROLLER), "{said}");
+    assert!(said.contains("--accept-unenforced memory"), "{said}");
+    assert!(engine.state.acceptances(&name).unwrap().is_empty());
+
+    // With `--accept-unenforced memory`, check passes, stop + start succeeds,
+    // acceptance is recorded and audited, and the start announces it.
+    let engine = accepting(engine);
+    engine.check_start_limits(&name).unwrap();
+    done(engine.stop_sandbox(&alice(), &name, Confirm::Yes).unwrap());
+    let (started, said) = crate::notes::heard(|| engine.start_sandbox(&alice(), &name));
+    let started = started.unwrap();
+    assert_eq!(
+        said,
+        [format!(
+            "sandbox home: resources.memory = 1G is not applied: {NO_CONTROLLER} (enclos doctor)"
+        )]
+    );
+    assert_eq!(started.not_enforced.len(), 1);
+    let kept = engine.state.acceptances(&name).unwrap();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(
+        (kept[0].field, kept[0].value.as_str()),
+        (UnenforcedField::Memory, "1G")
+    );
+    assert_eq!(entries(&engine, "accept-unenforced").len(), 1);
+    let start_entry = entries(&engine, "sandbox start").pop().unwrap();
+    assert!(
+        start_entry
+            .finished
+            .unwrap()
+            .outcome
+            .message
+            .ends_with("; not enforced on this host: resources.memory (accepted)")
+    );
+
+    // Subsequent restart without the flag succeeds using the kept acceptance
+    // and adds no duplicate `accept-unenforced` audit entry.
+    let engine = engine.accepting_unenforced(Vec::new());
+    engine.check_start_limits(&name).unwrap();
+    done(engine.stop_sandbox(&alice(), &name, Confirm::Yes).unwrap());
+    engine.start_sandbox(&alice(), &name).unwrap();
+    assert_eq!(entries(&engine, "accept-unenforced").len(), 1);
+    assert!(engine.verify_audit().unwrap().broken.is_none());
+}
+
+/// `policy apply` refuses a pending policy with an unenforced memory limit when
+/// `--accept-unenforced memory` is absent, and records + audits the acceptance
+/// when passed — even when the sandbox has no background services to restart
+/// (ADR 0038).
+#[test]
+fn policy_apply_refuses_unenforced_memory_without_flag_and_records_acceptance_with_it() {
+    let (_dir, mut engine, name) = bubblewrap_sandbox(held());
+    let sleeping = super::sandbox::Sleeping::new();
+    let mut session = super::sandbox::session_of(&engine, &name, sleeping.process());
+    session.compiled = Some(
+        engine
+            .active_compiled(&engine.record(&name).unwrap())
+            .unwrap()
+            .display()
+            .to_string(),
+    );
+    let session_id = super::sandbox::put(&engine, &session);
+
+    // Saved as pending while the host still held memory: no acceptance needed.
+    edit_memory(&engine, &name, "1G").unwrap();
+    assert!(engine.policy(&name).unwrap().pending.is_some());
+    assert!(engine.state.acceptances(&name).unwrap().is_empty());
+
+    // Host loses the memory controller before `policy apply`.
+    engine.backends = vec![Box::new(not_held())];
+    for confirm in [Confirm::DryRun, Confirm::Yes] {
+        let err = engine.policy_apply(&alice(), &name, confirm).unwrap_err();
+        assert_eq!(err.exit_code(), 2, "{err}");
+        let said = err.to_string();
+        assert!(said.contains("resources.memory = 1G"), "{said}");
+        assert!(said.contains(NO_CONTROLLER), "{said}");
+        assert!(
+            said.contains("`enclos policy apply home --accept-unenforced memory`"),
+            "{said}"
+        );
+    }
+    // Nothing was stopped and the pending policy stays pending.
+    assert_eq!(
+        engine
+            .state
+            .sessions(&name, true)
+            .unwrap()
+            .iter()
+            .map(|s| s.id)
+            .collect::<Vec<_>>(),
+        [session_id]
+    );
+    assert!(engine.policy(&name).unwrap().pending.is_some());
+
+    // With `--accept-unenforced memory`, `policy apply` succeeds, applies v2,
+    // and records + audits the acceptance even with no services installed.
+    let engine = accepting(engine);
+    assert!(matches!(
+        engine
+            .policy_apply(&alice(), &name, Confirm::DryRun)
+            .unwrap(),
+        Planned::DryRun(_)
+    ));
+    let restarted = done(engine.policy_apply(&alice(), &name, Confirm::Yes).unwrap());
+    assert_eq!(restarted.version.version, 2);
+    assert!(restarted.started.labels.is_empty());
+    assert!(engine.policy(&name).unwrap().pending.is_none());
+    let kept = engine.state.acceptances(&name).unwrap();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(
+        (kept[0].field, kept[0].value.as_str(), kept[0].why.as_str()),
+        (UnenforcedField::Memory, "1G", NO_CONTROLLER)
+    );
+    let accepted = entries(&engine, "accept-unenforced");
+    assert_eq!(accepted.len(), 1);
+    assert_eq!(accepted[0].intent.target.as_deref(), Some("home"));
+    let message = &accepted[0].finished.as_ref().unwrap().outcome.message;
+    for part in [
+        "resources.memory = 1G",
+        "sandbox home",
+        "policy v2",
+        NO_CONTROLLER,
+    ] {
+        assert!(message.contains(part), "{part}: {message}");
+    }
+    assert!(engine.verify_audit().unwrap().broken.is_none());
+}
+
+/// When `policy apply --accept-unenforced memory` also restarts installed
+/// services, the acceptance is audited once (not duplicated by `start_sandbox`)
+/// and the restarted services still announce the unenforced limit (ADR 0038).
+#[test]
+fn policy_apply_with_services_records_acceptance_once_and_announces_not_applied() {
+    let (_dir, mut engine, _fake, name) = sandbox_with_services_on(held(), None);
+    engine.start_sandbox(&alice(), &name).unwrap();
+    let sleeping = super::sandbox::Sleeping::new();
+    let mut session = super::sandbox::session_of(&engine, &name, sleeping.process());
+    session.compiled = Some(
+        engine
+            .active_compiled(&engine.record(&name).unwrap())
+            .unwrap()
+            .display()
+            .to_string(),
+    );
+    super::sandbox::put(&engine, &session);
+
+    edit_memory(&engine, &name, "1G").unwrap();
+    assert!(engine.policy(&name).unwrap().pending.is_some());
+
+    engine.backends = vec![Box::new(not_held())];
+    let engine = accepting(engine);
+    let (planned, said) =
+        crate::notes::heard(|| engine.policy_apply(&alice(), &name, Confirm::Yes));
+    let restarted = done(planned.unwrap());
+    assert_eq!(restarted.version.version, 2);
+    assert!(!restarted.started.labels.is_empty());
+    assert_eq!(
+        said,
+        [format!(
+            "sandbox home: resources.memory = 1G is not applied: {NO_CONTROLLER} (enclos doctor)"
+        )]
+    );
+    assert_eq!(engine.state.acceptances(&name).unwrap().len(), 1);
+    assert_eq!(entries(&engine, "accept-unenforced").len(), 1);
+    let start_entry = entries(&engine, "sandbox start").pop().unwrap();
+    assert!(
+        start_entry
+            .finished
+            .unwrap()
+            .outcome
+            .message
+            .ends_with("; not enforced on this host: resources.memory (accepted)")
+    );
+    assert!(engine.verify_audit().unwrap().broken.is_none());
+}

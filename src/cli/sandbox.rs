@@ -39,11 +39,16 @@ enum SandboxVerb {
         /// The policy it starts from, required so the widest is never
         /// picked by leaving it out: minimal (only what is listed; from
         /// `runtime install` on, the runtime's hosts), assistant (the
-        /// public web) or autonomous (Seatbelt only, proposed: writes
+        /// public web) or autonomous (Seatbelt only: writes
         /// everywhere but keys, enclos's files and program and the shell's
         /// startup files, any port; higher risk) (design §7, ADR 0058).
         #[arg(long)]
         template: TemplateName,
+        /// Run with this field not applied where this host does not enforce
+        /// it, such as `memory` without the memory controller; recorded in
+        /// the audit log, and kept until the field's value changes.
+        #[arg(long, value_name = "FIELD")]
+        accept_unenforced: Vec<UnenforcedField>,
     },
     /// List sandboxes.
     List,
@@ -68,6 +73,11 @@ enum SandboxVerb {
     Restart {
         #[arg(required = true)]
         names: Vec<SandboxName>,
+        /// Run with this field not applied where this host does not enforce
+        /// it, such as `memory` without the memory controller; recorded in
+        /// the audit log, and kept until the field's value changes.
+        #[arg(long, value_name = "FIELD")]
+        accept_unenforced: Vec<UnenforcedField>,
     },
     /// Pause runtime services so agents stop running, keeping sandboxes and open sessions in place.
     Pause {
@@ -101,7 +111,13 @@ enum SandboxVerb {
 /// The fields `args` accepts running not enforced (ADR 0038).
 pub fn accepted_unenforced(args: &SandboxArgs) -> Vec<UnenforcedField> {
     match &args.verb {
-        SandboxVerb::Start {
+        SandboxVerb::Create {
+            accept_unenforced, ..
+        }
+        | SandboxVerb::Start {
+            accept_unenforced, ..
+        }
+        | SandboxVerb::Restart {
             accept_unenforced, ..
         } => accept_unenforced.clone(),
         _ => Vec::new(),
@@ -114,6 +130,7 @@ pub fn run(engine: &Engine, by: &Actor, confirm: Confirm, args: SandboxArgs) -> 
             name,
             backend,
             template,
+            ..
         } => {
             let backend = match backend {
                 Some(kind) => kind,
@@ -249,7 +266,7 @@ pub fn run(engine: &Engine, by: &Actor, confirm: Confirm, args: SandboxArgs) -> 
                 |name| stop(engine, by, name, confirm),
             );
         }
-        SandboxVerb::Restart { names } => {
+        SandboxVerb::Restart { names, .. } => {
             return each(
                 &names,
                 |n| engine.require_sandbox(n),
@@ -545,10 +562,7 @@ fn print_show(v: &SandboxView, host_pause: &HostPauseRead) {
                 s.id, r.proxy_port
             );
         } else {
-            let restart = match view.needs_restart {
-                true => "  (restart to apply the active policy's file and program rules)",
-                false => "",
-            };
+            let restart = session_restart_notice(view.needs_restart);
             println!(
                 "  session {} {}: network v{active} (live)  files, programs, resources v{} (at launch){restart}",
                 s.id,
@@ -677,9 +691,17 @@ fn restart(
                     .start_sandbox(by, name)
                     .and_then(|started| print_started(engine, name, &started));
                 match started {
-                    Ok((code, mut started)) => {
-                        started["stop"] = stopped;
-                        Ok((code, started))
+                    Ok((code, started)) => {
+                        let mut out = std::io::stdout().lock();
+                        Ok(finish_restart_with(
+                            name,
+                            &report,
+                            code,
+                            stopped,
+                            started,
+                            output::json(),
+                            &mut out,
+                        ))
                     }
                     // Stopped, then not started: in JSON, both are said.
                     Err(e) if output::json() => Ok(output::with_failure(
@@ -692,6 +714,38 @@ fn restart(
             (code, stopped) => Ok((code, not_restarted(name, code, stopped))),
         },
     }
+}
+
+/// The notice `enclos sandbox show` prints beside a session whose launch-time
+/// rules differ from the active policy's (ADR 0019).
+fn session_restart_notice(needs_restart: bool) -> &'static str {
+    match needs_restart {
+        true => "  (restart to apply the active policy's file, program or resource rules)",
+        false => "",
+    }
+}
+
+/// The reconnect instruction printed by `enclos sandbox restart` when it ended
+/// one or more interactive sessions, matching `enclos policy apply` (ADR 0019).
+fn reconnect_hint(name: &SandboxName, report: &StopReport) -> Option<String> {
+    (!report.stopped_interactive.is_empty())
+        .then(|| format!("To use it in a terminal again: `enclos connect {name}`."))
+}
+
+fn finish_restart_with(
+    name: &SandboxName,
+    report: &StopReport,
+    code: u8,
+    stopped: Value,
+    mut started: Value,
+    json_mode: bool,
+    out: &mut impl std::io::Write,
+) -> (u8, Value) {
+    if !json_mode && let Some(hint) = reconnect_hint(name, report) {
+        let _ = writeln!(out, "{hint}");
+    }
+    started["stop"] = stopped;
+    (code, started)
 }
 
 /// A restart whose stop failed, shaped as one whose start failed: the stop
@@ -1230,6 +1284,7 @@ mod tests {
         let report = StopReport {
             services: Vec::new(),
             stopped: vec![SessionId(3)],
+            stopped_interactive: Vec::new(),
             gone: Vec::new(),
             survivors: vec![(
                 SessionId(3),
@@ -1279,6 +1334,7 @@ mod tests {
         let one = StopReport {
             services: vec![label("enclos.home.proxy")],
             stopped: vec![SessionId(3)],
+            stopped_interactive: Vec::new(),
             gone: vec![SessionId(4)],
             survivors: Vec::new(),
         };
@@ -1291,6 +1347,7 @@ mod tests {
         let none = StopReport {
             services: Vec::new(),
             stopped: Vec::new(),
+            stopped_interactive: Vec::new(),
             gone: Vec::new(),
             survivors: Vec::new(),
         };
@@ -1301,6 +1358,7 @@ mod tests {
         let two = StopReport {
             services: vec![label("enclos.home.proxy"), label("enclos.home.gateway")],
             stopped: vec![SessionId(3), SessionId(5)],
+            stopped_interactive: Vec::new(),
             gone: Vec::new(),
             survivors: Vec::new(),
         };
@@ -1548,5 +1606,163 @@ mod tests {
             doc["error"]["message"],
             "the services were resumed but the pause record could not be cleaned up: state lock busy"
         );
+    }
+
+    #[test]
+    fn show_restart_notice_mentions_file_program_and_resource_rules() {
+        assert_eq!(session_restart_notice(false), "");
+        let notice = session_restart_notice(true);
+        assert!(
+            notice.contains("file, program or resource rules"),
+            "{notice:?}"
+        );
+    }
+
+    #[test]
+    fn restart_prints_reconnect_hint_only_when_interactive_session_ended() {
+        use enclos::model::session::SessionId;
+
+        let name: SandboxName = "home".parse().unwrap();
+
+        // No sessions stopped -> no reconnect hint.
+        let empty = StopReport {
+            services: Vec::new(),
+            stopped: Vec::new(),
+            stopped_interactive: Vec::new(),
+            gone: Vec::new(),
+            survivors: Vec::new(),
+        };
+        let mut out = Vec::new();
+        finish_restart_with(
+            &name,
+            &empty,
+            exit::OK,
+            json!({}),
+            json!({}),
+            false,
+            &mut out,
+        );
+        assert!(out.is_empty(), "{:?}", String::from_utf8_lossy(&out));
+
+        // Only non-interactive sessions stopped (e.g. proxy/service) -> no hint.
+        let non_interactive = StopReport {
+            services: Vec::new(),
+            stopped: vec![SessionId(1), SessionId(2)],
+            stopped_interactive: Vec::new(),
+            gone: vec![SessionId(3)],
+            survivors: Vec::new(),
+        };
+        let mut out = Vec::new();
+        finish_restart_with(
+            &name,
+            &non_interactive,
+            exit::OK,
+            json!({}),
+            json!({}),
+            false,
+            &mut out,
+        );
+        assert!(out.is_empty(), "{:?}", String::from_utf8_lossy(&out));
+
+        // Interactive session stopped in text mode -> prints reconnect hint.
+        let with_interactive = StopReport {
+            services: Vec::new(),
+            stopped: vec![SessionId(1), SessionId(4)],
+            stopped_interactive: vec![SessionId(4)],
+            gone: Vec::new(),
+            survivors: Vec::new(),
+        };
+        let mut out = Vec::new();
+        finish_restart_with(
+            &name,
+            &with_interactive,
+            exit::OK,
+            json!({"stopped": true}),
+            json!({"sandbox": "home"}),
+            false,
+            &mut out,
+        );
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "To use it in a terminal again: `enclos connect home`.\n"
+        );
+
+        // JSON mode -> never prints text to stdout, preserves `stop` field.
+        let mut out = Vec::new();
+        let (code, doc) = finish_restart_with(
+            &name,
+            &with_interactive,
+            exit::OK,
+            json!({"stopped": true}),
+            json!({"sandbox": "home"}),
+            true,
+            &mut out,
+        );
+        assert_eq!(code, exit::OK);
+        assert!(out.is_empty());
+        assert_eq!(doc["stop"]["stopped"], true);
+    }
+
+    #[test]
+    fn create_and_restart_accept_unenforced_memory_and_help_drops_proposed_autonomous() {
+        use clap::{CommandFactory, Parser};
+
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: SandboxArgs,
+        }
+
+        let created = Wrapper::try_parse_from([
+            "sandbox",
+            "create",
+            "home",
+            "--template",
+            "assistant",
+            "--accept-unenforced",
+            "memory",
+        ])
+        .unwrap();
+        assert_eq!(
+            accepted_unenforced(&created.args),
+            vec![UnenforcedField::Memory]
+        );
+
+        let restarted = Wrapper::try_parse_from([
+            "sandbox",
+            "restart",
+            "home",
+            "--accept-unenforced",
+            "memory",
+        ])
+        .unwrap();
+        assert_eq!(
+            accepted_unenforced(&restarted.args),
+            vec![UnenforcedField::Memory]
+        );
+
+        // `--accept-unenforced exec` stays rejected while `[exec]` is deferred.
+        for bad in [
+            vec![
+                "sandbox",
+                "create",
+                "home",
+                "--template",
+                "assistant",
+                "--accept-unenforced",
+                "exec",
+            ],
+            vec!["sandbox", "restart", "home", "--accept-unenforced", "exec"],
+        ] {
+            let err = Wrapper::try_parse_from(bad.clone()).err().unwrap();
+            assert_eq!(err.exit_code(), 2, "{bad:?}");
+        }
+
+        // `sandbox create --help` no longer labels `autonomous` as `proposed` (ADR 0058).
+        let mut cmd = Wrapper::command();
+        let create = cmd.find_subcommand_mut("create").unwrap();
+        let help = create.render_long_help().to_string();
+        assert!(help.contains("autonomous (Seatbelt only:"), "{help}");
+        assert!(!help.contains("proposed"), "{help}");
     }
 }
