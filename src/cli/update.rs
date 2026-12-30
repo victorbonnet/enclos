@@ -35,8 +35,10 @@ pub struct UpdateArgs {
     /// The archive's GitHub build provenance: its Sigstore bundle.
     #[arg(long, value_name = "PATH", required_unless_present_any = ["recover", "paired_operation"])]
     provenance: Option<PathBuf>,
-    /// The update track this host follows. Given here, as no selection is
-    /// stored yet; an offer on another track is refused.
+    /// The track for this manual update only: an offer on another track is
+    /// refused. The host's stored selection is neither read nor changed. A
+    /// paired update uses the stored selection instead, and its worker holds
+    /// the cooperative selection lock while it runs the update.
     #[arg(long, value_enum, required_unless_present_any = ["recover", "paired_operation"])]
     track: Option<TrackArg>,
     /// The offer is the release with this exact tag, such as v0.7.0.
@@ -168,8 +170,9 @@ impl Told {
     /// earlier one installed nothing, and a restore whose services were not
     /// shown to serve is not known to have brought the host back.
     fn of(outcome: &Outcome, recover: bool) -> Told {
-        const AGAIN: &str =
-            "Run `enclos update --recover` once what stopped it is mended: it goes on from there";
+        const AGAIN: &str = "Run `enclos --yes update --recover` once what stopped it is mended: it goes on from there";
+        // Which copy, and how it is run, is the procedure's to say.
+        const FROM_A_COPY: &str = "If the installed enclos does not start, recovery needs a copy of the previous executable and `--installed <path>`: follow the `Recovery procedure` in `docs/design.md` in the enclos repository";
         let told = |word, said: String, ok: bool| Told {
             word,
             said,
@@ -273,7 +276,7 @@ impl Told {
                 told(
                     "unfinished",
                     format!(
-                        "{first}the host was not confirmed as updated or restored: {why}. Services may be stopped. {AGAIN}"
+                        "{first}the host was not confirmed as updated or restored: {why}. Services may be stopped. {AGAIN}. {FROM_A_COPY}"
                     ),
                     false,
                 )
@@ -409,6 +412,22 @@ mod tests {
     }
 
     #[test]
+    fn the_track_help_tells_manual_and_paired_updates_apart() {
+        let mut cli = Cli::command();
+        let command = cli.find_subcommand_mut("update").expect("exists");
+        let help = command.render_long_help().to_string();
+        let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        for part in [
+            "for this manual update only",
+            "an offer on another track is refused",
+            "stored selection is neither read nor changed",
+            "its worker holds the cooperative selection lock while it runs the update",
+        ] {
+            assert!(help.contains(part), "{part}: {help}");
+        }
+    }
+
+    #[test]
     fn an_update_names_its_files_track_and_one_offer_and_a_recovery_none() {
         for wrong in [
             &["--track", "dev", "--dev"][..],
@@ -530,6 +549,13 @@ mod tests {
             if word == "unfinished" {
                 assert!(told.said.contains("broke") && told.said.contains("disk"));
                 assert!(told.said.contains("--recover"), "{}", told.said);
+                for part in [
+                    "If the installed enclos does not start",
+                    "a copy of the previous executable and `--installed <path>`",
+                    "the `Recovery procedure` in `docs/design.md` in the enclos repository",
+                ] {
+                    assert!(told.said.contains(part), "{part}: {}", told.said);
+                }
             }
             assert_eq!(
                 told.said.contains("not confirmed to serve"),
