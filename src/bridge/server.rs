@@ -11252,6 +11252,52 @@ printf '%s\n' '{"sandbox":"lab","runtime":"hermes","installed":true,"login":"enc
     }
 
     #[test]
+    fn a_verified_preview_request_over_its_size_is_refused_by_its_id() {
+        let folder = tempfile::tempdir().unwrap();
+        let bridge = bridge(folder.path());
+        let phone = paired(&bridge, "n-pixel");
+        Store::open(&bridge.store)
+            .unwrap()
+            .set_host(PERSON)
+            .unwrap();
+        let (mut device, first) = connect(&bridge, &phone);
+        assert!(matches!(first, Some(ToDevice::Authenticated { .. })));
+        let filled = |id: &str, size: usize| {
+            let request = format!(
+                r#"{{"v":1,"id":"{id}","type":"host.update.verified_preview","target":"dev"}}"#
+            );
+            request.clone() + &" ".repeat(size - request.len())
+        };
+        // Read, then refused for the capability this device did not name
+        device.send_raw(filled("size-1", 4096).as_bytes());
+        assert_eq!(
+            error_of(device.receive()),
+            (ErrorCode::Unsupported, Some("size-1".to_owned()))
+        );
+        device.send_raw(filled("size-2", 4097).as_bytes());
+        let Some(ToDevice::Error(error)) = device.receive() else {
+            panic!("not an error");
+        };
+        assert_eq!(
+            serde_json::to_value(&error).unwrap(),
+            serde_json::json!({
+                "of": "size-2",
+                "code": "bad_message",
+                "message": "bad message: host update message exceeds 4096 bytes",
+            })
+        );
+        // An id that is not one a message can have is not given back
+        device.send_raw(filled(&"x".repeat(129), 4097).as_bytes());
+        assert_eq!(error_of(device.receive()), (ErrorCode::BadMessage, None));
+        // The connection goes on
+        device.send_raw(filled("size-3", 4096).as_bytes());
+        assert_eq!(
+            error_of(device.receive()),
+            (ErrorCode::Unsupported, Some("size-3".to_owned()))
+        );
+    }
+
+    #[test]
     fn a_first_message_the_bridge_cannot_use_is_answered_and_refused() {
         let folder = tempfile::tempdir().unwrap();
         let bridge = bridge(folder.path());

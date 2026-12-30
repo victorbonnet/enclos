@@ -265,31 +265,47 @@ fn is_release_tag(tag: &str) -> bool {
 
 /// Reads a request again from its own bytes, once the shared decoder said
 /// what it is: that one collapses a field given twice.
+///
+/// One over [`MAX_REQUEST_BYTES`] is refused by its id, so that the device
+/// can tell which request it was.
 pub(crate) fn recheck_request(bytes: &[u8]) -> Result<(), DecodeError> {
-    recheck::<crate::device::FromDevice>(bytes, MAX_REQUEST_BYTES)
+    if bytes.len() > MAX_REQUEST_BYTES {
+        return Err(too_big(readable_id(bytes), MAX_REQUEST_BYTES));
+    }
+    recheck::<crate::device::FromDevice>(bytes)
 }
 
 /// The same for an answer.
 pub(crate) fn recheck_answer(bytes: &[u8]) -> Result<(), DecodeError> {
-    recheck::<crate::device::ToDevice>(bytes, MAX_DEVICE_MESSAGE)
+    if bytes.len() > MAX_DEVICE_MESSAGE {
+        return Err(too_big(None, MAX_DEVICE_MESSAGE));
+    }
+    recheck::<crate::device::ToDevice>(bytes)
 }
 
-fn recheck<B: DeserializeOwned>(bytes: &[u8], limit: usize) -> Result<(), DecodeError> {
-    if bytes.len() > limit {
-        return Err(DecodeError::Bad {
-            id: None,
-            reason: format!("host update message exceeds {limit} bytes"),
-        });
-    }
+fn recheck<B: DeserializeOwned>(bytes: &[u8]) -> Result<(), DecodeError> {
     match serde_json::from_slice::<Envelope<B>>(bytes) {
         Ok(_) => Ok(()),
         Err(error) => Err(DecodeError::Bad {
-            id: serde_json::from_slice::<serde_json::Value>(bytes)
-                .ok()
-                .and_then(|value| Some(value.get("id")?.as_str()?.to_owned())),
+            id: readable_id(bytes),
             reason: error.to_string(),
         }),
     }
+}
+
+fn too_big(id: Option<String>, limit: usize) -> DecodeError {
+    DecodeError::Bad {
+        id,
+        reason: format!("host update message exceeds {limit} bytes"),
+    }
+}
+
+/// The id as the shared decoder reads it. That one has read these same bytes
+/// before a recheck, so they are within its
+/// [`MAX_MESSAGE_BYTES`](crate::envelope::MAX_MESSAGE_BYTES).
+fn readable_id(bytes: &[u8]) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    Some(value.get("id")?.as_str()?.to_owned())
 }
 
 #[cfg(test)]
@@ -370,13 +386,54 @@ mod tests {
                 "{fields}"
             );
         }
-        let request =
-            r#"{"v":1,"id":"r","type":"host.update.verified_preview","target":"dev"}"#.to_owned();
-        let filled = |size: usize| request.clone() + &" ".repeat(size - request.len());
-        assert!(decode_from_device(filled(MAX_REQUEST_BYTES).as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn a_request_over_4096_bytes_is_refused_by_its_id() {
+        let filled = |fields: &str, size: usize| {
+            let request = format!(
+                r#"{{"v":1,{fields}"type":"host.update.verified_preview","target":"dev"}}"#
+            );
+            let request = request.clone() + &" ".repeat(size - request.len());
+            assert_eq!(request.len(), size);
+            decode_from_device(request.as_bytes())
+        };
+        let named = r#""id":"req-1","#;
+        assert_eq!(filled(named, 4096).unwrap().id.as_str(), "req-1");
+        // Up to the most the shared decoder reads.
+        for size in [4097, crate::envelope::MAX_MESSAGE_BYTES] {
+            assert_eq!(
+                filled(named, size),
+                Err(DecodeError::Bad {
+                    id: Some("req-1".to_owned()),
+                    reason: "host update message exceeds 4096 bytes".to_owned(),
+                }),
+                "{size}"
+            );
+        }
+        assert_eq!(
+            filled(named, crate::envelope::MAX_MESSAGE_BYTES + 1),
+            Err(DecodeError::TooBig)
+        );
+        for unreadable in ["", r#""id":null,"#, r#""id":7,"#, r#""id":["req-1"],"#] {
+            assert!(
+                matches!(
+                    filled(unreadable, 4097),
+                    Err(DecodeError::Bad { id: None, .. })
+                ),
+                "{unreadable}"
+            );
+        }
+        let cut = format!(r#"{{"v":1,{named}"type":"host.update.verified_preview""#);
         assert!(matches!(
-            decode_from_device(filled(MAX_REQUEST_BYTES + 1).as_bytes()),
-            Err(DecodeError::Bad { reason, .. }) if reason.contains("4096 bytes")
+            decode_from_device((cut + &" ".repeat(4096)).as_bytes()),
+            Err(DecodeError::NotJson(_))
+        ));
+        // Version 1's refusal stays as it was.
+        let earlier = r#"{"v":1,"id":"req-1","type":"host.update.preview"}"#.to_owned();
+        assert!(matches!(
+            decode_from_device((earlier + &" ".repeat(4096)).as_bytes()),
+            Err(DecodeError::Bad { id: None, .. })
         ));
     }
 
