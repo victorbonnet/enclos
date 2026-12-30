@@ -4043,6 +4043,7 @@ fn connection(
         )
     {
         capabilities.push(enclos_protocol::device::HOST_UPDATE.to_owned());
+        capabilities.push(enclos_protocol::device::HOST_UPDATE_TRACK_PREVIEW.to_owned());
     }
     let held_tasks_sync = is_host && device_capabilities.contains(&Capability::HeldTasksSyncV1);
     if held_tasks_sync {
@@ -4874,6 +4875,13 @@ fn run_session_for_route(
             }
             FromDevice::HostUpdatePreview(_) => {
                 link.send(hub.host_update_preview(store, device, person, message.id))?;
+            }
+            FromDevice::HostUpdateTrackPreview(request) => {
+                link.send(hub.host_update_track_preview(
+                    (store, device, person),
+                    message.id,
+                    request.track,
+                ))?;
             }
             FromDevice::Pause {
                 revision,

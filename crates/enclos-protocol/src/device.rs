@@ -224,6 +224,10 @@ pub enum FromDevice {
     /// (ADR 0093, proposed).
     #[serde(rename = "host.update.preview")]
     HostUpdatePreview(host_update_v1::PreviewRequest),
+    /// Asks the same of the track it names, whichever one the host follows.
+    /// The host's own choice is neither read nor changed.
+    #[serde(rename = "host.update.track_preview")]
+    HostUpdateTrackPreview(host_update_v1::TrackPreviewRequest),
     #[serde(rename = "host.update.confirm")]
     HostUpdateConfirm(host_update_v1::Confirm),
     #[serde(rename = "host.update.status")]
@@ -442,6 +446,9 @@ pub const SANDBOXES: &str = "sandboxes";
 pub const RUNTIME_UPDATE: &str = "runtime.update";
 /// The host supports preview, confirmation and status for enclos itself.
 pub const HOST_UPDATE: &str = "host.update";
+/// The host answers `host.update.track_preview`: a preview of the track the
+/// device names, which nothing can confirm.
+pub const HOST_UPDATE_TRACK_PREVIEW: &str = "host.update.track_preview";
 
 /// Every word a bridge may put in `authenticated`'s `capabilities`: the
 /// host capabilities. docs/protocol.md's table of them is checked against
@@ -468,6 +475,7 @@ pub const HOST_CAPABILITIES: &[&str] = &[
     SANDBOXES,
     RUNTIME_UPDATE,
     HOST_UPDATE,
+    HOST_UPDATE_TRACK_PREVIEW,
     PAUSE,
     PAUSE_SUBSET,
     HELD_TASKS_SYNC_V1,
@@ -521,6 +529,7 @@ pub const FROM_DEVICE_TYPES: &[&str] = &[
     RUNTIME_UPDATE,
     "runtime.update.status",
     "host.update.preview",
+    HOST_UPDATE_TRACK_PREVIEW,
     "host.update.confirm",
     "host.update.status",
     "pause",
@@ -770,7 +779,12 @@ pub enum ToDevice {
     /// would interrupt. Nothing was changed.
     #[serde(rename = "host.update.previewed")]
     HostUpdatePreviewed(host_update_v1::Previewed),
-    /// The host's track has no newer build.
+    /// The same for the track a `host.update.track_preview` named. It cannot
+    /// be confirmed.
+    #[serde(rename = "host.update.track_previewed")]
+    HostUpdateTrackPreviewed(host_update_v1::TrackPreviewed),
+    /// The track asked about, the host's own unless the device named one,
+    /// has no newer build.
     #[serde(rename = "host.update.up_to_date")]
     HostUpdateUpToDate(host_update_v1::UpToDate),
     /// The host showed no preview of an update of itself, and changed
@@ -996,6 +1010,7 @@ pub const TO_DEVICE_TYPES: &[&str] = &[
     "runtime.update.previewed",
     "runtime.update.state",
     "host.update.previewed",
+    "host.update.track_previewed",
     "host.update.up_to_date",
     "host.update.preview_refused",
     "host.update.state",
@@ -1243,6 +1258,15 @@ pub mod host_update_v1 {
     #[serde(deny_unknown_fields)]
     pub struct PreviewRequest {}
 
+    /// The body of `host.update.track_preview`: the track, and nothing else.
+    /// A device names no version, build, digest, source or impact.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct TrackPreviewRequest {
+        #[serde(deserialize_with = "string_enum")]
+        pub track: Track,
+    }
+
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
     pub struct Confirm {
@@ -1282,6 +1306,11 @@ pub mod host_update_v1 {
     pub enum Request {
         #[serde(rename = "host.update.preview")]
         Preview {},
+        #[serde(rename = "host.update.track_preview")]
+        TrackPreview {
+            #[serde(deserialize_with = "string_enum")]
+            track: Track,
+        },
         #[serde(rename = "host.update.confirm")]
         Confirm { preview: Preview },
         #[serde(rename = "host.update.status")]
@@ -1316,6 +1345,25 @@ pub mod host_update_v1 {
         pub interrupts: Interrupts,
     }
 
+    /// The body of `host.update.track_previewed`: the newest build of the
+    /// track the device named, as the host checked it then. It holds no
+    /// [`Preview`], so nothing can confirm it.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct TrackPreviewed {
+        /// The `host.update.track_preview` answered.
+        pub of: MessageId,
+        /// The track asked for, and the one the build was checked against.
+        /// It is not necessarily the one the host follows.
+        #[serde(deserialize_with = "string_enum")]
+        pub track: Track,
+        /// The tag the build is published under.
+        pub tag: String,
+        /// The build numbers of the enclos that runs and of the one checked.
+        pub installed: u32,
+        pub offered: u32,
+        pub interrupts: Interrupts,
+    }
+
     /// What an update would stop, and start again.
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     pub struct Interrupts {
@@ -1341,7 +1389,7 @@ pub mod host_update_v1 {
     /// not newer than the enclos that runs.
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     pub struct UpToDate {
-        /// The `host.update.preview` answered.
+        /// The `host.update.preview` or `host.update.track_preview` answered.
         pub of: MessageId,
         #[serde(deserialize_with = "string_enum")]
         pub track: Track,
@@ -1356,6 +1404,8 @@ pub mod host_update_v1 {
     pub enum Response {
         #[serde(rename = "host.update.previewed")]
         Previewed(Previewed),
+        #[serde(rename = "host.update.track_previewed")]
+        TrackPreviewed(TrackPreviewed),
         #[serde(rename = "host.update.up_to_date")]
         UpToDate(UpToDate),
         #[serde(rename = "host.update.preview_refused")]
@@ -1397,7 +1447,7 @@ pub mod host_update_v1 {
         /// Where builds are published could not be reached, did not answer
         /// in time or limits how often it is asked.
         SourceUnavailable,
-        /// Nothing is published on the host's track.
+        /// Nothing is published on the track asked about.
         NothingPublished,
         /// What is published is incomplete, malformed or contradicts itself.
         PublicationInvalid,
@@ -1483,7 +1533,9 @@ pub mod host_update_v1 {
             "host.update.preview"
                 | "host.update.confirm"
                 | "host.update.status"
+                | "host.update.track_preview"
                 | "host.update.previewed"
+                | "host.update.track_previewed"
                 | "host.update.up_to_date"
                 | "host.update.preview_refused"
                 | "host.update.state"
@@ -1806,6 +1858,7 @@ pub fn decode_from_device(bytes: &[u8]) -> Result<Envelope<FromDevice>, DecodeEr
     if matches!(
         message.body,
         FromDevice::HostUpdatePreview(_)
+            | FromDevice::HostUpdateTrackPreview(_)
             | FromDevice::HostUpdateConfirm(_)
             | FromDevice::HostUpdateStatus(_)
     ) {
@@ -1991,6 +2044,91 @@ mod tests {
             );
             assert!(decode_to_device(refusal.as_bytes()).is_err(), "{reason}");
         }
+    }
+
+    #[test]
+    fn host_update_track_preview_names_a_track_and_no_other_fact() {
+        use host_update_v1::*;
+        for (word, track) in [("release", Track::Release), ("dev", Track::Dev)] {
+            let fixture = format!(
+                r#"{{"v":1,"id":"req-1","type":"host.update.track_preview","track":"{word}"}}"#
+            );
+            let line = format!("{fixture}\n");
+            let request = decode_request(fixture.as_bytes()).unwrap();
+            assert_eq!(request.body, Request::TrackPreview { track });
+            assert_eq!(encode_line(&request), line.as_bytes());
+            let message = decode_from_device(fixture.as_bytes()).unwrap();
+            assert_eq!(
+                message.body,
+                FromDevice::HostUpdateTrackPreview(TrackPreviewRequest { track })
+            );
+            assert_eq!(encode_line(&message), line.as_bytes());
+
+            let fixture = format!(
+                r#"{{"v":1,"id":"reply-1","type":"host.update.track_previewed","of":"req-1","track":"{word}","tag":"dev-9","installed":7,"offered":9,"interrupts":{{"bridge":true,"sandboxes":[]}}}}"#
+            );
+            let line = format!("{fixture}\n");
+            let body = TrackPreviewed {
+                of: MessageId::new("req-1").unwrap(),
+                track,
+                tag: "dev-9".into(),
+                installed: 7,
+                offered: 9,
+                interrupts: Interrupts {
+                    bridge: true,
+                    sandboxes: vec![],
+                },
+            };
+            let response = decode_response(fixture.as_bytes()).unwrap();
+            assert_eq!(response.body, Response::TrackPreviewed(body.clone()));
+            assert_eq!(encode_line(&response), line.as_bytes());
+            let message = decode_to_device(fixture.as_bytes()).unwrap();
+            assert_eq!(message.body, ToDevice::HostUpdateTrackPreviewed(body));
+            assert_eq!(encode_line(&message), line.as_bytes());
+            // Without the track, or any fact, it is no answer.
+            for field in [
+                format!(r#""track":"{word}","#),
+                r#""tag":"dev-9","#.into(),
+                r#""installed":7,"#.into(),
+                r#""offered":9,"#.into(),
+            ] {
+                let without = fixture.replace(&field, "");
+                assert_ne!(without, fixture);
+                assert!(decode_to_device(without.as_bytes()).is_err(), "{field}");
+            }
+        }
+        for fields in [
+            "",
+            r#","track":null"#,
+            r#","track":"Dev""#,
+            r#","track":"nightly""#,
+            r#","track":{"dev":null}"#,
+            r#","track":["dev"]"#,
+            r#","track":"dev","track":"release""#,
+            r#","track":"dev","tag":"dev-9""#,
+            r#","track":"dev","offered":9"#,
+            r#","track":"dev","digest":"ab""#,
+            r#","track":"dev","source":"https://example.com""#,
+            r#","track":"dev","interrupts":{"bridge":false,"sandboxes":[]}"#,
+            r#","track":"dev","preview":"opaque""#,
+        ] {
+            let request =
+                format!(r#"{{"v":1,"id":"r","type":"host.update.track_preview"{fields}}}"#);
+            assert!(
+                matches!(
+                    decode_from_device(request.as_bytes()),
+                    Err(DecodeError::Bad { id: Some(id), .. }) if id == "r"
+                ),
+                "{fields}"
+            );
+        }
+        // A confirmation still names a preview alone, never a track.
+        assert!(
+            decode_from_device(
+                br#"{"v":1,"id":"r","type":"host.update.confirm","preview":"p","track":"dev"}"#
+            )
+            .is_err()
+        );
     }
 
     #[test]

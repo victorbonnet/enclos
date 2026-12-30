@@ -27,6 +27,21 @@ impl SelectedTrackSnapshot<'_> {
     }
 }
 
+#[cfg(all(target_os = "linux", feature = "test-simulated-host"))]
+impl HostUpdateCandidate {
+    /// [`check_candidate`] with the real verifier, for a simulated host.
+    pub(crate) fn check_preview_fixture(
+        &self,
+        installed: u32,
+    ) -> Result<HostUpdatePreview, HostUpdateRefusal> {
+        check_on(Os::current(), self, |asked| {
+            ProductionVerifier::for_preview_fixture(asked.selected, asked.offer.clone(), installed)
+                .verify(&asked.candidate)
+                .map(|verified| (verified.builds(), verified.digest_hex()))
+        })
+    }
+}
+
 /// How often each part of the host was asked.
 #[derive(Default)]
 struct Asked {
@@ -429,32 +444,38 @@ mod selected_track {
 
     #[test]
     fn a_mock_verifier_is_given_the_stored_track_and_the_exact_candidate() {
-        let (root, layout) = install();
-        let stored = select(&layout, SelectedTrack::Dev);
-        let before = files(&root);
-        let snapshot = SelectedTrackSnapshot::read(&layout).unwrap();
-        assert_eq!(snapshot.selection(), stored);
-        let sent = candidate().candidate;
-        let bytes = sent.archive.as_ptr();
-        let checked = snapshot.check_with(sent, Offered::Dev, |asked| {
-            assert_eq!(asked.selected, SelectedTrack::Dev);
-            assert_eq!(asked.offer, Offered::Dev);
-            assert_eq!(asked.candidate, candidate().candidate);
-            assert_eq!(asked.candidate.archive.as_ptr(), bytes, "copied");
-            mock_accepts(asked)
-        });
-        assert_eq!(
-            checked,
-            Ok(SelectedTrackCheck {
-                selection: stored,
-                preview: HostUpdatePreview::CandidateVerified(HostUpdateSummary {
-                    offer: Offered::Dev,
-                    builds: BUILDS,
-                    digest: "ab".repeat(32),
-                }),
-            })
-        );
-        assert_eq!(files(&root), before);
+        for (track, offer) in [
+            (SelectedTrack::Release, Offered::Release("v0.7.0".into())),
+            (SelectedTrack::Dev, Offered::Dev),
+        ] {
+            let (root, layout) = install();
+            let stored = select(&layout, track);
+            assert_eq!(stored.track, track);
+            let before = files(&root);
+            let snapshot = SelectedTrackSnapshot::read(&layout).unwrap();
+            assert_eq!(snapshot.selection(), stored);
+            let sent = candidate().candidate;
+            let bytes = sent.archive.as_ptr();
+            let checked = snapshot.check_with(sent, offer.clone(), |asked| {
+                assert_eq!(asked.selected, track);
+                assert_eq!(asked.offer, offer);
+                assert_eq!(asked.candidate, candidate().candidate);
+                assert_eq!(asked.candidate.archive.as_ptr(), bytes, "copied");
+                mock_accepts(asked)
+            });
+            assert_eq!(
+                checked,
+                Ok(SelectedTrackCheck {
+                    selection: stored,
+                    preview: HostUpdatePreview::CandidateVerified(HostUpdateSummary {
+                        offer,
+                        builds: BUILDS,
+                        digest: "ab".repeat(32),
+                    }),
+                })
+            );
+            assert_eq!(files(&root), before);
+        }
     }
 
     #[test]
