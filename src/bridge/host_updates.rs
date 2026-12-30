@@ -6,9 +6,10 @@
 
 use enclos_protocol::MessageId;
 
+use crate::build::archive::CheckedProvenance;
 use crate::layout::{Layout, Os};
 use crate::update::coordinator::{
-    Builds, Candidate, Offered, ProductionVerifier, Refusal, SelectedTrack, Verifier,
+    Builds, Candidate, Offered, ProductionVerifier, Refusal, SelectedTrack,
 };
 use crate::update::selection::{self, Selection, SelectionError};
 
@@ -125,6 +126,7 @@ pub struct HostUpdateSummary {
     pub builds: Builds,
     /// Lowercase hex SHA-256 of the archive.
     pub digest: String,
+    pub(crate) provenance: CheckedProvenance,
 }
 
 /// Why a candidate was refused, without the host's own error text.
@@ -251,17 +253,17 @@ pub fn check_candidate(
 }
 
 /// Stage 4's production verifier, with its archive preflight.
-fn verify_production(asked: &HostUpdateCandidate) -> Result<(Builds, String), Refusal> {
-    ProductionVerifier::new(asked.offer.clone(), asked.selected)
-        .verify(&asked.candidate)
-        .map(|verified| (verified.builds(), verified.digest_hex()))
+fn verify_production(
+    asked: &HostUpdateCandidate,
+) -> Result<(Builds, String, CheckedProvenance), Refusal> {
+    ProductionVerifier::new(asked.offer.clone(), asked.selected).verify_preview(&asked.candidate)
 }
 
 /// [`check_candidate`] on `os`, with the verifier as a parameter for tests.
 fn check_on(
     os: Os,
     candidate: &HostUpdateCandidate,
-    verify: impl FnOnce(&HostUpdateCandidate) -> Result<(Builds, String), Refusal>,
+    verify: impl FnOnce(&HostUpdateCandidate) -> Result<(Builds, String, CheckedProvenance), Refusal>,
 ) -> Result<HostUpdatePreview, HostUpdateRefusal> {
     // The verifier does not look at the system itself: Stage 4's entry points
     // refuse macOS before they reach it.
@@ -281,11 +283,14 @@ fn check_on(
         ));
     }
     Ok(match verify(candidate) {
-        Ok((builds, digest)) => HostUpdatePreview::CandidateVerified(HostUpdateSummary {
-            offer: candidate.offer.clone(),
-            builds,
-            digest,
-        }),
+        Ok((builds, digest, provenance)) => {
+            HostUpdatePreview::CandidateVerified(HostUpdateSummary {
+                offer: candidate.offer.clone(),
+                builds,
+                digest,
+                provenance,
+            })
+        }
         Err(refusal) => HostUpdatePreview::CandidateRefused(candidate_refusal(&refusal)),
     })
 }
@@ -376,7 +381,9 @@ impl<'a> SelectedTrackSnapshot<'a> {
         self,
         candidate: Candidate,
         offer: Offered,
-        verify: impl FnOnce(&HostUpdateCandidate) -> Result<(Builds, String), Refusal>,
+        verify: impl FnOnce(
+            &HostUpdateCandidate,
+        ) -> Result<(Builds, String, CheckedProvenance), Refusal>,
     ) -> Result<SelectedTrackCheck, SelectedTrackRefusal> {
         self.check_retaining_with(candidate, offer, verify)
             .map(|(check, _)| check)
@@ -396,7 +403,9 @@ impl<'a> SelectedTrackSnapshot<'a> {
         self,
         candidate: Candidate,
         offer: Offered,
-        verify: impl FnOnce(&HostUpdateCandidate) -> Result<(Builds, String), Refusal>,
+        verify: impl FnOnce(
+            &HostUpdateCandidate,
+        ) -> Result<(Builds, String, CheckedProvenance), Refusal>,
     ) -> Result<(SelectedTrackCheck, Candidate), SelectedTrackRefusal> {
         let asked = HostUpdateCandidate {
             candidate,
