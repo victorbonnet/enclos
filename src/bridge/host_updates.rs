@@ -61,7 +61,7 @@ const CONFIRM_LACKS: &[HostUpdateMissing] = &[
     HostUpdateMissing::UpdateService,
 ];
 
-/// What a status lacks.
+/// What an unwired status request lacks.
 const STATUS_LACKS: &[HostUpdateMissing] = &[
     HostUpdateMissing::AuthorityAdapter,
     HostUpdateMissing::Receipts,
@@ -203,7 +203,7 @@ pub enum HostUpdateEvidence {
 pub fn reconcile(evidence: HostUpdateEvidence) -> Result<HostUpdateStatus, HostUpdateRefusal> {
     match evidence {
         HostUpdateEvidence::NotKept => Err(HostUpdateRefusal::Unsupported {
-            missing: STATUS_LACKS,
+            missing: &[HostUpdateMissing::Receipts],
         }),
         HostUpdateEvidence::Unreadable
         | HostUpdateEvidence::NoRecord

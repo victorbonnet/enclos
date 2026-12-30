@@ -140,7 +140,10 @@ fn the_unwired_contract_supports_no_request() {
     assert_eq!(
         updates.status(&operation()),
         Err(HostUpdateRefusal::Unsupported {
-            missing: STATUS_LACKS
+            missing: &[
+                HostUpdateMissing::AuthorityAdapter,
+                HostUpdateMissing::Receipts,
+            ],
         })
     );
 }
@@ -245,12 +248,22 @@ fn a_repeated_confirmation_starts_nothing_either_time() {
     assert_eq!(asked.counts(), [2, 0, 0]);
 }
 
+#[test]
+fn reconciliation_without_receipts_reports_only_missing_receipts() {
+    assert_eq!(
+        reconcile(HostUpdateEvidence::NotKept),
+        Err(HostUpdateRefusal::Unsupported {
+            missing: &[HostUpdateMissing::Receipts],
+        })
+    );
+}
+
 /// The device lost the answer to its confirmation, and asks a bridge that
 /// started again.
 #[test]
 fn a_device_that_comes_back_is_told_only_what_the_records_show() {
     let unsupported = Err(HostUpdateRefusal::Unsupported {
-        missing: STATUS_LACKS,
+        missing: &[HostUpdateMissing::Receipts],
     });
     for (evidence, told) in [
         (HostUpdateEvidence::NotKept, unsupported),
