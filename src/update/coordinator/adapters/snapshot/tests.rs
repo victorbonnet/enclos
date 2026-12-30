@@ -337,7 +337,8 @@ fn orphaned_wal_and_symlinks_are_not_absence() {
             fs::write(h.layout.probe_sources().with_extension("db-wal"), b"orphan").unwrap();
         }
         assert!(h.run().is_err());
-        assert_eq!(h.record().phase, Phase::Copying);
+        assert!(h.stops.borrow().is_empty());
+        assert!(read_record(&h.root()).unwrap().is_none());
     }
 }
 
@@ -673,10 +674,56 @@ fn absence_is_explicit_and_never_creates_a_source() {
 }
 
 #[test]
-fn corrupt_third_database_retains_incomplete_snapshot() {
+fn preflight_refuses_corrupt_database_before_stop() {
+    for db in Database::ALL {
+        let h = Host::new();
+        fs::write(h.layout.data().join(db.file_name()), b"not a database").unwrap();
+        assert!(h.run().is_err());
+        assert!(h.stops.borrow().is_empty());
+        assert!(read_record(&h.root()).unwrap().is_none());
+    }
+}
+
+#[test]
+fn wal_preflight_reads_alongside_a_writer_without_checkpointing() {
     let h = Host::new();
-    fs::write(h.layout.app_store(), b"not a database").unwrap();
-    assert!(h.run().is_err());
+    let path = h.layout.app_store();
+    let writer = Connection::open(&path).unwrap();
+    writer
+        .execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE entries(n); BEGIN IMMEDIATE")
+        .unwrap();
+    let [wal, _, _] = sidecars(&path);
+    let before = fs::read(&wal).unwrap();
+    assert!(!before.is_empty());
+    preflight_database(&path).unwrap();
+    assert_eq!(fs::read(wal).unwrap(), before);
+}
+
+#[test]
+fn preflight_accepts_healthy_databases() {
+    let h = Host::new();
+    h.sandbox();
+    for path in [h.layout.probe_sources(), h.layout.app_store()] {
+        Connection::open(path)
+            .unwrap()
+            .execute_batch("CREATE TABLE entries(n)")
+            .unwrap();
+    }
+    let _prepared = h.run().unwrap();
+    assert!(!h.stops.borrow().is_empty());
+    assert_eq!(h.record().phase, Phase::Complete { present: [true; 3] });
+}
+
+#[test]
+fn corruption_after_stop_retains_incomplete_snapshot() {
+    let h = Host::new();
+    let result = h.with_sync(|file, point| {
+        if point == Point::Copy {
+            fs::write(h.layout.app_store(), b"not a database")?;
+        }
+        file.sync_all()
+    });
+    assert!(result.is_err());
     assert_eq!(h.record().phase, Phase::Copying);
     assert!(h.record().backup.join("enclos").exists());
     assert!(h.run().is_err());
