@@ -1167,21 +1167,24 @@ mod tests {
                 selection = selection::compare_and_set(layout, selection, selected).unwrap();
             }
             let before = files();
-            let ask = |checked| {
+            let ask = |checked, installed| {
                 hub.preview_with(&store, &device, PERSON, of.clone(), Os::Linux, |_| {
-                    finish(selection, 7, tag.into(), checked, || {
+                    finish(selection, installed, tag.into(), checked, || {
                         Some(interrupts.clone())
                     })
                 })
             };
-            let reply = ask(HostUpdatePreview::CandidateVerified(HostUpdateSummary {
-                offer,
-                builds: Builds {
-                    installed: 7,
-                    candidate: 9,
-                },
-                digest: "a".repeat(64),
-            }));
+            let reply = ask(
+                HostUpdatePreview::CandidateVerified(HostUpdateSummary {
+                    offer,
+                    builds: Builds {
+                        installed: 7,
+                        candidate: 9,
+                    },
+                    digest: "a".repeat(64),
+                }),
+                7,
+            );
             let ToDevice::HostUpdatePreviewed(reply) = reply else {
                 panic!("expected a {track:?} preview, got {reply:?}");
             };
@@ -1190,15 +1193,16 @@ mod tests {
             assert_eq!((reply.installed, reply.offered), (7, 9));
             assert_eq!(reply.interrupts, interrupts);
             assert_eq!(
-                ask(HostUpdatePreview::CandidateRefused(
-                    HostUpdateCandidateRefusal::NotNewer
-                )),
+                ask(
+                    HostUpdatePreview::CandidateRefused(HostUpdateCandidateRefusal::NotNewer,),
+                    9,
+                ),
                 ToDevice::HostUpdateUpToDate(UpToDate {
                     of: of.clone(),
                     track,
-                    installed: 7,
+                    installed: 9,
                     newest: tag.into(),
-                })
+                }),
             );
             assert_eq!(files(), before);
         }
