@@ -18,8 +18,8 @@ impl SelectedTrackSnapshot<'_> {
         candidate: Candidate,
         offer: Offered,
         installed: u32,
-    ) -> Result<SelectedTrackCheck, SelectedTrackRefusal> {
-        self.check_with(candidate, offer, |asked| {
+    ) -> Result<(SelectedTrackCheck, Candidate), SelectedTrackRefusal> {
+        self.check_retaining_with(candidate, offer, |asked| {
             ProductionVerifier::for_preview_fixture(asked.selected, asked.offer.clone(), installed)
                 .verify(&asked.candidate)
                 .map(|verified| (verified.builds(), verified.digest_hex()))

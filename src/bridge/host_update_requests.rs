@@ -1,4 +1,6 @@
-//! Read-only host previews. No persistent receipts or update commands.
+//! Paired host updates. Only confirmation can redeem an in-memory preview.
+#[path = "host_update_service.rs"]
+mod service;
 use super::*;
 use crate::bridge::host_updates::{
     self, HostUpdateAuthority, HostUpdateCandidateRefusal, HostUpdatePreview, HostUpdateRefusal,
@@ -13,6 +15,8 @@ use crate::update::{
 use enclos_protocol::device::host_update_v1::{
     Interrupts, Preview, Previewed, Refusal, Track, UpToDate,
 };
+use service::Receipt;
+pub use service::run_paired_update;
 use std::time::{Duration, Instant};
 
 const TTL: Duration = Duration::from_secs(300);
@@ -38,9 +42,14 @@ pub(super) struct Held {
 }
 
 impl Held {
-    // No protocol operation consumes a preview yet. A caller must first
-    // reauthorize and independently refresh the full binding.
-    #[allow(dead_code)]
+    fn matches(&self, device: &Device, token: &Preview) -> bool {
+        self.device == device.id
+            && self.person == device.person
+            && self.noise_key == device.noise_key
+            && self.device_key == device.device_key
+            && &self.token == token
+    }
+
     fn consume(
         slot: &mut Option<Self>,
         device: &Device,
@@ -55,12 +64,7 @@ impl Held {
             *slot = None;
             return false;
         }
-        if held.device != device.id
-            || held.person != device.person
-            || held.noise_key != device.noise_key
-            || held.device_key != device.device_key
-            || &held.token != token
-        {
+        if !held.matches(device, token) {
             return false;
         }
         slot.take().is_some_and(|held| &held.binding == current)
@@ -102,7 +106,11 @@ fn lookup_enabled(layout: &Layout) -> Option<bool> {
 }
 
 fn produce(layout: &Layout) -> Result<Outcome, Refusal> {
-    produce_with(layout, Host::Running, offer::download, || impact(layout))
+    refresh(layout).map(|(outcome, _)| outcome)
+}
+
+fn refresh(layout: &Layout) -> Result<(Outcome, crate::update::coordinator::Candidate), Refusal> {
+    refresh_with(layout, Host::Running, offer::download, || impact(layout))
 }
 
 enum Host {
@@ -111,12 +119,12 @@ enum Host {
     Fixture(u32),
 }
 
-fn produce_with(
+fn refresh_with(
     layout: &Layout,
     host: Host,
     download: impl FnOnce(SelectedTrack) -> Result<offer::Download, offer::Failure>,
     impact: impl FnOnce() -> Option<Interrupts>,
-) -> Result<Outcome, Refusal> {
+) -> Result<(Outcome, crate::update::coordinator::Candidate), Refusal> {
     let installed = match host {
         Host::Running => {
             crate::build::Build::this()
@@ -152,8 +160,8 @@ fn produce_with(
             return Err(Refusal::PublicationInvalid);
         }
     }
-    let checked = match host {
-        Host::Running => snapshot.check(download.candidate, download.offer),
+    let (checked, candidate) = match host {
+        Host::Running => snapshot.check_retaining(download.candidate, download.offer),
         #[cfg(all(test, target_os = "linux", feature = "test-simulated-host"))]
         Host::Fixture(_) => {
             snapshot.check_preview_fixture(download.candidate, download.offer, installed)
@@ -164,7 +172,10 @@ fn produce_with(
         SelectedTrackRefusal::SelectionUnread(_) => Refusal::SelectionUnavailable,
         SelectedTrackRefusal::Check(_) => Refusal::BuildRefused,
     })?;
-    finish(selection, installed, tag, checked.preview, impact)
+    Ok((
+        finish(selection, installed, tag, checked.preview, impact)?,
+        candidate,
+    ))
 }
 
 fn finish(
@@ -236,7 +247,6 @@ fn impact(layout: &Layout) -> Option<Interrupts> {
     )
 }
 
-#[cfg(target_os = "linux")]
 fn interruptions<'a>(
     prefix: &str,
     units: impl IntoIterator<Item = (&'a str, bool)>,
@@ -281,7 +291,157 @@ fn impact(_: &Layout) -> Option<Interrupts> {
     None
 }
 
+#[cfg(target_os = "linux")]
+use crate::update::coordinator::adapters::snapshot::update::paired_ready;
+#[cfg(not(target_os = "linux"))]
+fn paired_ready(_: &Layout) -> bool {
+    false
+}
+
+pub(super) fn ready(layout: &Layout) -> bool {
+    ready_with(layout, || {
+        use std::os::unix::fs::PermissionsExt;
+        crate::build::Build::this().is_some()
+            && matches!(std::env::consts::ARCH, "x86_64" | "aarch64")
+            && lookup_enabled(layout) == Some(true)
+            && selection::read(layout).is_ok()
+            && std::fs::metadata(service::LAUNCHER)
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            && impact(layout).is_some()
+    })
+}
+
+pub(super) fn ready_with(layout: &Layout, platform_ready: impl FnOnce() -> bool) -> bool {
+    paired_ready(layout) && platform_ready()
+}
+
 impl Hub {
+    pub(super) fn can_update(
+        &self,
+        store: &Store,
+        device: &Device,
+        person: &str,
+        os: Os,
+        ready: impl FnOnce() -> bool,
+    ) -> bool {
+        os == Os::Linux && self.host_authority(store, device, person).is_ok() && ready()
+    }
+
+    fn confirm_with<T>(
+        &self,
+        caller: (&Store, &Device, &str),
+        operation: &MessageId,
+        token: &Preview,
+        refresh: impl FnOnce(&Layout) -> Result<(Outcome, T), Refusal>,
+        launch: impl FnOnce(&Receipt, &Binding, T) -> std::io::Result<()>,
+    ) -> Result<(), (ErrorCode, String)> {
+        let (store, device, person) = caller;
+        let conflict = || {
+            (
+                ErrorCode::Conflict,
+                "Request a fresh host update preview.".to_owned(),
+            )
+        };
+        self.host_authority(store, device, person)?;
+        let mut slot = self.host_preview.try_lock().map_err(|_| {
+            (
+                ErrorCode::Busy,
+                "Another host request is in progress.".into(),
+            )
+        })?;
+        if !slot
+            .as_ref()
+            .is_some_and(|held| held.matches(device, token))
+        {
+            return Err(conflict());
+        }
+        // Spend a matching token even when discovery or a later check fails.
+        let mut held = slot.take();
+        if held.as_ref().is_none_or(|h| h.expires <= Instant::now()) {
+            return Err(conflict());
+        }
+        if !paired_ready(&self.layout) {
+            return Err(conflict());
+        }
+        let refreshed = refresh(&self.layout);
+        self.host_authority(store, device, person)?;
+        let Ok((Outcome::Offer(binding), payload)) = refreshed else {
+            return Err(conflict());
+        };
+        if selection::read(&self.layout) != Ok(binding.selection)
+            || !Held::consume(&mut held, device, token, &binding, Instant::now())
+        {
+            return Err(conflict());
+        }
+        let receipt = Receipt::for_device(&self.layout, device, operation);
+        receipt.claim().map_err(|err| {
+            if err.kind() == std::io::ErrorKind::AlreadyExists {
+                conflict()
+            } else {
+                (
+                    ErrorCode::Internal,
+                    "Could not record the host operation.".into(),
+                )
+            }
+        })?;
+        let unconfirmed = || {
+            (
+                ErrorCode::Unconfirmed,
+                "Check the host update status.".into(),
+            )
+        };
+        launch(&receipt, &binding, payload).map_err(|_| unconfirmed())?;
+        self.host_authority(store, device, person)
+            .map_err(|_| unconfirmed())
+    }
+
+    pub(super) fn host_operation(
+        &self,
+        store: &Store,
+        device: &Device,
+        person: &str,
+        of: MessageId,
+        operation: MessageId,
+        preview: Option<Preview>,
+    ) -> ToDevice {
+        let answer = || {
+            self.host_authority(store, device, person)?;
+            if Os::current() != Os::Linux {
+                return Err((ErrorCode::Unsupported, "Host updates require Linux.".into()));
+            }
+            if let Some(token) = preview {
+                self.confirm_with(
+                    (store, device, person),
+                    &operation,
+                    &token,
+                    refresh,
+                    |receipt, binding, candidate| {
+                        receipt.stage_and_launch(
+                            device,
+                            &operation,
+                            binding,
+                            &candidate.archive,
+                            &candidate.provenance,
+                            || receipt.launch(&self.layout),
+                        )
+                    },
+                )?;
+            }
+            Ok(ToDevice::HostUpdateState {
+                of: of.clone(),
+                state: Receipt::for_device(&self.layout, device, &operation).state(),
+                operation,
+            })
+        };
+        answer().unwrap_or_else(|(code, message)| {
+            ToDevice::Error(ErrorBody {
+                of: Some(of),
+                code,
+                message,
+            })
+        })
+    }
+
     pub(super) fn host_update_preview(
         &self,
         store: &Store,
@@ -317,6 +477,9 @@ impl Hub {
             authorize()?;
             let mut slot = self.host_preview.try_lock().map_err(|_| Refusal::Busy)?;
             *slot = None;
+            if !paired_ready(&self.layout) {
+                return Err(Refusal::HostNotReady);
+            }
             let result = prepare(&self.layout);
             authorize()?;
             let outcome = result?;
@@ -383,7 +546,104 @@ mod tests {
     use super::*;
     use crate::bridge::host_updates::HostUpdateSummary;
     use crate::update::coordinator::{Builds, Offered};
+    use enclos_protocol::device::host_update_v1::State;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn durable_claim_and_outcomes_survive_reopening() {
+        use crate::update::coordinator::SourceRequirements;
+        use crate::update::host::{Outcome as End, Replacement};
+        let folder = tempfile::tempdir().unwrap();
+        let bridge = bridge(folder.path());
+        let phone = paired(&bridge, "n-pixel");
+        let store = Store::open(&bridge.store).unwrap();
+        store.set_host(PERSON).unwrap();
+        let device = store.device(&phone.id).unwrap().unwrap();
+        let layout = &bridge.hub.layout;
+        std::fs::create_dir_all(layout.data()).unwrap();
+        std::fs::set_permissions(layout.data(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let replacement = Replacement {
+            builds: Builds {
+                installed: 7,
+                candidate: 9,
+            },
+            digest: "a".repeat(64),
+            source: SourceRequirements {
+                repository: "r".into(),
+                workflow: "w".into(),
+                reference: "f".into(),
+            },
+        };
+        for (i, (end, expected)) in [
+            (
+                End::Updated {
+                    update: replacement.clone(),
+                    notes: vec![],
+                },
+                State::Updated,
+            ),
+            (
+                End::Restored {
+                    failure: "x".into(),
+                    notes: vec![],
+                },
+                State::Restored,
+            ),
+            (End::Refused { why: "x".into() }, State::Failed),
+            (End::Recovered { notes: vec![] }, State::Failed),
+            (
+                End::RestoredUnconfirmed {
+                    failure: None,
+                    notes: vec![],
+                },
+                State::Unknown,
+            ),
+            (
+                End::Unfinished {
+                    failure: None,
+                    why: "x".into(),
+                },
+                State::Unknown,
+            ),
+            (
+                End::AlreadyEnded {
+                    done: true,
+                    update: replacement.clone(),
+                    notes: vec![],
+                },
+                State::Unknown,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let op = MessageId::new(format!("op-{i}")).unwrap();
+            let open = || Receipt::for_device(layout, &device, &op);
+            assert_eq!(open().state(), State::Unknown);
+            open().claim().unwrap();
+            assert!(open().claim().is_err());
+            assert_eq!(open().state(), State::Unknown);
+            open().record(&end).unwrap();
+            assert_eq!(open().state(), expected);
+            assert!(open().claim().is_err());
+        }
+    }
+
+    #[test]
+    fn only_a_ready_authorized_linux_host_announces_updates() {
+        let folder = tempfile::tempdir().unwrap();
+        let bridge = bridge(folder.path());
+        let phone = paired(&bridge, "n-pixel");
+        let store = Store::open(&bridge.store).unwrap();
+        store.set_host(PERSON).unwrap();
+        let device = store.device(&phone.id).unwrap().unwrap();
+        let supports = |os, ready| bridge.hub.can_update(&store, &device, PERSON, os, || ready);
+        assert!(supports(Os::Linux, true));
+        assert!(!supports(Os::Linux, false));
+        assert!(!supports(Os::MacOs, true));
+        store.set_host("other@example.org").unwrap();
+        assert!(!supports(Os::Linux, true));
+    }
 
     #[test]
     fn disabled_or_unreadable_lookup_never_defaults_to_enabled() {
@@ -425,7 +685,11 @@ mod tests {
         assert!(interruptions("install.", [bridge, ("install.unknown", true)]).is_none());
     }
 
-    fn prepared(selection: Selection, number: u32, readable: bool) -> Result<Outcome, Refusal> {
+    pub(super) fn prepared(
+        selection: Selection,
+        number: u32,
+        readable: bool,
+    ) -> Result<Outcome, Refusal> {
         finish(
             selection,
             7,
@@ -439,9 +703,16 @@ mod tests {
                 offer: Offered::Dev,
             }),
             || {
-                readable.then_some(Interrupts {
-                    bridge: true,
-                    sandboxes: vec![],
+                readable.then(|| {
+                    interruptions(
+                        "install.",
+                        [
+                            ("install.bridge", true),
+                            ("install.work.proxy", true),
+                            ("install.work.runtime", true),
+                        ],
+                    )
+                    .unwrap()
                 })
             },
         )
@@ -581,7 +852,7 @@ mod tests {
         };
         let ask = |installed, source| {
             hub.preview_with(&store, &device, PERSON, of.clone(), Os::Linux, |layout| {
-                produce_with(
+                refresh_with(
                     layout,
                     Host::Fixture(installed),
                     |track| download(track, source),
@@ -600,6 +871,7 @@ mod tests {
                         Some(interrupts.clone())
                     },
                 )
+                .map(|(outcome, _)| outcome)
             })
         };
 
@@ -623,6 +895,28 @@ mod tests {
             assert_eq!(held.binding.digest, DIGEST);
             assert!((before + TTL..=after + TTL).contains(&held.expires));
         }
+        // Confirm the real token with a second signed discovery. Only the
+        // final handoff is inert. It must get exactly the verified bytes.
+        hub.confirm_with(
+            (&store, &device, PERSON),
+            &of,
+            &reply.preview,
+            |layout| {
+                refresh_with(
+                    layout,
+                    Host::Fixture(497),
+                    |track| download(track, Signed),
+                    || Some(interrupts.clone()),
+                )
+            },
+            |_, binding, candidate| {
+                assert_eq!(binding.digest, DIGEST);
+                assert_eq!(crate::policy::sha256_hex(&candidate.archive), DIGEST);
+                assert!(!candidate.provenance.is_empty());
+                Ok(())
+            },
+        )
+        .unwrap();
         assert_eq!(
             ask(498, Signed),
             ToDevice::HostUpdateUpToDate(UpToDate {
@@ -649,6 +943,187 @@ mod tests {
             );
             assert!(hub.host_preview.lock().unwrap().is_none());
         }
+    }
+
+    #[test]
+    fn disconnected_update_is_reported_by_a_new_bridge_process() {
+        use super::super::connection_end_tests::connect_with;
+        use crate::update::host::Outcome as End;
+        const ROOT: &str = "ENCLOS_TEST_HOST_RECEIPT";
+        let op = MessageId::new("one").unwrap();
+        if let Some(root) = std::env::var_os(ROOT) {
+            let restarted = bridge(std::path::Path::new(&root));
+            let store = Store::open(&restarted.store).unwrap();
+            let device = store.devices().unwrap().pop().unwrap();
+            assert!(restarted.hub.host_preview.lock().unwrap().is_none());
+            assert_eq!(
+                restarted
+                    .hub
+                    .host_operation(&store, &device, PERSON, op.clone(), op.clone(), None),
+                ToDevice::HostUpdateState {
+                    of: op.clone(),
+                    operation: op,
+                    state: State::Restored
+                }
+            );
+            return;
+        }
+        let folder = tempfile::tempdir().unwrap();
+        let first = bridge(folder.path());
+        let phone = paired(&first, "n-pixel");
+        let store = Store::open(&first.store).unwrap();
+        store.set_host(PERSON).unwrap();
+        let device = store.device(&phone.id).unwrap().unwrap();
+        let (link, _) = connect_with(&first, &phone, PERSON, vec![]);
+        let layout = &first.hub.layout;
+        std::fs::create_dir_all(layout.data()).unwrap();
+        std::fs::set_permissions(layout.data(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(layout.config_file(), "").unwrap();
+        let selected = selection::compare_and_set(
+            layout,
+            selection::read(layout).unwrap(),
+            SelectedTrack::Dev,
+        )
+        .unwrap();
+        let ToDevice::HostUpdatePreviewed(reply) =
+            first
+                .hub
+                .preview_with(&store, &device, PERSON, op.clone(), Os::Linux, |_| {
+                    prepared(selected, 9, true)
+                })
+        else {
+            panic!()
+        };
+        first
+            .hub
+            .confirm_with(
+                (&store, &device, PERSON),
+                &op,
+                &reply.preview,
+                |_| Ok((prepared(selected, 9, true)?, ())),
+                |receipt, binding, ()| {
+                    receipt.stage_and_launch(
+                        &device,
+                        &op,
+                        binding,
+                        b"archive",
+                        b"bundle",
+                        || Ok(()),
+                    )?;
+                    Ok(())
+                },
+            )
+            .unwrap();
+        let receipt = Receipt::for_device(layout, &device, &op);
+        receipt
+            .execute(layout, &first.store, |_, asked, _| {
+                drop(link);
+                assert_eq!(receipt.state(), State::Unknown);
+                let crate::update::host::Asked::Update(request) = asked else {
+                    panic!()
+                };
+                assert_eq!(std::fs::read(&request.archive).unwrap(), b"archive");
+                assert!(
+                    selection::compare_and_set(layout, selected, SelectedTrack::Release).is_err()
+                );
+                End::Restored {
+                    failure: "synthetic".into(),
+                    notes: vec![],
+                }
+            })
+            .unwrap();
+        assert!(
+            receipt
+                .execute(layout, &first.store, |_, _, _| panic!("replay"))
+                .is_err()
+        );
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                &format!(
+                    "{}::disconnected_update_is_reported_by_a_new_bridge_process",
+                    module_path!().split_once("::").unwrap().1
+                ),
+            ])
+            .env(ROOT, folder.path())
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success() && String::from_utf8_lossy(&child.stdout).contains("1 passed"),
+            "{child:?}"
+        );
+        let restarted = bridge(folder.path());
+        let (mut link, _) = connect_with(&restarted, &phone, PERSON, vec![]);
+        link.send_raw(br#"{"v":1,"id":"s","type":"host.update.status","operation":"one"}"#);
+        assert!(matches!(
+            link.receive(),
+            Some(ToDevice::HostUpdateState {
+                state: State::Restored,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn only_a_fresh_matching_confirmation_launches_once() {
+        let folder = tempfile::tempdir().unwrap();
+        let bridge = bridge(folder.path());
+        let phone = paired(&bridge, "n-pixel");
+        let store = Store::open(&bridge.store).unwrap();
+        store.set_host(PERSON).unwrap();
+        let device = store.device(&phone.id).unwrap().unwrap();
+        let hub = &bridge.hub;
+        let layout = &hub.layout;
+        std::fs::create_dir_all(layout.data()).unwrap();
+        std::fs::set_permissions(layout.data(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let selected = selection::compare_and_set(
+            layout,
+            selection::read(layout).unwrap(),
+            SelectedTrack::Dev,
+        )
+        .unwrap();
+        let launches = std::cell::Cell::new(0);
+        for case in ["expired", "digest", "impact", "authority", "ok", "reuse"] {
+            let op = MessageId::new("one").unwrap();
+            let ToDevice::HostUpdatePreviewed(reply) =
+                hub.preview_with(&store, &device, PERSON, op.clone(), Os::Linux, |_| {
+                    prepared(selected, 9, true)
+                })
+            else {
+                panic!()
+            };
+            if case == "expired" {
+                hub.host_preview.lock().unwrap().as_mut().unwrap().expires = Instant::now();
+            }
+            let confirm = || {
+                hub.confirm_with(
+                    (&store, &device, PERSON),
+                    &op,
+                    &reply.preview,
+                    |_| {
+                        let Outcome::Offer(mut binding) = prepared(selected, 9, true)? else {
+                            panic!()
+                        };
+                        match case {
+                            "digest" => binding.digest.push('b'),
+                            "impact" => binding.interrupts.bridge = false,
+                            "authority" => store.set_host("other@example.org").unwrap(),
+                            _ => {}
+                        }
+                        Ok((Outcome::Offer(binding), ()))
+                    },
+                    |receipt, _, ()| {
+                        assert!(receipt.claim().is_err());
+                        launches.set(launches.get() + 1);
+                        Ok(())
+                    },
+                )
+            };
+            assert_eq!(confirm().is_ok(), case == "ok", "{case}");
+            store.set_host(PERSON).unwrap();
+            assert!(confirm().is_err(), "{case}");
+        }
+        assert_eq!(launches.get(), 1);
     }
 
     #[test]
@@ -735,6 +1210,21 @@ mod tests {
         );
         assert!(hub.host_preview.lock().unwrap().is_none());
         assert_eq!(files(), count);
+        let root = crate::service::writer_lock::candidate_dir(layout.data());
+        std::fs::create_dir(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let journal = root.join("host-update.json");
+        std::fs::write(&journal, b"unreadable transaction").unwrap();
+        assert_eq!(
+            ask(&device),
+            ToDevice::HostUpdatePreviewRefused {
+                of: of.clone(),
+                reason: Refusal::HostNotReady,
+            }
+        );
+        assert!(hub.host_preview.lock().unwrap().is_none());
+        assert_eq!(std::fs::read(&journal).unwrap(), b"unreadable transaction");
+        std::fs::remove_file(journal).unwrap();
         assert_eq!(
             std::fs::read(layout.host_update_selection()).unwrap(),
             before

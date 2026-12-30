@@ -479,9 +479,9 @@ The bridge advertises `audit` only to the host's person, as recorded by pairing 
 
 Each entry has `seq`, `time` (Unix seconds), `user`, `host`, `command`, `target` (or `null`), `result` (`ok`, `failed`, `unfinished`), `message` (or `null`) and `finished` (Unix seconds or `null`). Unfinished means no outcome was recorded, including a command still running. Text fields over 1 KiB are shortened with an ellipsis for display; full entries remain on the host. `of` correlates the page with its request. Reading entries does not verify the hash chain; `enclos audit verify` remains the integrity check. Older bridges advertise no `audit` capability and are not sent these requests.
 
-### Host update preview
+### Host updates
 
-This read-only request follows [ADR 0092](adr/0092-a-host-follows-one-update-track-and-never-goes-back.md) and [ADR 0093](adr/0093-enclos-updates-the-whole-host-and-restores-it-on-failure.md), both proposed. No capability announces it. There is no confirmation or status request.
+This exchange follows [ADR 0092](adr/0092-a-host-follows-one-update-track-and-never-goes-back.md) and [ADR 0093](adr/0093-enclos-updates-the-whole-host-and-restores-it-on-failure.md), both proposed. The bridge announces `host.update` in `authenticated.capabilities` to the host's currently paired person on a marked Linux build with a supported architecture, enabled lookups, readable selection, either no update journal or a valid `Committed` journal, an executable systemd launcher and a confirmed bridge service and inventory. This does not promise a newer build or a successful update. A device can still ask for the status of an earlier operation if those prerequisites change.
 
 | `type` | From | Fields | Meaning |
 | --- | --- | --- | --- |
@@ -489,18 +489,43 @@ This read-only request follows [ADR 0092](adr/0092-a-host-follows-one-update-tra
 | `host.update.previewed` | bridge | `of`, `track`, `installed`, `offered`, `tag`, `interrupts`, `preview`, `expires_in` | A verified newer build and the services it would stop and restart |
 | `host.update.up_to_date` | bridge | `of`, `track`, `installed`, `newest` | The newest publication on this track has no higher build number |
 | `host.update.preview_refused` | bridge | `of`, `reason` | The bridge cannot show a preview |
+| `host.update.confirm` | device | `preview` | Spend this preview once. The request ID names the operation |
+| `host.update.status` | device | `operation` | Read the outcome for this pairing and confirm ID |
+| `host.update.state` | bridge | `of`, `operation`, `state` | Answer a confirm or status request |
 
-A request with any field of its own gives `bad_message`. The device never chooses the track, source, build or host. An older bridge may answer `unknown_type` or `unsupported`. Each answer names the request ID in `of`. A lost connection or missing reply leaves the result unknown.
+A preview request with any field of its own, or a confirm or status with missing, duplicate or extra fields, gives `bad_message`. Host update requests are limited to 4096 bytes. The device never chooses the track, source, build or host. An older bridge may answer `unknown_type` or `unsupported`. Each answer names the request ID in `of`. A lost connection or missing reply leaves the result unknown.
 
 The bridge checks the host's person, then reads that person together with the device's pairing and compares both device and Noise keys. It checks again after preparing the answer. A mismatch or missing pairing gives `not_allowed`, a failed read gives `authority_unavailable`. Only then can the device learn about platform support. macOS answers `unsupported` before reading the track or contacting GitHub.
 
-On Linux, `track` is the stored `release` or `dev`. Release follows GitHub's latest stable release. Dev selects the highest published `dev-N` from the complete bounded listing. The bridge checks the exact tag's archive against GitHub provenance for its SHA-256 digest. It stages bytes in memory only. It never writes the selection, stops services, installs software or creates an update journal. `installed` is the running bridge's build number and `offered` is the checked build number. `tag` and `newest` are publication tags. A host ahead of Release keeps its build.
+On Linux, `track` is the stored `release` or `dev`. Release follows GitHub's latest stable release. Dev selects the highest published `dev-N` from the complete bounded listing. The bridge checks the exact tag's archive against GitHub provenance for its SHA-256 digest. The preview stages bytes in memory only. It never writes the selection, stops services, installs software or creates an update journal. `installed` is the running bridge's build number and `offered` is the checked build number. `tag` and `newest` are publication tags. A host ahead of Release keeps its build.
 
 `interrupts.bridge` means the bridge service would restart and connections would drop. `interrupts.sandboxes` lists only affected sandboxes, each with its name in `sandbox` and its running service count in `services`. Absent `activity` means work in progress is unknown. This is a snapshot, with no promise that an update can proceed.
 
-`preview` is an opaque single-use token held in memory for `expires_in` seconds (300). It binds the pairing, track and selection generation, exact tag, build numbers, archive digest and interruption snapshot. Another authorized preview taking the slot or a bridge restart discards it. A changed binding or expired token is invalid. No device message can redeem it.
+`preview` is an opaque single-use token held in memory for `expires_in` seconds (300). It binds the pairing, track and selection generation, exact tag, build numbers, archive digest and interruption snapshot. Another authorized preview taking the slot or a bridge restart discards it. A changed binding or expired token is invalid.
 
-Other refusal reasons are `busy` (another preview), `host_not_ready` (lookup disabled with `enclos_releases = false` or unreadable configuration), `unmarked_build`, `selection_unavailable`, `selection_changed`, `source_unavailable` (including timeout or rate limit), `nothing_published`, `publication_invalid` (including incomplete or oversized results), `build_refused` (including failed verification), `impact_unavailable` (including an unconfirmed bridge service), `unsupported` and `internal`. Refusal never establishes currency.
+Other refusal reasons are `busy` (another preview), `host_not_ready` (lookup disabled with `enclos_releases = false` or unreadable configuration, or an unfinished or unreadable update journal), `unmarked_build`, `selection_unavailable`, `selection_changed`, `source_unavailable` (including timeout or rate limit), `nothing_published`, `publication_invalid` (including incomplete or oversized results), `build_refused` (including failed verification), `impact_unavailable` (including an unconfirmed bridge service), `unsupported` and `internal`. Refusal never establishes currency.
+
+The device saves a fresh confirm ID before sending. A confirm repeats discovery, provenance verification and the interruption reading. The same host person and both pairing keys must still match. A matching token is spent even if the new check fails. The bridge records the operation durably before launching a separate systemd user service. The service checks the pairing again, holds the selected track and generation stable, and compares the verified builds, digest and running service counts before installation. It writes the result outside the databases that recovery may restore.
+
+```json
+{"v":1,"id":"op-1","type":"host.update.confirm","preview":"opaque"}
+{"v":1,"id":"reply-1","type":"host.update.state","of":"op-1","operation":"op-1","state":"unknown"}
+{"v":1,"id":"q-2","type":"host.update.status","operation":"op-1"}
+{"v":1,"id":"reply-2","type":"host.update.state","of":"q-2","operation":"op-1","state":"updated"}
+```
+
+A retained `RolledBack` journal blocks new paired updates while the restore is unconfirmed. The worker checks the journal again under the update lock before it can remove recovery copies or start another update. If a worker dies during an update, services may remain stopped. Recovery is manual and may require someone to run `enclos --yes update --recover` on the host. A missing result remains `unknown` even after services return.
+
+A confirm reply may be lost when the bridge stops. Reconnect and ask for status with the original operation ID. Status never starts an update. Each request checks current host and pairing authority. The ordinary correlated `error` carries `not_allowed` for lost authority, `internal` for a failed authority read or claim storage error, and `unsupported` on macOS. A busy preview slot gives `busy`. A stale, missing, mismatched or unrepeatable preview or reused operation gives `conflict`. An uncertain launch or a failed authority check after launch gives `unconfirmed`. The update may have started. Ask for status once authorized again. A repeated confirmation starts nothing and says nothing about an earlier attempt.
+
+| `state` | Evidence |
+| --- | --- |
+| `updated` | The updater recorded installation and verified service health |
+| `restored` | This update failed and the updater confirmed the previous build and its services were back |
+| `failed` | Staging failed before launch or the worker refused the operation |
+| `unknown` | No conclusive result for this pairing, including an ongoing operation, unreadable or missing receipt, interrupted worker or unconfirmed recovery |
+
+An `unknown` answer may change. It never establishes that retrying is safe. Neither a disconnect nor a running bridge proves the outcome.
 
 ### Notifications
 
@@ -548,9 +573,9 @@ Every `type` of version 1, by who sends it. The sections above and below say wha
 
 **Bridge to plugin.** `ack`, `approval.result`, `conversation.delete`, `conversation.rename`, `error`, `held_task.resume`, `hello`, `message.in`, `message.part`, `model.request`, `ping`, `policy.context`, `question.answer`, `question.sync`, `routine.request`, `task.get`, `turn.abort`.
 
-**Device to bridge.** `ack`, `agent.avatar.get`, `agent.avatar.set`, `agent.forget`, `agent.name.get`, `agent.name.set`, `agents`, `agents.removed`, `approval.close`, `approval.decide`, `artefact.get`, `artefacts`, `attachment.get`, `audit`, `auth`, `conversation.archive`, `conversation.delete`, `conversation.new`, `conversation.read`, `conversation.rename`, `device.forget`, `error`, `feature_progress.get`, `group.new`, `group.stop`, `held_task.answer`, `held_task.board`, `held_task.get`, `held_task.resume`, `held_tasks.status`, `host.update.preview`, `message.begin`, `message.part`, `message.send`, `model.request`, `open_item.dismiss`, `pair.request`, `pause`, `push.token`, `question.answer`, `question.close`, `resume`, `routine.request`, `runtime.install`, `runtime.update`, `runtime.update.preview`, `runtime.update.status`, `runtimes`, `sandbox.create`, `sandbox.policy.apply`, `sandbox.policy.get`, `sandbox.policy.preview`, `sandboxes`, `sync`, `task.get`, `usage.get`.
+**Device to bridge.** `ack`, `agent.avatar.get`, `agent.avatar.set`, `agent.forget`, `agent.name.get`, `agent.name.set`, `agents`, `agents.removed`, `approval.close`, `approval.decide`, `artefact.get`, `artefacts`, `attachment.get`, `audit`, `auth`, `conversation.archive`, `conversation.delete`, `conversation.new`, `conversation.read`, `conversation.rename`, `device.forget`, `error`, `feature_progress.get`, `group.new`, `group.stop`, `held_task.answer`, `held_task.board`, `held_task.get`, `held_task.resume`, `held_tasks.status`, `host.update.confirm`, `host.update.preview`, `host.update.status`, `message.begin`, `message.part`, `message.send`, `model.request`, `open_item.dismiss`, `pair.request`, `pause`, `push.token`, `question.answer`, `question.close`, `resume`, `routine.request`, `runtime.install`, `runtime.update`, `runtime.update.preview`, `runtime.update.status`, `runtimes`, `sandbox.create`, `sandbox.policy.apply`, `sandbox.policy.get`, `sandbox.policy.preview`, `sandboxes`, `sync`, `task.get`, `usage.get`.
 
-**Bridge to device.** `ack`, `agent.activity`, `agent.avatar`, `agent.name`, `agents.list`, `agents.removed.list`, `approval`, `artefact.data`, `artefacts.list`, `attachment.data`, `audit.list`, `authenticated`, `commands`, `conversation`, `conversation.deleted`, `error`, `feature_progress`, `group.state`, `held_task`, `held_task.board.link`, `held_task.result`, `held_tasks.status`, `held_tasks.sync.begin`, `held_tasks.sync.end`, `held_tasks.sync.item`, `host.update.preview_refused`, `host.update.previewed`, `host.update.up_to_date`, `message`, `message.heard`, `message.stored`, `model.response`, `open_item.dismissed`, `open_items`, `operation.progress`, `pair.accepted`, `pair.refused`, `pause.result`, `pause.state`, `question`, `question.closed`, `question.result`, `routine.response`, `runtime.installed`, `runtime.update.previewed`, `runtime.update.state`, `runtimes.list`, `sandbox.created`, `sandbox.policy`, `sandbox.policy.preview`, `sandboxes.list`, `synced`, `task`, `task.detail`, `task.removed`, `tool`, `typing`, `usage`, `usage.report`.
+**Bridge to device.** `ack`, `agent.activity`, `agent.avatar`, `agent.name`, `agents.list`, `agents.removed.list`, `approval`, `artefact.data`, `artefacts.list`, `attachment.data`, `audit.list`, `authenticated`, `commands`, `conversation`, `conversation.deleted`, `error`, `feature_progress`, `group.state`, `held_task`, `held_task.board.link`, `held_task.result`, `held_tasks.status`, `held_tasks.sync.begin`, `held_tasks.sync.end`, `held_tasks.sync.item`, `host.update.preview_refused`, `host.update.previewed`, `host.update.state`, `host.update.up_to_date`, `message`, `message.heard`, `message.stored`, `model.response`, `open_item.dismissed`, `open_items`, `operation.progress`, `pair.accepted`, `pair.refused`, `pause.result`, `pause.state`, `question`, `question.closed`, `question.result`, `routine.response`, `runtime.installed`, `runtime.update.previewed`, `runtime.update.state`, `runtimes.list`, `sandbox.created`, `sandbox.policy`, `sandbox.policy.preview`, `sandboxes.list`, `synced`, `task`, `task.detail`, `task.removed`, `tool`, `typing`, `usage`, `usage.report`.
 
 `held_task.answered` (`of`) is kept from earlier development builds: no plugin in this repository sends it and the bridge ignores it. `artefact.data` is reserved: no bridge sends it ([Artefacts](#artefacts)).
 
@@ -621,6 +646,7 @@ A bridge names what it offers a device in `authenticated`'s `capabilities`. Each
 | `approval.close` | the host's person | It closes a sandbox policy request (`approval.close`) |
 | `agent.forget` | the host's person | It forgets a removed agent (`agent.forget`). See [Forgetting a removed agent](#forgetting-a-removed-agent) |
 | `sandboxes` | the host's person, on a host that provisions | It creates sandboxes and installs runtimes. See [Sandbox creation and runtime installation](#sandbox-creation-and-runtime-installation) |
+| `host.update` | the host's person on a supported Linux service | It previews, confirms and reports [host updates](#host-updates) |
 | `runtime.update` | the host's person, on a host that provisions | It previews, runs and reports runtime updates (`runtime.update.preview`, `runtime.update`, `runtime.update.status`). See [Sandbox creation and runtime installation](#sandbox-creation-and-runtime-installation) |
 | `pause` | the host's person, on a host that pauses | It takes `pause` and `resume` for the whole host, and sends `pause.state` to a device that names `pause` in its `auth` |
 | `pause.subset` | the host's person, on a host that pauses | It takes `pause` and `resume` with a `sandboxes` subset |
