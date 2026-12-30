@@ -1242,6 +1242,158 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "test-simulated-host")]
+    #[test]
+    fn signed_named_track_preview_checks_provenance_and_clears_unavailable_outcomes() {
+        use crate::update::publication::{Answer, ListingError};
+
+        const DIGEST: &str = "6612aaa38c8211eea884c4b6f40296ce73600597b24a7fbbe81485b87809b721";
+        const ARCHIVE: &str = "enclos-x86_64-unknown-linux-musl.tar.gz";
+        let published = |tag: &str, prerelease: bool| {
+            format!(
+                r#"{{"tag_name":"{tag}","draft":false,"prerelease":{prerelease},"published_at":"2026-01-02T00:00:00Z"}}"#
+            )
+        };
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/marked-linux-dev-498");
+        let folder = tempfile::tempdir().unwrap();
+        let bridge = bridge(folder.path());
+        let phone = paired(&bridge, "n-pixel");
+        let store = Store::open(&bridge.store).unwrap();
+        store.set_host(PERSON).unwrap();
+        let device = store.device(&phone.id).unwrap().unwrap();
+        let hub = &bridge.hub;
+        let layout = &hub.layout;
+        std::fs::create_dir_all(layout.data()).unwrap();
+        std::fs::set_permissions(layout.data(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(layout.config_file(), "").unwrap();
+        let of = MessageId::new("signed-track").unwrap();
+        let interrupts = Interrupts {
+            bridge: true,
+            sandboxes: vec![],
+        };
+
+        use Source::*;
+        #[derive(Clone, Copy)]
+        enum Source {
+            Signed,
+            Offline,
+            Malformed,
+            OlderUnderNewerTag,
+            BadSignature,
+        }
+        let download = |track: SelectedTrack, source: Source| {
+            let mut requests = 0;
+            offer::fetch_fixture(track, |ask, _| {
+                requests += 1;
+                let body = match requests {
+                    1 => {
+                        let latest = ask.url.ends_with("/releases/latest");
+                        assert_eq!(latest, track == SelectedTrack::Release);
+                        match (track, source) {
+                            (_, Offline) => return Err(ListingError::TimedOut),
+                            (_, Malformed) => b"[{}]".to_vec(),
+                            (SelectedTrack::Release, _) => published("v0.9.0", false).into_bytes(),
+                            (SelectedTrack::Dev, OlderUnderNewerTag) => {
+                                format!("[{}]", published("dev-499", true)).into_bytes()
+                            }
+                            (SelectedTrack::Dev, _) => {
+                                format!("[{}]", published("dev-498", true)).into_bytes()
+                            }
+                        }
+                    }
+                    2 => std::fs::read(fixtures.join(ARCHIVE)).unwrap(),
+                    3 => {
+                        assert!(ask.url.ends_with(DIGEST));
+                        let mut bundle =
+                            std::fs::read_to_string(fixtures.join("attestation.jsonl")).unwrap();
+                        if matches!(source, BadSignature) {
+                            let prefix = r#""sig":"MEQCIB"#;
+                            let i = bundle.find(prefix).unwrap() + prefix.len();
+                            assert_eq!(&bundle[i..=i], "G");
+                            bundle.replace_range(i..=i, "H");
+                        }
+                        format!(r#"{{"attestations":[{{"bundle":{bundle}}}]}}"#).into_bytes()
+                    }
+                    _ => panic!("unexpected HTTP request"),
+                };
+                Ok(Answer::new(body))
+            })
+        };
+        let ask = |track, installed, source| {
+            hub.track_preview_response(
+                (&store, &device, PERSON),
+                of.clone(),
+                Os::Linux,
+                track,
+                |layout, asked| {
+                    inspect_track_with(
+                        layout,
+                        Host::Fixture(installed),
+                        asked,
+                        |track| download(track, source),
+                        || Some(interrupts.clone()),
+                    )
+                },
+            )
+        };
+
+        // Host follows Release (no stored selection) while device asks for Dev.
+        let response = ask(Track::Dev, 497, Signed);
+        let PreviewVerification::ArchiveDigestAndSignedProvenanceChecked { digest, provenance } =
+            &response.verification
+        else {
+            panic!("missing signed archive facts")
+        };
+        assert_eq!(digest, DIGEST);
+        assert_eq!(
+            provenance.commit,
+            "ed08350c91d916e9ebc18cb789b76c59b6cff756"
+        );
+        assert_eq!(provenance.workflow, crate::build::Track::Dev);
+        assert_eq!(provenance.target, "x86_64-unknown-linux-musl");
+        let reply = response.into_wire();
+        assert_eq!(
+            serde_json::to_string(&reply).unwrap(),
+            r#"{"type":"host.update.track_previewed","of":"signed-track","track":"dev","tag":"dev-498","installed":497,"offered":498,"interrupts":{"bridge":true,"sandboxes":[]}}"#
+        );
+        assert!(hub.host_preview.lock().unwrap().is_none());
+        assert!(!layout.host_update_selection().exists());
+
+        let current = ask(Track::Dev, 498, Signed);
+        assert_eq!(current.verification, PreviewVerification::Unavailable);
+        assert_eq!(
+            current.into_wire(),
+            ToDevice::HostUpdateUpToDate(UpToDate {
+                of: of.clone(),
+                track: Track::Dev,
+                installed: 498,
+                newest: "dev-498".into(),
+            })
+        );
+        assert!(hub.host_preview.lock().unwrap().is_none());
+
+        for (track, source, reason) in [
+            (Track::Release, Signed, Refusal::BuildRefused),
+            (Track::Dev, BadSignature, Refusal::BuildRefused),
+            (Track::Dev, OlderUnderNewerTag, Refusal::PublicationInvalid),
+            (Track::Dev, Malformed, Refusal::PublicationInvalid),
+            (Track::Dev, Offline, Refusal::SourceUnavailable),
+        ] {
+            let response = ask(track, 497, source);
+            assert_eq!(response.verification, PreviewVerification::Unavailable);
+            assert_eq!(
+                response.into_wire(),
+                ToDevice::HostUpdatePreviewRefused {
+                    of: of.clone(),
+                    reason,
+                }
+            );
+            assert!(hub.host_preview.lock().unwrap().is_none());
+        }
+        assert!(!layout.host_update_selection().exists());
+    }
+
     #[test]
     fn disconnected_update_is_reported_by_a_new_bridge_process() {
         use super::super::connection_end_tests::connect_with;
