@@ -221,9 +221,13 @@ pub enum FromDevice {
         operation: MessageId,
     },
     /// Asks what updating enclos on this host would do, and changes nothing
-    /// (ADR 0093, proposed). No capability announces it.
+    /// (ADR 0093, proposed).
     #[serde(rename = "host.update.preview")]
     HostUpdatePreview(host_update_v1::PreviewRequest),
+    #[serde(rename = "host.update.confirm")]
+    HostUpdateConfirm(host_update_v1::Confirm),
+    #[serde(rename = "host.update.status")]
+    HostUpdateStatus(host_update_v1::Status),
     /// Pause the named sandboxes, or every sandbox of this host when
     /// `sandboxes` is absent. Live and correlated; never queued offline.
     #[serde(rename = "pause")]
@@ -436,6 +440,8 @@ pub const SANDBOXES: &str = "sandboxes";
 /// The bridge previews, runs and reports runtime updates for the host's
 /// person (ADR 0074).
 pub const RUNTIME_UPDATE: &str = "runtime.update";
+/// The host supports preview, confirmation and status for enclos itself.
+pub const HOST_UPDATE: &str = "host.update";
 
 /// Every word a bridge may put in `authenticated`'s `capabilities`: the
 /// host capabilities. docs/protocol.md's table of them is checked against
@@ -461,6 +467,7 @@ pub const HOST_CAPABILITIES: &[&str] = &[
     AGENT_FORGET,
     SANDBOXES,
     RUNTIME_UPDATE,
+    HOST_UPDATE,
     PAUSE,
     PAUSE_SUBSET,
     HELD_TASKS_SYNC_V1,
@@ -514,6 +521,8 @@ pub const FROM_DEVICE_TYPES: &[&str] = &[
     RUNTIME_UPDATE,
     "runtime.update.status",
     "host.update.preview",
+    "host.update.confirm",
+    "host.update.status",
     "pause",
     "resume",
     "audit",
@@ -758,7 +767,7 @@ pub enum ToDevice {
     #[serde(rename = "runtime.update.state")]
     RuntimeUpdateState(RuntimeUpdateState),
     /// The update of itself the host would install, checked, and what it
-    /// would interrupt. Nothing was changed, and no message confirms it.
+    /// would interrupt. Nothing was changed.
     #[serde(rename = "host.update.previewed")]
     HostUpdatePreviewed(host_update_v1::Previewed),
     /// The host's track has no newer build.
@@ -771,6 +780,13 @@ pub enum ToDevice {
         of: MessageId,
         #[serde(deserialize_with = "host_update_v1::string_enum")]
         reason: host_update_v1::Refusal,
+    },
+    #[serde(rename = "host.update.state")]
+    HostUpdateState {
+        of: MessageId,
+        operation: MessageId,
+        #[serde(deserialize_with = "host_update_v1::string_enum")]
+        state: host_update_v1::State,
     },
     /// Canonical host pause state, sent to devices that declared `pause` at
     /// `sync` and after a pause/resume the bridge ran. Carries no `of`.
@@ -982,6 +998,7 @@ pub const TO_DEVICE_TYPES: &[&str] = &[
     "host.update.previewed",
     "host.update.up_to_date",
     "host.update.preview_refused",
+    "host.update.state",
     "pause.state",
     "pause.result",
     "conversation",
@@ -1215,9 +1232,7 @@ pub struct RuntimeRelease {
     pub checked: bool,
 }
 
-/// The v1 wire shapes of a host update. Only the preview request and its
-/// three answers are in the device dispatch tables. Confirmation and status
-/// stay out of them until the host can support the full exchange.
+/// The v1 wire shapes of a host update.
 pub mod host_update_v1 {
     use super::*;
 
@@ -1227,6 +1242,18 @@ pub mod host_update_v1 {
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
     pub struct PreviewRequest {}
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Confirm {
+        pub preview: Preview,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Status {
+        pub operation: MessageId,
+    }
 
     /// Opaque wire value only. Parsing says nothing about validity on a host.
     #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1388,6 +1415,9 @@ pub mod host_update_v1 {
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(rename_all = "snake_case")]
     pub enum State {
+        Updated,
+        Restored,
+        Failed,
         Unknown,
     }
 
@@ -1772,7 +1802,17 @@ pub fn split_text(message: &ConversationMessage) -> Vec<String> {
 }
 
 pub fn decode_from_device(bytes: &[u8]) -> Result<Envelope<FromDevice>, DecodeError> {
-    decode(bytes, FROM_DEVICE_TYPES)
+    let message = decode(bytes, FROM_DEVICE_TYPES)?;
+    if matches!(
+        message.body,
+        FromDevice::HostUpdatePreview(_)
+            | FromDevice::HostUpdateConfirm(_)
+            | FromDevice::HostUpdateStatus(_)
+    ) {
+        // The shared decoder goes through Value, which collapses duplicate fields.
+        host_update_v1::decode_request(bytes)?;
+    }
+    Ok(message)
 }
 
 pub fn decode_to_device(bytes: &[u8]) -> Result<Envelope<ToDevice>, DecodeError> {
@@ -1784,7 +1824,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_the_host_update_preview_and_its_answers_are_in_device_dispatch() {
+    fn host_update_v1_device_dispatch() {
         use host_update_v1::*;
         for (fixture, dispatched) in [
             (
@@ -1793,11 +1833,15 @@ mod tests {
             ),
             (
                 r#"{"v":1,"id":"op-1","type":"host.update.confirm","preview":"opaque"}"#,
-                None,
+                Some(FromDevice::HostUpdateConfirm(Confirm {
+                    preview: Preview::try_from("opaque".to_owned()).unwrap(),
+                })),
             ),
             (
                 r#"{"v":1,"id":"req-2","type":"host.update.status","operation":"op-1"}"#,
-                None,
+                Some(FromDevice::HostUpdateStatus(Status {
+                    operation: MessageId::new("op-1").unwrap(),
+                })),
             ),
         ] {
             let bytes = fixture.as_bytes();
@@ -1876,11 +1920,19 @@ mod tests {
             ),
             (
                 r#"{"v":1,"id":"reply-2","type":"host.update.state","of":"op-1","operation":"op-1","state":"unknown"}"#,
-                None,
+                Some(ToDevice::HostUpdateState {
+                    of: MessageId::new("op-1").unwrap(),
+                    operation: MessageId::new("op-1").unwrap(),
+                    state: State::Unknown,
+                }),
             ),
             (
                 r#"{"v":1,"id":"reply-3","type":"host.update.state","of":"req-2","operation":"op-1","state":"unknown"}"#,
-                None,
+                Some(ToDevice::HostUpdateState {
+                    of: MessageId::new("req-2").unwrap(),
+                    operation: MessageId::new("op-1").unwrap(),
+                    state: State::Unknown,
+                }),
             ),
         ] {
             let bytes = fixture.as_bytes();
@@ -1939,6 +1991,16 @@ mod tests {
             );
             assert!(decode_to_device(refusal.as_bytes()).is_err(), "{reason}");
         }
+    }
+
+    #[test]
+    fn host_update_v1_dispatch_rejects_duplicate_preview() {
+        assert!(
+            decode_from_device(
+                br#"{"v":1,"id":"r","type":"host.update.confirm","preview":"a","preview":"b"}"#
+            )
+            .is_err()
+        );
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! Verification and authority for the read-only paired update preview (proposed ADR 0093).
+//! Verification and authority for paired host updates (proposed ADR 0093).
 //! Candidate discovery is bound to the stored selected track; the separate
 //! HostUpdates facade remains unwired for confirmation and status.
 
@@ -355,8 +355,7 @@ impl<'a> SelectedTrackSnapshot<'a> {
     /// Checks `candidate` against `offer` and the selected track with Stage
     /// 4's production verifier, then reads the selection again.
     ///
-    /// Both come from the host, never from a device. **No source of either
-    /// exists yet** ([`HostUpdateMissing::OfferSource`]). An offer on the
+    /// Both come from the host, never from a device. An offer on the
     /// other track is refused, never replaced.
     ///
     /// The result holds for the second reading and no later: the selection
@@ -377,6 +376,26 @@ impl<'a> SelectedTrackSnapshot<'a> {
         offer: Offered,
         verify: impl FnOnce(&HostUpdateCandidate) -> Result<(Builds, String), Refusal>,
     ) -> Result<SelectedTrackCheck, SelectedTrackRefusal> {
+        self.check_retaining_with(candidate, offer, verify)
+            .map(|(check, _)| check)
+    }
+
+    /// Hand back the bytes checked so confirmation stages the same artifact
+    /// without a second copy of the archive or another download.
+    pub(super) fn check_retaining(
+        self,
+        candidate: Candidate,
+        offer: Offered,
+    ) -> Result<(SelectedTrackCheck, Candidate), SelectedTrackRefusal> {
+        self.check_retaining_with(candidate, offer, verify_production)
+    }
+
+    fn check_retaining_with(
+        self,
+        candidate: Candidate,
+        offer: Offered,
+        verify: impl FnOnce(&HostUpdateCandidate) -> Result<(Builds, String), Refusal>,
+    ) -> Result<(SelectedTrackCheck, Candidate), SelectedTrackRefusal> {
         let asked = HostUpdateCandidate {
             candidate,
             offer,
@@ -389,10 +408,13 @@ impl<'a> SelectedTrackSnapshot<'a> {
         if now != self.selection {
             return Err(SelectedTrackRefusal::SelectionChanged);
         }
-        Ok(SelectedTrackCheck {
-            selection: self.selection,
-            preview,
-        })
+        Ok((
+            SelectedTrackCheck {
+                selection: self.selection,
+                preview,
+            },
+            asked.candidate,
+        ))
     }
 }
 

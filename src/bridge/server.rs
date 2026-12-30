@@ -50,6 +50,8 @@ mod held_attachments;
 mod held_tasks;
 #[path = "host_update_requests.rs"]
 mod host_update_requests;
+pub use host_update_requests::run_paired_update;
+
 #[path = "incoming.rs"]
 mod incoming;
 #[path = "models.rs"]
@@ -4031,6 +4033,17 @@ fn connection(
         .capabilities_in(&store, &person)
         .map_err(|e| e.to_string())?;
     let is_host = store.host_person().map_err(|e| e.to_string())?.as_deref() == Some(&person);
+    if is_host
+        && hub.can_update(
+            &store,
+            &device,
+            &person,
+            crate::layout::Os::current(),
+            || host_update_requests::ready(&hub.layout),
+        )
+    {
+        capabilities.push(enclos_protocol::device::HOST_UPDATE.to_owned());
+    }
     let held_tasks_sync = is_host && device_capabilities.contains(&Capability::HeldTasksSyncV1);
     if held_tasks_sync {
         capabilities.push(enclos_protocol::device::HELD_TASKS_SYNC_V1.to_owned());
@@ -4838,6 +4851,26 @@ fn run_session_for_route(
                     Ok(state) => link.send(ToDevice::RuntimeUpdateState(state))?,
                     Err(error) => link.send(ToDevice::Error(error))?,
                 }
+            }
+            FromDevice::HostUpdateConfirm(request) => {
+                link.send(hub.host_operation(
+                    store,
+                    device,
+                    person,
+                    message.id.clone(),
+                    message.id,
+                    Some(request.preview),
+                ))?;
+            }
+            FromDevice::HostUpdateStatus(request) => {
+                link.send(hub.host_operation(
+                    store,
+                    device,
+                    person,
+                    message.id,
+                    request.operation,
+                    None,
+                ))?;
             }
             FromDevice::HostUpdatePreview(_) => {
                 link.send(hub.host_update_preview(store, device, person, message.id))?;
@@ -7019,6 +7052,24 @@ fn send_written(
         code: ErrorCode::AgentUnavailable,
         message,
     })))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn host_update_capability_for_journal(layout: &crate::layout::Layout) -> bool {
+    use connection_end_tests::{PERSON, bridge, paired};
+
+    // Keep the pairing store separate from the recovery fixture's databases.
+    let folder = tempfile::tempdir().unwrap();
+    let bridge = bridge(folder.path());
+    let phone = paired(&bridge, "n-pixel");
+    let store = Store::open(&bridge.store).unwrap();
+    store.set_host(PERSON).unwrap();
+    let device = store.device(&phone.id).unwrap().unwrap();
+    bridge
+        .hub
+        .can_update(&store, &device, PERSON, crate::layout::Os::Linux, || {
+            host_update_requests::ready_with(layout, || true)
+        })
 }
 
 #[cfg(test)]

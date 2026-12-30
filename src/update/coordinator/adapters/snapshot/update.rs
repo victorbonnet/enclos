@@ -59,7 +59,7 @@ use super::recovery::{RecoveryManager, digest, recover_in_turn};
 use super::*;
 use crate::model::audit::{Actor, Outcome as Entry};
 use crate::update::coordinator::{Installer, ProductionVerifier, Verifier, inert};
-use crate::update::host::{Asked, Outcome, Replacement, Request};
+use crate::update::host::{Asked, BeforeInstall, Outcome, Replacement, Request};
 
 /// How long the services may take to serve once started. The bridge and a
 /// runtime each wait for others first; not measured on a slow host.
@@ -121,7 +121,12 @@ pub(super) fn with_simulation<T>(
 }
 
 /// The production entry, reached through [`crate::update::host::run`].
-pub(in crate::update) fn run(layout: &Layout, by: &Actor, asked: &Asked) -> Outcome {
+pub(in crate::update) fn run(
+    layout: &Layout,
+    by: &Actor,
+    asked: &Asked,
+    check: Option<&BeforeInstall<'_>>,
+) -> Outcome {
     let refused = |why: String| Outcome::Refused { why };
     let _held = match HeldSignals::new() {
         Ok(held) => held,
@@ -154,7 +159,7 @@ pub(in crate::update) fn run(layout: &Layout, by: &Actor, asked: &Asked) -> Outc
         let effects: &dyn Effects = &host;
         #[cfg(test)]
         let effects = simulated.as_ref();
-        run_with(layout, &binary, host.request.is_none(), effects)
+        run_guarded(layout, &binary, host.request.is_none(), effects, check)
     };
     #[cfg(all(feature = "test-update-checkpoints", debug_assertions))]
     return dispatch_armed(layout, &binary, request.is_none(), dispatch);
@@ -303,13 +308,51 @@ impl Effects for Host<'_> {
     }
 }
 
-/// The whole run, over `effects`: what [`run`] calls, and tests call with
-/// simulated services. `recover_only` begins no update.
+#[cfg(test)]
 pub(super) fn run_with(
     layout: &Layout,
     binary: &Path,
     recover_only: bool,
     effects: &dyn Effects,
+) -> Outcome {
+    run_guarded(layout, binary, recover_only, effects, None)
+}
+
+fn valid_identity(t: &Transaction, data: &Path, root: &Path) -> bool {
+    digest(&t.id) && t.data == data && t.backup == root.join(format!("backup-{}", t.id))
+}
+
+// RolledBack is terminal for the installer, but the restored services may
+// still be unconfirmed. Only host recovery may discard those copies.
+fn paired_pending(data: &Path, sync: &SyncFile<'_>) -> Result<Option<Transaction>, PortError> {
+    let root = candidate_dir(data);
+    let record = load_record(&root, &[ACTIVE, JOURNAL_FILE], sync)?;
+    if let Some(t) = &record
+        && (t.phase != Phase::Committed || !valid_identity(t, data, &root))
+    {
+        return Err(refuse("an earlier update needs attention"));
+    }
+    Ok(record)
+}
+
+// Preview must neither create the writer directory nor sync or recover files.
+// The writer repeats the decision on the very record it would settle.
+pub(crate) fn paired_ready(layout: &Layout) -> bool {
+    match fs::symlink_metadata(candidate_dir(layout.data())) {
+        Err(e) => e.kind() == io::ErrorKind::NotFound,
+        Ok(_) => layout
+            .data()
+            .canonicalize()
+            .is_ok_and(|data| paired_pending(&data, &|_, _| Ok(())).is_ok()),
+    }
+}
+
+pub(super) fn run_guarded(
+    layout: &Layout,
+    binary: &Path,
+    recover_only: bool,
+    effects: &dyn Effects,
+    check: Option<&BeforeInstall<'_>>,
 ) -> Outcome {
     let sync = |file: &File, point: Point| effects.sync(file, point);
     let turn = match Turn::take(layout, &sync) {
@@ -321,10 +364,23 @@ pub(super) fn run_with(
         binary,
         turn: &turn,
         effects,
+        check,
         sync: &sync,
         begun: Cell::new(false),
     };
-    let outcome = match run.settle_earlier(recover_only) {
+    let pending = if check.is_some() {
+        match paired_pending(&turn.data, &sync) {
+            Ok(record) => Ok(record),
+            Err(_) => {
+                return Outcome::Refused {
+                    why: "Check the earlier update on the host before confirming another.".into(),
+                };
+            }
+        }
+    } else {
+        run.pending()
+    };
+    let outcome = match run.settle_earlier(recover_only, pending) {
         Some(outcome) => outcome,
         None => run.update(),
     };
@@ -336,6 +392,7 @@ struct Run<'a> {
     binary: &'a Path,
     turn: &'a Turn,
     effects: &'a dyn Effects,
+    check: Option<&'a BeforeInstall<'a>>,
     sync: &'a SyncFile<'a>,
     /// Whether the audit log says this update began.
     begun: Cell<bool>,
@@ -388,10 +445,7 @@ impl Run<'_> {
             },
             // Nothing else checks these before files are removed by them.
             Some(t) if t.phase.terminal() => {
-                if !digest(&t.id)
-                    || t.data != *data
-                    || t.backup != root.join(format!("backup-{}", t.id))
-                {
+                if !valid_identity(t, data, root) {
                     return Err(refuse("invalid update identity"));
                 }
             }
@@ -402,8 +456,12 @@ impl Run<'_> {
 
     /// `None` when there is nothing left of an earlier update and another
     /// may begin.
-    fn settle_earlier(&self, recover_only: bool) -> Option<Outcome> {
-        let t = match self.pending() {
+    fn settle_earlier(
+        &self,
+        recover_only: bool,
+        pending: Result<Option<Transaction>, PortError>,
+    ) -> Option<Outcome> {
+        let t = match pending {
             Err(e) => {
                 return Some(Outcome::Unfinished {
                     failure: None,
@@ -510,6 +568,9 @@ impl Run<'_> {
             || effects.verify(),
             |verified, running| {
                 effects.ready(self.binary, running)?;
+                if self.check.is_some_and(|check| !check(verified, running)) {
+                    return Err(refuse("the confirmed host update changed"));
+                }
                 let Builds {
                     installed,
                     candidate,

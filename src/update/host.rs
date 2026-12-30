@@ -104,12 +104,27 @@ pub enum Outcome {
 
 /// Runs what is `asked` on the install `layout` names, for `by`.
 pub fn run(layout: &Layout, by: &Actor, asked: &Asked) -> Outcome {
+    run_guarded(layout, by, asked, None)
+}
+
+/// An additional condition on a fresh install, checked under the writer
+/// lock against the actual verification and service inventory. A paired run must refuse
+/// an unfinished transaction before attempting any recovery.
+pub(crate) type BeforeInstall<'a> =
+    dyn Fn(&super::coordinator::Verified, &[crate::service::ServiceLabel]) -> bool + 'a;
+
+pub(crate) fn run_guarded(
+    layout: &Layout,
+    by: &Actor,
+    asked: &Asked,
+    check: Option<&BeforeInstall<'_>>,
+) -> Outcome {
     run_on(Os::current(), || {
         #[cfg(target_os = "linux")]
-        return super::coordinator::adapters::snapshot::update::run(layout, by, asked);
+        return super::coordinator::adapters::snapshot::update::run(layout, by, asked, check);
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (layout, by, asked);
+            let _ = (layout, by, asked, check);
             Outcome::Refused {
                 why: "host update is not supported here".into(),
             }

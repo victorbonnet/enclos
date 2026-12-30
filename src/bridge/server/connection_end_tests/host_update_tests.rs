@@ -119,10 +119,9 @@ fn an_authority_that_cannot_be_read_is_not_taken_for_one() {
     );
 }
 
-/// The device names nothing of the update, and has no way to confirm one or
-/// to ask what became of it. The connection goes on after each.
+/// The device cannot choose any other input.
 #[test]
-fn what_a_device_adds_or_sends_beyond_a_preview_is_not_read() {
+fn extra_update_fields_are_rejected() {
     let folder = tempfile::tempdir().unwrap();
     let (_bridge, _store, _phone, mut device) = hosted(folder.path());
     for (request, code) in [
@@ -131,12 +130,12 @@ fn what_a_device_adds_or_sends_beyond_a_preview_is_not_read() {
             ErrorCode::BadMessage,
         ),
         (
-            r#"{"v":1,"id":"x-1","type":"host.update.confirm","preview":"p"}"#,
-            ErrorCode::UnknownType,
+            r#"{"v":1,"id":"x-1","type":"host.update.confirm","preview":"p","track":"dev"}"#,
+            ErrorCode::BadMessage,
         ),
         (
-            r#"{"v":1,"id":"x-1","type":"host.update.status","operation":"h-1"}"#,
-            ErrorCode::UnknownType,
+            r#"{"v":1,"id":"x-1","type":"host.update.status","operation":"h-1","track":"dev"}"#,
+            ErrorCode::BadMessage,
         ),
     ] {
         device.send_raw(request.as_bytes());
@@ -148,4 +147,30 @@ fn what_a_device_adds_or_sends_beyond_a_preview_is_not_read() {
     }
     ask(&mut device, "h-1");
     assert_refused(&mut device, "h-1", unavailable());
+}
+
+#[test]
+fn status_and_confirm_require_current_authority() {
+    let folder = tempfile::tempdir().unwrap();
+    let (_bridge, store, _phone, mut device) = hosted(folder.path());
+    let ask = |device: &mut PhoneLink| {
+        device.send_raw(br#"{"v":1,"id":"s","type":"host.update.status","operation":"op"}"#);
+        device.receive()
+    };
+    if cfg!(target_os = "linux") {
+        assert_eq!(
+            ask(&mut device),
+            Some(ToDevice::HostUpdateState {
+                of: MessageId::new("s").unwrap(),
+                operation: MessageId::new("op").unwrap(),
+                state: enclos_protocol::device::host_update_v1::State::Unknown,
+            })
+        );
+    } else {
+        assert_eq!(error_of(ask(&mut device)).0, ErrorCode::Unsupported);
+    }
+    store.set_host(OTHER).unwrap();
+    assert_eq!(error_of(ask(&mut device)).0, ErrorCode::NotAllowed);
+    device.send_raw(br#"{"v":1,"id":"op","type":"host.update.confirm","preview":"p"}"#);
+    assert_eq!(error_of(device.receive()).0, ErrorCode::NotAllowed);
 }
