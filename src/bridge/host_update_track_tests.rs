@@ -15,17 +15,17 @@ use super::*;
 use crate::bridge::host_updates::HostUpdateSummary;
 use crate::update::coordinator::Builds;
 
-const OTHER: &str = "another@example.com";
+pub(super) const OTHER: &str = "another@example.com";
 
-struct Hosted {
+pub(super) struct Hosted {
     folder: tempfile::TempDir,
-    bridge: Bridge,
-    phone: Phone,
-    store: Store,
-    device: Device,
+    pub(super) bridge: Bridge,
+    pub(super) phone: Phone,
+    pub(super) store: Store,
+    pub(super) device: Device,
 }
 
-fn hosted() -> Hosted {
+pub(super) fn hosted() -> Hosted {
     let folder = tempfile::tempdir().unwrap();
     let bridge = bridge(folder.path());
     let phone = paired(&bridge, "n-pixel");
@@ -45,17 +45,17 @@ fn hosted() -> Hosted {
 }
 
 impl Hosted {
-    fn layout(&self) -> &Layout {
+    pub(super) fn layout(&self) -> &Layout {
         &self.bridge.hub.layout
     }
 
-    fn select(&self, track: SelectedTrack) -> Selection {
+    pub(super) fn select(&self, track: SelectedTrack) -> Selection {
         let now = selection::read(self.layout()).unwrap();
         selection::compare_and_set(self.layout(), now, track).unwrap()
     }
 
     /// Every file and folder of the install, with each file's bytes.
-    fn files(&self) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+    pub(super) fn files(&self) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
         fn walk(folder: &Path, found: &mut BTreeMap<PathBuf, Option<Vec<u8>>>) {
             for entry in std::fs::read_dir(folder).unwrap() {
                 let path = entry.unwrap().path();
@@ -96,7 +96,7 @@ impl Hosted {
         )
     }
 
-    fn holds_no_token(&self) -> bool {
+    pub(super) fn holds_no_token(&self) -> bool {
         self.bridge.hub.host_preview.lock().unwrap().is_none()
     }
 }
@@ -116,7 +116,7 @@ fn interrupts() -> Interrupts {
     }
 }
 
-fn verified(offer: Offered) -> HostUpdatePreview {
+pub(super) fn verified(offer: Offered) -> HostUpdatePreview {
     HostUpdatePreview::CandidateVerified(HostUpdateSummary {
         provenance: crate::build::archive::CheckedProvenance::fixture(offer.track()),
         offer,
@@ -129,14 +129,14 @@ fn verified(offer: Offered) -> HostUpdatePreview {
 }
 
 /// The build of `track` a verifier accepted, with the tag it is found under.
-fn newest(track: SelectedTrack) -> (Offered, &'static str) {
+pub(super) fn newest(track: SelectedTrack) -> (Offered, &'static str) {
     match track {
         SelectedTrack::Release => (Offered::Release("v0.9.0".into()), "v0.9.0"),
         SelectedTrack::Dev => (Offered::Dev, "dev-9"),
     }
 }
 
-fn found(track: SelectedTrack) -> Result<Facts, Refusal> {
+pub(super) fn found(track: SelectedTrack) -> Result<Facts, Refusal> {
     let (offer, tag) = newest(track);
     establish(track, 7, tag.into(), verified(offer), || Some(interrupts()))
 }

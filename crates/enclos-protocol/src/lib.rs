@@ -11,6 +11,8 @@
 //! - [`decision`]: the runtime-approval decisions the bridge signs for a
 //!   plugin.
 //! - [`held_task`]: a runtime's held tasks, on both legs.
+//! - [`host_update_verified`]: a host update preview with the facts the host
+//!   verified of the offered archive.
 //! - [`task`]: tasks and agent activity, as a runtime reports them.
 //! - [`task_event`]: a change of a task its runtime announces to a
 //!   conversation, shown as a task line.
@@ -25,6 +27,7 @@ pub mod device;
 mod envelope;
 pub mod feature_progress;
 pub mod held_task;
+pub mod host_update_verified;
 mod ids;
 pub mod incoming;
 pub mod model;

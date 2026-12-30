@@ -3542,6 +3542,9 @@ struct Link {
     /// Whether this authenticated host session negotiated `held_tasks.sync.v1`.
     held_tasks_sync: bool,
     held_task_attachments: bool,
+    /// Whether the device declared `host.update.verified_preview.v1` in its
+    /// `auth`: it reads that reply. Who may ask is checked at each request.
+    verified_preview: bool,
 }
 
 impl Link {
@@ -3889,6 +3892,7 @@ fn connection(
         pause_subset: false,
         held_tasks_sync: false,
         held_task_attachments: false,
+        verified_preview: false,
     };
     let known = store
         .device_by_noise_key(&noise_key)
@@ -4042,9 +4046,9 @@ fn connection(
             || host_update_requests::ready(&hub.layout),
         )
     {
-        capabilities.push(enclos_protocol::device::HOST_UPDATE.to_owned());
-        capabilities.push(enclos_protocol::device::HOST_UPDATE_TRACK_PREVIEW.to_owned());
+        capabilities.extend(host_update_requests::capabilities(&device_capabilities));
     }
+    link.verified_preview = device_capabilities.contains(&Capability::HostUpdateVerifiedPreviewV1);
     let held_tasks_sync = is_host && device_capabilities.contains(&Capability::HeldTasksSyncV1);
     if held_tasks_sync {
         capabilities.push(enclos_protocol::device::HELD_TASKS_SYNC_V1.to_owned());
@@ -4881,6 +4885,14 @@ fn run_session_for_route(
                     (store, device, person),
                     message.id,
                     request.track,
+                ))?;
+            }
+            FromDevice::HostUpdateVerifiedPreview(request) => {
+                link.send(hub.host_update_verified_preview(
+                    (store, device, person),
+                    message.id,
+                    request.target,
+                    link.verified_preview,
                 ))?;
             }
             FromDevice::Pause {
