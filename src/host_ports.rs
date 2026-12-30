@@ -132,20 +132,36 @@ mod tests {
     use super::*;
     use std::io::{BufRead, BufReader};
     use std::os::unix::fs::PermissionsExt;
-    use std::process::{Child, Command, Stdio};
-    use std::sync::mpsc;
+    use std::process::{Child, Command, ExitStatus, Stdio};
+    use std::sync::{Arc, Mutex, mpsc};
 
-    /// Set for [`takes_the_turn_as_another_run`] when the test below runs it.
+    /// Set for the three tests that invoke [`takes_the_turn_as_another_run`].
     const ANOTHER_RUN: &str = "ENCLOS_TEST_HOST_PORTS_ANOTHER_RUN";
+    // A turn may be held by other suites; this stays bounded without failing
+    // ordinary contention. Startup and child cleanup have shorter limits.
+    const TURN_TIMEOUT: Duration = Duration::from_secs(600);
+    const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
+    const EXIT_TIMEOUT: Duration = Duration::from_secs(30);
+    const REAP_TIMEOUT: Duration = Duration::from_secs(5);
 
-    /// Run again by the test below, as a process of its own: says whether
-    /// the turn is held, waits for it, says it has it, and holds it until its
-    /// input ends. In a run of the suite, without [`ANOTHER_RUN`], it does
-    /// nothing; it starts no process either way.
+    /// Run by the coordination test and its stalled/early-exit controls as a
+    /// process of its own. In ordinary suite runs, it does nothing and starts
+    /// no process.
     #[test]
     fn takes_the_turn_as_another_run() {
-        if std::env::var_os(ANOTHER_RUN).is_none() {
-            return;
+        match std::env::var(ANOTHER_RUN).as_deref() {
+            Ok("stall") => {
+                println!("turn: ready");
+                // Ignore stdin closing, but still stop if the parent disappears.
+                std::thread::sleep(Duration::from_secs(30));
+                return;
+            }
+            Ok("exit") => {
+                println!("leaving before the turn");
+                return;
+            }
+            Ok("1") => {}
+            _ => return,
         }
         // A turn too, so that a lock it gets is let go at once.
         let probe = Turn {
@@ -169,17 +185,18 @@ mod tests {
     struct Run {
         child: Child,
         said: mpsc::Receiver<String>,
+        output: Arc<Mutex<String>>,
     }
 
     impl Run {
-        fn start(tmp: &Path) -> Self {
+        fn start(tmp: &Path, mode: &str) -> Self {
             let mut child = Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
                     "--nocapture",
                     "host_ports::tests::takes_the_turn_as_another_run",
                 ])
-                .env(ANOTHER_RUN, "1")
+                .env(ANOTHER_RUN, mode)
                 .env("TMPDIR", tmp)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
@@ -187,36 +204,88 @@ mod tests {
                 .unwrap();
             let out = BufReader::new(child.stdout.take().unwrap());
             let (say, said) = mpsc::channel();
+            let output = Arc::new(Mutex::new(String::new()));
+            let run = Self {
+                child,
+                said,
+                output: output.clone(),
+            };
             std::thread::spawn(move || {
                 for line in out.lines().map_while(Result::ok) {
+                    output.lock().unwrap().push_str(&format!("{line}\n"));
                     // libtest may print its own words before the first.
                     if let Some((_, word)) = line.split_once("turn: ") {
                         let _ = say.send(word.to_owned());
                     }
                 }
             });
-            Self { child, said }
+            run
         }
 
-        /// What it says next. It may first wait for tests of this or another
-        /// run that hold the turn, so there is no time limit.
-        fn says(&self) -> String {
-            self.said
-                .recv()
-                .expect("the other run ended without a word; its error is above")
+        fn status_within(&mut self, timeout: Duration) -> std::io::Result<Option<ExitStatus>> {
+            let start = Instant::now();
+            loop {
+                let status = self.child.try_wait()?;
+                if status.is_some() || start.elapsed() >= timeout {
+                    return Ok(status);
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        fn failure(&mut self, action: &str, reason: &str) -> String {
+            let status = match self.child.try_wait() {
+                Ok(Some(status)) => status.to_string(),
+                Ok(None) => "still running".to_owned(),
+                Err(e) => e.to_string(),
+            };
+            format!(
+                "{action}: {reason} ({status}); stdout: {:?}; child stderr is above",
+                self.output.lock().unwrap()
+            )
+        }
+
+        fn message(&mut self, action: &str, timeout: Duration) -> Result<Option<String>, String> {
+            match self.said.recv_timeout(timeout) {
+                Ok(word) => Ok(Some(word)),
+                Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    // EOF can precede the exit status by a moment.
+                    let _ = self.status_within(REAP_TIMEOUT);
+                    Err(self.failure(action, "output ended early"))
+                }
+            }
+        }
+
+        fn says(&mut self, action: &str, timeout: Duration) -> Result<String, String> {
+            self.message(action, timeout)?
+                .ok_or_else(|| self.failure(action, &format!("timed out after {timeout:?}")))
         }
 
         /// Lets go of the turn, and ends well.
-        fn end(mut self) {
+        fn end(mut self, action: &str, timeout: Duration) -> Result<(), String> {
             drop(self.child.stdin.take());
-            assert!(self.child.wait().unwrap().success());
+            match self.status_within(timeout) {
+                Ok(Some(status)) if status.success() => Ok(()),
+                Ok(Some(_)) => Err(self.failure(action, "child failed")),
+                Ok(None) => Err(self.failure(action, &format!("timed out after {timeout:?}"))),
+                Err(e) => Err(self.failure(action, &e.to_string())),
+            }
         }
     }
 
     impl Drop for Run {
         fn drop(&mut self) {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+            if !matches!(self.child.try_wait(), Ok(Some(_))) {
+                let killed = self.child.kill();
+                if !matches!(self.status_within(REAP_TIMEOUT), Ok(Some(_))) {
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "could not reap child {} after kill: {killed:?}",
+                        self.child.id()
+                    );
+                }
+            }
         }
     }
 
@@ -234,18 +303,77 @@ mod tests {
         let one = tempfile::TempDir::new().unwrap();
         let other = tempfile::TempDir::new().unwrap();
         for (case, second_tmp) in [("one folder", &one), ("two folders", &other)] {
-            let first = Run::start(one.path());
+            let mut first = Run::start(one.path(), "1");
             // Whether other tests held it as it looked does not matter.
-            while first.says() != "taken" {}
-            let second = Run::start(second_tmp.path());
-            assert_eq!(second.says(), "held", "{case}");
+            let probe = first
+                .says("first probe", STARTUP_TIMEOUT)
+                .unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert!(matches!(probe.as_str(), "free" | "held"), "{case}: {probe}");
+            assert_eq!(
+                first
+                    .says("first taking turn", TURN_TIMEOUT)
+                    .unwrap_or_else(|e| panic!("{case}: {e}")),
+                "taken",
+                "{case}"
+            );
+            let mut second = Run::start(second_tmp.path(), "1");
+            assert_eq!(
+                second
+                    .says("second probe", STARTUP_TIMEOUT)
+                    .unwrap_or_else(|e| panic!("{case}: {e}")),
+                "held",
+                "{case}"
+            );
             // The lock was refused above; this is that `lock` waits for it.
-            let early = second.said.recv_timeout(Duration::from_millis(300));
-            assert_eq!(early, Err(mpsc::RecvTimeoutError::Timeout), "{case}");
-            first.end();
-            assert_eq!(second.says(), "taken", "{case}");
-            second.end();
+            let early = second
+                .message("second waiting for release", Duration::from_millis(300))
+                .unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert_eq!(early, None, "{case}");
+            first
+                .end("first exiting", EXIT_TIMEOUT)
+                .unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert_eq!(
+                second
+                    .says("second taking turn", TURN_TIMEOUT)
+                    .unwrap_or_else(|e| panic!("{case}: {e}")),
+                "taken",
+                "{case}"
+            );
+            second
+                .end("second exiting", EXIT_TIMEOUT)
+                .unwrap_or_else(|e| panic!("{case}: {e}"));
         }
+    }
+
+    #[test]
+    fn stalled_run_times_out_on_message_and_exit() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut run = Run::start(tmp.path(), "stall");
+        assert_eq!(run.says("starting", STARTUP_TIMEOUT).unwrap(), "ready");
+        let short = Duration::from_millis(50);
+        let why = run.says("taking turn", short).unwrap_err();
+        assert!(
+            why.contains("taking turn: timed out after 50ms") && why.contains("turn: ready"),
+            "{why}"
+        );
+        let why = run.end("exiting", short).unwrap_err();
+        assert!(
+            why.contains("exiting: timed out after 50ms") && why.contains("still running"),
+            "{why}"
+        );
+    }
+
+    #[test]
+    fn early_exit_reports_status_and_output() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut run = Run::start(tmp.path(), "exit");
+        let why = run.says("probing", STARTUP_TIMEOUT).unwrap_err();
+        assert!(
+            why.contains("probing: output ended early")
+                && why.contains("exit status: 0")
+                && why.contains("leaving before the turn"),
+            "{why}"
+        );
     }
 
     /// Only a regular file this user may write gives the turn: any other
