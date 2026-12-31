@@ -343,6 +343,11 @@ struct Hub {
     provisioning: Option<Host>,
     provisioning_busy: Mutex<HashSet<String>>,
     host_preview: Mutex<Option<host_update_requests::Held>>,
+    /// Test-only: what this machine's part of the host update readiness is
+    /// (its build mark, launcher, lookups and services). The update journal
+    /// is read either way. `None` in a run.
+    #[cfg(test)]
+    host_update_platform: Mutex<Option<bool>>,
     /// Runtime updates previewed and running for devices (ADR 0074).
     runtime_updates: Mutex<runtime_updates::RuntimeUpdates>,
     /// Host pause/resume seam (slice A wire).
@@ -973,6 +978,8 @@ impl Hub {
             provisioning: None,
             provisioning_busy: Mutex::new(HashSet::new()),
             host_preview: Mutex::new(None),
+            #[cfg(test)]
+            host_update_platform: Mutex::new(None),
             runtime_updates: Mutex::new(Default::default()),
             pausing: None,
             pausing_busy: AtomicBool::new(false),
@@ -3542,8 +3549,10 @@ struct Link {
     /// Whether this authenticated host session negotiated `held_tasks.sync.v1`.
     held_tasks_sync: bool,
     held_task_attachments: bool,
-    /// Whether the device declared `host.update.verified_preview.v1` in its
-    /// `auth`: it reads that reply. Who may ask is checked at each request.
+    /// Whether this connection's `authenticated` announced
+    /// `host.update.verified_preview.v1`, which a device's declaration alone
+    /// does not bring. It stays so until the device connects again; who may
+    /// ask and whether the host is ready are checked at each request.
     verified_preview: bool,
 }
 
@@ -4043,12 +4052,11 @@ fn connection(
             &device,
             &person,
             crate::layout::Os::current(),
-            || host_update_requests::ready(&hub.layout),
+            || hub.host_update_ready(),
         )
     {
         capabilities.extend(host_update_requests::capabilities(&device_capabilities));
     }
-    link.verified_preview = device_capabilities.contains(&Capability::HostUpdateVerifiedPreviewV1);
     let held_tasks_sync = is_host && device_capabilities.contains(&Capability::HeldTasksSyncV1);
     if held_tasks_sync {
         capabilities.push(enclos_protocol::device::HELD_TASKS_SYNC_V1.to_owned());
@@ -4058,6 +4066,10 @@ fn connection(
     if link.held_task_attachments {
         capabilities.push(enclos_protocol::device::HELD_TASK_ATTACHMENTS_V1.to_owned());
     }
+    // Last, from the very list this connection is sent; set nowhere else.
+    link.verified_preview = capabilities
+        .iter()
+        .any(|word| word == enclos_protocol::device::HOST_UPDATE_VERIFIED_PREVIEW_V1);
     link.send(ToDevice::Authenticated {
         person: person.clone(),
         capabilities,
