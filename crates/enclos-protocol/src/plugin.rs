@@ -572,6 +572,10 @@ pub enum Capability {
     HeldTasksSyncV1,
     #[serde(rename = "held_task_attachments.v1")]
     HeldTaskAttachmentsV1,
+    /// A device that reads `host.update.verified_previewed` names this in its
+    /// `auth.capabilities`. It grants no authority.
+    #[serde(rename = "host.update.verified_preview.v1")]
+    HostUpdateVerifiedPreviewV1,
     /// It answers `ping` with `pong` for as long as it reads the connection;
     /// a bridge that asks names it in its own `hello`. Between the bridge and
     /// the plugin alone: devices are not told of it.
@@ -621,6 +625,7 @@ impl Capability {
         Capability::PauseSubset,
         Capability::HeldTasksSyncV1,
         Capability::HeldTaskAttachmentsV1,
+        Capability::HostUpdateVerifiedPreviewV1,
         Capability::Ping,
     ];
 }
@@ -732,6 +737,7 @@ mod capability_list_tests {
                 | Capability::PauseSubset
                 | Capability::HeldTasksSyncV1
                 | Capability::HeldTaskAttachmentsV1
+                | Capability::HostUpdateVerifiedPreviewV1
                 | Capability::Ping => true,
                 Capability::Unknown => false,
             }

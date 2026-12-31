@@ -465,6 +465,9 @@ fn prepare_in_turn(
     {
         return Err(refuse("invalid installed executable"));
     }
+    for db in Database::ALL {
+        preflight_database(&data.join(db.file_name()))?;
+    }
     let store = state(layout);
     let (labels, units) = {
         let _lock = store.lock().map_err(error)?;
@@ -629,6 +632,35 @@ fn database_present(path: &Path) -> Result<bool, PortError> {
         }
     }
     Ok(exists)
+}
+
+// Read the current SQLite view, including committed WAL frames, without
+// checkpointing or reserving a writer. SQLite may create empty WAL or
+// shared-memory sidecars, and this read can delay rollback-mode writers. A hot
+// rollback journal cannot be recovered read-only and may be refused. This
+// early check cannot rule out later races, busy databases, insufficient space,
+// or copy, sync or journal failures. The post-stop reservation and copy check
+// remain.
+fn preflight_database(path: &Path) -> Result<(), PortError> {
+    if !database_present(path)? {
+        return Ok(());
+    }
+    // SQLite treats an empty file as a new database.
+    if fs::metadata(path).map_err(error)?.len() == 0 {
+        return Err(refuse("empty SQLite database"));
+    }
+    let db = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(error)?;
+    let result: String = db
+        .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+        .map_err(error)?;
+    if result != "ok" {
+        return Err(refuse("SQLite database failed integrity check"));
+    }
+    Ok(())
 }
 
 fn reserve(path: &Path) -> Result<Option<Reserved>, PortError> {

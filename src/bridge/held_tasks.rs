@@ -4186,6 +4186,7 @@ mod tests {
                 pause_subset: false,
                 held_tasks_sync: false,
                 held_task_attachments: false,
+                verified_preview: false,
             };
             let store = server_hub.store().unwrap();
             run_session(&server_hub, &store, &mut link, &phone, OWNER, &rx)

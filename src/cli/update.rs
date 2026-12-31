@@ -22,22 +22,29 @@ use crate::cli::output;
 
 #[derive(Args)]
 pub struct UpdateArgs {
+    /// Internal service entry. The request comes only from a durable bridge claim.
+    #[arg(
+        long,
+        hide = true,
+        conflicts_with_all = ["archive", "provenance", "track", "release", "dev", "recover", "installed"]
+    )]
+    paired_operation: Option<String>,
     /// The downloaded build archive, read whole (at most 64 MiB).
-    #[arg(long, value_name = "PATH", required_unless_present = "recover")]
+    #[arg(long, value_name = "PATH", required_unless_present_any = ["recover", "paired_operation"])]
     archive: Option<PathBuf>,
     /// The archive's GitHub build provenance: its Sigstore bundle.
-    #[arg(long, value_name = "PATH", required_unless_present = "recover")]
+    #[arg(long, value_name = "PATH", required_unless_present_any = ["recover", "paired_operation"])]
     provenance: Option<PathBuf>,
     /// The update track this host follows. Given here, as no selection is
     /// stored yet; an offer on another track is refused.
-    #[arg(long, value_enum, required_unless_present = "recover")]
+    #[arg(long, value_enum, required_unless_present_any = ["recover", "paired_operation"])]
     track: Option<TrackArg>,
     /// The offer is the release with this exact tag, such as v0.7.0.
     #[arg(
         long,
         value_name = "TAG",
         conflicts_with = "dev",
-        required_unless_present_any = ["dev", "recover"]
+        required_unless_present_any = ["dev", "recover", "paired_operation"]
     )]
     release: Option<String>,
     /// The offer is a Dev build.
@@ -95,6 +102,20 @@ impl UpdateArgs {
 }
 
 pub fn run(layout: &Layout, by: &Actor, confirm: Confirm, args: UpdateArgs) -> Result<u8> {
+    if let Some(key) = &args.paired_operation {
+        if confirm != Confirm::Yes {
+            return Err(Error::NeedsConfirmation {
+                what: "running a confirmed host update".into(),
+            });
+        }
+        return match enclos::bridge::server::run_paired_update(layout, key) {
+            Ok(outcome) => Ok(Told::of(&outcome, false).print()),
+            Err(_) => {
+                eprintln!("enclos: the paired update could not be confirmed");
+                Ok(exit::ERROR)
+            }
+        };
+    }
     entry(confirm, args, |asked| host::run(layout, by, asked))
 }
 
@@ -358,6 +379,23 @@ mod tests {
                 workflow: "w".into(),
                 reference: "f".into(),
             },
+        }
+    }
+
+    #[test]
+    fn paired_worker_is_exclusive_and_needs_yes() {
+        let key = "a".repeat(64);
+        let args = ["--paired-operation", key.as_str()];
+        assert!(parse(&args).is_ok());
+        assert!(parse(&[&args[..], &["--recover"]].concat()).is_err());
+        assert!(parse(&[&args[..], &FILES[..], &["--dev", "--track", "dev"]].concat()).is_err());
+        let layout = Layout::at("unused");
+        let actor = Actor::on_this_host("fixture".to_owned());
+        for confirm in [Confirm::Ask, Confirm::DryRun] {
+            assert!(matches!(
+                run(&layout, &actor, confirm, parse(&args).unwrap()),
+                Err(Error::NeedsConfirmation { .. })
+            ));
         }
     }
 

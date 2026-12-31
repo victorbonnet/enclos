@@ -1332,8 +1332,6 @@ fn a_device_unpaired_while_its_fetch_arrives_gets_no_answer() {
     // No refusal, no other answer: the connection ends.
     assert_eq!(device.receive(), None);
     assert!(unpaired.load(SeqCst), "the hook did not unpair the device");
-    // The person was still shown the sandbox: only pairing stopped it.
-    assert!(b.hub.sees_agent(PERSON, "lab/main").unwrap());
 
     let store = Store::open(&b.store).unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -1348,6 +1346,10 @@ fn a_device_unpaired_while_its_fetch_arrives_gets_no_answer() {
         assert!(std::time::Instant::now() < deadline, "{log:?}");
         std::thread::sleep(Duration::from_millis(20));
     }
+    // The person was still shown the sandbox: only pairing stopped it.
+    // Checked after the session records its disconnect so the 200ms read-only
+    // host check does not race the session thread's final SQLite write.
+    assert!(b.hub.sees_agent(PERSON, "lab/main").unwrap());
     // And it cannot come back.
     let (_, first) = connect(&b, &phone);
     assert_eq!(first, None);
@@ -1409,8 +1411,6 @@ fn a_device_unpaired_while_its_list_request_arrives_gets_no_answer() {
     // No list, no refusal: the connection ends.
     assert_eq!(device.receive(), None);
     assert!(unpaired.load(SeqCst), "the hook did not unpair the device");
-    // The person was still shown the sandbox: only pairing stopped it.
-    assert!(b.hub.sees_agent(PERSON, "lab/main").unwrap());
 
     let store = Store::open(&b.store).unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -1425,6 +1425,10 @@ fn a_device_unpaired_while_its_list_request_arrives_gets_no_answer() {
         assert!(std::time::Instant::now() < deadline, "{log:?}");
         std::thread::sleep(Duration::from_millis(20));
     }
+    // The person was still shown the sandbox: only pairing stopped it.
+    // Checked after the session records its disconnect so the 200ms read-only
+    // host check does not race the session thread's final SQLite write.
+    assert!(b.hub.sees_agent(PERSON, "lab/main").unwrap());
     // And it cannot come back.
     let (_, first) = connect(&b, &phone);
     assert_eq!(first, None);

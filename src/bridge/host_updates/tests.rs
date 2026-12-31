@@ -18,11 +18,24 @@ impl SelectedTrackSnapshot<'_> {
         candidate: Candidate,
         offer: Offered,
         installed: u32,
-    ) -> Result<SelectedTrackCheck, SelectedTrackRefusal> {
-        self.check_with(candidate, offer, |asked| {
+    ) -> Result<(SelectedTrackCheck, Candidate), SelectedTrackRefusal> {
+        self.check_retaining_with(candidate, offer, |asked| {
             ProductionVerifier::for_preview_fixture(asked.selected, asked.offer.clone(), installed)
-                .verify(&asked.candidate)
-                .map(|verified| (verified.builds(), verified.digest_hex()))
+                .verify_preview(&asked.candidate)
+        })
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "test-simulated-host"))]
+impl HostUpdateCandidate {
+    /// [`check_candidate`] with the real verifier, for a simulated host.
+    pub(crate) fn check_preview_fixture(
+        &self,
+        installed: u32,
+    ) -> Result<HostUpdatePreview, HostUpdateRefusal> {
+        check_on(Os::current(), self, |asked| {
+            ProductionVerifier::for_preview_fixture(asked.selected, asked.offer.clone(), installed)
+                .verify_preview(&asked.candidate)
         })
     }
 }
@@ -62,7 +75,13 @@ impl Host for Fake {
         candidate: &HostUpdateCandidate,
     ) -> Result<HostUpdatePreview, HostUpdateRefusal> {
         bump(&self.asked.checks);
-        check_on(Os::Linux, candidate, |_| Ok((BUILDS, "ab".repeat(32))))
+        check_on(Os::Linux, candidate, |_| {
+            Ok((
+                BUILDS,
+                "ab".repeat(32),
+                CheckedProvenance::fixture(Track::Dev),
+            ))
+        })
     }
 
     fn evidence(&self, _: &MessageId) -> HostUpdateEvidence {
@@ -284,6 +303,7 @@ fn a_verified_candidate_is_summed_up_as_its_offer_builds_and_digest() {
             offer: Offered::Dev,
             builds: BUILDS,
             digest: "ab".repeat(32),
+            provenance: CheckedProvenance::fixture(Track::Dev),
         }))
     );
     assert_eq!(asked.counts(), [1, 1, 0]);
@@ -381,7 +401,11 @@ fn bytes_at_the_limits_reach_the_verifier() {
     largest.candidate.archive = vec![0; ARCHIVE_LIMIT].into_boxed_slice();
     largest.candidate.provenance = vec![0; PROVENANCE_LIMIT].into_boxed_slice();
     assert!(matches!(
-        check_on(Os::Linux, &largest, |_| Ok((BUILDS, "ab".repeat(32)))),
+        check_on(Os::Linux, &largest, |_| Ok((
+            BUILDS,
+            "ab".repeat(32),
+            CheckedProvenance::fixture(Track::Dev)
+        ))),
         Ok(HostUpdatePreview::CandidateVerified(_))
     ));
 }
@@ -423,38 +447,51 @@ mod selected_track {
     }
 
     /// A mock verifier's acceptance: no archive is checked.
-    fn mock_accepts(_: &HostUpdateCandidate) -> Result<(Builds, String), Refusal> {
-        Ok((BUILDS, "ab".repeat(32)))
+    fn mock_accepts(
+        asked: &HostUpdateCandidate,
+    ) -> Result<(Builds, String, CheckedProvenance), Refusal> {
+        Ok((
+            BUILDS,
+            "ab".repeat(32),
+            CheckedProvenance::fixture(asked.offer.track()),
+        ))
     }
 
     #[test]
     fn a_mock_verifier_is_given_the_stored_track_and_the_exact_candidate() {
-        let (root, layout) = install();
-        let stored = select(&layout, SelectedTrack::Dev);
-        let before = files(&root);
-        let snapshot = SelectedTrackSnapshot::read(&layout).unwrap();
-        assert_eq!(snapshot.selection(), stored);
-        let sent = candidate().candidate;
-        let bytes = sent.archive.as_ptr();
-        let checked = snapshot.check_with(sent, Offered::Dev, |asked| {
-            assert_eq!(asked.selected, SelectedTrack::Dev);
-            assert_eq!(asked.offer, Offered::Dev);
-            assert_eq!(asked.candidate, candidate().candidate);
-            assert_eq!(asked.candidate.archive.as_ptr(), bytes, "copied");
-            mock_accepts(asked)
-        });
-        assert_eq!(
-            checked,
-            Ok(SelectedTrackCheck {
-                selection: stored,
-                preview: HostUpdatePreview::CandidateVerified(HostUpdateSummary {
-                    offer: Offered::Dev,
-                    builds: BUILDS,
-                    digest: "ab".repeat(32),
-                }),
-            })
-        );
-        assert_eq!(files(&root), before);
+        for (track, offer) in [
+            (SelectedTrack::Release, Offered::Release("v0.7.0".into())),
+            (SelectedTrack::Dev, Offered::Dev),
+        ] {
+            let (root, layout) = install();
+            let stored = select(&layout, track);
+            assert_eq!(stored.track, track);
+            let before = files(&root);
+            let snapshot = SelectedTrackSnapshot::read(&layout).unwrap();
+            assert_eq!(snapshot.selection(), stored);
+            let sent = candidate().candidate;
+            let bytes = sent.archive.as_ptr();
+            let checked = snapshot.check_with(sent, offer.clone(), |asked| {
+                assert_eq!(asked.selected, track);
+                assert_eq!(asked.offer, offer);
+                assert_eq!(asked.candidate, candidate().candidate);
+                assert_eq!(asked.candidate.archive.as_ptr(), bytes, "copied");
+                mock_accepts(asked)
+            });
+            assert_eq!(
+                checked,
+                Ok(SelectedTrackCheck {
+                    selection: stored,
+                    preview: HostUpdatePreview::CandidateVerified(HostUpdateSummary {
+                        offer,
+                        builds: BUILDS,
+                        digest: "ab".repeat(32),
+                        provenance: CheckedProvenance::fixture(track.track()),
+                    }),
+                })
+            );
+            assert_eq!(files(&root), before);
+        }
     }
 
     #[test]

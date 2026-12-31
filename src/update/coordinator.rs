@@ -164,7 +164,7 @@ impl Offered {
         }
     }
 
-    fn track(&self) -> Track {
+    pub(crate) fn track(&self) -> Track {
         match self {
             Offered::Release(_) => Track::Release,
             Offered::Dev => Track::Dev,
@@ -213,7 +213,7 @@ pub enum SelectedTrack {
 }
 
 impl SelectedTrack {
-    fn track(self) -> Track {
+    pub(crate) fn track(self) -> Track {
         match self {
             SelectedTrack::Release => Track::Release,
             SelectedTrack::Dev => Track::Dev,
@@ -328,6 +328,7 @@ fn hex(digest: &[u8; 32]) -> String {
 /// Bytes an accepted preflight hands over. Copied out of `CheckedArchive`
 /// through its accessors; nothing reopens a path or refetches anything.
 struct Checked {
+    provenance: archive::CheckedProvenance,
     archive: Box<[u8]>,
     executable: Box<[u8]>,
     builds: Builds,
@@ -338,6 +339,7 @@ impl From<archive::CheckedArchive> for Checked {
         Checked {
             archive: checked.bytes().into(),
             executable: checked.executable().into(),
+            provenance: checked.provenance.clone(),
             builds: Builds {
                 installed: checked.installed(),
                 candidate: checked.number(),
@@ -479,6 +481,25 @@ impl ProductionVerifier {
 
 impl Verifier for ProductionVerifier {
     fn verify(&self, candidate: &Candidate) -> Result<Verified, Refusal> {
+        self.verify_checked(candidate).map(|(verified, _)| verified)
+    }
+}
+
+impl ProductionVerifier {
+    /// Keep the checked archive facts together for previews. The installer
+    /// needs only the existing Verified value from this same check.
+    pub(crate) fn verify_preview(
+        &self,
+        candidate: &Candidate,
+    ) -> Result<(Builds, String, archive::CheckedProvenance), Refusal> {
+        let (verified, provenance) = self.verify_checked(candidate)?;
+        Ok((verified.builds(), verified.digest_hex(), provenance))
+    }
+
+    fn verify_checked(
+        &self,
+        candidate: &Candidate,
+    ) -> Result<(Verified, archive::CheckedProvenance), Refusal> {
         // An unmarked build is offered no update, whatever the selection.
         if self.host.is_none() {
             return Err(Refusal::Unmarked);
@@ -507,12 +528,15 @@ impl Verifier for ProductionVerifier {
         }
 
         let checked = self.check_archive(candidate)?;
-        Ok(Verified {
-            source,
-            digest: Sha256::digest(&checked.archive).into(),
-            executable: checked.executable,
-            builds: checked.builds,
-        })
+        Ok((
+            Verified {
+                source,
+                digest: Sha256::digest(&checked.archive).into(),
+                executable: checked.executable,
+                builds: checked.builds,
+            },
+            checked.provenance,
+        ))
     }
 }
 
@@ -2346,6 +2370,7 @@ mod tests {
             "the seam must receive the candidate's exact archive bytes"
         );
         Ok(Checked {
+            provenance: archive::CheckedProvenance::fixture(Track::Dev),
             archive,
             executable: recorded.member.into_boxed_slice(),
             builds: NEWER,
@@ -2372,6 +2397,7 @@ mod tests {
         PREFLIGHT_CALLS.with(|calls| calls.set(calls.get() + 1));
         assert!(matches!(offer, archive::Offer::Release("v0.7.0")));
         Ok(Checked {
+            provenance: archive::CheckedProvenance::fixture(Track::Release),
             archive,
             executable: CHECKED_MEMBER.into(),
             builds: NEWER,
@@ -2388,6 +2414,7 @@ mod tests {
         PREFLIGHT_CALLS.with(|calls| calls.set(calls.get() + 1));
         assert!(matches!(offer, archive::Offer::Dev));
         Ok(Checked {
+            provenance: archive::CheckedProvenance::fixture(Track::Dev),
             archive,
             executable: CHECKED_MEMBER.into(),
             builds: NEWER,

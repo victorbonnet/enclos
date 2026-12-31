@@ -143,6 +143,24 @@ impl Host {
             .unwrap()
     }
     fn prepare(&self) -> Result<Prepared, PortError> {
+        self.prepare_with(sync)
+    }
+    /// Breaks `app.db` at the first copy sync: the executable's, after the
+    /// preflight and the `Copying` record but before any database is reserved.
+    fn prepare_breaking_app_store_while_copying(&self) -> Result<Prepared, PortError> {
+        let broken = Cell::new(false);
+        self.prepare_with(|file, point| {
+            if point == Point::Copy && !broken.replace(true) {
+                assert_eq!(self.record().phase, Phase::Copying);
+                fs::write(self.layout.app_store(), b"broken").unwrap();
+            }
+            sync(file, point)
+        })
+    }
+    fn prepare_with(
+        &self,
+        sync: impl Fn(&File, Point) -> io::Result<()>,
+    ) -> Result<Prepared, PortError> {
         prepare(
             &self.layout,
             &self.exe,
@@ -837,12 +855,13 @@ fn injected_sync_failure_at_each_update_load_publication_and_file_boundary() {
 fn incomplete_preparation_restarts_only_missing_units_without_copying() {
     for copying in [false, true] {
         let h = Host::new();
-        if copying {
-            fs::write(h.layout.app_store(), b"broken").unwrap();
+        let prepared = if copying {
+            h.prepare_breaking_app_store_while_copying()
         } else {
             h.fault.set("stopped");
-        }
-        assert!(h.prepare().is_err());
+            h.prepare()
+        };
+        assert!(prepared.is_err());
         assert_eq!(
             h.record().phase,
             if copying {
@@ -860,12 +879,15 @@ fn incomplete_preparation_restarts_only_missing_units_without_copying() {
 /// A preparation that failed before its copies were complete.
 fn failed_preparation(phase: &Phase) -> Host {
     let h = Host::new();
-    match phase {
-        Phase::Stopping => h.fault.set("stopped"),
-        Phase::Copying => fs::write(h.layout.app_store(), b"broken").unwrap(),
+    let prepared = match phase {
+        Phase::Stopping => {
+            h.fault.set("stopped");
+            h.prepare()
+        }
+        Phase::Copying => h.prepare_breaking_app_store_while_copying(),
         _ => unreachable!("not an early phase"),
-    }
-    assert!(h.prepare().is_err());
+    };
+    assert!(prepared.is_err());
     assert_eq!(h.record().phase, *phase);
     h.fault.set("");
     h.effects.borrow_mut().clear();

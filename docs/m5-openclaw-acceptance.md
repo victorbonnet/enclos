@@ -105,7 +105,7 @@ ENCLOS_OPENCLAW_PACKAGE=/path/to/openclaw \
 
 Without this variable, native-package tests explicitly skip. Standard transport,
 protocol, routing, files and authority tests still run. CI runs the native SDK
-suite against both the tested release (2026.12.21) and retained minimum
+suite against both the tested release (2026.12.24) and retained minimum
 (2026.11.5) in separate matrix legs on Linux and macOS. SDK tests exercise
 selected interfaces. Source contracts cited for 2026.11.5 remain unverified for
 later releases. See the loader fixture results below. Live Gateway loading
@@ -120,11 +120,74 @@ ENCLOS_OPENCLAW_EXPECTED_VERSION=2026.12.10 \
 ```
 
 The override must be a nonempty release version and must exactly match the
-installed package. Without it, the expectation is the current `TESTED_OPENCLAW` (2026.12.21).
+installed package. Without it, the expectation is the current `TESTED_OPENCLAW` (2026.12.24).
 The exact match catches cases where the package under test differs from the
 requested release. For a manual SDK run against the retained minimum, set
 `ENCLOS_OPENCLAW_EXPECTED_VERSION=2026.11.5` and point
 `ENCLOS_OPENCLAW_PACKAGE` at that release. The override applies only to tests.
+
+### Historical OpenClaw 2026.12.24 checked-release record
+
+On 2026-12-30, `org-runtime-check openclaw latest` passed
+against OpenClaw 2026.12.24 on Linux with clean-main candidate
+`cf7657ef05ade6583b1cab955a87fe919d648aec`: 230 tests, 229 passed, no failures,
+and one Darwin-only launcher skip (176 channel, 31 launcher, 23 transfer).
+The first clean-main log is
+`~/org/runtimes/runs/openclaw-2026.12.24-cf7657ef05ad-20261230T063024Z/check.log`.
+A second clean-main run also passed with the same totals; its log is
+`~/org/runtimes/runs/openclaw-2026.12.24-cf7657ef05ad-20261230T063321Z/check.log`.
+A separate 2026-12-30 precommit run against the version-update worktree
+(`cf7657ef05ad+changes`) also passed 230 tests (229 passed, one Darwin skip),
+with the same suite totals. Its log is
+`~/org/runtimes/runs/openclaw-2026.12.24-cf7657ef05ad+changes-20261230T075421Z/check.log`.
+The latter worktree run began before the #734 commit; none of these runs proves the
+exact #734 head `456bd314ef0d21e17586bbb920a765468a5bd3aa` or this documentation
+commit.
+
+The 2026-12-30 release comparison read the tagged changelog and inspected
+OpenClaw v2026.12.23..v2026.12.24 (2,188 changed source/extension/package
+paths; 4,675 total paths). A scoped review covered CLI/service installation,
+plugin SDK exports, and loader/manifest surfaces, finding changes but not
+establishing that all adapter contracts are unaffected. This was a targeted
+source review, not exhaustive. No live `enclos-dev` installation/Gateway smoke
+was run for 2026.12.24. Evidence: `~/org/reports/scheduled/runtimes/2026-12-30.md`.
+
+### Historical OpenClaw 2026.12.21 checked-release record
+
+On 2026-12-27, `org-runtime-check openclaw latest` passed
+against OpenClaw 2026.12.21 on Linux with clean-main candidate
+`39616a839a07a412ebc5018ab95429f4efca8a97`: 230 tests, 229 passed, no failures,
+and one Darwin-only launcher skip (176 channel, 31 launcher, 23 transfer).
+The log is
+`~/org/runtimes/runs/openclaw-2026.12.21-39616a839a07-20261227T063053Z/check.log`.
+The earlier branch check on 2026-12-26 used candidate
+`6aea0083f024a810cbabd10efa1a1317012f9f1e` and also passed 230 tests with one
+Darwin-only skip; its log is
+`~/org/runtimes/runs/openclaw-2026.12.21-6aea0083f024-20261226T145118Z/check.log`.
+The clean-main result included later unrelated changes versus the branch
+candidate. Neither run proves #734's exact head or this documentation commit.
+
+A bounded live `enclos-dev` smoke on 2026-12-26 used PR #665 head
+`ebda56e7ae49d93f747ccbe878eb7504a8f57fa2` with OpenClaw 2026.12.21. Plugin
+load/activation passed and Gateway reached ready with zero load/register
+failures. The bounded smoke used `npm install --ignore-scripts`; full
+lifecycle installation was not tested. A non-bundled `before_prompt_build` hook
+was blocked because conversation access was not declared; no override was
+added. Node 24.16.0 carried an upstream security-patch warning.
+On 2026-12-26, a separate `org-runtime-check` run with
+`--enclos <worktree>` passed against OpenClaw 2026.12.21 and enclos candidate
+`ebda56e7ae49d93f747ccbe878eb7504a8f57fa2`: 229 tests (228 passed, one
+Darwin-only skip; 175 channel, 31 launcher, 23 transfer). Log:
+`~/org/runtimes/runs/openclaw-2026.12.21-ebda56e7ae49-20261226T073955Z/check.log`.
+The runtime-check candidates above are distinct from this smoke head; this run
+still does not establish channel messaging. Full details:
+`~/org/reports/t_69513e13/openclaw-665-runtime-smoke.md`.
+
+The 2026-12-27 release comparison read the 12.21 tag-pinned changelog and
+inspected the v2026.12.13..v2026.12.21 range. It surfaced upcoming synchronous
+SDK deprecations, with compatibility stated through 2026-12-31; these were
+maintenance leads, not proven breaks in the enclos channel. This was a scoped
+review, not exhaustive. Evidence: `~/org/reports/scheduled/runtimes/2026-12-27.md`.
 
 ### Historical OpenClaw 2026.12.13 checked-release record
 

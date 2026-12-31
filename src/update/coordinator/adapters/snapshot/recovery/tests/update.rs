@@ -1203,6 +1203,9 @@ fn a_journal_that_cannot_be_read_or_a_restore_without_one_stops_every_run() {
         drop(Turn::take(&s.h.layout, &sync).unwrap());
         let mut file = private_new(&s.h.root().join(name)).unwrap();
         file.write_all(b"unknown").unwrap();
+        assert!(!super::super::super::update::paired_ready(&s.h.layout));
+        assert!(matches!(run_paired(&s), Outcome::Refused { .. }));
+        assert!(s.said().is_empty());
         for recover_only in [false, true] {
             assert!(matches!(
                 s.run(recover_only),
@@ -1433,4 +1436,148 @@ fn wired_reentry_requires_verified_installing_journal_and_replacement() {
             fs::remove_dir_all(root).unwrap();
         }
     }
+}
+
+fn run_paired(s: &Sim) -> Outcome {
+    super::super::super::update::run_guarded(&s.h.layout, &s.h.exe, false, s, Some(&|_, _| true))
+}
+
+fn retained_commit() -> Sim {
+    let committed = Sim {
+        sync_fails: |point, phase| {
+            point == Point::Removed && matches!(phase, Some(Phase::Committed))
+        },
+        ..Sim::new()
+    };
+    assert!(matches!(committed.update(), Outcome::Updated { .. }));
+    assert_eq!(committed.journal().unwrap().phase, Phase::Committed);
+    Sim {
+        sync_fails: |_, _| false,
+        ..committed
+    }
+}
+
+fn unconfirmed_restore() -> Sim {
+    let s = Sim::failing("serves");
+    assert!(matches!(s.update(), Outcome::RestoredUnconfirmed { .. }));
+    assert_eq!(s.journal().unwrap().phase, Phase::RolledBack);
+    s.mend();
+    s.h.effects.borrow_mut().clear();
+    s
+}
+
+fn recovery_evidence(s: &Sim) -> BTreeMap<PathBuf, Vec<u8>> {
+    let t = s.journal().unwrap();
+    let mut files = vec![s.h.root().join(JOURNAL_FILE)];
+    let progress = s.h.root().join(ACTIVE);
+    if progress.exists() {
+        files.push(progress);
+    }
+    for dir in [t.backup, s.h.root().join(format!("definitions-{}", t.id))] {
+        let copies = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect::<Vec<_>>();
+        assert!(!copies.is_empty());
+        files.extend(copies);
+    }
+    files
+        .into_iter()
+        .map(|path| {
+            let bytes = fs::read(&path).unwrap();
+            (path, bytes)
+        })
+        .collect()
+}
+
+#[test]
+fn host_update_capability_refuses_an_unconfirmed_restore() {
+    use crate::bridge::server::host_update_capability_for_journal as capable;
+    let clean = Sim::new();
+    assert!(capable(&clean.h.layout));
+    let committed = retained_commit();
+    assert!(capable(&committed.h.layout));
+
+    let s = unconfirmed_restore();
+    let check = || {
+        let before = recovery_evidence(&s);
+        assert!(!capable(&s.h.layout));
+        assert_eq!(recovery_evidence(&s), before);
+    };
+    check();
+    // Restore progress alone also blocks preview. The RolledBack journal
+    // must suffice even when that separate file is absent.
+    fs::remove_file(s.h.root().join(ACTIVE)).unwrap();
+    check();
+}
+
+#[test]
+fn locked_paired_update_preserves_an_unconfirmed_restore() {
+    let s = unconfirmed_restore();
+    let check = || {
+        let before = recovery_evidence(&s);
+        let db = fs::read(s.h.layout.state_db()).unwrap();
+        let binary = fs::read(&s.h.exe).unwrap();
+        let result = run_paired(&s);
+        assert!(matches!(result, Outcome::Refused { .. }), "{result:?}");
+        assert!(s.said().is_empty());
+        assert_eq!(fs::read(s.h.layout.state_db()).unwrap(), db);
+        assert_eq!(fs::read(&s.h.exe).unwrap(), binary);
+        assert_eq!(recovery_evidence(&s), before);
+    };
+    check();
+    fs::remove_file(s.h.root().join(ACTIVE)).unwrap();
+    check();
+
+    // A committed update can be cleaned up before verifying a new offer.
+    let committed = retained_commit();
+    committed.h.effects.borrow_mut().clear();
+    committed.fails.set("verify");
+    assert!(matches!(run_paired(&committed), Outcome::Refused { .. }));
+    assert_eq!(committed.said(), ["verify"]);
+    committed.is_clean();
+}
+
+#[test]
+fn paired_update_never_recovers_an_earlier_install() {
+    let s = Rc::new(Sim::new());
+    s.interrupt_after_install.set(true);
+    assert!(catch_unwind(AssertUnwindSafe(|| wired(&s, DEV))).is_err());
+    assert!(matches!(s.h.record().phase, Phase::Installing { .. }));
+    let journal = s.h.root().join(JOURNAL_FILE);
+    assert!(!super::super::super::update::paired_ready(&s.h.layout));
+    let before = fs::read(&journal).unwrap();
+    fs::write(s.h.layout.app_store(), b"later changes").unwrap();
+    s.h.effects.borrow_mut().clear();
+    assert!(matches!(run_paired(&s), Outcome::Refused { .. }));
+    assert_eq!(fs::read(journal).unwrap(), before);
+    assert_eq!(fs::read(&s.h.exe).unwrap(), b"new");
+    assert_eq!(fs::read(s.h.layout.app_store()).unwrap(), b"later changes");
+    assert!(s.said().is_empty());
+    let clean = Sim::new();
+    assert!(super::super::super::update::paired_ready(&clean.h.layout));
+    assert!(matches!(run_paired(&clean), Outcome::Updated { .. }));
+    clean.is_new();
+}
+
+#[test]
+fn paired_update_rechecks_verified_build_and_impact_before_stopping() {
+    let sim = Sim::new();
+    let checked = Cell::new(false);
+    let result = super::super::super::update::run_guarded(
+        &sim.h.layout,
+        &sim.h.exe,
+        false,
+        &sim,
+        Some(&|verified, running| {
+            assert_eq!(verified.builds(), NEWER);
+            assert!(!running.is_empty());
+            checked.set(true);
+            false
+        }),
+    );
+    assert!(checked.get());
+    assert!(matches!(result, Outcome::Refused { .. }));
+    sim.is_old();
+    sim.is_clean();
 }

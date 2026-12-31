@@ -1,4 +1,5 @@
 use super::*;
+use crate::build::Track;
 use flate2::{Compression, GzBuilder};
 use std::io::Write;
 
@@ -115,10 +116,22 @@ fn synthetic_signed_fact_set_passes_policy_check() {
         let proof = evidence(&bytes, workflow, git_ref);
         let checked = check_with(bytes.clone(), offer, TARGET, proof)
             .unwrap_or_else(|e| panic!("{track} refused: {e}"));
+        let expected_workflow = match offer {
+            Offer::Dev => Track::Dev,
+            Offer::Release(_) => Track::Release,
+        };
         assert_eq!(checked.bytes(), &bytes[..]);
         assert_eq!(checked.executable(), PAYLOAD);
         assert_eq!(checked.number(), HOST + 1);
         assert_eq!(checked.installed(), HOST);
+        assert_eq!(
+            checked.provenance,
+            CheckedProvenance {
+                commit: COMMIT.into(),
+                workflow: expected_workflow,
+                target: TARGET.into(),
+            }
+        );
     }
 }
 
@@ -168,14 +181,20 @@ fn refuses_wrong_workflow() {
     for (track, offer, workflow, git_ref) in TRACKS {
         let bytes = pack(track, "42", &tar());
         let good = evidence(&bytes, workflow, git_ref);
-        let bad = Evidence {
-            workflow: ".github/workflows/other.yml",
-            ..good
+        let other_track_workflow = match offer {
+            Offer::Dev => ".github/workflows/release.yml",
+            Offer::Release(_) => DEV,
         };
-        assert_eq!(
-            check_with(bytes, offer, TARGET, bad).err(),
-            Some(Refusal::Provenance)
-        );
+        for wrong in [".github/workflows/other.yml", other_track_workflow] {
+            let bad = Evidence {
+                workflow: wrong,
+                ..good
+            };
+            assert_eq!(
+                check_with(bytes.clone(), offer, TARGET, bad).err(),
+                Some(Refusal::Provenance)
+            );
+        }
     }
 }
 
@@ -402,6 +421,14 @@ fn real_marked_macos_dev_archive_passes_production_check() {
     .unwrap_or_else(|e| panic!("real Dev build 483 refused: {e}"));
     assert_eq!(checked.number(), 483);
     assert_eq!(checked.bytes(), MARKED);
+    assert_eq!(
+        checked.provenance,
+        CheckedProvenance {
+            commit: "46e41b5d3c925deef969879fce14c457cab25caa".into(),
+            workflow: Track::Dev,
+            target: "aarch64-apple-darwin".into(),
+        }
+    );
 
     // The member is the archive's own `enclos`, decoded independently here,
     // and an arm64 Mach-O executable.
@@ -463,17 +490,42 @@ fn no_mark_wrong_target_or_invalid_tar_member_is_refused() {
     bad_sum[100] = b'7';
     let mut no_end = tar();
     no_end.truncate(1024);
-    for (bytes, target) in [
-        (unmarked.finish().unwrap().into_boxed_slice(), TARGET),
-        (pack("dev", "42", &tar()), "aarch64-unknown-linux-musl"),
-        (pack("dev", "42", &wrong_name), TARGET),
-        (pack("dev", "42", &link), TARGET),
-        (pack("dev", "42", &bad_sum), TARGET),
-        (pack("dev", "42", &no_end), TARGET),
+    for (bytes, offer, workflow, git_ref, target) in [
+        (
+            unmarked.finish().unwrap().into_boxed_slice(),
+            Offer::Dev,
+            DEV,
+            MAIN,
+            TARGET,
+        ),
+        (
+            pack("dev", "42", &tar()),
+            Offer::Dev,
+            DEV,
+            MAIN,
+            "aarch64-unknown-linux-musl",
+        ),
+        (
+            pack("release", "42", &tar()),
+            Offer::Release("v0.7.0"),
+            ".github/workflows/release.yml",
+            "refs/tags/v0.7.0",
+            "aarch64-unknown-linux-musl",
+        ),
+        (
+            pack("dev", "42", &wrong_name),
+            Offer::Dev,
+            DEV,
+            MAIN,
+            TARGET,
+        ),
+        (pack("dev", "42", &link), Offer::Dev, DEV, MAIN, TARGET),
+        (pack("dev", "42", &bad_sum), Offer::Dev, DEV, MAIN, TARGET),
+        (pack("dev", "42", &no_end), Offer::Dev, DEV, MAIN, TARGET),
     ] {
-        let proof = evidence(&bytes, DEV, MAIN);
+        let proof = evidence(&bytes, workflow, git_ref);
         assert_eq!(
-            check_with(bytes, Offer::Dev, target, proof).err(),
+            check_with(bytes, offer, target, proof).err(),
             Some(Refusal::Archive)
         );
     }

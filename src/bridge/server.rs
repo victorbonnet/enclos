@@ -50,6 +50,8 @@ mod held_attachments;
 mod held_tasks;
 #[path = "host_update_requests.rs"]
 mod host_update_requests;
+pub use host_update_requests::run_paired_update;
+
 #[path = "incoming.rs"]
 mod incoming;
 #[path = "models.rs"]
@@ -341,6 +343,11 @@ struct Hub {
     provisioning: Option<Host>,
     provisioning_busy: Mutex<HashSet<String>>,
     host_preview: Mutex<Option<host_update_requests::Held>>,
+    /// Test-only: what this machine's part of the host update readiness is
+    /// (its build mark, launcher, lookups and services). The update journal
+    /// is read either way. `None` in a run.
+    #[cfg(test)]
+    host_update_platform: Mutex<Option<bool>>,
     /// Runtime updates previewed and running for devices (ADR 0074).
     runtime_updates: Mutex<runtime_updates::RuntimeUpdates>,
     /// Host pause/resume seam (slice A wire).
@@ -971,6 +978,8 @@ impl Hub {
             provisioning: None,
             provisioning_busy: Mutex::new(HashSet::new()),
             host_preview: Mutex::new(None),
+            #[cfg(test)]
+            host_update_platform: Mutex::new(None),
             runtime_updates: Mutex::new(Default::default()),
             pausing: None,
             pausing_busy: AtomicBool::new(false),
@@ -3540,6 +3549,11 @@ struct Link {
     /// Whether this authenticated host session negotiated `held_tasks.sync.v1`.
     held_tasks_sync: bool,
     held_task_attachments: bool,
+    /// Whether this connection's `authenticated` announced
+    /// `host.update.verified_preview.v1`, which a device's declaration alone
+    /// does not bring. It stays so until the device connects again; who may
+    /// ask and whether the host is ready are checked at each request.
+    verified_preview: bool,
 }
 
 impl Link {
@@ -3887,6 +3901,7 @@ fn connection(
         pause_subset: false,
         held_tasks_sync: false,
         held_task_attachments: false,
+        verified_preview: false,
     };
     let known = store
         .device_by_noise_key(&noise_key)
@@ -4031,6 +4046,17 @@ fn connection(
         .capabilities_in(&store, &person)
         .map_err(|e| e.to_string())?;
     let is_host = store.host_person().map_err(|e| e.to_string())?.as_deref() == Some(&person);
+    if is_host
+        && hub.can_update(
+            &store,
+            &device,
+            &person,
+            crate::layout::Os::current(),
+            || hub.host_update_ready(),
+        )
+    {
+        capabilities.extend(host_update_requests::capabilities(&device_capabilities));
+    }
     let held_tasks_sync = is_host && device_capabilities.contains(&Capability::HeldTasksSyncV1);
     if held_tasks_sync {
         capabilities.push(enclos_protocol::device::HELD_TASKS_SYNC_V1.to_owned());
@@ -4040,6 +4066,10 @@ fn connection(
     if link.held_task_attachments {
         capabilities.push(enclos_protocol::device::HELD_TASK_ATTACHMENTS_V1.to_owned());
     }
+    // Last, from the very list this connection is sent; set nowhere else.
+    link.verified_preview = capabilities
+        .iter()
+        .any(|word| word == enclos_protocol::device::HOST_UPDATE_VERIFIED_PREVIEW_V1);
     link.send(ToDevice::Authenticated {
         person: person.clone(),
         capabilities,
@@ -4839,8 +4869,43 @@ fn run_session_for_route(
                     Err(error) => link.send(ToDevice::Error(error))?,
                 }
             }
+            FromDevice::HostUpdateConfirm(request) => {
+                link.send(hub.host_operation(
+                    store,
+                    device,
+                    person,
+                    message.id.clone(),
+                    message.id,
+                    Some(request.preview),
+                ))?;
+            }
+            FromDevice::HostUpdateStatus(request) => {
+                link.send(hub.host_operation(
+                    store,
+                    device,
+                    person,
+                    message.id,
+                    request.operation,
+                    None,
+                ))?;
+            }
             FromDevice::HostUpdatePreview(_) => {
                 link.send(hub.host_update_preview(store, device, person, message.id))?;
+            }
+            FromDevice::HostUpdateTrackPreview(request) => {
+                link.send(hub.host_update_track_preview(
+                    (store, device, person),
+                    message.id,
+                    request.track,
+                ))?;
+            }
+            FromDevice::HostUpdateVerifiedPreview(request) => {
+                link.send(hub.host_update_verified_preview(
+                    (store, device, person),
+                    message.id,
+                    request.target,
+                    link.verified_preview,
+                ))?;
             }
             FromDevice::Pause {
                 revision,
@@ -7019,6 +7084,24 @@ fn send_written(
         code: ErrorCode::AgentUnavailable,
         message,
     })))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn host_update_capability_for_journal(layout: &crate::layout::Layout) -> bool {
+    use connection_end_tests::{PERSON, bridge, paired};
+
+    // Keep the pairing store separate from the recovery fixture's databases.
+    let folder = tempfile::tempdir().unwrap();
+    let bridge = bridge(folder.path());
+    let phone = paired(&bridge, "n-pixel");
+    let store = Store::open(&bridge.store).unwrap();
+    store.set_host(PERSON).unwrap();
+    let device = store.device(&phone.id).unwrap().unwrap();
+    bridge
+        .hub
+        .can_update(&store, &device, PERSON, crate::layout::Os::Linux, || {
+            host_update_requests::ready_with(layout, || true)
+        })
 }
 
 #[cfg(test)]
@@ -11178,6 +11261,52 @@ printf '%s\n' '{"sandbox":"lab","runtime":"hermes","installed":true,"login":"enc
             (ErrorCode::Version, Some("v-2".to_owned()))
         );
         assert_eq!(device.receive(), None);
+    }
+
+    #[test]
+    fn a_verified_preview_request_over_its_size_is_refused_by_its_id() {
+        let folder = tempfile::tempdir().unwrap();
+        let bridge = bridge(folder.path());
+        let phone = paired(&bridge, "n-pixel");
+        Store::open(&bridge.store)
+            .unwrap()
+            .set_host(PERSON)
+            .unwrap();
+        let (mut device, first) = connect(&bridge, &phone);
+        assert!(matches!(first, Some(ToDevice::Authenticated { .. })));
+        let filled = |id: &str, size: usize| {
+            let request = format!(
+                r#"{{"v":1,"id":"{id}","type":"host.update.verified_preview","target":"dev"}}"#
+            );
+            request.clone() + &" ".repeat(size - request.len())
+        };
+        // Read, then refused for the capability this device did not name
+        device.send_raw(filled("size-1", 4096).as_bytes());
+        assert_eq!(
+            error_of(device.receive()),
+            (ErrorCode::Unsupported, Some("size-1".to_owned()))
+        );
+        device.send_raw(filled("size-2", 4097).as_bytes());
+        let Some(ToDevice::Error(error)) = device.receive() else {
+            panic!("not an error");
+        };
+        assert_eq!(
+            serde_json::to_value(&error).unwrap(),
+            serde_json::json!({
+                "of": "size-2",
+                "code": "bad_message",
+                "message": "bad message: host update message exceeds 4096 bytes",
+            })
+        );
+        // An id that is not one a message can have is not given back
+        device.send_raw(filled(&"x".repeat(129), 4097).as_bytes());
+        assert_eq!(error_of(device.receive()), (ErrorCode::BadMessage, None));
+        // The connection goes on
+        device.send_raw(filled("size-3", 4096).as_bytes());
+        assert_eq!(
+            error_of(device.receive()),
+            (ErrorCode::Unsupported, Some("size-3".to_owned()))
+        );
     }
 
     #[test]

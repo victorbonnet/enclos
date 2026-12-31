@@ -82,9 +82,30 @@ pub enum Refusal {
     NotNewer,
 }
 
+/// The archive digest and signed provenance were checked against this policy.
+/// This says nothing about an installed executable or release notes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CheckedProvenance {
+    pub(crate) commit: String,
+    pub(crate) workflow: super::Track,
+    pub(crate) target: String,
+}
+
+#[cfg(test)]
+impl CheckedProvenance {
+    pub(crate) fn fixture(workflow: super::Track) -> Self {
+        Self {
+            commit: "a".repeat(40),
+            workflow,
+            target: "x86_64-unknown-linux-musl".into(),
+        }
+    }
+}
+
 /// Own the checked download and its sole decoded member. No reopening a
 /// download by name or passing a second archive to an extraction tool.
 pub struct CheckedArchive {
+    pub(crate) provenance: CheckedProvenance,
     archive: Box<[u8]>,
     executable: Box<[u8]>,
     number: u32,
@@ -244,6 +265,7 @@ fn check(
     if number <= installed {
         return Err(Refusal::NotNewer);
     }
+    let commit = commit.to_owned();
     let mut tar = Vec::new();
     const LIMIT: u64 = 256 * 1024 * 1024;
     gzip.by_ref()
@@ -257,6 +279,14 @@ fn check(
     tar.copy_within(512..512 + size, 0);
     tar.truncate(size);
     Ok(CheckedArchive {
+        provenance: CheckedProvenance {
+            commit,
+            workflow: match offer {
+                Offer::Release(_) => super::Track::Release,
+                Offer::Dev => super::Track::Dev,
+            },
+            target: target.to_owned(),
+        },
         archive,
         executable: tar.into_boxed_slice(),
         number,

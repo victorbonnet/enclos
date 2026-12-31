@@ -46,6 +46,16 @@ fn read_on(os: Os, layout: &Layout) -> Result<Selection, SelectionError> {
     load(&dir, &layout.host_update_selection())
 }
 
+/// Keep a confirmed selection stable through a paired update.
+pub(crate) fn hold(layout: &Layout, expected: Selection) -> Result<LockedFile, SelectionError> {
+    let dir = directory(Os::current(), layout)?;
+    let guard = lock(&dir, &layout.host_update_selection_lock())?;
+    if load(&dir, &layout.host_update_selection())? != expected {
+        return Err(Busy);
+    }
+    Ok(guard)
+}
+
 /// Change the track only if both fields still match under the writer lock.
 /// On `DurabilityUnknown`, re-read before deciding how to proceed.
 pub fn compare_and_set(
