@@ -2156,7 +2156,8 @@ mod tests {
             assert!(tail.is_empty(), "{framing}: {tail:?}");
             let _ = browser.write_all(rest);
             let _ = browser.shutdown(std::net::Shutdown::Write);
-            runtime.shutdown(std::net::Shutdown::Write).unwrap();
+            // `close_exchange` already shuts down `upstream`; a second
+            // runtime-side shutdown can race with the peer close on macOS.
             let mut body = request[end..].to_vec();
             runtime.read_to_end(&mut body).unwrap();
             // At most the first slice arrived, relayed by the upload before
