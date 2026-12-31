@@ -729,35 +729,70 @@ fn corruption_after_stop_retains_incomplete_snapshot() {
     assert!(h.run().is_err());
 }
 
-const COPY_FAULT: &str = "injected copy write failure";
+/// The side of a copy that fails.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum CopyFault {
+    Read,
+    Write,
+}
+
+impl CopyFault {
+    fn message(self) -> &'static str {
+        match self {
+            Self::Read => "injected copy read failure",
+            Self::Write => "injected copy write failure",
+        }
+    }
+}
 
 thread_local! {
-    /// How many copies on this thread succeed before one fails. That one
-    /// disarms it, so a retry meets no fault.
-    static COPIES_LEFT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// How many copies on this thread succeed before one fails, and how it
+    /// fails. That one disarms it, so a retry meets no fault.
+    static COPIES_LEFT: std::cell::Cell<Option<(usize, CopyFault)>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// `io::copy`, as in production, except that the copy a test picked fails
-/// after four bytes.
+/// after four bytes, reading its source or writing its target.
 pub(super) fn copy_bytes(from: &mut File, to: &mut File) -> io::Result<u64> {
     match COPIES_LEFT.take() {
-        Some(0) => io::copy(from, &mut Failing { file: to, room: 4 }),
+        Some((0, CopyFault::Read)) => io::copy(
+            &mut Failing {
+                file: from,
+                room: 4,
+            },
+            to,
+        ),
+        Some((0, CopyFault::Write)) => io::copy(from, &mut Failing { file: to, room: 4 }),
         left => {
-            COPIES_LEFT.set(left.map(|n| n - 1));
+            COPIES_LEFT.set(left.map(|(n, fault)| (n - 1, fault)));
             io::copy(from, to)
         }
     }
 }
 
+/// A file that takes part in a copy for `room` bytes, then fails.
 struct Failing<'a> {
     file: &'a mut File,
     room: usize,
 }
 
+impl Read for Failing<'_> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        if self.room == 0 {
+            return Err(io::Error::other(CopyFault::Read.message()));
+        }
+        let len = bytes.len().min(self.room);
+        let n = self.file.read(&mut bytes[..len])?;
+        self.room -= n;
+        Ok(n)
+    }
+}
+
 impl Write for Failing<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         if self.room == 0 {
-            return Err(io::Error::other(COPY_FAULT));
+            return Err(io::Error::other(CopyFault::Write.message()));
         }
         let n = self.file.write(&bytes[..bytes.len().min(self.room)])?;
         self.room -= n;
@@ -774,15 +809,21 @@ fn failed_copy_keeps_the_partial_backup_and_refuses_a_retry() {
     let no_executable: &[(&str, &[u8])] = &[("enclos", b"old ")];
     let no_database: &[(&str, &[u8])] = &[("enclos", b"old executable"), ("state.db", b"SQLi")];
     // This host has two files to copy, so a fault on a third never fires.
-    for (succeed, saved) in [(0, no_executable), (1, no_database), (2, healthy)] {
+    for (succeed, fault, saved) in [
+        (0, CopyFault::Read, no_executable),
+        (0, CopyFault::Write, no_executable),
+        (1, CopyFault::Read, no_database),
+        (1, CopyFault::Write, no_database),
+        (2, CopyFault::Write, healthy),
+    ] {
         let h = Host::new();
         h.sandbox();
         let before = h.units.borrow().clone();
-        COPIES_LEFT.set(Some(succeed));
+        COPIES_LEFT.set(Some((succeed, fault)));
         let result = h.run();
         let left = COPIES_LEFT.take();
         let failed = succeed < 2;
-        assert_eq!(left, if failed { None } else { Some(0) });
+        assert_eq!(left, if failed { None } else { Some((0, fault)) });
 
         let stops = [h.label("bridge"), h.label("home.proxy")];
         assert_eq!(*h.stops.borrow(), stops);
@@ -819,7 +860,7 @@ fn failed_copy_keeps_the_partial_backup_and_refuses_a_retry() {
         }
         assert_eq!(
             result.err().unwrap().what,
-            format!("host update preparation failed: {COPY_FAULT}")
+            format!("host update preparation failed: {}", fault.message())
         );
         assert_eq!(record.phase, Phase::Copying);
 
