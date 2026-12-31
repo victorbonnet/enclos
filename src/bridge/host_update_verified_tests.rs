@@ -4,11 +4,24 @@
 //! answer and the interruption reading are given. The two `signed_` tests
 //! next to these run the production verifier over a signed Dev build.
 
-use super::super::connection_end_tests::{PERSON, connect_with, error_of};
-use super::track_tests::{Hosted, OTHER, found, hosted, newest, verified};
+use super::super::connection_end_tests::{PERSON, PhoneLink, connect_with, error_of, paired_as};
+use super::track_tests::{self, Hosted, OTHER, found, newest, verified};
 use super::*;
+use std::os::unix::fs::PermissionsExt;
 
 const DECLARED: Capability = Capability::HostUpdateVerifiedPreviewV1;
+
+/// Gives this machine's part of the readiness. The update journal is read.
+fn platform(test: &Hosted, ready: bool) {
+    *test.bridge.hub.host_update_platform.lock().unwrap() = Some(ready);
+}
+
+/// A host whose machine is ready for an update.
+fn hosted() -> Hosted {
+    let test = track_tests::hosted();
+    platform(&test, true);
+    test
+}
 
 fn id(text: &str) -> MessageId {
     MessageId::new(text).unwrap()
@@ -350,79 +363,285 @@ fn the_capability_is_announced_only_to_a_device_that_names_it() {
     assert_eq!(both[2..], ["host.update.verified_preview.v1"]);
 }
 
-/// Over a connection, through the production path. A test build carries no
-/// workflow mark, so what it says of itself is that it has none.
 #[test]
-fn a_connection_that_did_not_negotiate_it_gets_no_verified_preview() {
+fn readiness_lost_while_the_build_is_checked_leaves_no_fact_and_no_token() {
     let test = hosted();
     let selected = test.select(SelectedTrack::Dev);
-    let earlier = followed(&test, "q", Shape::V1, |_| {
+    let refused = |reason| ToDevice::HostUpdatePreviewRefused {
+        of: id("q"),
+        reason,
+    };
+    let up_to_date = |selection| Outcome::Current {
+        selection,
+        installed: 9,
+        tag: "dev-9".into(),
+    };
+    let not_newer = || HostUpdatePreview::CandidateRefused(HostUpdateCandidateRefusal::NotNewer);
+    for current in [false, true] {
+        platform(&test, true);
+        let response = followed(&test, "q", Shape::Verified, |_| {
+            platform(&test, false);
+            if current {
+                return Ok(up_to_date(selected));
+            }
+            super::tests::prepared(selected, 9, true)
+        });
+        assert_eq!(response.verification, PreviewVerification::Unavailable);
+        assert_eq!(response.into_wire(), refused(Refusal::HostNotReady));
+        assert!(test.holds_no_token());
+
+        platform(&test, true);
+        let response = named(&test, "q", Shape::Verified, Track::Dev, |_, asked| {
+            platform(&test, false);
+            if current {
+                return establish(asked, 9, "dev-9".into(), not_newer(), || None);
+            }
+            found(asked)
+        });
+        assert_eq!(response.verification, PreviewVerification::Unavailable);
+        assert_eq!(response.into_wire(), refused(Refusal::HostNotReady));
+    }
+
+    // What the lookup itself found wrong is still what is said.
+    platform(&test, true);
+    let response = followed(&test, "q", Shape::Verified, |_| {
+        platform(&test, false);
+        super::tests::prepared(selected, 9, false)
+    });
+    assert_eq!(response.into_wire(), refused(Refusal::ImpactUnavailable));
+
+    // Someone who may no longer ask is not told how the host is.
+    platform(&test, true);
+    let response = followed(&test, "q", Shape::Verified, |_| {
+        platform(&test, false);
+        test.store.set_host(OTHER).unwrap();
         super::tests::prepared(selected, 9, true)
     });
+    assert_eq!(response.into_wire(), refused(Refusal::NotAllowed));
+    test.store.set_host(PERSON).unwrap();
+
+    // The earlier previews keep their own gates, and a host that is ready
+    // again answers.
+    let prepared = |_: &Layout| super::tests::prepared(selected, 9, true);
     assert!(matches!(
-        earlier.into_wire(),
+        followed(&test, "q", Shape::V1, prepared).into_wire(),
         ToDevice::HostUpdatePreviewed(_)
     ));
-    let before = test.files();
-    let ask = |id: &str, target: &str| {
-        format!(
-            r#"{{"v":1,"id":"{id}","type":"host.update.verified_preview","target":"{target}"}}"#
-        )
-    };
+    platform(&test, true);
+    let body = offered(followed(&test, "q", Shape::Verified, prepared));
+    assert_eq!(held(&test), body.confirm.map(|confirm| confirm.preview));
+}
 
-    let (mut device, _) = connect_with(&test.bridge, &test.phone, PERSON, vec![]);
-    for target in ["followed", "release", "dev"] {
-        device.send_raw(ask("r-1", target).as_bytes());
-        assert_eq!(
-            error_of(device.receive()),
-            (ErrorCode::Unsupported, Some("r-1".to_owned())),
-            "{target}"
-        );
-    }
-    // Nothing ran: the token of the earlier preview is still there.
-    assert!(!test.holds_no_token());
-    drop(device);
+const TARGETS: [&str; 3] = ["followed", "release", "dev"];
 
-    let reason = match crate::build::Build::this() {
-        None => Refusal::UnmarkedBuild,
-        // No configuration file here says that lookups are allowed.
-        Some(_) => Refusal::HostNotReady,
-    };
-    let (mut device, first) = connect_with(&test.bridge, &test.phone, PERSON, vec![DECLARED]);
-    // This host cannot update, so it announces none of the three.
+fn request(id: &str, target: &str) -> String {
+    format!(r#"{{"v":1,"id":"{id}","type":"host.update.verified_preview","target":"{target}"}}"#)
+}
+
+/// The host update words of the `authenticated` that opened a connection.
+#[track_caller]
+fn announced(first: Option<ToDevice>) -> Vec<String> {
     let Some(ToDevice::Authenticated { capabilities, .. }) = first else {
         panic!("not authenticated: {first:?}");
     };
-    assert!(!capabilities.iter().any(|c| c.starts_with("host.update")));
-    for (id_, target) in [("r-2", "followed"), ("r-3", "release"), ("r-4", "dev")] {
-        device.send_raw(ask(id_, target).as_bytes());
+    capabilities
+        .into_iter()
+        .filter(|word| word.starts_with("host.update"))
+        .collect()
+}
+
+/// Every target is answered `unsupported`, by the request's ID.
+#[track_caller]
+fn assert_unsupported(device: &mut PhoneLink, of: &str) {
+    for target in TARGETS {
+        device.send_raw(request(of, target).as_bytes());
         assert_eq!(
-            device.receive(),
-            Some(ToDevice::HostUpdatePreviewRefused {
-                of: id(id_),
-                reason
-            }),
+            error_of(device.receive()),
+            (ErrorCode::Unsupported, Some(of.to_owned())),
             "{target}"
         );
     }
-    assert!(test.holds_no_token());
-    device.send_raw(ask("r-5", "nightly").as_bytes());
-    assert_eq!(
-        error_of(device.receive()),
-        (ErrorCode::BadMessage, Some("r-5".to_owned()))
-    );
-    // Naming the capability gives no authority.
-    test.store.set_host(OTHER).unwrap();
-    for target in ["followed", "release", "dev"] {
-        device.send_raw(ask("r-6", target).as_bytes());
+}
+
+/// Every target is refused for `reason`, by the request's ID.
+#[track_caller]
+fn assert_refused(device: &mut PhoneLink, of: &str, reason: Refusal) {
+    for target in TARGETS {
+        device.send_raw(request(of, target).as_bytes());
         assert_eq!(
             device.receive(),
-            Some(ToDevice::HostUpdatePreviewRefused {
-                of: id("r-6"),
-                reason: Refusal::NotAllowed,
-            }),
+            Some(ToDevice::HostUpdatePreviewRefused { of: id(of), reason }),
             "{target}"
         );
+    }
+}
+
+/// What a request that passed every gate is told here, where the lookup is
+/// the production one: a test build carries no workflow mark, so what it
+/// says of itself is that it has none.
+fn reached_the_lookup() -> Refusal {
+    match crate::build::Build::this() {
+        None => Refusal::UnmarkedBuild,
+        // No configuration file here says that lookups are allowed.
+        Some(_) => Refusal::HostNotReady,
+    }
+}
+
+/// The token of an earlier preview, as the hub holds it now.
+fn held(test: &Hosted) -> Option<Preview> {
+    let slot = test.bridge.hub.host_preview.lock().unwrap();
+    slot.as_ref().map(|held| held.token.clone())
+}
+
+fn hold_a_token(test: &Hosted) -> Option<Preview> {
+    let selected = test.select(SelectedTrack::Dev);
+    let earlier = followed(test, "q", Shape::V1, |_| {
+        super::tests::prepared(selected, 9, true)
+    });
+    let ToDevice::HostUpdatePreviewed(earlier) = earlier.into_wire() else {
+        panic!("no preview");
+    };
+    Some(earlier.preview)
+}
+
+/// Over a connection, through the production path, which finds that this
+/// host cannot update.
+#[test]
+fn a_connection_that_did_not_negotiate_it_gets_no_verified_preview() {
+    let test = track_tests::hosted();
+    let token = hold_a_token(&test);
+    let before = test.files();
+    // Naming the word is not enough: this host announces none of the three.
+    for declared in [vec![], vec![DECLARED]] {
+        let (mut device, first) = connect_with(&test.bridge, &test.phone, PERSON, declared);
+        assert_eq!(announced(first), Vec::<String>::new());
+        assert_unsupported(&mut device, "r-1");
+        device.send_raw(request("r-2", "nightly").as_bytes());
+        assert_eq!(
+            error_of(device.receive()),
+            (ErrorCode::BadMessage, Some("r-2".to_owned()))
+        );
+        // Nothing ran: the token of the earlier preview is still there.
+        assert_eq!(held(&test), token);
     }
     assert_eq!(test.files(), before);
+}
+
+#[test]
+fn a_host_that_becomes_ready_is_negotiated_with_by_the_next_connection_alone() {
+    let test = track_tests::hosted();
+    let token = hold_a_token(&test);
+    platform(&test, false);
+    let (mut old, first) = connect_with(&test.bridge, &test.phone, PERSON, vec![DECLARED]);
+    assert_eq!(announced(first), Vec::<String>::new());
+
+    platform(&test, true);
+    assert_unsupported(&mut old, "o-1");
+    let (mut new, first) = connect_with(&test.bridge, &test.phone, PERSON, vec![DECLARED]);
+    assert_eq!(announced(first), capabilities(&[DECLARED]));
+    // The same device's newer connection changes nothing for this one.
+    assert_unsupported(&mut old, "o-2");
+    assert_eq!(held(&test), token);
+
+    assert_refused(&mut new, "n-1", reached_the_lookup());
+    assert!(test.holds_no_token());
+}
+
+#[test]
+fn a_negotiated_connection_is_refused_while_the_host_is_not_ready() {
+    let test = track_tests::hosted();
+    platform(&test, true);
+    let (mut device, first) = connect_with(&test.bridge, &test.phone, PERSON, vec![DECLARED]);
+    assert_eq!(announced(first), capabilities(&[DECLARED]));
+    assert_refused(&mut device, "n-1", reached_the_lookup());
+
+    // Refused, not `unsupported`: what was negotiated does not change.
+    platform(&test, false);
+    hold_a_token(&test);
+    assert_refused(&mut device, "n-2", Refusal::HostNotReady);
+    assert!(test.holds_no_token());
+
+    platform(&test, true);
+    assert_refused(&mut device, "n-3", reached_the_lookup());
+
+    // An update journal that cannot be read is no readiness either.
+    let root = crate::service::writer_lock::candidate_dir(test.layout().data());
+    std::fs::create_dir(&root).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let journal = root.join("host-update.json");
+    std::fs::write(&journal, b"unreadable transaction").unwrap();
+    assert_refused(&mut device, "n-4", Refusal::HostNotReady);
+    std::fs::remove_file(journal).unwrap();
+    assert_refused(&mut device, "n-5", reached_the_lookup());
+}
+
+/// What was negotiated gives no authority: it is read at each request.
+#[test]
+fn a_negotiated_connection_is_refused_once_its_authority_is_gone() {
+    let test = hosted();
+    let (mut device, first) = connect_with(&test.bridge, &test.phone, PERSON, vec![DECLARED]);
+    assert_eq!(announced(first), capabilities(&[DECLARED]));
+    let token = hold_a_token(&test);
+
+    test.store.set_host(OTHER).unwrap();
+    assert_refused(&mut device, "a-1", Refusal::NotAllowed);
+    test.store.set_host(PERSON).unwrap();
+
+    // Paired again with another device key.
+    let set = |column: &str, key: &[u8]| {
+        let sql = format!("UPDATE devices SET {column} = ?1 WHERE id = ?2");
+        let values = rusqlite::params![key, test.phone.id];
+        assert_eq!(test.store.db.execute(&sql, values).unwrap(), 1);
+    };
+    set("device_key", &[9; 65]);
+    assert_refused(&mut device, "a-2", Refusal::NotAllowed);
+    set("device_key", &test.device.device_key);
+    assert_eq!(held(&test), token);
+    assert_refused(&mut device, "a-3", reached_the_lookup());
+
+    // The rest is asked without a connection: the bridge ends one whose
+    // noise key is no longer paired, or whose store cannot be read.
+    let token = hold_a_token(&test);
+    let assert_answered = |reason| {
+        for target in [Target::Followed, Target::Release, Target::Dev] {
+            let caller = (&test.store, &test.device, PERSON);
+            let hub = &test.bridge.hub;
+            assert_eq!(
+                hub.host_update_verified_preview(caller, id("a-4"), target, true),
+                ToDevice::HostUpdatePreviewRefused {
+                    of: id("a-4"),
+                    reason,
+                }
+            );
+        }
+        assert_eq!(held(&test), token);
+    };
+    set("noise_key", &[9; 32]);
+    assert_eq!(device.receive(), None);
+    assert_answered(Refusal::NotAllowed);
+    set("noise_key", &test.device.noise_key);
+    test.store.db.execute("DROP TABLE settings", []).unwrap();
+    assert_answered(Refusal::AuthorityUnavailable);
+}
+
+/// On a host that is ready, so that only who asks and what they named differ.
+#[test]
+fn naming_the_word_negotiates_nothing_for_a_device_it_is_not_announced_to() {
+    let test = track_tests::hosted();
+    let token = hold_a_token(&test);
+    platform(&test, true);
+
+    let (mut device, first) = connect_with(&test.bridge, &test.phone, PERSON, vec![]);
+    assert_eq!(announced(first), capabilities(&[]));
+    assert_unsupported(&mut device, "h-1");
+
+    *test.bridge.whois_login.lock().unwrap() = OTHER.to_owned();
+    let guest = paired_as(&test.bridge, "n-pixel", OTHER);
+    let (mut device, first) = connect_with(&test.bridge, &guest, OTHER, vec![DECLARED]);
+    assert_eq!(announced(first), Vec::<String>::new());
+    assert_unsupported(&mut device, "g-1");
+    // Nor once they are the host's person: that takes a new connection.
+    test.store.set_host(OTHER).unwrap();
+    assert_unsupported(&mut device, "g-2");
+    assert_eq!(held(&test), token);
 }

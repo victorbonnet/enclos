@@ -541,7 +541,7 @@ fn paired_ready(_: &Layout) -> bool {
     false
 }
 
-pub(super) fn ready(layout: &Layout) -> bool {
+fn ready(layout: &Layout) -> bool {
     ready_with(layout, || {
         use std::os::unix::fs::PermissionsExt;
         crate::build::Build::this().is_some()
@@ -559,6 +559,19 @@ pub(super) fn ready_with(layout: &Layout, platform_ready: impl FnOnce() -> bool)
 }
 
 impl Hub {
+    /// Whether this host can take a paired update, read now and never kept.
+    pub(super) fn host_update_ready(&self) -> bool {
+        #[cfg(test)]
+        if let Some(platform) = *self
+            .host_update_platform
+            .lock()
+            .unwrap_or_else(crate::bridge::poisoned)
+        {
+            return ready_with(&self.layout, || platform);
+        }
+        ready(&self.layout)
+    }
+
     pub(super) fn can_update(
         &self,
         store: &Store,
@@ -705,10 +718,11 @@ impl Hub {
         self.track_preview_with(caller, of, Os::current(), track, inspect_track)
     }
 
-    /// Either preview, with the archive's facts. The same gates, lookup and
-    /// token as the preview it stands for: only the reply differs.
-    /// `negotiated` is whether this connection's `auth` named the capability;
-    /// without it nothing is looked up and no token held is dropped.
+    /// Either preview, with the archive's facts. The same authority, lookup
+    /// and token as the preview it stands for, on a host that is wholly ready
+    /// before the lookup and after it. `negotiated` is whether this
+    /// connection was told of the capability when it authenticated; without
+    /// it nothing is looked up and no token held is dropped.
     pub(super) fn host_update_verified_preview(
         &self,
         caller: (&Store, &Device, &str),
@@ -720,7 +734,8 @@ impl Hub {
             return ToDevice::Error(ErrorBody {
                 of: Some(of),
                 code: ErrorCode::Unsupported,
-                message: "This device did not declare host.update.verified_preview.v1.".to_owned(),
+                message: "This connection did not negotiate host.update.verified_preview.v1."
+                    .to_owned(),
             });
         }
         let os = Os::current();
@@ -782,7 +797,7 @@ impl Hub {
             self.preview_authority(caller, os)?;
             let mut slot = self.host_preview.try_lock().map_err(|_| Refusal::Busy)?;
             *slot = None;
-            if !paired_ready(&self.layout) {
+            if !self.preview_ready(shape) {
                 return Err(Refusal::HostNotReady);
             }
             let asked = match track {
@@ -790,8 +805,7 @@ impl Hub {
                 Track::Dev => SelectedTrack::Dev,
             };
             let result = prepare(&self.layout, asked);
-            self.preview_authority(caller, os)?;
-            let facts = result?;
+            let facts = self.still_allowed(caller, os, shape, result)?;
             if facts.track != asked {
                 return Err(Refusal::Internal);
             }
@@ -820,6 +834,39 @@ impl Hub {
         answer().unwrap_or_else(|reason| {
             PreviewResponse::unavailable(ToDevice::HostUpdatePreviewRefused { of, reason })
         })
+    }
+
+    /// Whether the host may look a build up for a reply of `shape` now. The
+    /// facts need all that announcing them needed; the earlier previews say
+    /// what is missing as they come to it.
+    fn preview_ready(&self, shape: Shape) -> bool {
+        match shape {
+            Shape::V1 => paired_ready(&self.layout),
+            Shape::Verified => self.host_update_ready(),
+        }
+    }
+
+    /// What the lookup `found`, if it may still be told once it ends: the
+    /// authority is read again, and for the archive's facts the readiness
+    /// too. Readiness is the slower to read, so authority comes after it. A
+    /// lookup's own refusal is kept, which says more than `HostNotReady`.
+    fn still_allowed<T>(
+        &self,
+        caller: (&Store, &Device, &str),
+        os: Os,
+        shape: Shape,
+        found: Result<T, Refusal>,
+    ) -> Result<T, Refusal> {
+        let ready = match shape {
+            Shape::V1 => true,
+            Shape::Verified => found.is_ok() && self.host_update_ready(),
+        };
+        self.preview_authority(caller, os)?;
+        let found = found?;
+        if !ready {
+            return Err(Refusal::HostNotReady);
+        }
+        Ok(found)
     }
 
     fn preview_authority(
@@ -873,17 +920,15 @@ impl Hub {
         prepare: impl FnOnce(&Layout) -> Result<Outcome, Refusal>,
     ) -> PreviewResponse {
         let (_, device, _) = caller;
-        let authorize = || self.preview_authority(caller, os);
         let answer = || {
-            authorize()?;
+            self.preview_authority(caller, os)?;
             let mut slot = self.host_preview.try_lock().map_err(|_| Refusal::Busy)?;
             *slot = None;
-            if !paired_ready(&self.layout) {
+            if !self.preview_ready(shape) {
                 return Err(Refusal::HostNotReady);
             }
             let result = prepare(&self.layout);
-            authorize()?;
-            let outcome = result?;
+            let outcome = self.still_allowed(caller, os, shape, result)?;
             let selected = match &outcome {
                 Outcome::Offer(b) => b.selection,
                 Outcome::Current { selection, .. } => *selection,
@@ -1191,6 +1236,7 @@ mod tests {
         std::fs::create_dir_all(layout.data()).unwrap();
         std::fs::set_permissions(layout.data(), std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::write(layout.config_file(), "enclos_releases=true").unwrap();
+        *hub.host_update_platform.lock().unwrap() = Some(true);
         let selected = selection::compare_and_set(
             layout,
             selection::read(layout).unwrap(),
@@ -1467,6 +1513,7 @@ mod tests {
         std::fs::create_dir_all(layout.data()).unwrap();
         std::fs::set_permissions(layout.data(), std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::write(layout.config_file(), "").unwrap();
+        *hub.host_update_platform.lock().unwrap() = Some(true);
         let of = MessageId::new("signed-track").unwrap();
         let interrupts = Interrupts {
             bridge: true,
