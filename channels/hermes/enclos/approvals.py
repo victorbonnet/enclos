@@ -284,7 +284,7 @@ def session(platform):
 
 def register(ctx, adapters, socket_path, platform="enclos", current_agent: Optional[Callable[[], Optional[str]]] = None):
     # Live automatic reports are advisory and local to the originating turn's
-    # agent and conversation. Bound retention even if they never run again.
+    # agent and conversation (`origin`). Bound retention even if they never run again.
     refusals = deque(maxlen=MAX_DROPS)
     refusal_lock = threading.Lock()
 
@@ -296,7 +296,28 @@ def register(ctx, adapters, socket_path, platform="enclos", current_agent: Optio
             logger.debug("[enclos] Cannot tell which agent a run is for", exc_info=True)
             return None
 
-    def context(**_):
+    def origin(name, conversation, session_id):
+        """Whose turn a hook runs in, or None when any part of that is unknown:
+        a live refusal is then neither kept nor given to anyone.
+
+        An app conversation is its own identity. On another platform one chat
+        can hold several sessions (a topic's, a group member's), so the turn's
+        session must match too. It is the one Hermes passes the hook: the
+        session's environment name can fall back to another session's value.
+        """
+        if not name:
+            return None
+        if conversation:
+            return name, platform, conversation, None
+        try:
+            from gateway.session_context import get_session_env
+            where, chat = get_session_env("HERMES_SESSION_PLATFORM"), get_session_env("HERMES_SESSION_CHAT_ID")
+        except Exception:
+            logger.debug("[enclos] Cannot tell which conversation a run is for", exc_info=True)
+            return None
+        return (name, where, chat, session_id) if where and chat and session_id else None
+
+    def context(session_id="", **_):
         conversation = session(platform)
         through = routes(adapters, conversation) if conversation else []
         name, socket = agent(), socket_path()
@@ -310,13 +331,15 @@ def register(ctx, adapters, socket_path, platform="enclos", current_agent: Optio
         text += " If an action is blocked, call enclos_request_access with its exact destination or path, then wait for the person to approve in their inbox. Do not repeatedly retry or bypass the sandbox. The policy, not this description, enforces access."
         if own:
             text = "\n".join([text, *take_notices(own)])
-        with refusal_lock:
-            for _ in range(len(refusals)):
-                origin, notice = refusals.popleft()
-                if origin == (name, conversation):
-                    text += "\n" + notice
-                else:
-                    refusals.append((origin, notice))
+        reader = origin(name, conversation, session_id)
+        if reader:
+            with refusal_lock:
+                for _ in range(len(refusals)):
+                    sender, notice = refusals.popleft()
+                    if sender == reader:
+                        text += "\n" + notice
+                    else:
+                        refusals.append((sender, notice))
         return {"context": text}
 
     async def enqueue(adapter, message):
@@ -382,7 +405,7 @@ def register(ctx, adapters, socket_path, platform="enclos", current_agent: Optio
         except Exception as e:
             return json.dumps({"error": str(e)})
 
-    def after(tool_name="", args=None, result=None, error_message="", **_):
+    def after(tool_name="", args=None, result=None, error_message="", session_id="", **_):
         scope = blocked_file(tool_name, args, result, error_message)
         if scope:
             # Observer hooks return promptly; no network or wait on their worker.
@@ -396,19 +419,20 @@ def register(ctx, adapters, socket_path, platform="enclos", current_agent: Optio
                     if filed is None:
                         return
                     through, message = [filed[0]], filed[1]
-                origin = (agent(), conversation)
+                # Read here: the observer runs outside the turn's context.
+                sender = origin(agent(), conversation, session_id)
                 reasons = []
 
                 async def observe(adapter):
                     answer = await submit(adapter, message)
                     # As for the explicit tool, only a refusal from every
                     # route is definitive. An ack or a timeout is not one.
-                    if isinstance(answer, str):
+                    if sender and isinstance(answer, str):
                         with refusal_lock:
                             reasons.append(answer)
                             if len(reasons) == len(through):
                                 notice = refusal(" ".join(dict.fromkeys(reasons)))
-                                refusals.append((origin, f"Sandbox access request ({message['action']}): {notice}"))
+                                refusals.append((sender, f"Sandbox access request ({message['action']}): {notice}"))
 
                 for adapter in through:
                     asyncio.run_coroutine_threadsafe(observe(adapter), adapter._loop)

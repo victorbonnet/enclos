@@ -163,6 +163,207 @@ class Approvals(unittest.TestCase):
         with self.assertRaises(ValueError): approvals.request("c1", "exec", "rm")
 
 
+class AutomaticRefusalIsolation(unittest.TestCase):
+    """A refused automatic request is told once, to the turn's own agent and
+    conversation. Every test goes through the registered hooks, with a stand-in
+    for the bridge that refuses each request."""
+
+    REASON = "fixture refusal"
+    A = {"platform": "telegram", "chat": "chat-A", "session_id": "session-A"}
+
+    def setUp(self):
+        import asyncio
+        import threading
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.socket = str(Path(folder.name) / "main.sock")
+        Path(self.socket).touch()
+        self.env, self.agent, self.sent, self.observers = {}, "main", [], []
+        module = types.ModuleType("gateway.session_context")
+        module.get_session_env = lambda name, default="": self.env.get(name, default)
+        loop = asyncio.new_event_loop()
+        thread = threading.Thread(target=loop.run_forever, daemon=True)
+        thread.start()
+
+        def stop():
+            loop.call_soon_threadsafe(loop.stop)
+            thread.join(5)
+            loop.close()
+
+        self.addCleanup(stop)
+        schedule = asyncio.run_coroutine_threadsafe
+
+        def observed(coro, on):
+            self.observers.append(schedule(coro, on))
+            return self.observers[-1]
+
+        for patcher in (
+            patch.dict(sys.modules, {"gateway": types.ModuleType("gateway"), "gateway.session_context": module}),
+            patch.dict(os.environ, {"HERMES_KANBAN_TASK": "", "HERMES_KANBAN_DB": ""}),
+            patch.object(asyncio, "run_coroutine_threadsafe", observed),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        # Set while the bridge answers; a test clears it to hold the answers back.
+        self.answering = threading.Event()
+        self.answering.set()
+        self.addCleanup(self.answering.set)
+        test = self
+
+        class Connection:
+            _agent, _path, _loop, _last_in = "main", self.socket, loop, {}
+            _routines = types.SimpleNamespace(home_channel="home")
+
+            def __init__(self):
+                self._answers, self._outbox = {}, Mock()
+                self._outbox.put.return_value = True
+
+            async def _write(self, message):
+                await asyncio.to_thread(test.answering.wait, 5)
+                test.sent.append(message)
+                approvals.answered(self._answers, protocol.error("not_allowed", test.REASON, message["id"]))
+                approvals.answered(self._answers, protocol.ack(message["id"]))
+                return True
+
+        self.adapters = [Connection()]
+        self.ctx = Mock()
+        approvals.register(self.ctx, self.adapters, lambda: self.socket, "enclos", lambda: self.agent)
+        self.hooks = dict(call.args for call in self.ctx.register_hook.call_args_list)
+
+    def turn(self, platform=None, chat=None, session_id=None, agent="main"):
+        """Enters a turn; returns what Hermes passes each of its hooks."""
+        self.agent = agent
+        self.env.clear()
+        self.env.update({name: value for name, value in (
+            ("HERMES_SESSION_PLATFORM", platform), ("HERMES_SESSION_CHAT_ID", chat)) if value is not None})
+        return {} if session_id is None else {"session_id": session_id}
+
+    def refuse(self, target="/fixture/private-A", **turn):
+        self.hooks["post_tool_call"](tool_name="read_file", args={"path": target},
+                                     result={"error": "Permission denied"}, **self.turn(**turn))
+
+    def settle(self):
+        for observer in self.observers:
+            observer.result(timeout=5)
+
+    def told(self, **turn):
+        return self.hooks["pre_llm_call"](**self.turn(**turn))["context"]
+
+    def assert_told_once(self, target="/fixture/private-A", **turn):
+        first = self.told(**turn)
+        self.assertEqual((first.count(target), first.count(self.REASON)), (1, 1))
+        self.assert_untold(target, **turn)
+
+    def assert_untold(self, target="/fixture/private-A", **turn):
+        text = self.told(**turn)
+        self.assertNotIn(target, text)
+        self.assertNotIn(self.REASON, text)
+
+    def test_a_refusal_outside_the_app_reaches_only_its_own_conversation(self):
+        self.refuse(**self.A)
+        self.settle()
+        self.assertEqual([m["conversation"] for m in self.sent], ["home"])
+        for other in (
+            {"platform": "telegram", "chat": "chat-B", "session_id": "session-B"},
+            {"platform": "discord", "chat": "channel-C", "session_id": "session-C"},
+            # Each part of the identity counts alone.
+            {**self.A, "chat": "chat-B"},
+            {**self.A, "platform": "discord"},
+            {**self.A, "session_id": "session-B"},
+            {**self.A, "agent": "designer"},
+            {"platform": "enclos", "chat": "chat-A", "session_id": "session-A"},
+        ):
+            with self.subTest(other=other):
+                self.assert_untold(**other)
+        self.assert_told_once(**self.A)
+
+    def test_two_conversations_of_one_agent_each_get_their_own_refusal(self):
+        b = {"platform": "discord", "chat": "channel-B", "session_id": "session-B"}
+        self.refuse("/fixture/private-A", **self.A)
+        self.refuse("/fixture/private-B", **b)
+        self.settle()
+        told = self.told(**b)
+        self.assertIn("/fixture/private-B", told)
+        self.assertNotIn("/fixture/private-A", told)
+        self.assert_untold("/fixture/private-B", **b)
+        told = self.told(**self.A)
+        self.assertIn("/fixture/private-A", told)
+        self.assertNotIn("/fixture/private-B", told)
+        self.assert_untold(**self.A)
+
+    def test_a_turn_without_its_whole_identity_gets_no_refusal_and_takes_none(self):
+        self.refuse(**self.A)
+        self.settle()
+        for part in ("platform", "chat", "session_id", "agent"):
+            for absent in (None, ""):
+                with self.subTest(part=part, absent=absent):
+                    self.assert_untold(**{**self.A, part: absent})
+        self.assert_untold()
+        self.assert_told_once(**self.A)
+
+    def test_a_refusal_without_its_whole_identity_is_filed_but_told_to_no_one(self):
+        for part in ("platform", "chat", "session_id"):
+            for absent in (None, ""):
+                with self.subTest(part=part, absent=absent):
+                    self.sent.clear()
+                    turn = {**self.A, part: absent}
+                    self.refuse(**turn)
+                    self.settle()
+                    self.assertEqual([m["access"]["target"] for m in self.sent], ["/fixture/private-A"])
+                    self.assert_untold(**turn)
+                    self.assert_untold(**self.A)
+        # No agent: outside the app there is no one to file it for; in the app
+        # the conversation still routes it, and no unnamed turn is told.
+        self.sent.clear()
+        self.refuse(**{**self.A, "agent": None})
+        self.settle()
+        self.assertEqual(self.sent, [])
+        unnamed = {"platform": "enclos", "chat": "chat-A", "session_id": "session-A", "agent": None}
+        self.refuse(**unnamed)
+        self.settle()
+        self.assertEqual([m["conversation"] for m in self.sent], ["chat-A"])
+        self.assert_untold(**unnamed)
+        self.assert_untold(**{**unnamed, "agent": "main"})
+
+    def test_an_app_conversations_refusal_reaches_its_next_turn_once(self):
+        app = {"platform": "enclos", "chat": "chat-A", "session_id": "session-A"}
+        self.refuse(**app)
+        self.settle()
+        self.assertEqual([m["conversation"] for m in self.sent], ["chat-A"])
+        self.assert_untold(**self.A)
+        self.assert_untold(**{**app, "chat": "chat-B"})
+        self.assert_untold(**{**app, "agent": "designer"})
+        self.assert_told_once(**app)
+
+    def test_the_hook_outside_the_app_returns_before_the_bridge_answers(self):
+        self.answering.clear()
+        self.refuse(**self.A)
+        [observer] = self.observers
+        self.assertFalse(observer.done())
+        self.assert_untold(**self.A)
+        self.answering.set()
+        self.settle()
+        self.assert_told_once(**self.A)
+
+    def test_an_explicit_requests_refusal_is_the_tools_answer_alone(self):
+        self.turn(**self.A)
+        handler = self.ctx.register_tool.call_args.kwargs["handler"]
+        answer = json.loads(handler({"kind": "read", "target": "/fixture/private-A"}))
+        self.assertIn(self.REASON, answer["error"])
+        self.assert_untold(**self.A)
+
+    def test_a_workers_drop_keeps_its_notice_for_the_agents_next_turn(self):
+        # No connection in this process, and no conversation: the durable drop
+        # is the agent's, whichever of its turns comes next (docs/design.md).
+        self.adapters.clear()
+        self.refuse()
+        self.assertEqual((self.sent, self.observers), ([], []))
+        [message] = approvals.pending_drops(self.socket, "home", set())
+        approvals.answer_kept(self.socket, protocol.error("not_allowed", self.REASON, message["id"]))
+        self.assert_untold(**{**self.A, "agent": "designer"})
+        self.assert_told_once(**self.A)
+
+
 class OutsideAConversation(unittest.TestCase):
     """A policy request made while the agent works on a task or runs a routine,
     with no app conversation: the calling agent's, under its Home."""
