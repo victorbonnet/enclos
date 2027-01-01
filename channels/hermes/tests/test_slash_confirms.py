@@ -2,6 +2,7 @@
 
 import asyncio
 import collections
+from contextlib import asynccontextmanager
 import importlib
 import inspect
 import logging
@@ -477,6 +478,14 @@ class NativeHermesSlashConfirms(unittest.IsolatedAsyncioTestCase):
         self.runner._reply_anchor_for_event = lambda event: None
         self.runner.adapters = {}
         self.runner._profile_name_for_source = lambda source, adapter_profile=None: adapter_profile
+
+        @asynccontextmanager
+        async def unbound_profile_scope(source):
+            yield None
+
+        # This test exercises the confirmation handler, not profile routing.
+        # Other tests may leave gateway.run as a bootstrap-blocking stub.
+        self.runner._async_profile_scope_for_source = unbound_profile_scope
 
     def event(self, text):
         source = self.adapter.build_source(chat_id="c", chat_name="c", chat_type="dm", user_id="p", user_name="p")
