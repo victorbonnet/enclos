@@ -835,7 +835,7 @@ src/
   state/           mod.rs (trait)  sqlite/
   audit/           mod.rs (trait)  jsonl/
   runtime/         mod.rs (trait)  hermes.rs, hermes/endpoints.toml  openclaw.rs, openclaw/  home.rs (reading a sandbox home from the host, ADR 0023); claude_code.rs, codex.rs later
-  host_ports.rs    tests only: the turn tests take to start proxies on this host's ports, shared with tests/cli.rs
+  host_ports.rs    tests only: the turn tests take to start proxies on this host's ports, shared with tests/cli.rs and tests/host_ports.rs
   test_ports.rs    tests only: ports for tests' own listeners, clear of the proxy range
   test_scripts.rs  tests only: stand-in programs, written as shell scripts
 crates/enclos-protocol/   the mobile app's protocol (docs/protocol.md): types, encoding and the device leg's crypto, with no I/O; the bridge and enclos-app share it
