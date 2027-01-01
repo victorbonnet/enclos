@@ -35,8 +35,9 @@ pub struct UpdateArgs {
     /// The archive's GitHub build provenance: its Sigstore bundle.
     #[arg(long, value_name = "PATH", required_unless_present_any = ["recover", "paired_operation"])]
     provenance: Option<PathBuf>,
-    /// The update track this host follows. Given here, as no selection is
-    /// stored yet; an offer on another track is refused.
+    /// Select the track for this manual update only. This leaves the host's
+    /// stored selection unchanged. Paired updates use the stored selection
+    /// and hold it throughout the operation. An offer on another track is refused.
     #[arg(long, value_enum, required_unless_present_any = ["recover", "paired_operation"])]
     track: Option<TrackArg>,
     /// The offer is the release with this exact tag, such as v0.7.0.
@@ -168,8 +169,7 @@ impl Told {
     /// earlier one installed nothing, and a restore whose services were not
     /// shown to serve is not known to have brought the host back.
     fn of(outcome: &Outcome, recover: bool) -> Told {
-        const AGAIN: &str =
-            "Run `enclos update --recover` once what stopped it is mended: it goes on from there";
+        const AGAIN: &str = "Run `enclos --yes update --recover` once what stopped it is mended: it goes on from there";
         let told = |word, said: String, ok: bool| Told {
             word,
             said,
@@ -229,7 +229,7 @@ impl Told {
                     ..told(
                         "restored_unconfirmed",
                         format!(
-                            "{first} enclos from before it and its databases are in place, but its services were not confirmed to serve. Look at the services, then run `enclos update --recover`: it checks them again and leaves the databases in place"
+                            "{first} enclos from before it and its databases are in place, but its services were not confirmed to serve. Look at the services, then run `enclos --yes update --recover`: it checks them again and leaves the databases in place"
                         ),
                         false,
                     )
@@ -409,6 +409,25 @@ mod tests {
     }
 
     #[test]
+    fn track_help_distinguishes_manual_and_paired_updates() {
+        let help = parse(&["--help"]).err().expect("shows help");
+        assert_eq!(help.kind(), clap::error::ErrorKind::DisplayHelp);
+        let text = help
+            .to_string()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        for phrase in [
+            "for this manual update only",
+            "leaves the host's stored selection unchanged",
+            "Paired updates use the stored selection and hold it throughout the operation",
+            "An offer on another track is refused",
+        ] {
+            assert!(text.contains(phrase), "{text}");
+        }
+    }
+
+    #[test]
     fn an_update_names_its_files_track_and_one_offer_and_a_recovery_none() {
         for wrong in [
             &["--track", "dev", "--dev"][..],
@@ -529,7 +548,6 @@ mod tests {
             );
             if word == "unfinished" {
                 assert!(told.said.contains("broke") && told.said.contains("disk"));
-                assert!(told.said.contains("--recover"), "{}", told.said);
             }
             assert_eq!(
                 told.said.contains("not confirmed to serve"),
@@ -539,7 +557,13 @@ mod tests {
             );
             if word == "restored_unconfirmed" {
                 assert_eq!(told.notes, ["left"]);
-                assert!(told.said.contains("--recover"), "{}", told.said);
+            }
+            if matches!(word, "unfinished" | "restored_unconfirmed") {
+                assert!(
+                    told.said.contains("`enclos --yes update --recover`"),
+                    "{}",
+                    told.said
+                );
             }
             let ran = entry(Confirm::Yes, args(), |_| outcome).expect("runs");
             assert_eq!(ran, code, "{word}");
