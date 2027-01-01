@@ -296,33 +296,37 @@ class AdapterTest(unittest.IsolatedAsyncioTestCase):
             observer = schedule(coro, loop)
             return observer
 
+        bound = {"HERMES_SESSION_PLATFORM": "enclos", "HERMES_SESSION_CHAT_ID": "chat"}
         with patch.object(approvals, "session", return_value="chat") as session:
-            with patch.object(asyncio, "run_coroutine_threadsafe", capture_observer):
-                await asyncio.wait_for(asyncio.to_thread(
-                    hooks["post_tool_call"], tool_name="write_file", args={"path": "/work/a"},
-                    result={"error": "Permission denied"}), 2)
-            report = await self.frames_until(reader, "approval.request", [])
-            self.assertEqual(report["conversation"], "chat")
-            self.assertEqual(report["access"], {"kind": "write", "target": "/work/a", "private": False})
-            reason = "Too many pending policy requests."
-            writer.write(line("error", of=report["id"], code="not_allowed", message=reason))
-            writer.write(line("ack", of=report["id"]))
-            # The next frame's ack confirms the adapter processed both responses.
-            writer.write(line("policy.context", id="barrier", text="Current policy"))
-            await writer.drain()
-            self.assertEqual((await self.frames_until(reader, "ack", []))["of"], "barrier")
-            await asyncio.wait_for(asyncio.wrap_future(observer), 2)
-            session.return_value = "other"
-            self.assertNotIn(reason, hooks["pre_llm_call"]()["context"])
-            session.return_value = "chat"
-            agent.return_value = "designer"
-            self.assertNotIn(reason, hooks["pre_llm_call"]()["context"])
-            agent.return_value = "main"
-            context = hooks["pre_llm_call"]()["context"]
-            self.assertIn("Current policy", context)
-            self.assertIn("Write /work/a", context)
-            self.assertIn(reason, context)
-            self.assertNotIn(reason, hooks["pre_llm_call"]()["context"])
+            with patch.object(approvals, "bound_session_env", side_effect=bound.get):
+                with patch.object(asyncio, "run_coroutine_threadsafe", capture_observer):
+                    await asyncio.wait_for(asyncio.to_thread(
+                        hooks["post_tool_call"], tool_name="write_file", args={"path": "/work/a"},
+                        result={"error": "Permission denied"}), 2)
+                report = await self.frames_until(reader, "approval.request", [])
+                self.assertEqual(report["conversation"], "chat")
+                self.assertEqual(report["access"], {"kind": "write", "target": "/work/a", "private": False})
+                reason = "Too many pending policy requests."
+                writer.write(line("error", of=report["id"], code="not_allowed", message=reason))
+                writer.write(line("ack", of=report["id"]))
+                # The next frame's ack confirms the adapter processed both responses.
+                writer.write(line("policy.context", id="barrier", text="Current policy"))
+                await writer.drain()
+                self.assertEqual((await self.frames_until(reader, "ack", []))["of"], "barrier")
+                await asyncio.wait_for(asyncio.wrap_future(observer), 2)
+                session.return_value = "other"
+                bound["HERMES_SESSION_CHAT_ID"] = "other"
+                self.assertNotIn(reason, hooks["pre_llm_call"]()["context"])
+                session.return_value = "chat"
+                bound["HERMES_SESSION_CHAT_ID"] = "chat"
+                agent.return_value = "designer"
+                self.assertNotIn(reason, hooks["pre_llm_call"]()["context"])
+                agent.return_value = "main"
+                context = hooks["pre_llm_call"]()["context"]
+                self.assertIn("Current policy", context)
+                self.assertIn("Write /work/a", context)
+                self.assertIn(reason, context)
+                self.assertNotIn(reason, hooks["pre_llm_call"]()["context"])
 
     async def test_observer_returns_before_write_and_ack_adds_no_refusal(self):
         reader, writer = await self.bridge()

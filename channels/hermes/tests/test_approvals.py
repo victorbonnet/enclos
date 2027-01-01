@@ -28,6 +28,7 @@ class Approvals(unittest.TestCase):
     def test_context_read_os_error_uses_safe_fallback_and_keeps_notice_processing(self):
         module = types.ModuleType("gateway.session_context")
         module.get_session_env = lambda name: None
+        module.bound_session_env = module.get_session_env
         with tempfile.TemporaryDirectory() as d, patch.dict(
             sys.modules, {"gateway": types.ModuleType("gateway"), "gateway.session_context": module}
         ):
@@ -54,6 +55,7 @@ class Approvals(unittest.TestCase):
     def test_notice_folder_os_error_propagates_from_pre_llm_call(self):
         module = types.ModuleType("gateway.session_context")
         module.get_session_env = lambda name: None
+        module.bound_session_env = module.get_session_env
         with tempfile.TemporaryDirectory() as d, patch.dict(
             sys.modules, {"gateway": types.ModuleType("gateway"), "gateway.session_context": module}
         ):
@@ -95,6 +97,7 @@ class Approvals(unittest.TestCase):
         env = {"HERMES_SESSION_PLATFORM": "telegram", "HERMES_SESSION_CHAT_ID": "12345"}
         module = types.ModuleType("gateway.session_context")
         module.get_session_env = lambda name: env.get(name)
+        module.bound_session_env = module.get_session_env
         with patch.dict(sys.modules, {"gateway": types.ModuleType("gateway"), "gateway.session_context": module}):
             self.assertIsNone(approvals.session("enclos"))
             adapter = Mock(_last_in={"12345": ("m", 0.0)})
@@ -134,6 +137,7 @@ class Approvals(unittest.TestCase):
         env = {"HERMES_SESSION_PLATFORM": "enclos", "HERMES_SESSION_CHAT_ID": "c1"}
         module = types.ModuleType("gateway.session_context")
         module.get_session_env = lambda name: env.get(name)
+        module.bound_session_env = module.get_session_env
 
         def ask(*replies):
             ctx = Mock()
@@ -179,8 +183,12 @@ class AutomaticRefusalIsolation(unittest.TestCase):
         self.socket = str(Path(folder.name) / "main.sock")
         Path(self.socket).touch()
         self.env, self.agent, self.sent, self.observers = {}, "main", [], []
+        self.unbound = False
+        import contextvars
+        self.bound = contextvars.ContextVar("bound_session", default=None)
         module = types.ModuleType("gateway.session_context")
-        module.get_session_env = lambda name, default="": self.env.get(name, default)
+        module.get_session_env = lambda name, default="": self.env.get(name, os.environ.get(name, default))
+        module.bound_session_env = lambda name: (self.bound.get() or {}).get(name, "")
         loop = asyncio.new_event_loop()
         thread = threading.Thread(target=loop.run_forever, daemon=True)
         thread.start()
@@ -204,6 +212,9 @@ class AutomaticRefusalIsolation(unittest.TestCase):
         ):
             patcher.start()
             self.addCleanup(patcher.stop)
+        env_patcher = patch.dict(os.environ, {"HERMES_SESSION_PLATFORM": "", "HERMES_SESSION_CHAT_ID": ""})
+        env_patcher.start()
+        self.addCleanup(env_patcher.stop)
         # Set while the bridge answers; a test clears it to hold the answers back.
         self.answering = threading.Event()
         self.answering.set()
@@ -236,6 +247,7 @@ class AutomaticRefusalIsolation(unittest.TestCase):
         self.env.clear()
         self.env.update({name: value for name, value in (
             ("HERMES_SESSION_PLATFORM", platform), ("HERMES_SESSION_CHAT_ID", chat)) if value is not None})
+        self.bound.set(None if self.unbound else dict(self.env))
         return {} if session_id is None else {"session_id": session_id}
 
     def refuse(self, target="/fixture/private-A", **turn):
@@ -362,6 +374,61 @@ class AutomaticRefusalIsolation(unittest.TestCase):
         approvals.answer_kept(self.socket, protocol.error("not_allowed", self.REASON, message["id"]))
         self.assert_untold(**{**self.A, "agent": "designer"})
         self.assert_told_once(**self.A)
+
+
+    def test_live_refusal_requires_context_bound_identity_not_process_fallback(self):
+        """The installed Hermes helper falls back to process env when unbound."""
+        import contextvars
+
+        bound = self.bound
+        module = sys.modules["gateway.session_context"]
+        module.get_session_env = lambda name, default="": (bound.get() or {}).get(name, os.environ.get(name, default))
+        module.bound_session_env = lambda name: (bound.get() or {}).get(name, "")
+        os.environ["HERMES_SESSION_PLATFORM"] = "enclos"
+        os.environ["HERMES_SESSION_CHAT_ID"] = "chat-A"
+        self.addCleanup(os.environ.pop, "HERMES_SESSION_PLATFORM", None)
+        self.addCleanup(os.environ.pop, "HERMES_SESSION_CHAT_ID", None)
+
+        origin = {"HERMES_SESSION_PLATFORM": "enclos", "HERMES_SESSION_CHAT_ID": "chat-A"}
+        bound.set(origin)
+        self.refuse(platform="enclos", chat="chat-A", session_id="session-A")
+        self.settle()
+
+        # An unbound reader must not inherit the populated process fallback.
+        self.unbound = True
+        self.assert_untold(platform="enclos", chat="chat-B", session_id="session-B")
+        self.unbound = False
+        self.assert_told_once(platform="enclos", chat="chat-A", session_id="session-A")
+
+        # Conversely, an unbound sender must not create a notice for a bound reader.
+        self.sent.clear()
+        self.unbound = True
+        self.refuse(session_id="session-C")
+        self.settle()
+        # Only the feedback needs a bound identity: where the request is filed is unchanged.
+        self.assertEqual([m["conversation"] for m in self.sent], ["chat-A"])
+        self.unbound = False
+        self.assert_untold(platform="enclos", chat="chat-A", session_id="session-A")
+
+        # An explicit request made in an unbound context is filed as before too.
+        self.sent.clear()
+        self.unbound = True
+        self.turn()
+        handler = self.ctx.register_tool.call_args.kwargs["handler"]
+        answer = json.loads(handler({"kind": "read", "target": "/fixture/private-A"}))
+        self.assertIn(self.REASON, answer["error"])
+        self.assertEqual([m["conversation"] for m in self.sent], ["chat-A"])
+
+    def test_a_hermes_without_the_bound_reader_files_requests_but_tells_no_refusal(self):
+        del sys.modules["gateway.session_context"].bound_session_env
+        app = {"platform": "enclos", "chat": "chat-A", "session_id": "session-A"}
+        for turn, filed in ((app, "chat-A"), (self.A, "home")):
+            with self.subTest(turn=turn):
+                self.sent.clear()
+                self.refuse(**turn)
+                self.settle()
+                self.assertEqual([m["conversation"] for m in self.sent], [filed])
+                self.assert_untold(**turn)
 
 
 class OutsideAConversation(unittest.TestCase):

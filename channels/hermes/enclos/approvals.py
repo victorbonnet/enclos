@@ -274,8 +274,21 @@ def routes(adapters, conversation):
     return [a for a in live if conversation in getattr(a, "_last_in", {})] or live
 
 
+def bound_session_env(name):
+    """A session value bound in this context, or "" when it is not bound or this
+    Hermes cannot say: unlike `get_session_env`, never the process environment's,
+    which can be another conversation's."""
+    try:
+        from gateway.session_context import bound_session_env as read_bound
+        return read_bound(name)
+    except Exception:
+        logger.debug("[enclos] Cannot read bound session identity %s", name, exc_info=True)
+        return ""
+
+
 def session(platform):
-    """The current turn's conversation, if it is an enclos one."""
+    """The current turn's conversation, if it is an enclos one. It routes a
+    request; it does not prove whose turn this is (`origin` in `register`)."""
     from gateway.session_context import get_session_env
     if get_session_env("HERMES_SESSION_PLATFORM") != platform:
         return None
@@ -296,26 +309,21 @@ def register(ctx, adapters, socket_path, platform="enclos", current_agent: Optio
             logger.debug("[enclos] Cannot tell which agent a run is for", exc_info=True)
             return None
 
-    def origin(name, conversation, session_id):
+    def origin(name, session_id):
         """Whose turn a hook runs in, or None when any part of that is unknown:
         a live refusal is then neither kept nor given to anyone.
 
-        An app conversation is its own identity. On another platform one chat
-        can hold several sessions (a topic's, a group member's), so the turn's
-        session must match too. It is the one Hermes passes the hook: the
-        session's environment name can fall back to another session's value.
+        Only values bound in this context count, for the app's conversations
+        too. An app conversation is its own identity. On another platform one
+        chat can hold several sessions (a topic's, a group member's), so the
+        turn's session must match too: the one Hermes passes the hook.
         """
-        if not name:
+        where, chat = bound_session_env("HERMES_SESSION_PLATFORM"), bound_session_env("HERMES_SESSION_CHAT_ID")
+        if not (name and where and chat):
             return None
-        if conversation:
-            return name, platform, conversation, None
-        try:
-            from gateway.session_context import get_session_env
-            where, chat = get_session_env("HERMES_SESSION_PLATFORM"), get_session_env("HERMES_SESSION_CHAT_ID")
-        except Exception:
-            logger.debug("[enclos] Cannot tell which conversation a run is for", exc_info=True)
-            return None
-        return (name, where, chat, session_id) if where and chat and session_id else None
+        if where == platform:
+            return name, where, chat, None
+        return (name, where, chat, session_id) if session_id else None
 
     def context(session_id="", **_):
         conversation = session(platform)
@@ -331,7 +339,7 @@ def register(ctx, adapters, socket_path, platform="enclos", current_agent: Optio
         text += " If an action is blocked, call enclos_request_access with its exact destination or path, then wait for the person to approve in their inbox. Do not repeatedly retry or bypass the sandbox. The policy, not this description, enforces access."
         if own:
             text = "\n".join([text, *take_notices(own)])
-        reader = origin(name, conversation, session_id)
+        reader = origin(name, session_id)
         if reader:
             with refusal_lock:
                 for _ in range(len(refusals)):
@@ -420,7 +428,7 @@ def register(ctx, adapters, socket_path, platform="enclos", current_agent: Optio
                         return
                     through, message = [filed[0]], filed[1]
                 # Read here: the observer runs outside the turn's context.
-                sender = origin(agent(), conversation, session_id)
+                sender = origin(agent(), session_id)
                 reasons = []
 
                 async def observe(adapter):
