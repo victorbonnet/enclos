@@ -29,9 +29,9 @@ pub struct VerifyUpdateArgs {
     /// The archive's GitHub build provenance: its Sigstore bundle.
     #[arg(long, value_name = "PATH")]
     provenance: PathBuf,
-    /// The expected track, for this verification only: an offer on another
-    /// track is refused. The host's stored selection is neither read nor
-    /// changed.
+    /// The expected track for this verification only. An offer on another
+    /// track is refused. Verification neither reads nor changes the host's
+    /// stored selection.
     #[arg(long, value_enum)]
     track: TrackArg,
     /// The offer is the release with this exact tag, such as v0.7.0.
@@ -171,9 +171,9 @@ mod tests {
         assert!(help.contains("never stops, restarts or installs"), "{help}");
         let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
         for part in [
-            "The expected track, for this verification only",
-            "an offer on another track is refused",
-            "stored selection is neither read nor changed",
+            "The expected track for this verification only",
+            "An offer on another track is refused",
+            "Verification neither reads nor changes the host's stored selection",
         ] {
             assert!(help.contains(part), "{part}: {help}");
         }

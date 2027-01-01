@@ -1094,7 +1094,9 @@ fn services_that_do_not_serve_after_a_restore_are_told_and_keep_the_copies() {
     assert_eq!(t.phase, Phase::RolledBack);
     assert!(t.backup.join("state.db").exists());
     assert!(
-        notes.len() == 1 && notes[0].contains("serves failed"),
+        notes.len() == 1
+            && notes[0].contains("serves failed")
+            && notes[0].contains("`enclos --yes update --recover`"),
         "{notes:?}"
     );
     assert!(notes[0].contains(t.backup.to_str().unwrap()), "{notes:?}");
@@ -1113,7 +1115,12 @@ fn services_that_do_not_serve_after_a_restore_are_told_and_keep_the_copies() {
         else {
             panic!("told as confirmed");
         };
-        assert!(notes.len() == 1 && notes[0].contains(why), "{notes:?}");
+        assert!(
+            notes.len() == 1
+                && notes[0].contains(why)
+                && notes[0].contains("`enclos --yes update --recover`"),
+            "{notes:?}"
+        );
         let said = s.said();
         assert!(
             !said.iter().any(|e| e.starts_with("st")),
@@ -1152,7 +1159,9 @@ fn an_earlier_update_restored_without_serving_is_not_told_as_recovered() {
         assert_eq!(t.phase, Phase::RolledBack);
         assert!(t.backup.join("state.db").exists());
         assert!(
-            notes.len() == 1 && notes[0].contains("serves failed"),
+            notes.len() == 1
+                && notes[0].contains("serves failed")
+                && notes[0].contains("`enclos --yes update --recover`"),
             "{notes:?}"
         );
         assert_eq!(s.said().last().unwrap(), "note update ended: failed");
@@ -1176,13 +1185,16 @@ fn copies_that_cannot_be_removed_do_not_change_what_the_update_is() {
         panic!("not updated");
     };
     assert!(
-        notes.len() == 1 && notes[0].contains("--recover"),
+        notes.len() == 1 && notes[0].contains("`enclos --yes update --recover`"),
         "{notes:?}"
     );
     assert_eq!(s.journal().unwrap().phase, Phase::Committed);
     // Another update waits until they are gone.
     s.h.effects.borrow_mut().clear();
-    assert!(matches!(s.update(), Outcome::Refused { .. }));
+    let Outcome::Refused { why } = s.update() else {
+        panic!("another update was not refused");
+    };
+    assert!(why.contains("`enclos --yes update --recover`"), "{why}");
     assert!(s.said().is_empty());
     // It then removes them and goes on to its own checks.
     let s = Sim {
