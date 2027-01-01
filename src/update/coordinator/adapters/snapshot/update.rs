@@ -712,10 +712,7 @@ impl Run<'_> {
         });
         match served {
             Err(e) => Readiness::Unconfirmed {
-                notes: vec![format!(
-                    "the services were started again, but {e}. What is left of the copies stays in {} until `enclos update --recover` finds that the services serve, or the next update removes it",
-                    t.backup.display()
-                )],
+                notes: vec![unconfirmed_note(&t.backup, e)],
             },
             Ok(()) => Readiness::Shown {
                 notes: self
@@ -765,12 +762,7 @@ impl Run<'_> {
             fs::remove_file(root.join(JOURNAL_FILE)).map_err(error)?;
             sync(root)
         };
-        removed().map_err(|e| {
-            refuse(format!(
-                "the copies the update made, in {}, could not all be removed ({e}): `enclos update --recover` tries again",
-                root.display()
-            ))
-        })
+        removed().map_err(|e| removal_refusal(root, e))
     }
 
     /// Writes how a run that changed something ended to the audit log. The
@@ -823,6 +815,20 @@ impl Run<'_> {
     }
 }
 
+fn unconfirmed_note(backup: &Path, e: PortError) -> String {
+    format!(
+        "the services were started again, but {e}. What is left of the copies stays in {} until `enclos --yes update --recover` finds that the services serve, or a later manual update removes them before checking its offer. Paired updates are refused while this record remains",
+        backup.display()
+    )
+}
+
+fn removal_refusal(root: &Path, e: PortError) -> PortError {
+    refuse(format!(
+        "the copies the update made, in {}, could not all be removed ({e}): `enclos --yes update --recover` tries again",
+        root.display()
+    ))
+}
+
 /// Opens a database file that services may be using, or `None` when there is
 /// none. It is looked at once open, not by name as [`present`] does, since
 /// a log may come and go while services run.
@@ -867,6 +873,22 @@ pub(super) fn check_coordinator_file(layout: &Layout, binary: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_notes_include_confirmation() {
+        let root = Path::new("copies");
+        let failure = || refuse("disk");
+        let retry = removal_refusal(root, failure());
+        assert_eq!(
+            retry.what,
+            "the copies the update made, in copies, could not all be removed (disk): `enclos --yes update --recover` tries again"
+        );
+        let note = unconfirmed_note(root, failure());
+        assert_eq!(
+            note,
+            "the services were started again, but disk. What is left of the copies stays in copies until `enclos --yes update --recover` finds that the services serve, or a later manual update removes them before checking its offer. Paired updates are refused while this record remains"
+        );
+    }
 
     #[test]
     fn a_live_database_file_may_be_absent_but_not_a_link() {

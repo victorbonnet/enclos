@@ -35,8 +35,9 @@ pub struct Request {
     pub provenance: PathBuf,
     /// What is offered: a release by its exact tag, or a Dev build.
     pub offer: Offered,
-    /// The update track the host follows, apart from the offer. The
-    /// caller's word: no selection is stored yet.
+    /// A manual request uses the caller's `--track` without reading the host's
+    /// stored selection. A paired worker supplies the confirmed track after
+    /// checking it against the host's stored selection under the cooperative lock.
     pub selected: SelectedTrack,
 }
 

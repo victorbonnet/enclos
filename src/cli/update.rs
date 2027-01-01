@@ -35,8 +35,10 @@ pub struct UpdateArgs {
     /// The archive's GitHub build provenance: its Sigstore bundle.
     #[arg(long, value_name = "PATH", required_unless_present_any = ["recover", "paired_operation"])]
     provenance: Option<PathBuf>,
-    /// The update track this host follows. Given here, as no selection is
-    /// stored yet; an offer on another track is refused.
+    /// For a manual update, --track supplies the track. An offer on another
+    /// track is refused; stored selection is neither read nor changed. The
+    /// paired worker checks the host's stored selection and holds the
+    /// cooperative selection lock while it runs the update.
     #[arg(long, value_enum, required_unless_present_any = ["recover", "paired_operation"])]
     track: Option<TrackArg>,
     /// The offer is the release with this exact tag, such as v0.7.0.
@@ -168,8 +170,9 @@ impl Told {
     /// earlier one installed nothing, and a restore whose services were not
     /// shown to serve is not known to have brought the host back.
     fn of(outcome: &Outcome, recover: bool) -> Told {
-        const AGAIN: &str =
-            "Run `enclos update --recover` once what stopped it is mended: it goes on from there";
+        const AGAIN: &str = "Run `enclos --yes update --recover` once what stopped it is mended: it goes on from there";
+        // Which copy, and how it is run, is the procedure's to say.
+        const FROM_A_COPY: &str = "If the installed enclos does not start, recovery needs a copy of the previous executable and `--installed <path>`: follow the `Recovery procedure` in `docs/design.md` in the enclos repository";
         let told = |word, said: String, ok: bool| Told {
             word,
             said,
@@ -229,7 +232,7 @@ impl Told {
                     ..told(
                         "restored_unconfirmed",
                         format!(
-                            "{first} enclos from before it and its databases are in place, but its services were not confirmed to serve. Look at the services, then run `enclos update --recover`: it checks them again and leaves the databases in place"
+                            "{first} enclos from before it and its databases are in place, but its services were not confirmed to serve. Look at the services, then run `enclos --yes update --recover`: it checks them again and leaves the databases in place"
                         ),
                         false,
                     )
@@ -273,7 +276,7 @@ impl Told {
                 told(
                     "unfinished",
                     format!(
-                        "{first}the host was not confirmed as updated or restored: {why}. Services may be stopped. {AGAIN}"
+                        "{first}the host was not confirmed as updated or restored: {why}. Services may be stopped. {AGAIN}. {FROM_A_COPY}"
                     ),
                     false,
                 )
@@ -409,6 +412,23 @@ mod tests {
     }
 
     #[test]
+    fn the_track_help_tells_manual_and_paired_updates_apart() {
+        let mut cli = Cli::command();
+        let command = cli.find_subcommand_mut("update").expect("exists");
+        let help = command.render_long_help().to_string();
+        let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        for part in [
+            "For a manual update, --track supplies the track",
+            "An offer on another track is refused",
+            "stored selection is neither read nor changed",
+            "The paired worker checks the host's stored selection",
+            "holds the cooperative selection lock while it runs the update",
+        ] {
+            assert!(help.contains(part), "{part}: {help}");
+        }
+    }
+
+    #[test]
     fn an_update_names_its_files_track_and_one_offer_and_a_recovery_none() {
         for wrong in [
             &["--track", "dev", "--dev"][..],
@@ -464,6 +484,14 @@ mod tests {
             let shown = entry(Confirm::DryRun, args(), |_| panic!("ran"));
             assert_eq!(shown.expect("shown"), exit::OK);
         }
+    }
+
+    fn assert_confirmed_recovery(message: &str) {
+        assert!(
+            message.contains("`enclos --yes update --recover`"),
+            "{message}"
+        );
+        assert!(!message.contains("enclos update --recover"), "{message}");
     }
 
     /// Only what was asked for exits 0, and no text claims more than its
@@ -529,7 +557,14 @@ mod tests {
             );
             if word == "unfinished" {
                 assert!(told.said.contains("broke") && told.said.contains("disk"));
-                assert!(told.said.contains("--recover"), "{}", told.said);
+                assert_confirmed_recovery(&told.said);
+                for part in [
+                    "If the installed enclos does not start",
+                    "a copy of the previous executable and `--installed <path>`",
+                    "the `Recovery procedure` in `docs/design.md` in the enclos repository",
+                ] {
+                    assert!(told.said.contains(part), "{part}: {}", told.said);
+                }
             }
             assert_eq!(
                 told.said.contains("not confirmed to serve"),
@@ -539,7 +574,7 @@ mod tests {
             );
             if word == "restored_unconfirmed" {
                 assert_eq!(told.notes, ["left"]);
-                assert!(told.said.contains("--recover"), "{}", told.said);
+                assert_confirmed_recovery(&told.said);
             }
             let ran = entry(Confirm::Yes, args(), |_| outcome).expect("runs");
             assert_eq!(ran, code, "{word}");
