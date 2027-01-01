@@ -15,7 +15,7 @@ mod tests {
     use std::sync::{Arc, Mutex, mpsc};
     use std::time::{Duration, Instant};
 
-    /// Set for the three tests that invoke [`takes_the_turn_as_another_run`].
+    /// Set for the three tests that invoke [`host_ports_takes_the_turn_as_another_run`].
     const ANOTHER_RUN: &str = "ENCLOS_TEST_HOST_PORTS_ANOTHER_RUN";
     // A turn may be held by other suites; this stays bounded without failing
     // ordinary contention. Startup and child cleanup have shorter limits.
@@ -28,7 +28,7 @@ mod tests {
     /// process of its own. In ordinary suite runs, it does nothing and starts
     /// no process.
     #[test]
-    fn takes_the_turn_as_another_run() {
+    fn host_ports_takes_the_turn_as_another_run() {
         match std::env::var(ANOTHER_RUN).as_deref() {
             Ok("stall") => {
                 println!("turn: ready");
@@ -74,7 +74,7 @@ mod tests {
                 .args([
                     "--exact",
                     "--nocapture",
-                    "tests::takes_the_turn_as_another_run",
+                    "tests::host_ports_takes_the_turn_as_another_run",
                 ])
                 .env(ANOTHER_RUN, mode)
                 .env("TMPDIR", tmp)
@@ -173,12 +173,12 @@ mod tests {
     /// each its own, as when each is given another `TMPDIR`. Both cases always
     /// run: the second is the one a file in `TMPDIR` fails.
     #[test]
-    fn runs_with_other_temporary_folders_take_the_same_turn() {
+    fn host_ports_runs_with_other_temporary_folders_take_the_same_turn() {
         // Each run below runs only the one test, by its exact name; this
         // keeps it from ever running this test and starting runs of its own.
         assert!(
             std::env::var_os(ANOTHER_RUN).is_none(),
-            "{ANOTHER_RUN} is set: only takes_the_turn_as_another_run runs as another run"
+            "{ANOTHER_RUN} is set: only host_ports_takes_the_turn_as_another_run runs as another run"
         );
         let one = tempfile::TempDir::new().unwrap();
         let other = tempfile::TempDir::new().unwrap();
@@ -226,7 +226,7 @@ mod tests {
     }
 
     #[test]
-    fn stalled_run_times_out_on_message_and_exit() {
+    fn host_ports_stalled_run_times_out_on_message_and_exit() {
         let tmp = tempfile::TempDir::new().unwrap();
         let mut run = Run::start(tmp.path(), "stall");
         assert_eq!(run.says("starting", STARTUP_TIMEOUT).unwrap(), "ready");
@@ -244,7 +244,7 @@ mod tests {
     }
 
     #[test]
-    fn early_exit_reports_status_and_output() {
+    fn host_ports_early_exit_reports_status_and_output() {
         let tmp = tempfile::TempDir::new().unwrap();
         let mut run = Run::start(tmp.path(), "exit");
         let why = run.says("probing", STARTUP_TIMEOUT).unwrap_err();
@@ -259,7 +259,7 @@ mod tests {
     /// Only a regular file this user may write gives the turn: any other
     /// entry there fails the test, and a link is not followed.
     #[test]
-    fn a_file_that_cannot_give_the_turn_fails_the_test() {
+    fn host_ports_a_file_that_cannot_give_the_turn_fails_the_test() {
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("turn");
         let failure = || {
@@ -288,7 +288,7 @@ mod tests {
     }
 
     #[test]
-    fn a_second_open_of_the_file_cannot_take_the_turn() {
+    fn host_ports_a_second_open_of_the_file_cannot_take_the_turn() {
         let _turn = HostPorts.lock().unwrap();
         // `flock` locks each open of a file apart, even within one process,
         // so this open stands in for another `cargo test`'s.

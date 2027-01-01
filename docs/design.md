@@ -843,6 +843,13 @@ channels/hermes/enclos/   the Hermes channel plugin for the app channel, which e
 plugins/enclos/           the enclos plugin for host assistants (§10)
 ```
 
+The six host-port coordination tests run in their own integration target, `tests/host_ports.rs`. To list them and then run them with four test threads, use
+
+```sh
+cargo test --locked --test host_ports host_ports -- --list
+cargo test --locked --test host_ports host_ports -- --test-threads=4
+```
+
 ## 10. CLI
 
 Complete Enclos agent exports ([ADR 0061](adr/0061-agent-exports-include-enclos-presentation.md), implemented by the CLI) carry an opaque adapter-owned runtime export with the agent's credentials, display name, image and direct app conversation history. `agent export --to` and `agent import --from` work across hosts and between sandboxes of one host, retaining the source and permitting a new identifier. ADR 0061's export exception to ADR 0022 writes granted credential values only into a private, unencrypted file. Import restores agent-scoped bindings under new secret names, rotates the app-channel token and retains destination policy, bridge keys and paired devices. App history receives new identifiers and local message sequences; imported questions and approvals cannot execute. Runtime adapters receive conversation remapping and own complete data, credentials and SQLite handling without shared code knowing their layouts. `--metadata-only` restores presentation alone; version 1 and raw runtime imports remain supported. See [the format, ownership and commands](agent-export.md).
