@@ -673,15 +673,27 @@ fn absence_is_explicit_and_never_creates_a_source() {
     }
 }
 
+fn preflight_refusal(h: &Host) -> PortError {
+    let error = h.run().err().unwrap();
+    assert!(h.stops.borrow().is_empty());
+    assert!(read_record(&h.root()).unwrap().is_none());
+    error
+}
+
 #[test]
 fn preflight_refuses_corrupt_database_before_stop() {
     for db in Database::ALL {
         let h = Host::new();
         fs::write(h.layout.data().join(db.file_name()), b"not a database").unwrap();
-        assert!(h.run().is_err());
-        assert!(h.stops.borrow().is_empty());
-        assert!(read_record(&h.root()).unwrap().is_none());
+        preflight_refusal(&h);
     }
+}
+
+#[test]
+fn preflight_refuses_empty_database_before_stop() {
+    let h = Host::new();
+    fs::write(h.layout.app_store(), b"").unwrap();
+    assert_eq!(preflight_refusal(&h).what, "empty SQLite database");
 }
 
 #[test]
