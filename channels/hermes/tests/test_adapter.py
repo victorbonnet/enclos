@@ -336,6 +336,8 @@ class AdapterTest(unittest.IsolatedAsyncioTestCase):
         approvals.register(ctx, [self.adapter], lambda: self.path, current_agent=lambda: "main")
         hooks = dict(call.args for call in ctx.register_hook.call_args_list)
         bound = {"HERMES_SESSION_PLATFORM": "enclos", "HERMES_SESSION_CHAT_ID": "chat"}
+        # Hermes passes the turn's session to both hooks.
+        session_id = "session-1"
         write = self.adapter._write
         schedule = asyncio.run_coroutine_threadsafe
 
@@ -360,7 +362,7 @@ class AdapterTest(unittest.IsolatedAsyncioTestCase):
             ):
                 worker = asyncio.create_task(asyncio.to_thread(
                     hooks["post_tool_call"], tool_name="write_file", args={"path": "/work/b"},
-                    result={"error": "Permission denied"}))
+                    result={"error": "Permission denied"}, session_id=session_id))
                 try:
                     await asyncio.wait_for(started.wait(), 2)
                     self.assertIsNone(await asyncio.wait_for(asyncio.shield(worker), 2))
@@ -379,14 +381,14 @@ class AdapterTest(unittest.IsolatedAsyncioTestCase):
             patch.object(approvals, "session", return_value="chat"),
             patch.object(approvals, "bound_session_env", side_effect=bound.get),
         ):
-            before = hooks["pre_llm_call"]()["context"]
+            before = hooks["pre_llm_call"](session_id=session_id)["context"]
             acknowledged = await observe("ack")
-            self.assertEqual(hooks["pre_llm_call"]()["context"], before)
+            self.assertEqual(hooks["pre_llm_call"](session_id=session_id)["context"], before)
 
             reason = "Too many pending policy requests."
             refused = await observe("error", code="not_allowed", message=reason)
             self.assertNotEqual(refused, acknowledged)
-            context = hooks["pre_llm_call"]()["context"]
+            context = hooks["pre_llm_call"](session_id=session_id)["context"]
             self.assertIn("Write /work/b", context)
             self.assertIn(reason, context)
 
