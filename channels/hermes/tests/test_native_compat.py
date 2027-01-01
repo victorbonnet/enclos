@@ -163,7 +163,7 @@ with tempfile.TemporaryDirectory() as tmp:
     from persistence.conversation.messages import NewMessage
     from tools.tool_result_storage import write_pruned_original, _with_pointer
     from tools.session_search_tool import session_search
-    from agent.context_compressor_prune import terminal_stub
+    from agent.compaction.stubs import _summarize_tool_result
     store = open_persistence(profile_scope(home=profile))
     try:
         for sid in ('remembered', 'current'):
@@ -172,8 +172,8 @@ with tempfile.TemporaryDirectory() as tmp:
         host, display = write_pruned_original(body.decode(), 'remembered', 'terminal', 'probe')
         # Harmless command length places the native display boundary inside
         # the path, without editing the formatter or returned search JSON.
-        prefix = terminal_stub({'command': 'printf control-' + 'x' * 60},
-                               json.dumps({'output': 'ordinary output', 'exit_code': 0}), 1)
+        prefix = _summarize_tool_result('terminal', json.dumps({'command': 'printf control-' + 'x' * 60}),
+                                        json.dumps({'output': 'ordinary output', 'exit_code': 0}))
         # Longer ordinary tool context exercises native bookend/window caps.
         prefix = 'ordinary context ' + 'x' * (cap - 217) + prefix if cap > 200 else prefix
         stub = _with_pointer(prefix, display)
