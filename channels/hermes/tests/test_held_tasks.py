@@ -2294,8 +2294,24 @@ class NativeHermesQueuedAnswers(unittest.TestCase):
     def test_answers_never_interrupt_and_each_runs_as_its_own_turn(self):
         import subprocess
         fixture = Path(__file__).with_name("native_answer_wake_fixture.py")
-        result = subprocess.run([sys.executable, "-I", str(fixture)], capture_output=True, text=True,
-                                timeout=120)
+        # The fixture defines Runner locally. Supply the inbound mixin's real
+        # text check through its busy-session base in this child only.
+        bootstrap = """
+import os, runpy, sys
+sys.path.insert(0, os.environ["ENCLOS_HERMES_SOURCE"])
+from gateway import run_busy
+from gateway.run_inbound import GatewayInboundMixin
+
+class FixtureBusySessionMixin(run_busy.GatewayBusySessionMixin):
+    _hm_text_only = staticmethod(GatewayInboundMixin._hm_text_only)
+
+run_busy.GatewayBusySessionMixin = FixtureBusySessionMixin
+runpy.run_path(sys.argv[1], run_name="__main__")
+"""
+        with tempfile.TemporaryDirectory() as home:
+            result = subprocess.run([sys.executable, "-I", "-c", bootstrap, str(fixture)],
+                                    env=dict(os.environ, HERMES_HOME=home, HERMES_KANBAN_HOME=home),
+                                    capture_output=True, text=True, timeout=120)
         self.assertEqual(result.returncode, 0, result.stderr)
         found = json.loads(result.stdout.strip().splitlines()[-1])
         plan, first, second, ordinary, third, fourth = (turn["text"] for turn in found["turns"])
@@ -2343,6 +2359,8 @@ class NativeHermesHeldTasks(unittest.TestCase):
         self.board = held_tasks.native()
         self.kb = self.board.kb
         from hermes_cli.kanban_db_connect import connect
+        from hermes_cli.kanban_triage import promote
+        self.promote = promote
         self.conn = connect()
         self.addCleanup(self.conn.close)
 
@@ -2529,12 +2547,15 @@ class NativeHermesHeldTasks(unittest.TestCase):
         same kind BLOCK_RECURRENCE_LIMIT times, each after an unblock."""
         conn = conn or self.conn
         task_id = self.kb.create_task(conn, title=title, assignee=assignee, created_by=created_by, **create)
+        self.block_until_looped(conn, task_id, reason)
+        return task_id
+
+    def block_until_looped(self, conn, task_id, reason):
         for n in range(self.kb.BLOCK_RECURRENCE_LIMIT):
             if n:
                 self.assertTrue(self.kb.unblock_task(conn, task_id))
             self.assertTrue(self.kb.block_task(conn, task_id, reason=reason, kind="needs_input"))
         self.assertEqual(self.kb.get_task(conn, task_id).status, "triage")
-        return task_id
 
     def test_a_triage_proposal_is_not_held_whatever_its_text_says(self):
         # A task created in triage waits to be specified, not for a person
@@ -2560,11 +2581,11 @@ class NativeHermesHeldTasks(unittest.TestCase):
                 for name in names}
 
     # Hermes's calls that move a task on: none is reached by a triage resume.
-    NATIVE_WRITES = ("specify_triage_task", "unblock_task", "recompute_ready", "claim_task")
+    DB_WRITES = ("unblock_task", "recompute_ready", "claim_task")
 
     def spied_resume(self, ref, revision, at_writer=None, instead=None):
         """The production `Board.resume`, with Hermes's writer and
-        `NATIVE_WRITES` spied: (its error code or None, writers opened, native
+        native mutations spied: (its error code or None, writers opened, native
         calls). `at_writer` runs as the writer opens, after the check, as a
         competing writer would; `instead` replaces native calls (still spied)."""
         opened, called = [], []
@@ -2576,8 +2597,8 @@ class NativeHermesHeldTasks(unittest.TestCase):
                 at_writer()
             return connect(**kwargs)
 
-        def spy(name):
-            native = (instead or {}).get(name) or getattr(self.kb, name)
+        def spy(module, name):
+            native = (instead or {}).get(name) or getattr(module, name)
 
             def call(*args, **kwargs):
                 called.append(name)
@@ -2585,7 +2606,8 @@ class NativeHermesHeldTasks(unittest.TestCase):
             return call
 
         with patch.object(self.board, "connect", writer), \
-                patch.multiple(self.kb, **{name: spy(name) for name in self.NATIVE_WRITES}):
+                patch.object(self.promote, "specify_triage_task", spy(self.promote, "specify_triage_task")), \
+                patch.multiple(self.kb, **{name: spy(self.kb, name) for name in self.DB_WRITES}):
             try:
                 self.board.resume("main", ref, revision)
             except held_tasks.HeldTaskError as error:
@@ -2606,7 +2628,7 @@ class NativeHermesHeldTasks(unittest.TestCase):
         self.assertEqual(self.spied_resume(task_id, task["revision"]), ("unsupported", [], []))
         self.assertEqual((self.tables(), self.kb.parent_ids(self.conn, task_id)), before)
         # Not the app: Hermes's specify, called on the board directly.
-        self.assertTrue(self.kb.specify_triage_task(self.conn, task_id))
+        self.assertTrue(self.promote.specify_triage_task(self.conn, task_id, allow_loop_parked=True))
         specified = self.kb.get_task(self.conn, task_id)
         self.assertEqual(specified.status, "todo")
         self.assertEqual({k: getattr(specified, k) for k in kept}, {k: getattr(held, k) for k in kept})
@@ -2618,7 +2640,10 @@ class NativeHermesHeldTasks(unittest.TestCase):
     def test_a_task_held_in_triage_specified_on_its_board_with_no_parent_runs_again_at_once(self):
         task_id = self.looped()
         self.assertEqual(len(self.board.read("main")), 1)
-        self.assertTrue(self.kb.specify_triage_task(self.conn, task_id))
+        before = self.tables()
+        self.assertIs(self.promote.specify_triage_task(self.conn, task_id), False)
+        self.assertEqual(self.tables(), before)
+        self.assertTrue(self.promote.specify_triage_task(self.conn, task_id, allow_loop_parked=True))
         self.assertEqual(self.kb.get_task(self.conn, task_id).status, "ready")
         self.assertEqual(self.board.read("main"), [])
 
@@ -2635,8 +2660,8 @@ class NativeHermesHeldTasks(unittest.TestCase):
 
         def held_again(task_id):
             ran.append("held again")
-            self.assertTrue(self.kb.specify_triage_task(self.conn, task_id))
-            self.assertTrue(self.kb.block_task(self.conn, task_id, reason="A newer hold", kind="needs_input"))
+            self.assertTrue(self.promote.specify_triage_task(self.conn, task_id, allow_loop_parked=True))
+            self.block_until_looped(self.conn, task_id, "A newer hold")
 
         def to_triage_by_hand(task_id):
             # Hermes has no call that does it; were it reached, it would fail.
@@ -2645,7 +2670,7 @@ class NativeHermesHeldTasks(unittest.TestCase):
 
         def cleared(task_id):
             ran.append("cleared")
-            self.assertTrue(self.kb.specify_triage_task(self.conn, task_id))
+            self.assertTrue(self.promote.specify_triage_task(self.conn, task_id, allow_loop_parked=True))
 
         def archived_then_failed(task_id):
             def specify(conn, ref, **fields):
@@ -2662,7 +2687,7 @@ class NativeHermesHeldTasks(unittest.TestCase):
 
         def failed_before_commit(task_id):
             # Hermes's own specify, failing inside its transaction before it commits.
-            native = self.kb.specify_triage_task
+            native = self.promote.specify_triage_task
 
             def specify(conn, ref, **fields):
                 ran.append("specify failed before commit")
@@ -2670,6 +2695,7 @@ class NativeHermesHeldTasks(unittest.TestCase):
                 def append_event(*args, **kwargs):
                     raise RuntimeError("failed before commit")
                 with patch.object(self.kb, "_append_event", append_event):
+                    fields["allow_loop_parked"] = True
                     return native(conn, ref, **fields)
             return {"specify_triage_task": specify}
 
@@ -2728,22 +2754,14 @@ class NativeHermesHeldTasks(unittest.TestCase):
             self.assertNotIn("specified", [e.kind for e in self.kb.list_events(self.conn, unchanged)])
 
     def test_a_hermes_that_cannot_specify_says_so_and_still_resumes_a_blocked_task(self):
-        class WithoutSpecify:
-            def __init__(self, kb):
-                self._kb = kb
-
-            def __getattr__(self, name):
-                if name == "specify_triage_task":
-                    raise AttributeError(name)
-                return getattr(self._kb, name)
-
+        self.enterContext(patch.object(self.promote, "specify_triage_task", None))
         opened = []
 
         def connect(**kwargs):
             opened.append(kwargs)
             return self.board.connect(**kwargs)
 
-        board = held_tasks.Board(WithoutSpecify(self.kb), connect)
+        board = held_tasks.Board(self.kb, connect)
         looped = self.looped()
         blocked = self.held()
         tasks = {task["task"]: task for task in board.read("main")}
@@ -2766,51 +2784,19 @@ class NativeHermesHeldTasks(unittest.TestCase):
         self.assertEqual(self.kb.get_task(self.conn, blocked).status, "ready")
 
     def test_a_task_held_in_triage_is_not_resumed_from_here_even_by_a_hermes_that_can_specify(self):
-        # Hermes's specify takes no revision and checks only the id and
-        # `triage`, in its own transaction after this module's checks: a task
-        # changed, held again or moved back to triage by hand in between would
-        # be specified all the same. So the resume of a task held in triage,
-        # by its creator at its current revision, answers `unsupported` before
-        # Hermes's writer opens, whatever this Hermes offers.
+        # Explicit board specification can release a loop hold but takes no
+        # revision. A newer hold could replace this one after the app's check,
+        # so even a current resume must stop before opening Hermes's writer.
         task_id = self.looped()
-        self.assertTrue(callable(getattr(self.kb, "specify_triage_task", None)))
+        self.assertTrue(callable(self.promote.specify_triage_task))
         [task] = self.board.read("main")
         self.assertEqual((task["task"], task["revision"]), (task_id, self.latest(self.conn, task_id)))
-        opened, called = [], []
-        connect = self.board.connect
-
-        def writer(**kwargs):
-            opened.append(kwargs)
-            return connect(**kwargs)
-
-        def spy(name):
-            native = getattr(self.kb, name)
-
-            def call(*args, **kwargs):
-                called.append(name)
-                return native(*args, **kwargs)
-            return call
-
-        def snapshot():
-            tables = [name for (name,) in self.conn.execute(
-                "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")]
-            return {table: sorted((tuple(row) for row in self.conn.execute(f'SELECT * FROM "{table}"')), key=repr)
-                    for table in tables}
-
-        before = snapshot()
-        natives = ("specify_triage_task", "unblock_task", "recompute_ready", "claim_task")
-        with patch.object(self.board, "connect", writer), \
-                patch.multiple(self.kb, **{name: spy(name) for name in natives}):
-            try:
-                self.board.resume("main", task_id, task["revision"])
-            except held_tasks.HeldTaskError as error:
-                code = error.code
-            else:
-                code = None
+        before = self.tables()
+        code, opened, called = self.spied_resume(task_id, task["revision"])
         self.assertEqual({
             "code": code, "writers": opened, "native calls": called,
             "status": self.kb.get_task(self.conn, task_id).status, "revision": self.latest(self.conn, task_id),
-            "board unchanged": snapshot() == before, "listed": self.board.read("main"),
+            "board unchanged": self.tables() == before, "listed": self.board.read("main"),
         }, {
             "code": "unsupported", "writers": [], "native calls": [], "status": "triage",
             "revision": task["revision"], "board unchanged": True, "listed": [task],
@@ -2819,11 +2805,10 @@ class NativeHermesHeldTasks(unittest.TestCase):
     def test_a_task_looped_again_says_its_latest_reason_and_a_comment_moves_only_the_revision(self):
         task_id = self.looped(reason="Which client?")
         # Specified on its board, as the app does not resume it.
-        self.assertTrue(self.kb.specify_triage_task(self.conn, task_id))
+        self.assertTrue(self.promote.specify_triage_task(self.conn, task_id, allow_loop_parked=True))
         self.assertEqual(self.kb.get_task(self.conn, task_id).status, "ready")
-        # The same kind again: Hermes kept its count, so straight to triage.
-        self.assertTrue(self.kb.block_task(self.conn, task_id, reason="Which quarter?", kind="needs_input"))
-        self.assertEqual(self.kb.get_task(self.conn, task_id).status, "triage")
+        # Explicit recovery resets the count. Reach the limit again on the same task.
+        self.block_until_looped(self.conn, task_id, "Which quarter?")
         loops = [event for event in self.kb.list_events(self.conn, task_id) if event.kind == "block_loop_detected"]
         self.assertEqual(len(loops), 2)
         [task] = self.board.read("main")
@@ -2838,9 +2823,9 @@ class NativeHermesHeldTasks(unittest.TestCase):
     def test_a_triage_hold_cleared_or_finished_on_the_board_or_another_agent_s_is_not_listed(self):
         theirs = self.looped(created_by="research")
         specified = self.looped()
-        self.assertTrue(self.kb.specify_triage_task(self.conn, specified))
+        self.assertTrue(self.promote.specify_triage_task(self.conn, specified, allow_loop_parked=True))
         finished = self.looped()
-        self.assertTrue(self.kb.specify_triage_task(self.conn, finished))
+        self.assertTrue(self.promote.specify_triage_task(self.conn, finished, allow_loop_parked=True))
         self.assertTrue(self.kb.complete_task(self.conn, finished, result="done by hand"))
         archived = self.looped()
         self.assertTrue(self.kb.archive_task(self.conn, archived))
