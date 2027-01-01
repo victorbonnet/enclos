@@ -138,7 +138,10 @@ class Approvals(unittest.TestCase):
         def ask(*replies):
             ctx = Mock()
             approvals.register(ctx, [Bridge(loop, r) for r in replies], lambda: "/absent/main.sock", "enclos")
-            return json.loads(ctx.register_tool.call_args.kwargs["handler"]({"kind": "network", "target": "example.com:443"}))
+            result = json.loads(ctx.register_tool.call_args.kwargs["handler"]({"kind": "network", "target": "example.com:443"}))
+            hooks = dict(call.args for call in ctx.register_hook.call_args_list)
+            self.assertNotIn("Sandbox access request (", hooks["pre_llm_call"]()["context"])
+            return result
 
         with patch.dict(sys.modules, {"gateway": types.ModuleType("gateway"), "gateway.session_context": module}):
             self.assertEqual(ask(None)["status"], "requested")
@@ -224,6 +227,16 @@ class OutsideAConversation(unittest.TestCase):
         [kept] = self.kept()
         self.assertEqual((kept["kind"], kept["target"]), ("write", "/work/a.svg"))
         self.assertIn("Draw the onboarding screens", kept["action"])
+        context = dict(c.args for c in ctx.register_hook.call_args_list)["pre_llm_call"]
+        self.assertNotIn("/work/a.svg", context()["context"])
+        socket = str(self.dir / "designer.sock")
+        [message] = approvals.pending_drops(socket, "home-1", set())
+        approvals.answer_kept(socket, protocol.error("not_allowed", "Already closed.", message["id"]))
+        approvals.answer_kept(socket, protocol.ack(message["id"]))
+        notice = context()["context"]
+        self.assertIn("Already closed.", notice)
+        self.assertIn("/work/a.svg", notice)
+        self.assertNotIn("Already closed.", context()["context"])
 
     def test_a_task_without_a_readable_title_is_named_by_its_id(self):
         with patch.dict(os.environ, {"HERMES_KANBAN_DB": str(self.dir / "absent.db")}):

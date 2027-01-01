@@ -279,6 +279,94 @@ class AdapterTest(unittest.IsolatedAsyncioTestCase):
         answer = json.loads(await asyncio.wait_for(reader.readline(), 5))
         self.assertNotIn("ping", answer["capabilities"])
 
+    async def test_automatic_file_refusal_reaches_next_model_call(self):
+        # A synthetic bridge peer (test double) over the adapter's real Unix socket.
+        reader, writer = await self.bridge()
+        self.addCleanup(writer.close)
+        await self.hello(reader, writer)
+        ctx = Mock()
+        agent = Mock(return_value="main")
+        approvals.register(ctx, [self.adapter], lambda: self.path, current_agent=agent)
+        hooks = dict(call.args for call in ctx.register_hook.call_args_list)
+        schedule = asyncio.run_coroutine_threadsafe
+        observer = None
+
+        def capture_observer(coro, loop):
+            nonlocal observer
+            observer = schedule(coro, loop)
+            return observer
+
+        with patch.object(approvals, "session", return_value="chat") as session:
+            with patch.object(asyncio, "run_coroutine_threadsafe", capture_observer):
+                await asyncio.wait_for(asyncio.to_thread(
+                    hooks["post_tool_call"], tool_name="write_file", args={"path": "/work/a"},
+                    result={"error": "Permission denied"}), 2)
+            report = await self.frames_until(reader, "approval.request", [])
+            self.assertEqual(report["conversation"], "chat")
+            self.assertEqual(report["access"], {"kind": "write", "target": "/work/a", "private": False})
+            reason = "Too many pending policy requests."
+            writer.write(line("error", of=report["id"], code="not_allowed", message=reason))
+            writer.write(line("ack", of=report["id"]))
+            # The next frame's ack confirms the adapter processed both responses.
+            writer.write(line("policy.context", id="barrier", text="Current policy"))
+            await writer.drain()
+            self.assertEqual((await self.frames_until(reader, "ack", []))["of"], "barrier")
+            await asyncio.wait_for(asyncio.wrap_future(observer), 2)
+            session.return_value = "other"
+            self.assertNotIn(reason, hooks["pre_llm_call"]()["context"])
+            session.return_value = "chat"
+            agent.return_value = "designer"
+            self.assertNotIn(reason, hooks["pre_llm_call"]()["context"])
+            agent.return_value = "main"
+            context = hooks["pre_llm_call"]()["context"]
+            self.assertIn("Current policy", context)
+            self.assertIn("Write /work/a", context)
+            self.assertIn(reason, context)
+            self.assertNotIn(reason, hooks["pre_llm_call"]()["context"])
+
+    async def test_observer_returns_before_write_and_ack_adds_no_refusal(self):
+        reader, writer = await self.bridge()
+        self.addCleanup(writer.close)
+        await self.hello(reader, writer)
+        ctx = Mock()
+        approvals.register(ctx, [self.adapter], lambda: self.path, current_agent=lambda: "main")
+        hooks = dict(call.args for call in ctx.register_hook.call_args_list)
+        started, release = asyncio.Event(), asyncio.Event()
+        write = self.adapter._write
+        schedule = asyncio.run_coroutine_threadsafe
+        observer = None
+
+        def capture_observer(coro, loop):
+            nonlocal observer
+            observer = schedule(coro, loop)
+            return observer
+
+        async def gated_write(message):
+            if message["type"] == "approval.request":
+                started.set()
+                await release.wait()
+            return await write(message)
+
+        with (
+            patch.object(approvals, "session", return_value="chat"),
+            patch.object(self.adapter, "_write", gated_write),
+            patch.object(asyncio, "run_coroutine_threadsafe", capture_observer),
+        ):
+            worker = asyncio.create_task(asyncio.to_thread(
+                hooks["post_tool_call"], tool_name="write_file", args={"path": "/work/b"},
+                result={"error": "Permission denied"}))
+            try:
+                await asyncio.wait_for(started.wait(), 2)
+                self.assertIsNone(await asyncio.wait_for(worker, 2))
+                before = hooks["pre_llm_call"]()["context"]
+            finally:
+                release.set()
+            report = await self.frames_until(reader, "approval.request", [])
+            writer.write(line("ack", of=report["id"]))
+            await writer.drain()
+            await asyncio.wait_for(asyncio.wrap_future(observer), 2)
+            self.assertEqual(hooks["pre_llm_call"]()["context"], before)
+
     async def test_saved_policy_refusals_reach_only_the_originating_agents_next_turn(self):
         other_path = os.path.join(self.dir, "app", "designer.sock")
         other = EnclosAdapter(PlatformConfig({"socket": other_path, "token": TOKEN}))

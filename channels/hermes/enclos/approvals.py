@@ -17,6 +17,8 @@ import json
 import logging
 import os
 import re
+import threading
+from collections import deque
 from pathlib import Path
 from typing import Any, Callable, Optional
 from . import drops, protocol
@@ -153,6 +155,11 @@ async def send_kept(adapter, writer, sent: set[str]) -> None:
             break
 
 
+def refusal(reason: str) -> str:
+    reason = " ".join(re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", reason).split())[:512]
+    return f"The bridge rejected the sandbox access request. {reason}".rstrip()
+
+
 def answer_kept(socket: str, message: dict) -> None:
     """Record the first response before a worker can consume it."""
     entry_id = message.get("of")
@@ -166,8 +173,7 @@ def answer_kept(socket: str, message: dict) -> None:
             if "notice" in kept:
                 return
             if message["type"] == "error":
-                reason = " ".join(re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", message["message"]).split())[:512]
-                notice = f"The bridge rejected the sandbox access request. {reason}".rstrip()
+                notice = refusal(message["message"])
             elif kept.get("wait_notified") is True:
                 os.unlink(file)
                 drops.sync_folder(path)
@@ -277,6 +283,11 @@ def session(platform):
 
 
 def register(ctx, adapters, socket_path, platform="enclos", current_agent: Optional[Callable[[], Optional[str]]] = None):
+    # Live automatic reports are advisory and local to the originating turn's
+    # agent and conversation. Bound retention even if they never run again.
+    refusals = deque(maxlen=MAX_DROPS)
+    refusal_lock = threading.Lock()
+
     def agent():
         """The agent this run is for, or None when Hermes cannot say."""
         try:
@@ -299,6 +310,13 @@ def register(ctx, adapters, socket_path, platform="enclos", current_agent: Optio
         text += " If an action is blocked, call enclos_request_access with its exact destination or path, then wait for the person to approve in their inbox. Do not repeatedly retry or bypass the sandbox. The policy, not this description, enforces access."
         if own:
             text = "\n".join([text, *take_notices(own)])
+        with refusal_lock:
+            for _ in range(len(refusals)):
+                origin, notice = refusals.popleft()
+                if origin == (name, conversation):
+                    text += "\n" + notice
+                else:
+                    refusals.append((origin, notice))
         return {"context": text}
 
     async def enqueue(adapter, message):
@@ -372,12 +390,28 @@ def register(ctx, adapters, socket_path, platform="enclos", current_agent: Optio
                 conversation = session(platform)
                 if conversation:
                     message = request(conversation, *scope)
-                    for adapter in routes(adapters, conversation):
-                        asyncio.run_coroutine_threadsafe(enqueue(adapter, message), adapter._loop)
-                    return
-                filed = outside(*scope)
-                if filed is not None:
-                    asyncio.run_coroutine_threadsafe(enqueue(*filed), filed[0]._loop)
+                    through = routes(adapters, conversation)
+                else:
+                    filed = outside(*scope)
+                    if filed is None:
+                        return
+                    through, message = [filed[0]], filed[1]
+                origin = (agent(), conversation)
+                reasons = []
+
+                async def observe(adapter):
+                    answer = await submit(adapter, message)
+                    # As for the explicit tool, only a refusal from every
+                    # route is definitive. An ack or a timeout is not one.
+                    if isinstance(answer, str):
+                        with refusal_lock:
+                            reasons.append(answer)
+                            if len(reasons) == len(through):
+                                notice = refusal(" ".join(dict.fromkeys(reasons)))
+                                refusals.append((origin, f"Sandbox access request ({message['action']}): {notice}"))
+
+                for adapter in through:
+                    asyncio.run_coroutine_threadsafe(observe(adapter), adapter._loop)
             except Exception:
                 logger.info("[enclos] A refused file operation was not reported", exc_info=True)
 
