@@ -7,7 +7,7 @@ route to the host. Text and unsolicited output are baseline. Typing, native
 command discovery, exact tool events and sandbox policy requests are negotiated
 only when their native adapters/hooks have been registered.
 
-CI runs the native SDK tests on Linux and macOS with **OpenClaw 2026.12.24**
+CI runs the native SDK tests on Linux and macOS with **OpenClaw 2026.12.26**
 (tested) and **OpenClaw 2026.11.5** (minimum). The channel requires the minimum
 release or newer and checks the native interfaces at account startup.
 Source observations cited for 2026.11.5 remain unverified for later releases.
@@ -266,7 +266,7 @@ JavaScript ships with enclos. No TypeScript compiler or upstream development
 dependencies are installed. The transport tests use disposable Unix sockets and
 fake secrets, and read the Rust/Hermes wire fixtures. Set `ENCLOS_OPENCLAW_PACKAGE`
 to the installed OpenClaw package directory to enable the native SDK probes.
-The installed version must match `TESTED_OPENCLAW` (2026.12.24) by default. To probe another
+The installed version must match `TESTED_OPENCLAW` (2026.12.26) by default. To probe another
 supported release, set `ENCLOS_OPENCLAW_EXPECTED_VERSION` to its exact version.
 The native SDK tests fail if that variable is set without `ENCLOS_OPENCLAW_PACKAGE`
 or if the installed version differs from the expected version. With both variables
@@ -276,7 +276,7 @@ canonical resolver transport: it verifies native action sets, exact reviewer
 parameters and receipts without starting a gateway client or executing a command.
 The SDK tests exercise selected interfaces directly. A separate historical
 loader fixture registered the channel built with 2026.12.1 metadata on
-OpenClaw 2026.11.5 and 2026.12.1. The current 2026.12.24 metadata is outside
+OpenClaw 2026.11.5 and 2026.12.1. The current 2026.12.26 metadata is outside
 that fixture's coverage. Live Gateway loading, Seatbelt socket reachability,
 and real model or scheduled output require separate verification. See
 `prototype/m5/` for historical live observations.
