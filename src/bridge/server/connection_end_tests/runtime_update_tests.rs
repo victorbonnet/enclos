@@ -1052,7 +1052,7 @@ fn a_host_refresh_stabilizes_routes_before_its_authority_snapshot() {
                 let generation = hub.generations.fetch_add(1, Ordering::Relaxed);
                 devices.insert(
                     late_id.clone(),
-                    (PERSON.to_owned(), late_tx.clone(), generation),
+                    (PERSON.to_owned(), late_tx.clone().into(), generation),
                 );
                 hub.device_keys.lock().unwrap().insert(
                     late_id.clone(),

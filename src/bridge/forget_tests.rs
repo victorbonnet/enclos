@@ -66,7 +66,7 @@ fn phone(hub: &Hub, store: &Store, id: &str, person: &str) -> (Device, Receiver<
     hub.devices
         .lock()
         .unwrap()
-        .insert(id.into(), (person.into(), tx, 0));
+        .insert(id.into(), (person.into(), tx.into(), 0));
     (device, rx)
 }
 

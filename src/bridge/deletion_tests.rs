@@ -126,9 +126,9 @@ fn native_confirmation_precedes_removal_and_only_the_owners_devices_learn_it() {
     let (two, second) = channel();
     let (other, guest) = channel();
     hub.devices.lock().unwrap().extend([
-        ("one".into(), ("alice".into(), one, 1)),
-        ("two".into(), ("alice".into(), two, 2)),
-        ("other".into(), ("bob".into(), other, 3)),
+        ("one".into(), ("alice".into(), one.into(), 1)),
+        ("two".into(), ("alice".into(), two.into(), 2)),
+        ("other".into(), ("bob".into(), other.into(), 3)),
     ]);
     let missing = hub
         .delete_conversation(

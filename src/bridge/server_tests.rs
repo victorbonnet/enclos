@@ -872,9 +872,12 @@ fn approval_close_reaches_all_owner_devices_without_policy_or_runtime_work() {
     let (guest_tx, guest_rx) = channel();
     {
         let mut devices = hub.devices.lock().unwrap();
-        devices.insert("phone".into(), (owner.into(), first_tx, 0));
-        devices.insert("tablet".into(), (owner.into(), second_tx, 1));
-        devices.insert("guest".into(), ("guest@example.com".into(), guest_tx, 2));
+        devices.insert("phone".into(), (owner.into(), first_tx.into(), 0));
+        devices.insert("tablet".into(), (owner.into(), second_tx.into(), 1));
+        devices.insert(
+            "guest".into(),
+            ("guest@example.com".into(), guest_tx.into(), 2),
+        );
     }
     // There is deliberately no initialized policy engine or runtime in this fixture.
     assert!(!dir.path().join("enclos").exists());
@@ -1093,7 +1096,7 @@ fn approval_close_of_a_decided_request_is_refused_not_acknowledged() {
     hub.devices
         .lock()
         .unwrap()
-        .insert("phone".into(), (owner.into(), tx, 0));
+        .insert("phone".into(), (owner.into(), tx.into(), 0));
     for state in ["approved", "denied", "diagnostic"] {
         let mut a = approval_sample();
         a.request = state.into();
@@ -1438,9 +1441,12 @@ fn archive_changes_are_owner_only_and_reach_all_of_their_devices() {
     let (guest_tx, guest_rx) = channel();
     {
         let mut devices = hub.devices.lock().unwrap();
-        devices.insert("phone".into(), (owner.into(), first_tx, 101));
-        devices.insert("tablet".into(), (owner.into(), second_tx, 102));
-        devices.insert("guest".into(), ("guest@example.com".into(), guest_tx, 103));
+        devices.insert("phone".into(), (owner.into(), first_tx.into(), 101));
+        devices.insert("tablet".into(), (owner.into(), second_tx.into(), 102));
+        devices.insert(
+            "guest".into(),
+            ("guest@example.com".into(), guest_tx.into(), 103),
+        );
     }
     let missing = archive_conversation(&hub, &store, owner, "missing", true).unwrap_err();
     assert_eq!(
@@ -1492,7 +1498,7 @@ fn home_archive_is_rejected_without_a_broadcast_and_unarchive_still_recovers_it(
     hub.devices
         .lock()
         .unwrap()
-        .insert("phone".into(), (owner.into(), tx, 0));
+        .insert("phone".into(), (owner.into(), tx.into(), 0));
     let before = store.conversation_info(&home).unwrap().unwrap();
     assert_eq!(
         archive_conversation(&hub, &store, owner, &home, true).unwrap_err(),
@@ -1537,8 +1543,11 @@ fn a_request_that_waits_for_the_person_unarchives_its_conversation() {
     let (guest_tx, guest_rx) = channel();
     {
         let mut devices = hub.devices.lock().unwrap();
-        devices.insert("phone".into(), (owner.into(), phone_tx, 104));
-        devices.insert("guest".into(), ("guest@example.com".into(), guest_tx, 105));
+        devices.insert("phone".into(), (owner.into(), phone_tx.into(), 104));
+        devices.insert(
+            "guest".into(),
+            ("guest@example.com".into(), guest_tx.into(), 105),
+        );
     }
     // Not archived: nothing changes and nothing is sent.
     assert!(!hub.unarchive_for_request(&store, "c-asks").unwrap());
@@ -1636,7 +1645,7 @@ fn delayed_archive_read_and_rename_snapshots_keep_their_revision() {
     hub.devices
         .lock()
         .unwrap()
-        .insert("phone".into(), (owner.into(), tx, 200));
+        .insert("phone".into(), (owner.into(), tx.into(), 200));
     // Queued broadcasts can arrive after a direct sync, in another writer's order.
     for snapshot in [&synced, &archive, &renamed, &restore] {
         hub.deliver(owner, ToDevice::Conversation(snapshot.clone()));
@@ -1796,7 +1805,7 @@ fn diagnostic_probe_existing_pending_notification_is_dismissed_and_broadcast() {
     hub.devices
         .lock()
         .unwrap()
-        .insert("d1".into(), ("owner@example.com".into(), tx, 1));
+        .insert("d1".into(), ("owner@example.com".into(), tx.into(), 1));
     let mut a = approval_sample();
     a.access.target = "probe.enclos.invalid:8443".into();
     a.agent.clear();
@@ -2610,9 +2619,9 @@ fn name_changes_are_owner_only_validated_and_published_to_still_paired_devices()
     let (s2, r2) = channel();
     let (s3, r3) = channel();
     hub.devices.lock().unwrap().extend([
-        (owner.id.clone(), (owner.person.clone(), s1, 0)),
-        (guest.id.clone(), (guest.person.clone(), s2, 1)),
-        (revoked.id.clone(), (revoked.person.clone(), s3, 2)),
+        (owner.id.clone(), (owner.person.clone(), s1.into(), 0)),
+        (guest.id.clone(), (guest.person.clone(), s2.into(), 1)),
+        (revoked.id.clone(), (revoked.person.clone(), s3.into(), 2)),
     ]);
     let edit = NameSet {
         agent: "lab/comptoir-dev".into(),
@@ -2921,10 +2930,10 @@ fn avatar_owner_changes_broadcast_to_paired_devices_but_guests_and_revoked_devic
     let (s3, r3) = channel();
     let (s4, r4) = channel();
     hub.devices.lock().unwrap().extend([
-        (owner.id.clone(), (owner.person.clone(), s1, 1)),
-        (guest.id.clone(), (guest.person.clone(), s2, 2)),
-        (revoked.id.clone(), (revoked.person.clone(), s3, 3)),
-        (other.id.clone(), (other.person.clone(), s4, 4)),
+        (owner.id.clone(), (owner.person.clone(), s1.into(), 1)),
+        (guest.id.clone(), (guest.person.clone(), s2.into(), 2)),
+        (revoked.id.clone(), (revoked.person.clone(), s3.into(), 3)),
+        (other.id.clone(), (other.person.clone(), s4.into(), 4)),
     ]);
     let edit = AvatarSet {
         agent: "lab/coder".into(),
@@ -3197,7 +3206,7 @@ fn approval_requests_are_capped_per_sandbox_for_agents_and_proxies_alike() {
             &store,
             "lab/main",
             None,
-            network(&format!("a{i}.example.com")),
+            network(&format!("a.example{i}.com")),
             "",
         )
         .unwrap();
@@ -3231,7 +3240,7 @@ fn an_agents_request_for_a_scope_already_open_upgrades_it_even_at_the_cap() {
             &store,
             "lab",
             None,
-            network(&format!("a{i}.example.com")),
+            network(&format!("a.example{i}.com")),
             "",
         )
         .unwrap();
@@ -3333,6 +3342,100 @@ fn approval_an_agent_asking_again_for_a_decided_scope_is_told_so() {
     // A proxy refusal of it stays quiet: nobody waits for its answer.
     hub.request_access(&store, "lab", None, access, "").unwrap();
     assert_eq!(store.approvals().unwrap().len(), 1);
+}
+
+fn deny(store: &Store, access: &enclos_protocol::approval::Access) -> String {
+    let mut a = store
+        .approvals()
+        .unwrap()
+        .into_iter()
+        .find(|a| a.access == *access && a.state == "pending")
+        .unwrap();
+    assert!(store.claim_approval(&a.request).unwrap());
+    a.state = "denied".into();
+    store.put_approval(&a).unwrap();
+    a.request
+}
+
+#[test]
+fn approval_a_denial_outlasts_policy_changes_until_it_expires_or_the_person_grants_it() {
+    let (_dir, engine, name, hub, store, _device) = sandbox_approval_hub();
+    let agent = format!("{name}/main");
+    let access = network("api.example.com:8443");
+    let ask = |who: &str| hub.request_access(&store, who, None, access.clone(), "Fetch");
+    ask(&agent).unwrap();
+    let request = deny(&store, &access);
+    allow(&engine, &name, "other.example.net");
+    let told = ask(&agent).unwrap_err();
+    assert!(told.contains("already denied"), "{told}");
+    ask(name.as_str()).unwrap();
+    assert_eq!(store.approvals().unwrap().len(), 1);
+    // The same access on another port is another question.
+    hub.request_access(&store, &agent, None, network("api.example.com:9443"), "")
+        .unwrap();
+    // Once it expired it may be asked again, under the same policy too,
+    // and denied again; each denial stays on record.
+    for denials in 1..=2 {
+        let last = store
+            .approvals()
+            .unwrap()
+            .into_iter()
+            .find(|a| a.access == access)
+            .unwrap()
+            .request;
+        store
+            .age_approval(&last, approvals::DENIAL_MS + 1000)
+            .unwrap();
+        ask(&agent).unwrap();
+        deny(&store, &access);
+        assert!(ask(&agent).unwrap_err().contains("already denied"));
+        let all = store.approvals().unwrap();
+        assert_eq!(
+            all.iter().filter(|a| a.access == access).count(),
+            denials + 1
+        );
+    }
+    assert_eq!(store.approval(&request).unwrap().unwrap().state, "denied");
+    // The person's own grant answers it at once.
+    allow(&engine, &name, "api.example.com:8443");
+    let told = ask(&agent).unwrap_err();
+    assert!(!told.contains("denied"), "{told}");
+}
+
+#[test]
+fn approval_near_identical_requests_are_bounded_and_denied_ones_count_for_a_day() {
+    let (_dir, hub, store) = approval_hub();
+    let ask = |target: &str| hub.request_access(&store, "lab/main", None, network(target), "");
+    for i in 0..approvals::MAX_ALIKE {
+        ask(&format!("a{i}.example.com")).unwrap();
+    }
+    let told = ask("more.example.com").unwrap_err();
+    assert!(told.contains("close to this one (example.com)"), "{told}");
+    // A proxy refusal waits for a later collection, without an error.
+    hub.request_access(&store, "lab", None, network("more.example.com"), "")
+        .unwrap();
+    assert_eq!(store.approvals().unwrap().len(), approvals::MAX_ALIKE);
+    // Another site, and another sandbox, have their own room.
+    ask("api.example.net").unwrap();
+    hub.request_access(&store, "other/main", None, network("a.example.com"), "")
+        .unwrap();
+    // Denying one does not make room for the next at once.
+    let denied = deny(&store, &network("a0.example.com"));
+    assert!(ask("more.example.com").is_err());
+    store.age_approval(&denied, 25 * 60 * 60 * 1000).unwrap();
+    ask("more.example.com").unwrap();
+    // Paths of one folder, and addresses of one network, are alike too.
+    for i in 0..=approvals::MAX_ALIKE {
+        let path = enclos_protocol::approval::Access {
+            kind: enclos_protocol::approval::AccessKind::Write,
+            target: format!("/srv/data/{i}"),
+            private: false,
+        };
+        let asked = hub.request_access(&store, "lab/main", None, path, "");
+        assert_eq!(asked.is_ok(), i < approvals::MAX_ALIKE, "{asked:?}");
+        let asked = ask(&format!("203.0.114.{i}"));
+        assert_eq!(asked.is_ok(), i < approvals::MAX_ALIKE, "{asked:?}");
+    }
 }
 
 #[test]
@@ -3519,7 +3622,7 @@ pub(super) mod refusal_collection {
         hub.devices
             .lock()
             .unwrap()
-            .insert(device.id, (device.person, tx, 0));
+            .insert(device.id, (device.person, tx.into(), 0));
         let agent = format!("{name}/main");
         let path = |kind, target| Access {
             kind,
@@ -3588,7 +3691,7 @@ pub(super) mod refusal_collection {
         hub.devices
             .lock()
             .unwrap()
-            .insert(device.id, (device.person, tx, 0));
+            .insert(device.id, (device.person, tx.into(), 0));
         let agent = format!("{name}/main");
         let denied = hub.layout.user_home().join(".ssh/id_ed25519");
         let mut private = network("api.example.com");
@@ -3654,7 +3757,7 @@ pub(super) mod refusal_collection {
         hub.devices
             .lock()
             .unwrap()
-            .insert(device.id, (device.person, tx, 0));
+            .insert(device.id, (device.person, tx.into(), 0));
         let agent = format!("{name}/main");
         let told = hub
             .request_access(
@@ -3706,7 +3809,7 @@ pub(super) mod refusal_collection {
             hub.devices
                 .lock()
                 .unwrap()
-                .insert(device.id, (device.person, tx, 0));
+                .insert(device.id, (device.person, tx.into(), 0));
             let agent = format!("{name}/main");
             let access = network("api.example.com:8443");
 
@@ -3767,7 +3870,7 @@ pub(super) mod refusal_collection {
             hub.devices
                 .lock()
                 .unwrap()
-                .insert(device.id, (device.person, tx, 0));
+                .insert(device.id, (device.person, tx.into(), 0));
             let agent = format!("{name}/main");
             let access = network("api.example.com:8443");
 
@@ -3826,7 +3929,7 @@ pub(super) mod refusal_collection {
         hub.devices
             .lock()
             .unwrap()
-            .insert(device.id, (device.person, tx, 0));
+            .insert(device.id, (device.person, tx.into(), 0));
         let agent = format!("{name}/main");
         refusal(
             &hub,
@@ -3921,7 +4024,7 @@ pub(super) mod refusal_collection {
             hub.devices
                 .lock()
                 .unwrap()
-                .insert(device.id, (device.person, tx, 0));
+                .insert(device.id, (device.person, tx.into(), 0));
             allow(&engine, &name, "api.example.com:8443");
             let view = engine.policy(&name).unwrap();
             let edited = view
@@ -4025,7 +4128,7 @@ pub(super) mod refusal_collection {
     }
 
     #[test]
-    fn old_https_refusals_stay_resolved_across_policy_changes_but_later_attempts_can_ask() {
+    fn old_https_refusals_stay_resolved_and_later_attempts_ask_again_only_after_a_close() {
         for close in [false, true] {
             let (_dir, engine, name, hub, store, device) = fixture();
             refusal_at(
@@ -4085,6 +4188,10 @@ pub(super) mod refusal_collection {
             );
             hub.collect_refusals(&store).unwrap();
             let requests = store.approvals().unwrap();
+            if !close {
+                assert_eq!(requests.len(), 1, "a denial outlasts the policy");
+                continue;
+            }
             assert_eq!(requests.len(), 2);
             let pending = requests.iter().find(|a| a.state == "pending").unwrap();
             assert_eq!(pending.access, network("example.com"));
@@ -4245,7 +4352,7 @@ pub(super) mod refusal_collection {
             hub.devices
                 .lock()
                 .unwrap()
-                .insert(device.id.clone(), (device.person.clone(), tx, 0));
+                .insert(device.id.clone(), (device.person.clone(), tx.into(), 0));
             let raw = "[0:0:0:0:0:0:0:1]";
             let access = network(raw);
             let policy = engine.policy(&name).unwrap().snapshot.id;
@@ -4440,7 +4547,10 @@ fn hub_with(
     let mut received = Vec::new();
     for (i, person) in people.iter().enumerate() {
         let (sender, receiver) = channel();
-        devices.insert(format!("d-{i}"), ((*person).to_owned(), sender, i as u64));
+        devices.insert(
+            format!("d-{i}"),
+            ((*person).to_owned(), sender.into(), i as u64),
+        );
         received.push(receiver);
     }
     let hub = Hub::new(
@@ -4597,9 +4707,18 @@ fn an_agents_commands_are_cleaned_kept_and_sent_to_every_device() {
     let (carol, from_carol) = channel();
     {
         let mut devices = hub.devices.lock().unwrap();
-        devices.insert("d-1".to_owned(), ("alice@example.com".to_owned(), alice, 1));
-        devices.insert("d-2".to_owned(), ("bob@example.com".to_owned(), bob, 2));
-        devices.insert("d-3".to_owned(), ("carol@example.com".to_owned(), carol, 3));
+        devices.insert(
+            "d-1".to_owned(),
+            ("alice@example.com".to_owned(), alice.into(), 1),
+        );
+        devices.insert(
+            "d-2".to_owned(),
+            ("bob@example.com".to_owned(), bob.into(), 2),
+        );
+        devices.insert(
+            "d-3".to_owned(),
+            ("carol@example.com".to_owned(), carol.into(), 3),
+        );
     }
     // Bob as sharing would show him the agent (ADR 0043, proposed); Carol
     // is shown none, and is sent nothing of it.
@@ -5035,11 +5154,11 @@ fn review_imported_presentation_reaches_connected_paired_devices_without_relisti
     hub.devices
         .lock()
         .unwrap()
-        .insert(phone.id.clone(), (phone.person.clone(), tx, 1));
-    hub.devices
-        .lock()
-        .unwrap()
-        .insert("unpaired".into(), (phone.person.clone(), unpaired_tx, 2));
+        .insert(phone.id.clone(), (phone.person.clone(), tx.into(), 1));
+    hub.devices.lock().unwrap().insert(
+        "unpaired".into(),
+        (phone.person.clone(), unpaired_tx.into(), 2),
+    );
     hub.broadcast_presentation_changes(&store).unwrap();
     assert!(rx.try_recv().is_err());
     store
@@ -5467,8 +5586,14 @@ fn tasks_from_the_assignees_plugin_reach_the_hosts_person_only_and_a_list_replac
     let (bob, from_bob) = channel();
     {
         let mut devices = hub.devices.lock().unwrap();
-        devices.insert("d-1".to_owned(), ("alice@example.com".to_owned(), alice, 1));
-        devices.insert("d-2".to_owned(), ("bob@example.com".to_owned(), bob, 2));
+        devices.insert(
+            "d-1".to_owned(),
+            ("alice@example.com".to_owned(), alice.into(), 1),
+        );
+        devices.insert(
+            "d-2".to_owned(),
+            ("bob@example.com".to_owned(), bob.into(), 2),
+        );
     }
     hub.plugin("lab/main").unwrap();
     // The plugin's first word, idle, changes nothing for the devices
@@ -5554,8 +5679,14 @@ fn activity_is_shown_as_each_person_may_see_it_and_ends_with_the_plugins_connect
     let (bob, from_bob) = channel();
     {
         let mut devices = hub.devices.lock().unwrap();
-        devices.insert("d-1".to_owned(), ("alice@example.com".to_owned(), alice, 1));
-        devices.insert("d-2".to_owned(), ("bob@example.com".to_owned(), bob, 2));
+        devices.insert(
+            "d-1".to_owned(),
+            ("alice@example.com".to_owned(), alice.into(), 1),
+        );
+        devices.insert(
+            "d-2".to_owned(),
+            ("bob@example.com".to_owned(), bob.into(), 2),
+        );
     }
     hub.plugin("lab/main").unwrap();
     let conversation = |id: &str| ConversationId::new(id).unwrap();
@@ -5639,10 +5770,10 @@ fn a_list_with_a_refused_task_keeps_the_others_and_says_why() {
         vec![Capability::Activity, Capability::Tasks],
     );
     let (alice, from_alice) = channel();
-    hub.devices
-        .lock()
-        .unwrap()
-        .insert("d-1".to_owned(), ("alice@example.com".to_owned(), alice, 1));
+    hub.devices.lock().unwrap().insert(
+        "d-1".to_owned(),
+        ("alice@example.com".to_owned(), alice.into(), 1),
+    );
     hub.plugin("lab/main").unwrap();
     plugin
         .send(Some(FromPlugin::Tasks {
@@ -5704,10 +5835,10 @@ fn a_plugin_that_no_longer_reports_tasks_has_its_kept_tasks_dropped() {
     let (plugin, _from_bridge) =
         scripted_plugin(&dir.path().join("main.sock"), vec![Capability::Activity]);
     let (alice, from_alice) = channel();
-    hub.devices
-        .lock()
-        .unwrap()
-        .insert("d-1".to_owned(), ("alice@example.com".to_owned(), alice, 1));
+    hub.devices.lock().unwrap().insert(
+        "d-1".to_owned(),
+        ("alice@example.com".to_owned(), alice.into(), 1),
+    );
     hub.plugin("lab/main").unwrap();
     assert_eq!(
         from_alice.recv_timeout(Duration::from_secs(5)).unwrap(),

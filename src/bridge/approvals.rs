@@ -142,7 +142,8 @@ const PROBE_NOT_CLOSED: &str =
     "This is an Enclos diagnostic probe; it needs no attention and was not closed.";
 
 /// Scope `access` of `sandbox` keyed under its active policy: a request for
-/// it that was decided or closed is not asked again until the policy changes.
+/// it that was approved or closed is not asked again until the policy
+/// changes. A denial holds longer ([`DENIAL_MS`]).
 fn scope_key(engine: &Engine, sandbox: &str, access: &Access) -> Result<String, String> {
     let policy = sandbox
         .parse::<SandboxName>()
@@ -168,6 +169,49 @@ fn diagnostic_access(access: &Access) -> bool {
 /// The most pending requests one sandbox may have: an agent that keeps
 /// asking for new targets fills neither the inbox nor the bridge's store.
 pub(super) const MAX_PENDING: usize = 50;
+
+/// The most requests for one [`neighbourhood`] a sandbox may have waiting or
+/// denied within [`ALIKE_MS`]: one that tries host after host of a site, or
+/// path after path of a folder, does not fill the inbox with near copies.
+pub(super) const MAX_ALIKE: usize = 5;
+
+const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// How long a denied request still counts against [`MAX_ALIKE`].
+const ALIKE_MS: i64 = DAY_MS;
+
+/// How long a denial holds, whatever else the policy becomes (ADR 0098).
+/// The person ends it sooner by granting the access in the policy.
+const DENIAL_DAYS: i64 = 30;
+pub(super) const DENIAL_MS: i64 = DENIAL_DAYS * DAY_MS;
+
+/// What requests that differ only a little share: a site's last two labels,
+/// an address's network (/24, or /64 for IPv6), or a path's folder. It only
+/// limits how many wait at once, never what one of them grants, so a public
+/// suffix of two labels, which joins unrelated sites, costs a wait.
+fn neighbourhood(access: &Access) -> (AccessKind, String) {
+    let shared = match access.kind {
+        AccessKind::Network => match Destination::parse_target(&access.target) {
+            Some(destination) => match destination.ip {
+                Some(std::net::IpAddr::V4(ip)) => {
+                    let [a, b, c, _] = ip.octets();
+                    format!("{a}.{b}.{c}.0/24")
+                }
+                Some(std::net::IpAddr::V6(ip)) => format!("{:x?}/64", &ip.segments()[..4]),
+                None => {
+                    let labels: Vec<&str> = destination.host.split('.').collect();
+                    labels[labels.len().saturating_sub(2)..].join(".")
+                }
+            },
+            None => access.target.clone(),
+        },
+        AccessKind::Read | AccessKind::Write => std::path::Path::new(&access.target)
+            .parent()
+            .map(|folder| folder.display().to_string())
+            .unwrap_or_default(),
+    };
+    (access.kind.clone(), shared)
+}
 
 /// Whether a proxy refusal has already been handled. Times are milliseconds:
 /// pending or applying requests cover every retry for their access; completed
@@ -363,6 +407,24 @@ impl Hub {
             }
             return Ok(());
         }
+        let now_ms = crate::model::now().as_millisecond();
+        let denials = store
+            .denials_since(sandbox, now_ms - DENIAL_MS)
+            .map_err(|e| e.to_string())?;
+        // The person's no is to the access, not to the policy it was asked
+        // under: an unrelated change does not bring the request back.
+        if denials
+            .iter()
+            .any(|d| normalized.matches_stored(&d.approval.access))
+        {
+            return if explicit {
+                Err(format!(
+                    "The person already denied this access for {sandbox}. It is not asked again for {DENIAL_DAYS} days after that, even if the policy changes. If they change their mind, they can grant it themselves in {sandbox}'s policy."
+                ))
+            } else {
+                Ok(())
+            };
+        }
         if permanent.is_none()
             && open
                 .iter()
@@ -379,8 +441,31 @@ impl Hub {
                 Ok(())
             };
         }
+        let near = neighbourhood(access);
+        let alike = open
+            .iter()
+            .filter(|a| a.sandbox == sandbox && a.state == "pending")
+            .map(|a| &a.access)
+            .chain(
+                denials
+                    .iter()
+                    .filter(|d| d.through_ms >= now_ms - ALIKE_MS)
+                    .map(|d| &d.approval.access),
+            )
+            .filter(|known| neighbourhood(known) == near)
+            .count();
+        if permanent.is_none() && alike >= MAX_ALIKE {
+            return if explicit {
+                Err(format!(
+                    "{sandbox} already has {alike} policy requests close to this one ({}) waiting or denied in the last day. Wait for the person to decide them, or ask them which access they want to grant.",
+                    near.1
+                ))
+            } else {
+                Ok(())
+            };
+        }
         let mut key = scope_key(&engine, sandbox, access)?;
-        // Decided or closed under this policy: not asked again until it
+        // Approved or closed under this policy: not asked again until it
         // changes. An agent is told so, not left waiting for a request
         // nobody sees. A failed request may be reopened by an explicit agent
         // request, or by a proxy refusal after that failure was recorded.
@@ -415,9 +500,14 @@ impl Hub {
                 break;
             }
         }
-        if old.as_ref().is_some_and(|k| k.state == "diagnostic") {
-            // A later genuine attempt gets a new id; stale decisions for the test stay closed.
-            key = crate::policy::sha256_hex(format!("{key}:after-diagnostic").as_bytes());
+        // A later genuine attempt gets a new id: stale decisions for the test
+        // stay closed, and a denial no longer held (above) stays on record.
+        while let Some(after) = old.as_ref().and_then(|k| match k.state.as_str() {
+            "diagnostic" => Some("after-diagnostic"),
+            "denied" => Some("after-denial"),
+            _ => None,
+        }) {
+            key = crate::policy::sha256_hex(format!("{key}:{after}").as_bytes());
             old = store.approval(&key).map_err(|e| e.to_string())?;
         }
         // A legacy id was hashed from its original access. Keep that spelling

@@ -872,6 +872,9 @@ impl BrowserRequest {
         }
     }
 
+    /// Whether the request holds the session cookie `expected`, once. The
+    /// digests are compared, not the secrets: how long that takes tells
+    /// nothing of how much of a guess was right.
     fn has_session_cookie(&self, expected: &str) -> bool {
         let Some(raw) = self
             .header("cookie")
@@ -883,7 +886,8 @@ impl BrowserRequest {
             let (name, value) = cookie.trim().split_once('=')?;
             (name == COOKIE).then_some(value)
         });
-        matching.next() == Some(expected) && matching.next().is_none()
+        let digest = |value: &str| crate::policy::sha256_hex(value.as_bytes());
+        matching.next().map(digest) == Some(digest(expected)) && matching.next().is_none()
     }
 }
 

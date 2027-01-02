@@ -97,7 +97,7 @@ fn hub_for(dir: &Path, watch: AgentWatch) -> (Arc<Hub>, Receiver<ToDevice>) {
     hub.devices
         .lock()
         .unwrap()
-        .insert("d-1".to_owned(), (HOST.to_owned(), sender, 1));
+        .insert("d-1".to_owned(), (HOST.to_owned(), sender.into(), 1));
     (Arc::new(hub), received)
 }
 
@@ -699,10 +699,10 @@ fn every_connected_person_is_sent_the_list_as_they_are_shown_it() {
     let state = State::new(dir.path(), vec![main.clone()]);
     let (hub, host) = watching(dir.path(), &state);
     let (sender, guest) = channel();
-    hub.devices
-        .lock()
-        .unwrap()
-        .insert("d-2".to_owned(), ("bob@example.com".to_owned(), sender, 2));
+    hub.devices.lock().unwrap().insert(
+        "d-2".to_owned(),
+        ("bob@example.com".to_owned(), sender.into(), 2),
+    );
     // As sharing would show them (ADR 0043, proposed)
     hub.show_to("bob@example.com", ["lab/helper", "lab/main"]);
     state.set(vec![main, endpoint(dir.path(), "helper", "t0ken")]);

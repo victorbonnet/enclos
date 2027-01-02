@@ -705,7 +705,7 @@ mod tests {
         hub.devices
             .lock()
             .unwrap()
-            .insert(device.id.clone(), (OWNER.into(), tx, 1));
+            .insert(device.id.clone(), (OWNER.into(), tx.into(), 1));
         (dir, hub, store, device, rx)
     }
 
@@ -792,7 +792,7 @@ mod tests {
         hub.devices
             .lock()
             .unwrap()
-            .insert("another-phone".into(), (OWNER.into(), other_tx, 2));
+            .insert("another-phone".into(), (OWNER.into(), other_tx.into(), 2));
         let request = RoutineRequest::List { cursor: None };
         let rpc = claim(&hub, &device, "connection", request.clone());
         let reply = RoutineReply {
