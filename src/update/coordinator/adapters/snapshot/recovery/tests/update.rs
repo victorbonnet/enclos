@@ -972,6 +972,85 @@ fn persistent_restore_file_sync_failure_keeps_the_snapshot_until_retry() {
     s.is_clean();
 }
 
+/// The same for a database: at `Installing` the databases go back before the
+/// executable, so the sync that keeps failing is the one of `state.db`.
+#[test]
+fn persistent_database_restore_sync_failure_after_a_wired_install_keeps_everything_until_retry() {
+    use crate::error::exit;
+
+    // The wired update dies once the executable is replaced, and another
+    // command then uses the replacement, leaving its writes in the log.
+    let interrupted = || {
+        let s = Rc::new(Sim::new());
+        s.interrupt_after_install.set(true);
+        assert!(catch_unwind(AssertUnwindSafe(|| wired(&s, DEV))).is_err());
+        assert!(matches!(s.h.record().phase, Phase::Installing { .. }));
+        s.migrate(&s.h.exe, &s.h.layout).unwrap();
+        s.h.effects.borrow_mut().clear();
+        s
+    };
+    let recovers = |s: &Rc<Sim>| {
+        let path = s.h.layout.state_db();
+        let copy = fs::read(s.h.record().backup.join("state.db")).unwrap();
+        assert_eq!(wired(s, &["--recover"]), exit::OK);
+        assert_eq!(live_files(&path), [Some(copy), None, None, None]);
+        assert_eq!(s.said().last().unwrap(), "note update ended: ok");
+        s.is_old();
+        s.is_clean();
+    };
+    // The control: the same host recovers when its storage is healthy.
+    recovers(&interrupted());
+
+    let mut s = interrupted();
+    Rc::get_mut(&mut s).unwrap().sync_fails = |point, phase| {
+        point == Point::RestoreFile && matches!(phase, Some(Phase::Installing { .. }))
+    };
+    let before = s.h.record();
+    let copies = saved_files(&s.h);
+    let replacement = identify(&s.h.exe).unwrap();
+    let path = s.h.layout.state_db();
+    // Read, never opened: closing a connection could fold the log away.
+    let files = live_files(&path);
+    assert!(files[1].as_ref().is_some_and(|wal| !wal.is_empty()));
+    assert!(files[2].is_some() && files[3].is_none());
+    // Once as the command, which gives only an exit code, and once below it,
+    // for the step that failed.
+    for command in [true, false] {
+        s.h.effects.borrow_mut().clear();
+        if command {
+            assert_eq!(wired(&s, &["--recover"]), exit::ERROR);
+        } else {
+            let outcome = s.run(true);
+            let Outcome::Unfinished { failure: None, why } = outcome else {
+                panic!("{outcome:?}");
+            };
+            assert!(
+                why.contains("\"restore database state.db\": ") && why.contains("sync failed"),
+                "{why}"
+            );
+        }
+        let t = s.journal().unwrap();
+        assert!(t.restoring);
+        assert_eq!(t.phase, before.phase);
+        assert_eq!(journaled_phase(&s.h), Some(RestorePhase::RestoringFiles));
+        assert_eq!(saved_files(&s.h), copies);
+        assert_eq!(live_files(&path), files);
+        assert_eq!(identify(&s.h.exe).unwrap(), replacement);
+        let staged = fs::read_dir(s.h.layout.data())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .any(|name| name.to_string_lossy().starts_with(".restore-"));
+        assert!(!staged, "failed restore left a staged file");
+        assert!(s.h.units.borrow().values().all(|u| !u.running));
+        let said = s.said();
+        assert!(!said.iter().any(|e| e.starts_with("start ")));
+        assert_eq!(said.last().unwrap(), "note update ended: failed");
+    }
+
+    Rc::get_mut(&mut s).unwrap().sync_fails = |_, _| false;
+    recovers(&s);
+}
+
 /// A run that dies at each step of an update, and what `--recover` then
 /// makes of the host: the old enclos until the update is recorded as done,
 /// the new one from then on, and never a mix.
