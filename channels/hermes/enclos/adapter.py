@@ -176,6 +176,7 @@ class EnclosAdapter(BasePlatformAdapter):
         self._routine_tasks: set[asyncio.Task] = set()
         self._conversation_home = conversations.capture_home()
         self._routines = routines.Manager(self._path)
+        routines.observe_deliveries()
         self._routines.dispatch = self._dispatch_routine
         self._routines.runtime = self._routine_runtime
         self._model = model.Manager(self._agent)
@@ -1449,13 +1450,13 @@ class EnclosAdapter(BasePlatformAdapter):
             text, [n or os.path.basename(p) for p, n, a in staged if not a])
         # Hermes delivers a reply's files apart from its text, without saying
         # what they answer: within minutes of the person's message, they answer
-        # it; otherwise (a cron job's) they come on their own.
-        if reply_to is None and chat_id in self._last_in:
+        # it; otherwise (a cron job's) they come on their own. A routine's report
+        # says what it is, and never answers the person's message.
+        if reply_to is None and routine is None and chat_id in self._last_in:
             last, at = self._last_in[chat_id]
             if asyncio.get_running_loop().time() - at < self.FILES_ANSWER_SECONDS:
                 reply_to = last
-        message = protocol.message_out(chat_id, text, reply_to, files,
-                                       routine=None if reply_to else routine)
+        message = protocol.message_out(chat_id, text, reply_to, files, routine=routine)
         pending_replies = suggested_replies.peek(self, chat_id, reply_to)
         replies = pending_replies.replies if pending_replies else []
         if replies:
@@ -1635,6 +1636,10 @@ class EnclosAdapter(BasePlatformAdapter):
                 sendable[path] = found
             return found is not None
 
+        # A routine's report that may show an image is not said a plain success,
+        # whether the image goes as a file or stays in the text.
+        if routine and protocol.may_show_image(content):
+            routine = routines.without_success(routine)
         rest, images = (content, []) if literal_approval else protocol.local_images(content, take)
         files = [(sendable[p], None) for _, p in images]
         if files:

@@ -475,6 +475,16 @@ class Files(unittest.TestCase):
         self.assertEqual(found, [("a", "images/a.png")])
         self.assertEqual(rest, "Two:\n\n![b](/etc/b.png)")
 
+    def test_any_image_mark_may_show_an_image(self):
+        for text in ("![a](a.png)", '![a](a.png "A")', "![a][id]\n\n[id]: a.png", "![a](https://x.y/a.png)",
+                     # No image, but not told from one.
+                     "`![a](a.png)`", "    ![a](a.png)", r"\![a](a.png)", "Done![1]"):
+            with self.subTest(text):
+                self.assertTrue(protocol.may_show_image(text))
+        for text in ("", "Report", "Done! [notes](notes.md)", "[a][id]\n\n[id]: a.png", "a[0] != b[1]"):
+            with self.subTest(text):
+                self.assertFalse(protocol.may_show_image(text))
+
     def test_a_file_that_could_not_be_sent_is_said_in_the_text(self):
         self.assertEqual(protocol.with_files_not_sent("Here", []), "Here")
         self.assertEqual(protocol.with_files_not_sent("Here", ["a.pdf"]),

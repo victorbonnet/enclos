@@ -1468,3 +1468,46 @@ fn fcm_tls_config_explicitly_selects_rustls_ring_provider() {
         provider.secure_random
     );
 }
+
+#[test]
+fn suppressible_success_never_displaces_an_ordinary_alert() {
+    let success = |conversation: &str, seq| Job {
+        preview: preview(ROUTINE_SUCCESS, conversation, "Report"),
+        ..job("d-1", seq)
+    };
+    let kept = |jobs: Vec<Job>| batch(jobs).iter().map(|job| job.seq).collect::<Vec<_>>();
+    for reversed in [false, true] {
+        let mut jobs = vec![message(10), message(20), success("c-1", 30)];
+        if reversed {
+            jobs.reverse();
+        }
+        assert_eq!(kept(jobs), [20]);
+        // One of another conversation goes too, and so does a needs-you push.
+        let mut jobs = vec![
+            question(5, || true),
+            message(20),
+            success("c-1", 30),
+            success("c-2", 40),
+        ];
+        if reversed {
+            jobs.reverse();
+        }
+        assert_eq!(kept(jobs), [5, 20, 40]);
+    }
+    // Among successes alone, the newest.
+    assert_eq!(
+        kept([10, 30, 20].map(|seq| success("c-1", seq)).into()),
+        [30]
+    );
+}
+
+#[test]
+fn an_app_that_does_not_know_a_routines_success_shows_it() {
+    let success = Job {
+        preview: preview(ROUTINE_SUCCESS, "c-1", "Report"),
+        ..job("d-1", 7)
+    };
+    let mut app = App::default();
+    assert!(app.receive(&payload("mac", &success).unwrap()));
+    assert_eq!(app.shown, [("c-1".to_owned(), 7, "Report".to_owned())]);
+}

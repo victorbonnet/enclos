@@ -325,7 +325,7 @@ fn a_routines_result_keeps_its_routine_cleaned_live_and_at_sync() {
     out.write_all(&routine_sent(
         "out-1",
         OutKind::Notify,
-        serde_json::json!({"id": "86bd7f8a34da", "name": "runtime-daily-check\n\u{202E}"}),
+        serde_json::json!({"success": false, "id": "86bd7f8a34da", "name": "runtime-daily-check\n\u{202E}"}),
     ))
     .unwrap();
     assert_eq!(
@@ -335,6 +335,7 @@ fn a_routines_result_keeps_its_routine_cleaned_live_and_at_sync() {
         })
     );
     let expected = RoutineRef {
+        success: Some(false),
         id: "86bd7f8a34da".into(),
         name: Some("runtime-daily-check".into()),
     };
@@ -352,7 +353,7 @@ fn a_routines_result_keeps_its_routine_cleaned_live_and_at_sync() {
     // On the device leg, the field as the protocol names it.
     assert_eq!(
         serde_json::to_value(&synced).unwrap()["routine"],
-        serde_json::json!({"id": "86bd7f8a34da", "name": "runtime-daily-check"})
+        serde_json::json!({"success": false, "id": "86bd7f8a34da", "name": "runtime-daily-check"})
     );
 }
 
@@ -361,7 +362,8 @@ fn a_routine_is_kept_only_on_a_notify_with_a_usable_id() {
     let (dir, hub, store) = fixture(&["main"]);
     store.conversation("c-1", "lab", "main", "alice").unwrap();
     let (mut out, mut lines, _) = connected(&hub, dir.path(), "main");
-    let routine = serde_json::json!({"id": "86bd7f8a34da", "name": "runtime-daily-check"});
+    let routine =
+        serde_json::json!({"success": false, "id": "86bd7f8a34da", "name": "runtime-daily-check"});
     out.write_all(&routine_sent("out-1", OutKind::Reply, routine.clone()))
         .unwrap();
     out.write_all(&routine_sent("out-2", OutKind::Status, routine))

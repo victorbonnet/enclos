@@ -50,6 +50,9 @@ fn two_holder_runs_starting_at_once_are_serialized_by_the_lock() {
         matches!(third.hold_holder_lock(&name), Err(Error::Holder { .. })),
         "a second holder run while one holds the lock must be refused"
     );
+    // A concurrent test may fork before the descriptor closes. Release
+    // this lock explicitly so a child awaiting exec cannot extend its life.
+    file.unlock().unwrap();
     drop(file);
     third.hold_holder_lock(&name).unwrap();
 }

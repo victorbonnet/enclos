@@ -520,6 +520,36 @@ impl Drop for Waiting {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConversationPush {
+    Message,
+    RoutineSuccess,
+}
+
+impl ConversationPush {
+    // Failure and unknown outcomes follow ordinary notification rules.
+    fn for_agent(message: &ConversationMessage, from: &From, has_files: bool) -> Self {
+        if matches!(from, From::Agent)
+            && message.kind == "notify"
+            && message.routine.as_ref().is_some_and(|r| {
+                r.success == Some(true) && enclos_protocol::routine::valid_id(&r.id)
+            })
+            && !has_files
+            && message.attachments.is_empty()
+            && message.suggested_replies.is_empty()
+            && message.question.is_none()
+            && message.held_task.is_none()
+            && message.task_event.is_none()
+            && !message.spoken
+            && message.voice.is_none()
+        {
+            Self::RoutineSuccess
+        } else {
+            Self::Message
+        }
+    }
+}
+
 impl Hub {
     /// The engine over this install, opened for one request. What has the
     /// hub asks here, the one place to change how it is built; a thread or
@@ -1119,8 +1149,8 @@ impl Hub {
         person: &str,
         agent: &str,
         conversation: &str,
-        seq: i64,
-        text: &str,
+        (seq, text): (i64, &str),
+        kind: ConversationPush,
     ) {
         let Some((pusher, _)) = &self.push else {
             return;
@@ -1135,7 +1165,10 @@ impl Hub {
             return;
         }
         let preview = serde_json::json!({
-            "kind": "message",
+            "kind": match kind {
+                ConversationPush::Message => "message",
+                ConversationPush::RoutineSuccess => super::push::ROUTINE_SUCCESS,
+            },
             "agent": agent,
             "conversation": conversation,
             "text": super::store::preview_text(text),
@@ -1955,6 +1988,12 @@ impl Hub {
                             }
                             _ => None,
                         };
+                        // A routine's result names its routine: only what came
+                        // as a `notify`, the agent's own, is one. A task event
+                        // kept below as a `notify` is not.
+                        let routine = routine
+                            .filter(|_| matches!(kind, OutKind::Notify))
+                            .and_then(enclos_protocol::routine::RoutineRef::cleaned);
                         let kind = match kind {
                             OutKind::Reply => "reply",
                             OutKind::Notify => "notify",
@@ -1962,11 +2001,6 @@ impl Hub {
                             OutKind::TaskEvent if task_event.is_some() => "task_event",
                             OutKind::TaskEvent => "notify",
                         };
-                        // A routine's result names its routine: only a
-                        // `notify`, the agent's own, is one.
-                        let routine = routine
-                            .filter(|_| kind == "notify")
-                            .and_then(enclos_protocol::routine::RoutineRef::cleaned);
                         // A group this agent is a member of: its reply may end
                         // its turn, or pass, or come too late to be kept.
                         let member = agent
@@ -2387,7 +2421,7 @@ impl Hub {
         &self,
         store: &Store,
         id: &MessageId,
-        whole: ConversationMessage,
+        mut whole: ConversationMessage,
         attachments: &[OutAttachment],
         home: &Path,
         from: &From,
@@ -2402,6 +2436,16 @@ impl Hub {
                 pieces.len() - 1
             );
             pieces.truncate(1);
+        }
+        // A device may fold a plain success. No piece of a longer report is
+        // one, whatever the report carries, nor is a message whose files are
+        // all refused below: it is stored with none. Cleared here, the outcome
+        // is absent from the push, the live pieces and the stored ones alike.
+        if (pieces.len() > 1 || !attachments.is_empty())
+            && let Some(routine) = &mut whole.routine
+            && routine.success == Some(true)
+        {
+            routine.success = None;
         }
         let conversation = whole.conversation.as_str();
         // Sent again (its `ack` lost, or the bridge stopped before it): its
@@ -2478,7 +2522,14 @@ impl Hub {
                 // Nor is a summary news: the person said and heard it all
                 && !whole.voice.as_ref().is_some_and(|voice| voice.summary)
             {
-                self.push_if_away(store, &owner, &whole.agent, conversation, last, &whole.text);
+                self.push_if_away(
+                    store,
+                    &owner,
+                    &whole.agent,
+                    conversation,
+                    (last, &whole.text),
+                    ConversationPush::for_agent(&whole, from, !attachments.is_empty()),
+                );
             }
             for ((_, text), seq) in pieces.into_iter().zip(seqs) {
                 self.deliver(

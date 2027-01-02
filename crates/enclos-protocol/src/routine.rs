@@ -330,6 +330,9 @@ impl RoutineResult {
 /// the result was sent, to show with it (a later rename does not change it).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoutineRef {
+    /// Only explicit success permits quiet delivery. Older channels omit this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub success: Option<bool>,
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -349,7 +352,7 @@ impl RoutineRef {
             .as_deref()
             .map(|n| crate::task::one_line(n, crate::task::MAX_TITLE_CHARS))
             .filter(|n| !n.is_empty());
-        Some(RoutineRef { id: self.id, name })
+        Some(RoutineRef { name, ..self })
     }
 }
 
@@ -510,6 +513,7 @@ mod tests {
     #[test]
     fn a_routine_reference_is_cleaned_for_a_screen() {
         let named = RoutineRef {
+            success: None,
             id: "86bd7f8a34da".into(),
             name: Some("runtime-daily-check\n\u{202e}gpj".into()),
         };
@@ -518,17 +522,20 @@ mod tests {
         assert_eq!(cleaned.name.as_deref(), Some("runtime-daily-check gpj"));
         assert_eq!(cleaned.clone().cleaned(), Some(cleaned));
         let blank = RoutineRef {
+            success: None,
             id: "job".into(),
             name: Some(" \u{200b} ".into()),
         };
         assert_eq!(blank.cleaned().unwrap().name, None);
         let bad = RoutineRef {
+            success: None,
             id: "a\u{202e}b".into(),
             name: None,
         };
         assert_eq!(bad.cleaned(), None);
         assert_eq!(
             serde_json::to_string(&RoutineRef {
+                success: None,
                 id: "j".into(),
                 name: None
             })

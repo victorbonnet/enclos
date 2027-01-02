@@ -613,11 +613,22 @@ pub struct Job {
     pub decision_is_current: Option<Box<dyn Fn() -> bool + Send>>,
 }
 
+/// The `kind` of the preview of a plain routine result that succeeded, which
+/// a phone may show quietly (`docs/protocol.md`, A routine's result).
+pub(super) const ROUTINE_SUCCESS: &str = "routine_success";
+
 impl Job {
     /// The conversation its preview names, if it names one.
     fn conversation(&self) -> Option<String> {
         let preview: serde_json::Value = serde_json::from_slice(&self.preview).ok()?;
         Some(preview["conversation"].as_str()?.to_owned())
+    }
+
+    /// Whether a phone may show it quietly, so it must not displace an
+    /// ordinary message.
+    fn quietable(&self) -> bool {
+        serde_json::from_slice::<serde_json::Value>(&self.preview)
+            .is_ok_and(|preview| preview["kind"] == ROUTINE_SUCCESS)
     }
 }
 
@@ -679,7 +690,8 @@ impl Pusher {
 
 /// The jobs to send of those that wait together: every one that needs the
 /// person, then the newest ordinary message of each conversation for each
-/// device, as the app shows one notification a conversation.
+/// device, as the app shows one notification a conversation. A routine's
+/// success goes only when no other message of its conversation waits.
 fn batch(jobs: impl IntoIterator<Item = Job>) -> Vec<Job> {
     let mut newest: HashMap<(String, Option<String>), Job> = HashMap::new();
     let mut kept = Vec::new();
@@ -690,7 +702,7 @@ fn batch(jobs: impl IntoIterator<Item = Job>) -> Vec<Job> {
         }
         let key = (job.device.clone(), job.conversation());
         match newest.get(&key) {
-            Some(kept) if kept.seq >= job.seq => {}
+            Some(kept) if (!kept.quietable(), kept.seq) >= (!job.quietable(), job.seq) => {}
             _ => {
                 newest.insert(key, job);
             }

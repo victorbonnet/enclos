@@ -5916,6 +5916,144 @@ fn a_message_in_pieces_is_pushed_once_with_its_last_seq_and_not_again() {
 }
 
 #[test]
+fn only_successful_plain_routine_reports_get_the_push_hint() {
+    let (dir, home, _inbox, _media) = folders();
+    let (hub, queue) = queued_hub(dir.path(), &[]);
+    let mut report = ConversationMessage {
+        kind: "notify".into(),
+        routine: Some(enclos_protocol::routine::RoutineRef {
+            success: Some(true),
+            id: "job1".into(),
+            name: Some("Private name".into()),
+        }),
+        ..agent_says("Report")
+    };
+    agent_stores(&hub, &home, "m-1", report.clone()).unwrap();
+    let preview: serde_json::Value =
+        serde_json::from_slice(&queue.try_recv().unwrap().preview).unwrap();
+    assert_eq!(
+        preview,
+        serde_json::json!({
+            "kind": "routine_success", "agent": "lab/main", "conversation": "c-1", "text": "Report"
+        })
+    );
+    assert!(ConversationPush::for_agent(&report, &From::Agent, true) == ConversationPush::Message);
+    assert!(
+        ConversationPush::for_agent(&report, &From::Member("main".into()), false)
+            == ConversationPush::Message
+    );
+    report.suggested_replies.push("Review".into());
+    assert!(ConversationPush::for_agent(&report, &From::Agent, false) == ConversationPush::Message);
+    report.suggested_replies.clear();
+    report.kind = "reply".into();
+    assert!(ConversationPush::for_agent(&report, &From::Agent, false) == ConversationPush::Message);
+    report.kind = "notify".into();
+    for (id, success) in [("failed", Some(false)), ("unknown", None)] {
+        report.routine.as_mut().unwrap().success = success;
+        agent_stores(&hub, &home, id, report.clone()).unwrap();
+        let preview: serde_json::Value =
+            serde_json::from_slice(&queue.try_recv().unwrap().preview).unwrap();
+        assert_eq!(preview["kind"], "message");
+    }
+    report.routine = None;
+    agent_stores(&hub, &home, "m-2", report).unwrap();
+    let ordinary: serde_json::Value =
+        serde_json::from_slice(&queue.try_recv().unwrap().preview).unwrap();
+    assert_eq!(ordinary["kind"], "message");
+}
+
+/// A task event whose task cannot be used is kept as its text, a `notify`. It
+/// came as a task event all the same, so a routine it names makes it no result.
+#[test]
+fn a_task_event_without_a_usable_task_is_never_a_routine_success() {
+    use enclos_protocol::task_event::{TaskEvent, TaskEventKind};
+    let dir = tempfile::tempdir().unwrap();
+    let (pusher, queue) = super::super::push::Pusher::queued();
+    let hub = Arc::into_inner(hub(dir.path(), &["main"])).unwrap();
+    let hub = Arc::new(hub.with_push(pusher, "mac".to_owned()));
+    let store = hub.store().unwrap();
+    store
+        .add_device(&pushable("alice-phone", "alice@example.com"))
+        .unwrap();
+    store
+        .conversation("c-1", "lab", "main", "alice@example.com")
+        .unwrap();
+    let (plugin, from_bridge) =
+        scripted_plugin(&dir.path().join("main.sock"), vec![Capability::TaskEvents]);
+    hub.plugin("lab/main").unwrap();
+    let blank = TaskEvent {
+        task: "t_1".into(),
+        title: " \u{200B}".into(),
+        assignee: None,
+        event: TaskEventKind::Done,
+        state: None,
+    };
+    for (kind, task_event, pushed) in [
+        (OutKind::TaskEvent, None, "message"),
+        (OutKind::TaskEvent, Some(blank), "message"),
+        // The same message, sent as the `notify` a result is.
+        (OutKind::Notify, None, "routine_success"),
+    ] {
+        plugin
+            .send(Some(FromPlugin::MessageOut {
+                spoken: false,
+                suggested_replies: vec![],
+                conversation: ConversationId::new("c-1").unwrap(),
+                text: "Report".into(),
+                kind,
+                reply_to: None,
+                attachments: vec![],
+                task_event,
+                routine: Some(enclos_protocol::routine::RoutineRef {
+                    success: Some(true),
+                    id: "job1".into(),
+                    name: None,
+                }),
+            }))
+            .unwrap();
+        let answer = from_bridge.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(answer, FromBridge::Ack { .. }), "{answer:?}");
+        let preview: serde_json::Value =
+            serde_json::from_slice(&queue.try_recv().unwrap().preview).unwrap();
+        assert_eq!(
+            (&preview["kind"], &preview["text"]),
+            (&pushed.into(), &"Report".into())
+        );
+        let kept = store.since("alice@example.com", 0).unwrap();
+        let kept = kept.last().unwrap();
+        assert_eq!((kept.kind.as_str(), &kept.task_event), ("notify", &None));
+        assert_eq!(kept.routine.is_some(), pushed == "routine_success");
+    }
+}
+
+#[test]
+fn a_refused_file_still_keeps_a_routine_success_as_ordinary() {
+    let (dir, home, _inbox, _media) = folders();
+    let (hub, queue) = queued_hub(dir.path(), &[]);
+    let report = ConversationMessage {
+        kind: "notify".into(),
+        routine: Some(enclos_protocol::routine::RoutineRef {
+            success: Some(true),
+            id: "job1".into(),
+            name: None,
+        }),
+        ..agent_says("Report with a file")
+    };
+    hub.store_agent_text(
+        &hub.store().unwrap(),
+        &MessageId::new("with-refused-file").unwrap(),
+        report,
+        &[out("missing.png")],
+        &home,
+        &From::Agent,
+    )
+    .unwrap();
+    let preview: serde_json::Value =
+        serde_json::from_slice(&queue.try_recv().unwrap().preview).unwrap();
+    assert_eq!(preview["kind"], "message");
+}
+
+#[test]
 fn a_runtime_status_line_is_not_pushed() {
     let (dir, home, _inbox, _media) = folders();
     let (hub, queue) = queued_hub(dir.path(), &[]);
@@ -7168,5 +7306,146 @@ mod pause {
                 outcome: PauseOutcome::Resumed,
             }])
         );
+    }
+}
+
+#[test]
+fn a_report_sent_with_a_file_is_no_plain_success_live_or_at_sync_even_when_it_is_refused() {
+    let (dir, home, inbox, _media) = folders();
+    let (hub, received) = hub_with(dir.path(), &["alice@example.com"]);
+    let store = hub.store().unwrap();
+    store
+        .conversation("c-1", "lab", "main", "alice@example.com")
+        .unwrap();
+    std::fs::write(inbox.join("report.png"), b"x").unwrap();
+    // The outcome sent, the files sent, then the files kept and the outcome.
+    let cases = [
+        (true, vec![], 0, Some(true)),
+        (true, vec![out("missing.png")], 0, None),
+        (true, vec![out("missing.png"), out("../bad.png")], 0, None),
+        (true, vec![out("report.png")], 1, None),
+        (false, vec![out("missing.png")], 0, Some(false)),
+    ];
+    for (i, (success, files, kept, expected)) in cases.into_iter().enumerate() {
+        let report = ConversationMessage {
+            kind: "notify".into(),
+            routine: Some(enclos_protocol::routine::RoutineRef {
+                id: "job".into(),
+                name: None,
+                success: Some(success),
+            }),
+            ..agent_says("Report")
+        };
+        hub.store_agent_text(
+            &store,
+            &MessageId::new(format!("m-{i}")).unwrap(),
+            report,
+            &files,
+            &home,
+            &From::Agent,
+        )
+        .unwrap()
+        .unwrap();
+        let ToDevice::Message(live) = received[0].try_recv().unwrap() else {
+            panic!()
+        };
+        let saved = store.since("alice@example.com", 0).unwrap().pop().unwrap();
+        assert_eq!(saved.seq, live.seq);
+        assert_eq!(live.attachments.len(), kept, "case {i}");
+        assert_eq!(live.routine.unwrap().success, expected, "case {i}, live");
+        assert_eq!(saved.routine.unwrap().success, expected, "case {i}, synced");
+    }
+}
+
+#[test]
+fn a_text_only_multipart_report_is_no_plain_success_pushed_live_or_at_sync() {
+    for (success, expected) in [(Some(true), None), (Some(false), Some(false)), (None, None)] {
+        let report = ConversationMessage {
+            kind: "notify".into(),
+            routine: Some(enclos_protocol::routine::RoutineRef {
+                id: "job".into(),
+                name: None,
+                success,
+            }),
+            ..agent_says(&"word ".repeat(30_000))
+        };
+        // Its owner away: one push, of the ordinary kind.
+        let (dir, home, _inbox, _media) = folders();
+        let (hub, queue) = queued_hub(dir.path(), &[]);
+        let last = agent_stores(&hub, &home, "long", report.clone()).unwrap();
+        let job = queue.try_recv().unwrap();
+        assert_eq!(job.seq, last);
+        let preview: serde_json::Value = serde_json::from_slice(&job.preview).unwrap();
+        assert_eq!(preview["kind"], "message", "{success:?}");
+        assert!(queue.try_recv().is_err());
+
+        // Its owner connected: every piece, live and as synced later.
+        let (dir, home, _inbox, _media) = folders();
+        let (hub, received) = hub_with(dir.path(), &["alice@example.com"]);
+        let store = hub.store().unwrap();
+        store
+            .conversation("c-1", "lab", "main", "alice@example.com")
+            .unwrap();
+        agent_stores(&hub, &home, "long", report).unwrap();
+        let saved = store.since("alice@example.com", 0).unwrap();
+        assert!(saved.len() > 1);
+        for piece in saved {
+            let ToDevice::Message(live) = received[0].try_recv().unwrap() else {
+                panic!()
+            };
+            assert_eq!((piece.seq, &piece.text), (live.seq, &live.text));
+            assert_eq!(piece.routine, live.routine);
+            let routine = live.routine.unwrap();
+            assert_eq!(routine.id, "job");
+            assert_eq!(routine.success, expected, "sent as {success:?}");
+        }
+        assert!(received[0].try_recv().is_err());
+    }
+}
+
+#[test]
+fn multipart_reports_with_files_or_choices_stay_visible_live_and_at_sync() {
+    for file in [true, false] {
+        let (dir, home, inbox, _media) = folders();
+        let (hub, received) = hub_with(dir.path(), &["alice@example.com"]);
+        let store = hub.store().unwrap();
+        store
+            .conversation("c-1", "lab", "main", "alice@example.com")
+            .unwrap();
+        let mut report = ConversationMessage {
+            kind: "notify".into(),
+            routine: Some(enclos_protocol::routine::RoutineRef {
+                id: "job".into(),
+                name: None,
+                success: Some(true),
+            }),
+            ..agent_says(&"word ".repeat(30000))
+        };
+        let mut files = vec![];
+        if file {
+            std::fs::write(inbox.join("report.png"), b"x").unwrap();
+            files.push(out("report.png"));
+        } else {
+            report.suggested_replies.push("Review".into());
+        }
+        hub.store_agent_text(
+            &store,
+            &MessageId::new("long").unwrap(),
+            report,
+            &files,
+            &home,
+            &From::Agent,
+        )
+        .unwrap()
+        .unwrap();
+        let saved = store.since("alice@example.com", 0).unwrap();
+        assert!(saved.len() > 1);
+        for piece in saved {
+            let ToDevice::Message(live) = received[0].try_recv().unwrap() else {
+                panic!()
+            };
+            assert_eq!(piece.routine, live.routine);
+            assert_eq!(live.routine.unwrap().success, None);
+        }
     }
 }

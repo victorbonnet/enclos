@@ -589,6 +589,13 @@ def local_images(text: str, sendable: Callable[[str], bool] = lambda path: True)
     return re.sub(r"\n{3,}", "\n\n", rest).strip(), found
 
 
+def may_show_image(text: str) -> bool:
+    """Whether the text has the mark every markdown image starts with. On
+    purpose it reads no markdown, so it also takes what shows no local image:
+    a web image, an example in code, an escaped mark, `Done![1]`."""
+    return "![" in text
+
+
 def with_files_not_sent(text: str, names: list[str]) -> str:
     """The text, with a line for each file the agent sent that could not be
     passed on, so the person knows one is missing."""
