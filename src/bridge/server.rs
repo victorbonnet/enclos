@@ -411,9 +411,6 @@ struct Hub {
     /// Each group's discussion, while one runs or since the last ended
     /// (ADR 0045); its turns are also in the database.
     groups: Mutex<HashMap<String, Discussion>>,
-    /// The `/stop` messages the bridge sent members: the runtime's answer
-    /// to one (Hermes: "Stopped") is not the member speaking in the group.
-    stops: Mutex<std::collections::HashSet<String>>,
     /// How fast each agent may have its messages stored, kept across its
     /// plugin's connections.
     paces: Mutex<HashMap<String, Pace>>,
@@ -1013,7 +1010,6 @@ impl Hub {
             paces: Mutex::new(HashMap::new()),
             unstored: Mutex::new(HashMap::new()),
             groups: Mutex::new(HashMap::new()),
-            stops: Mutex::new(HashSet::new()),
             generations: AtomicU64::new(0),
             devices: Arc::new(Mutex::new(HashMap::new())),
             alerting: Mutex::new(()),

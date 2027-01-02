@@ -286,7 +286,7 @@ fn only_the_owner_stops_a_group() {
 }
 
 #[test]
-fn a_reply_after_stop_and_the_answer_to_stop_are_dropped() {
+fn a_reply_after_stop_is_dropped() {
     let dir = tempfile::tempdir().unwrap();
     let hub = hub(dir.path(), &["lab/main", "lab/coder"]);
     let store = hub.store().unwrap();
@@ -296,10 +296,131 @@ fn a_reply_after_stop_and_the_answer_to_stop_are_dropped() {
         hub.group_reply(&store, "g-1", member, to, "x", false, kind)
     };
     assert_eq!(reply("main", Some("s-1"), "reply"), None);
-    hub.stops.lock().unwrap().insert("stop-1".into());
-    assert_eq!(reply("main", Some("stop-1"), "reply"), None);
     // What a member says on its own is kept.
     assert_eq!(reply("main", None, "notify"), Some(false));
+}
+
+#[test]
+fn group_stop_aborts_capable_plugins_and_drops_replies_from_incapable_ones() {
+    for supports_abort in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(dir.path(), &["lab/main", "lab/coder"]);
+        let store = hub.store().unwrap();
+        group(&hub, &store);
+        let (started_tx, started_rx) = channel::<MessageId>();
+        let (send_late_tx, send_late_rx) = channel::<()>();
+        let (frames_tx, frames_rx) = channel::<Vec<FromBridge>>();
+        let listener = UnixListener::bind(dir.path().join("main.sock")).unwrap();
+        let capabilities = if supports_abort {
+            vec![Capability::Abort]
+        } else {
+            Vec::new()
+        };
+        let plugin = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut out = stream.try_clone().unwrap();
+            let mut lines = BufReader::new(stream);
+            let mut line = Vec::new();
+            let mut next = |lines: &mut BufReader<std::os::unix::net::UnixStream>| {
+                line.clear();
+                lines.read_until(b'\n', &mut line).unwrap();
+                decode_from_bridge(&line).unwrap()
+            };
+            // Bridge hello.
+            next(&mut lines);
+            send(
+                &mut out,
+                "hello",
+                FromPlugin::Hello {
+                    runtime: "hermes".into(),
+                    agent: "main".into(),
+                    capabilities,
+                },
+            );
+            let turn = loop {
+                let message = next(&mut lines);
+                if matches!(message.body, FromBridge::MessageIn { .. }) {
+                    break message.id;
+                }
+            };
+            started_tx.send(turn.clone()).unwrap();
+            send_late_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            send(
+                &mut out,
+                "late-1",
+                says("g-1", "too late", OutKind::Reply, Some(&turn)),
+            );
+            send(
+                &mut out,
+                "note-1",
+                says("g-1", "on my own", OutKind::Notify, None),
+            );
+            let mut non_acks = Vec::new();
+            let mut acked = HashSet::new();
+            while acked.len() < 2 {
+                match next(&mut lines).body {
+                    FromBridge::Ack { of }
+                        if of.as_str() == "late-1" || of.as_str() == "note-1" =>
+                    {
+                        acked.insert(of.as_str().to_owned());
+                    }
+                    FromBridge::Ack { .. } => {}
+                    other => non_acks.push(other),
+                }
+            }
+            frames_tx.send(non_acks).unwrap();
+        });
+
+        person_says(&hub, &store, "g-1", "p-1", "@main hello");
+        let turn = started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        hub.group_stop(&store, "g-1");
+        let current = state(&hub, &store, "g-1");
+        assert_eq!(current.state, "stopped");
+        if supports_abort {
+            assert_eq!(current.reason, None);
+        } else {
+            assert_eq!(
+                current.reason.as_deref(),
+                Some("The run continues in the runtime. Its reply will be dropped.")
+            );
+        }
+        assert_eq!(
+            store
+                .turn_sent(turn.as_str(), "g-1", "main")
+                .unwrap()
+                .unwrap()
+                .1,
+            "cancelled"
+        );
+
+        send_late_tx.send(()).unwrap();
+        let frames = frames_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        plugin.join().unwrap();
+        if supports_abort {
+            assert_eq!(
+                frames,
+                vec![FromBridge::TurnAbort {
+                    conversation: ConversationId::new("g-1").unwrap(),
+                    of: turn,
+                }]
+            );
+        } else {
+            assert!(
+                frames.is_empty(),
+                "expected no frames after stop: {frames:?}"
+            );
+        }
+
+        let main_messages: Vec<String> = store
+            .messages_after("g-1", 0)
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.from == From::Member("main".into()))
+            .map(|m| m.text)
+            .collect();
+        assert_eq!(main_messages, ["on my own"]);
+    }
 }
 
 #[test]
