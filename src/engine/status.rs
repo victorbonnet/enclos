@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 
 use super::Engine;
 use super::releases::Releases;
-use super::sandbox::{compile_refused, needs_restart};
+use super::sandbox::compile_refused;
 use crate::error::{Error, Result};
 use crate::lifecycle::listeners::tcp_listeners_of;
 use crate::lifecycle::look::Look;
@@ -124,7 +124,8 @@ impl Engine {
         let dir = self.layout.sandbox_dir(name.as_str());
         let home = self.layout.sandbox_home(name.as_str());
         let policy = self.state.active_policy(&name)?;
-        let active = policy.as_ref().map(|(v, _)| v.version);
+        let active_version = policy.as_ref().map(|(v, _)| v.version);
+        let active_snapshot = policy.as_ref().map(|(_, s)| s);
         let compiled = self.active_compiled(&record);
         let open = self.state.sessions(&name, true)?;
         let look = self.look_open(&name, &open)?;
@@ -195,6 +196,14 @@ impl Engine {
             list
         });
 
+        let active_compiled = compiled.as_ref().ok().map(PathBuf::as_path);
+        let mut restart_needed = false;
+        for session in &running {
+            if self.session_needs_restart(session, active_compiled, active_snapshot)? {
+                restart_needed = true;
+                break;
+            }
+        }
         let pause = self.read_sandbox_pause(&record);
         Ok(SandboxStatus {
             runtime: match (record.runtime, runtime) {
@@ -226,12 +235,10 @@ impl Engine {
             pause,
             created_at: record.created_at,
             services,
-            policy_version: active,
+            policy_version: active_version,
             running_sessions: running.len(),
             gone_sessions: gone.len(),
-            restart_needed: running
-                .iter()
-                .any(|s| needs_restart(s, compiled.as_ref().ok().map(PathBuf::as_path))),
+            restart_needed,
             policy_refused: compile_refused(&compiled),
             last_connect,
             last_network,

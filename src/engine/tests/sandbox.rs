@@ -897,3 +897,128 @@ fn stopping_a_sandbox_with_nothing_running_marks_it_stopped() {
         crate::model::sandbox::SandboxState::Stopped
     );
 }
+
+/// Changing `[resources]` keeps the compiled policy file path identical, yet
+/// running sessions started under the earlier snapshot still need a restart in
+/// both `sandbox show` and `status` (ADR 0019); a network-only change does not,
+/// and the proxy never needs a restart.
+#[test]
+fn resources_change_flags_needs_restart_in_show_and_status_while_network_only_stays_false() {
+    let (_dir, engine, name) = with_sandbox_on(FakeBackend::available(BackendKind::Seatbelt));
+    let record = engine.state.get(&name).unwrap().unwrap();
+    let v1_compiled = engine.active_compiled(&record).unwrap();
+    let v1_compiled_str = v1_compiled.display().to_string();
+
+    let sleeping = Sleeping::new();
+    let mut interactive = session_of(&engine, &name, sleeping.process());
+    interactive.compiled = Some(v1_compiled_str.clone());
+    let interactive_id = put(&engine, &interactive);
+
+    let proxy_sleep = Sleeping::new();
+    let mut proxy = session_of(&engine, &name, proxy_sleep.process());
+    proxy.kind = SessionKind::Proxy;
+    proxy.compiled = None;
+    let proxy_id = put(&engine, &proxy);
+
+    let show_flag = |id: SessionId| {
+        engine
+            .show_sandbox(&name)
+            .unwrap()
+            .sessions
+            .into_iter()
+            .find(|s| s.session.id == id)
+            .unwrap()
+            .needs_restart
+    };
+    let status_flag = || {
+        engine
+            .status(Some(&name))
+            .unwrap()
+            .sandboxes
+            .into_iter()
+            .next()
+            .unwrap()
+            .restart_needed
+    };
+
+    // Unchanged policy: neither session needs a restart.
+    assert!(!show_flag(interactive_id));
+    assert!(!show_flag(proxy_id));
+    assert!(!status_flag());
+
+    // Network-only change (v2): active snapshot changes, compiled path and
+    // `[resources]` stay identical -> still no restart needed.
+    let before = engine.layout.read_policy(name.as_str()).unwrap();
+    let net_only = "extends = \"assistant\"\n[network]\nmode = \"allowlist\"\n";
+    done(
+        engine
+            .policy_edit(&alice(), &name, &before, net_only, Confirm::Ask)
+            .unwrap(),
+    );
+    assert_eq!(engine.policy(&name).unwrap().version.version, 2);
+    assert_eq!(engine.active_compiled(&record).unwrap(), v1_compiled);
+    assert!(!show_flag(interactive_id));
+    assert!(!show_flag(proxy_id));
+    assert!(!status_flag());
+
+    // Resource-only change saved as active policy v3: compiled path is still
+    // identical, but `[resources]` differs from v1 -> interactive session needs
+    // a restart in both `sandbox show` and `status`; proxy still does not.
+    let before = engine.layout.read_policy(name.as_str()).unwrap();
+    let after = format!("{before}\n[resources]\nopen_files = 256\n");
+    let snapshot = engine.checked_policy(&name, &after).unwrap();
+    let lock = engine.state.lock().unwrap();
+    let v3 = engine
+        .state
+        .save_policy(&lock, &name, &snapshot, &alice(), None)
+        .unwrap();
+    drop(lock);
+    assert_eq!(v3.version, 3);
+    assert_eq!(
+        engine.active_compiled(&record).unwrap(),
+        v1_compiled,
+        "compiled policy path does not encode [resources]"
+    );
+
+    assert!(show_flag(interactive_id));
+    assert!(!show_flag(proxy_id));
+    assert!(status_flag());
+}
+
+/// `StopReport::stopped_interactive` records only running interactive sessions
+/// that `stop_sandbox` ended, never service/exec/proxy sessions or already-gone
+/// sessions (ADR 0019).
+#[test]
+fn stop_sandbox_tracks_stopped_interactive_sessions_only() {
+    let (_dir, engine, name) = with_sandbox_on(FakeBackend::available(BackendKind::Seatbelt));
+
+    // Only a non-interactive (service) session and an already-gone interactive
+    // session: `stopped_interactive` stays empty.
+    let svc_sleep = Sleeping::new();
+    let mut svc = session_of(&engine, &name, svc_sleep.process());
+    svc.kind = SessionKind::Service;
+    svc.service = Some("gateway".into());
+    let svc_id = put(&engine, &svc);
+    let gone_id = put(&engine, &session_of(&engine, &name, gone_process()));
+
+    let report = done(engine.stop_sandbox(&alice(), &name, Confirm::Yes).unwrap());
+    assert_eq!(report.stopped, [svc_id]);
+    assert_eq!(report.gone, [gone_id]);
+    assert!(report.stopped_interactive.is_empty(), "{report:?}");
+
+    // A running interactive session alongside a service session: only the
+    // interactive one appears in `stopped_interactive`.
+    let interactive_sleep = Sleeping::new();
+    let interactive_id = put(
+        &engine,
+        &session_of(&engine, &name, interactive_sleep.process()),
+    );
+    let exec_sleep = Sleeping::new();
+    let mut exec = session_of(&engine, &name, exec_sleep.process());
+    exec.kind = SessionKind::Exec;
+    let exec_id = put(&engine, &exec);
+
+    let report = done(engine.stop_sandbox(&alice(), &name, Confirm::Yes).unwrap());
+    assert_eq!(report.stopped, [interactive_id, exec_id]);
+    assert_eq!(report.stopped_interactive, [interactive_id]);
+}
