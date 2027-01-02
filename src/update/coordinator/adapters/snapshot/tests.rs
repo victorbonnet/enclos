@@ -741,11 +741,13 @@ fn corruption_after_stop_retains_incomplete_snapshot() {
     assert!(h.run().is_err());
 }
 
-/// The side of a copy that fails.
+/// How a copy fails: reading its source, or writing its target.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum CopyFault {
     Read,
     Write,
+    /// A write reporting `ErrorKind::StorageFull`. No disk is filled.
+    StorageFull,
 }
 
 impl CopyFault {
@@ -753,6 +755,15 @@ impl CopyFault {
         match self {
             Self::Read => "injected copy read failure",
             Self::Write => "injected copy write failure",
+            // The standard library's text for the kind: the update's error
+            // keeps only text, so this is what shows the kind got through.
+            Self::StorageFull => "no storage space",
+        }
+    }
+    fn error(self) -> io::Error {
+        match self {
+            Self::Read | Self::Write => io::Error::other(self.message()),
+            Self::StorageFull => io::ErrorKind::StorageFull.into(),
         }
     }
 }
@@ -768,14 +779,22 @@ thread_local! {
 /// after four bytes, reading its source or writing its target.
 pub(super) fn copy_bytes(from: &mut File, to: &mut File) -> io::Result<u64> {
     match COPIES_LEFT.take() {
-        Some((0, CopyFault::Read)) => io::copy(
+        Some((0, fault @ CopyFault::Read)) => io::copy(
             &mut Failing {
                 file: from,
                 room: 4,
+                fault,
             },
             to,
         ),
-        Some((0, CopyFault::Write)) => io::copy(from, &mut Failing { file: to, room: 4 }),
+        Some((0, fault @ (CopyFault::Write | CopyFault::StorageFull))) => io::copy(
+            from,
+            &mut Failing {
+                file: to,
+                room: 4,
+                fault,
+            },
+        ),
         left => {
             COPIES_LEFT.set(left.map(|(n, fault)| (n - 1, fault)));
             io::copy(from, to)
@@ -783,16 +802,17 @@ pub(super) fn copy_bytes(from: &mut File, to: &mut File) -> io::Result<u64> {
     }
 }
 
-/// A file that takes part in a copy for `room` bytes, then fails.
+/// A file that takes part in a copy for `room` bytes, then fails with `fault`.
 struct Failing<'a> {
     file: &'a mut File,
     room: usize,
+    fault: CopyFault,
 }
 
 impl Read for Failing<'_> {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
         if self.room == 0 {
-            return Err(io::Error::other(CopyFault::Read.message()));
+            return Err(self.fault.error());
         }
         let len = bytes.len().min(self.room);
         let n = self.file.read(&mut bytes[..len])?;
@@ -804,7 +824,7 @@ impl Read for Failing<'_> {
 impl Write for Failing<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         if self.room == 0 {
-            return Err(io::Error::other(CopyFault::Write.message()));
+            return Err(self.fault.error());
         }
         let n = self.file.write(&bytes[..bytes.len().min(self.room)])?;
         self.room -= n;
@@ -826,6 +846,7 @@ fn failed_copy_keeps_the_partial_backup_and_refuses_a_retry() {
         (0, CopyFault::Write, no_executable),
         (1, CopyFault::Read, no_database),
         (1, CopyFault::Write, no_database),
+        (1, CopyFault::StorageFull, no_database),
         (2, CopyFault::Write, healthy),
     ] {
         let h = Host::new();
