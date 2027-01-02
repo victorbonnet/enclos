@@ -1,6 +1,6 @@
-# Who must review a change to the files that enforce isolation, hold keys or
-# publish builds. GitHub enforces it only while the `main` ruleset requires a
-# code owner's review (docs/releases.md, Who can change what ships).
+# These entries name a code owner for selected paths, including paths related
+# to isolation, keys, builds and publishing. Whether review is required depends
+# on repository settings (docs/releases.md, Who can change what ships).
 
 # What builds, checks and publishes enclos, this file included
 /.github/                  @victorbonnet
