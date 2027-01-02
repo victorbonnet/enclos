@@ -13519,6 +13519,718 @@ printf '%s\n' '{"sandbox":"lab","runtime":"hermes","installed":true,"login":"enc
     }
 
     #[test]
+    fn held_attachment_initial_handover_promotes_unreported_and_team_holds() {
+        use enclos_protocol::held_task::{
+            DecisionOwner, FILES_UNAVAILABLE, HeldTaskAsk, HeldTaskAttachmentSnapshot,
+            HeldTaskFile, HeldTaskState, HoldEpisode, HoldSnapshot,
+        };
+        use enclos_protocol::plugin::ErrorCode;
+
+        let folder = tempfile::tempdir().unwrap();
+        let inbox = folder.path().join(".enclos-app/media");
+        std::fs::create_dir_all(&inbox).unwrap();
+        let bridge = bridge(inbox.parent().unwrap());
+        let store = Store::open(&bridge.store).unwrap();
+        store.set_host(PERSON).unwrap();
+        let (mut reports, mut writer) = held_sync_reporter(
+            &bridge,
+            vec![
+                Capability::HeldTasks,
+                Capability::HeldTaskDecisions,
+                Capability::HoldEpisodes,
+                Capability::HeldTaskAttachmentsV1,
+            ],
+        );
+        let snapshot = |revision, tasks| HoldSnapshot {
+            revision,
+            observed_at: now(),
+            truncated: false,
+            tasks,
+        };
+        let ready = |name: &str| {
+            HeldTaskFile::Ready(OutAttachment {
+                file: name.into(),
+                mime: "text/plain".into(),
+                name: format!("/private/staged/{name}"),
+                size: 0,
+            })
+        };
+        let names = ["third.txt", "first.txt", "second.txt"];
+        for name in names {
+            std::fs::write(inbox.join(name), name.repeat(ATTACHMENT_CHUNK)).unwrap();
+        }
+        let mk_ask = |asked, decision: &str| HeldTaskAsk {
+            decision: decision.into(),
+            blocked: "é".repeat(900),
+            choices: vec!["Approve".into(), "Pause".into()],
+            recommended: Some(0),
+            settled: false,
+            asked: Some(asked),
+            attachments: vec![],
+        };
+
+        let phone = paired(&bridge, "n-pixel");
+        let (mut capable, _) = connect_with(
+            &bridge,
+            &phone,
+            PERSON,
+            vec![
+                Capability::HeldTasksSyncV1,
+                Capability::HeldTaskAttachmentsV1,
+            ],
+        );
+        let (mut legacy, _) = connect_with(
+            &bridge,
+            &paired(&bridge, "n-pixel"),
+            PERSON,
+            vec![Capability::HeldTasksSyncV1],
+        );
+        let guest_login = "guest@example.com";
+        *bridge.whois_login.lock().unwrap() = guest_login.into();
+        let (mut guest, _) = connect_with(
+            &bridge,
+            &paired_as(&bridge, "n-pixel", guest_login),
+            guest_login,
+            vec![Capability::HeldTaskAttachmentsV1],
+        );
+        *bridge.whois_login.lock().unwrap() = PERSON.into();
+
+        let fetch = |link: &mut PhoneLink, id: &str| {
+            link.send(
+                "fetch",
+                FromDevice::AttachmentGet {
+                    attachment: id.to_owned(),
+                    offset: 0,
+                },
+            );
+            loop {
+                match link.receive() {
+                    Some(frame @ ToDevice::AttachmentData { .. }) => break Some(frame),
+                    Some(frame @ ToDevice::Error(_)) => break Some(frame),
+                    Some(_) => (),
+                    None => break None,
+                }
+            }
+        };
+
+        // 1. Unreported hold (omitted from baseline snapshot, e.g. waiting on agent):
+        //    promoted in one step with 3 ordered attachments.
+        report_held_sync_tasks(
+            &mut writer,
+            "base-empty",
+            FromPlugin::HeldTaskSnapshot(snapshot(1, vec![])),
+        );
+        expect_held_sync_report_ack(&mut reports, "base-empty");
+        assert!(
+            store
+                .held_task("lab/main", "t_unreported")
+                .unwrap()
+                .is_none()
+        );
+
+        let mut unreported = held_task_fixture("t_unreported", "Unreported hold");
+        unreported.decision_owner = Some(DecisionOwner::Person);
+        unreported.episode = Some(Ok(HoldEpisode {
+            id: unreported.revision.clone(),
+            started_at: now(),
+            reminder_eligible: false,
+        }));
+        unreported.ask = Some(mk_ask(10, "Ship unreported?"));
+        report_held_sync_tasks(
+            &mut writer,
+            "promote-unreported",
+            FromPlugin::HeldTaskAttachments(HeldTaskAttachmentSnapshot {
+                base_revision: 1,
+                task: unreported.task.clone(),
+                files: names.iter().map(|n| ready(n)).collect(),
+                snapshot: snapshot(2, vec![unreported.clone()]),
+            }),
+        );
+        expect_held_sync_report_ack(&mut reports, "promote-unreported");
+
+        let card = store
+            .held_task("lab/main", "t_unreported")
+            .unwrap()
+            .unwrap();
+        assert_eq!(card.info.state, HeldTaskState::Held);
+        assert_eq!(card.decision_owner, Some(DecisionOwner::Person));
+        let attachments = card.info.ask.as_ref().unwrap().attachments.clone();
+        assert_eq!(
+            attachments
+                .iter()
+                .map(|a| a.name.as_str())
+                .collect::<Vec<_>>(),
+            names
+        );
+        assert!(
+            attachments
+                .iter()
+                .all(|a| a.id.starts_with(held_attachments::ID_PREFIX))
+        );
+        assert!(
+            matches!(fetch(&mut capable, &attachments[0].id), Some(ToDevice::AttachmentData { attachment, offset: 0, .. }) if attachment == attachments[0].id)
+        );
+        assert!(matches!(
+            fetch(&mut legacy, &attachments[0].id),
+            Some(ToDevice::Error(_))
+        ));
+        assert!(matches!(
+            fetch(&mut guest, &attachments[0].id),
+            Some(ToDevice::Error(_))
+        ));
+
+        // Legacy device sees FILES_UNAVAILABLE warning and choices, with no attachment IDs.
+        request_held_sync(&mut legacy, 0);
+        let legacy_frames = collect_until_synced(&mut legacy);
+        assert!(legacy_frames.iter().any(|frame| matches!(
+            frame,
+            ToDevice::HeldTasksSyncItem { held_task, .. }
+                if held_task.task.as_str() == "t_unreported"
+                    && held_task.ask.as_ref().is_some_and(|ask| {
+                        ask.attachments.is_empty()
+                            && ask.blocked.lines().next() == Some(FILES_UNAVAILABLE)
+                            && ask.choices.len() == 2
+                    })
+        )));
+
+        // Repeated ordinary snapshot preserves attachments on the promoted card.
+        report_held_sync_tasks(
+            &mut writer,
+            "repeat-unreported",
+            FromPlugin::HeldTaskSnapshot(snapshot(3, vec![unreported.clone()])),
+        );
+        expect_held_sync_report_ack(&mut reports, "repeat-unreported");
+        assert_eq!(
+            store
+                .held_task("lab/main", "t_unreported")
+                .unwrap()
+                .unwrap()
+                .info
+                .ask
+                .unwrap()
+                .attachments,
+            attachments
+        );
+
+        // 2. Team-owned hold: baseline lists it as Team (no ask), then promoted in one step.
+        let mut team = held_task_fixture("t_team", "Team hold");
+        team.decision_owner = Some(DecisionOwner::Team);
+        team.episode = Some(Ok(HoldEpisode {
+            id: team.revision.clone(),
+            started_at: now(),
+            reminder_eligible: false,
+        }));
+        report_held_sync_tasks(
+            &mut writer,
+            "base-team",
+            FromPlugin::HeldTaskSnapshot(snapshot(4, vec![unreported.clone(), team.clone()])),
+        );
+        expect_held_sync_report_ack(&mut reports, "base-team");
+        let team_before = store.held_task("lab/main", "t_team").unwrap().unwrap();
+        assert_eq!(team_before.decision_owner, Some(DecisionOwner::Team));
+        assert!(team_before.info.ask.is_none());
+
+        let mut team_promoted = team.clone();
+        team_promoted.decision_owner = Some(DecisionOwner::Person);
+        team_promoted.ask = Some(mk_ask(20, "Ship team hold?"));
+        report_held_sync_tasks(
+            &mut writer,
+            "promote-team",
+            FromPlugin::HeldTaskAttachments(HeldTaskAttachmentSnapshot {
+                base_revision: 4,
+                task: team.task.clone(),
+                files: vec![ready("first.txt"), ready("second.txt")],
+                snapshot: snapshot(5, vec![unreported.clone(), team_promoted.clone()]),
+            }),
+        );
+        expect_held_sync_report_ack(&mut reports, "promote-team");
+        let team_card = store.held_task("lab/main", "t_team").unwrap().unwrap();
+        assert_eq!(team_card.info.state, HeldTaskState::Held);
+        assert_eq!(team_card.decision_owner, Some(DecisionOwner::Person));
+        let team_attachments = team_card.info.ask.as_ref().unwrap().attachments.clone();
+        assert_eq!(
+            team_attachments
+                .iter()
+                .map(|a| a.name.as_str())
+                .collect::<Vec<_>>(),
+            ["first.txt", "second.txt"]
+        );
+        assert!(
+            matches!(fetch(&mut capable, &team_attachments[0].id), Some(ToDevice::AttachmentData { attachment, offset: 0, .. }) if attachment == team_attachments[0].id)
+        );
+        assert!(matches!(
+            fetch(&mut legacy, &team_attachments[0].id),
+            Some(ToDevice::Error(_))
+        ));
+
+        // 3. Previously released hold can be promoted on a new hold with files;
+        //    an active Unknown-owned hold is still refused.
+        let mut unknown = held_task_fixture("t_unknown", "Unknown owner");
+        unknown.decision_owner = Some(DecisionOwner::Unknown);
+        unknown.episode = Some(Ok(HoldEpisode {
+            id: unknown.revision.clone(),
+            started_at: now(),
+            reminder_eligible: false,
+        }));
+        report_held_sync_tasks(
+            &mut writer,
+            "release-and-unknown",
+            FromPlugin::HeldTaskSnapshot(snapshot(6, vec![unknown.clone()])),
+        );
+        expect_held_sync_report_ack(&mut reports, "release-and-unknown");
+        assert_eq!(
+            store
+                .held_task("lab/main", "t_unreported")
+                .unwrap()
+                .unwrap()
+                .info
+                .state,
+            HeldTaskState::Released
+        );
+
+        // Unknown-owned card refuses attachment handover.
+        let mut unknown_ask = unknown.clone();
+        unknown_ask.decision_owner = Some(DecisionOwner::Person);
+        unknown_ask.ask = Some(mk_ask(30, "Claim unknown?"));
+        report_held_sync_tasks(
+            &mut writer,
+            "refuse-unknown",
+            FromPlugin::HeldTaskAttachments(HeldTaskAttachmentSnapshot {
+                base_revision: 6,
+                task: unknown.task.clone(),
+                files: vec![ready("first.txt")],
+                snapshot: snapshot(7, vec![unknown_ask]),
+            }),
+        );
+        let mut line = Vec::new();
+        reports.read_until(b'\n', &mut line).unwrap();
+        assert!(matches!(
+            decode_from_bridge(&line).unwrap().body,
+            FromBridge::Error(error)
+                if error.of.as_ref().is_some_and(|id| id.as_str() == "refuse-unknown")
+                    && error.code == ErrorCode::Conflict
+        ));
+        assert_eq!(
+            store
+                .held_task("lab/main", "t_unknown")
+                .unwrap()
+                .unwrap()
+                .decision_owner,
+            Some(DecisionOwner::Unknown)
+        );
+
+        // Previously released task re-held with a new episode promotes cleanly.
+        let mut reheld = held_task_fixture("t_unreported", "Re-held task");
+        reheld.revision = enclos_protocol::HeldTaskRevision::new("rev-new").unwrap();
+        reheld.decision_owner = Some(DecisionOwner::Person);
+        reheld.episode = Some(Ok(HoldEpisode {
+            id: enclos_protocol::HeldTaskRevision::new("ep-new").unwrap(),
+            started_at: now(),
+            reminder_eligible: false,
+        }));
+        reheld.ask = Some(mk_ask(40, "Re-held with file?"));
+        report_held_sync_tasks(
+            &mut writer,
+            "promote-reheld",
+            FromPlugin::HeldTaskAttachments(HeldTaskAttachmentSnapshot {
+                base_revision: 6,
+                task: reheld.task.clone(),
+                files: vec![ready("second.txt")],
+                snapshot: snapshot(7, vec![unknown, reheld]),
+            }),
+        );
+        expect_held_sync_report_ack(&mut reports, "promote-reheld");
+        let reheld_card = store
+            .held_task("lab/main", "t_unreported")
+            .unwrap()
+            .unwrap();
+        assert_eq!(reheld_card.info.state, HeldTaskState::Held);
+        assert_eq!(reheld_card.decision_owner, Some(DecisionOwner::Person));
+        assert_eq!(reheld_card.info.ask.unwrap().attachments.len(), 1);
+    }
+
+    #[test]
+    fn held_attachment_initial_handover_failures_leave_hold_unpromoted_and_clean() {
+        use enclos_protocol::held_task::{
+            DecisionOwner, HeldTaskAsk, HeldTaskAttachmentSnapshot, HeldTaskFile, HoldEpisode,
+            HoldSnapshot,
+        };
+        use enclos_protocol::plugin::ErrorCode;
+
+        let folder = tempfile::tempdir().unwrap();
+        let inbox = folder.path().join(".enclos-app/media");
+        std::fs::create_dir_all(&inbox).unwrap();
+        let bridge = bridge(inbox.parent().unwrap());
+        let store = Store::open(&bridge.store).unwrap();
+        store.set_host(PERSON).unwrap();
+        let (mut reports, mut writer) = held_sync_reporter(
+            &bridge,
+            vec![
+                Capability::HeldTasks,
+                Capability::HeldTaskDecisions,
+                Capability::HoldEpisodes,
+                Capability::HeldTaskAttachmentsV1,
+            ],
+        );
+        let held_dir = held_attachments::directory(&bridge.hub);
+        let held_count = || match std::fs::read_dir(&held_dir) {
+            Ok(entries) => entries.count(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(e) => panic!("read_dir failed: {e}"),
+        };
+        let snapshot = |revision, tasks| HoldSnapshot {
+            revision,
+            observed_at: now(),
+            truncated: false,
+            tasks,
+        };
+        let ready = |name: &str| {
+            HeldTaskFile::Ready(OutAttachment {
+                file: name.into(),
+                mime: "text/plain".into(),
+                name: format!("/private/staged/{name}"),
+                size: 0,
+            })
+        };
+        std::fs::write(inbox.join("good.txt"), "good").unwrap();
+        std::fs::File::create(inbox.join("large"))
+            .unwrap()
+            .set_len(MAX_ATTACHMENT_BYTES + 1)
+            .unwrap();
+        std::os::unix::fs::symlink("/private/secret", inbox.join("link")).unwrap();
+        std::fs::write(inbox.join("hard-target"), "linked").unwrap();
+        std::fs::hard_link(inbox.join("hard-target"), inbox.join("hard")).unwrap();
+
+        let mut team = held_task_fixture("t_team_fail", "Team failure test");
+        team.decision_owner = Some(DecisionOwner::Team);
+        team.episode = Some(Ok(HoldEpisode {
+            id: team.revision.clone(),
+            started_at: now(),
+            reminder_eligible: false,
+        }));
+        report_held_sync_tasks(
+            &mut writer,
+            "base",
+            FromPlugin::HeldTaskSnapshot(snapshot(1, vec![team.clone()])),
+        );
+        expect_held_sync_report_ack(&mut reports, "base");
+        let team_before = store.held_task("lab/main", "t_team_fail").unwrap().unwrap();
+
+        let mk_ask = |asked| HeldTaskAsk {
+            decision: "Should fail?".into(),
+            blocked: "Waiting".into(),
+            choices: vec!["Yes".into()],
+            recommended: None,
+            settled: false,
+            asked: Some(asked),
+            attachments: vec![],
+        };
+
+        let mut unreported_cand = held_task_fixture("t_woken_fail", "Woken failure test");
+        unreported_cand.decision_owner = Some(DecisionOwner::Person);
+        unreported_cand.episode = Some(Ok(HoldEpisode {
+            id: unreported_cand.revision.clone(),
+            started_at: now(),
+            reminder_eligible: false,
+        }));
+        unreported_cand.ask = Some(mk_ask(10));
+
+        let mut team_cand = team.clone();
+        team_cand.decision_owner = Some(DecisionOwner::Person);
+        team_cand.ask = Some(mk_ask(11));
+
+        for (label, target, tasks, files, base_rev, expected_code) in [
+            (
+                "woken-missing",
+                unreported_cand.task.clone(),
+                vec![team.clone(), unreported_cand.clone()],
+                vec![ready("good.txt"), ready("missing")],
+                1,
+                ErrorCode::BadMessage,
+            ),
+            (
+                "woken-large",
+                unreported_cand.task.clone(),
+                vec![team.clone(), unreported_cand.clone()],
+                vec![ready("good.txt"), ready("large")],
+                1,
+                ErrorCode::BadMessage,
+            ),
+            (
+                "woken-symlink",
+                unreported_cand.task.clone(),
+                vec![team.clone(), unreported_cand.clone()],
+                vec![ready("good.txt"), ready("link")],
+                1,
+                ErrorCode::BadMessage,
+            ),
+            (
+                "woken-hardlink",
+                unreported_cand.task.clone(),
+                vec![team.clone(), unreported_cand.clone()],
+                vec![ready("good.txt"), ready("hard")],
+                1,
+                ErrorCode::BadMessage,
+            ),
+            (
+                "woken-over-limit",
+                unreported_cand.task.clone(),
+                vec![team.clone(), unreported_cand.clone()],
+                vec![ready("good.txt"); 5],
+                1,
+                ErrorCode::BadMessage,
+            ),
+            (
+                "woken-stale-base",
+                unreported_cand.task.clone(),
+                vec![team.clone(), unreported_cand.clone()],
+                vec![ready("good.txt")],
+                99,
+                ErrorCode::Conflict,
+            ),
+            (
+                "team-missing",
+                team_cand.task.clone(),
+                vec![team_cand.clone()],
+                vec![ready("good.txt"), ready("missing")],
+                1,
+                ErrorCode::BadMessage,
+            ),
+            (
+                "team-unavailable",
+                team_cand.task.clone(),
+                vec![team_cand.clone()],
+                vec![ready("good.txt"), HeldTaskFile::Unavailable],
+                1,
+                ErrorCode::BadMessage,
+            ),
+            (
+                "team-stale-episode",
+                team_cand.task.clone(),
+                vec![{
+                    let mut stale = team_cand.clone();
+                    stale.episode.as_mut().unwrap().as_mut().unwrap().id =
+                        enclos_protocol::HeldTaskRevision::new("stale-ep").unwrap();
+                    stale
+                }],
+                vec![ready("good.txt")],
+                1,
+                ErrorCode::Conflict,
+            ),
+        ] {
+            report_held_sync_tasks(
+                &mut writer,
+                label,
+                FromPlugin::HeldTaskAttachments(HeldTaskAttachmentSnapshot {
+                    base_revision: base_rev,
+                    task: target,
+                    files,
+                    snapshot: snapshot(2, tasks),
+                }),
+            );
+            let mut line = Vec::new();
+            reports.read_until(b'\n', &mut line).unwrap();
+            let FromBridge::Error(error) = decode_from_bridge(&line).unwrap().body else {
+                panic!("expected refusal for {label}");
+            };
+            assert_eq!(error.of.as_ref().unwrap().as_str(), label);
+            assert_eq!(error.code, expected_code, "{label}: {error:?}");
+            assert!(!error.message.contains("/private"));
+            assert!(
+                store
+                    .held_task("lab/main", "t_woken_fail")
+                    .unwrap()
+                    .is_none(),
+                "{label} must not create unreported card"
+            );
+            assert_eq!(
+                store.held_task("lab/main", "t_team_fail").unwrap().unwrap(),
+                team_before,
+                "{label} must not promote team card"
+            );
+            assert_eq!(held_count(), 0, "{label} must not leak held copies");
+        }
+
+        // Concurrent insertion during copy of an unreported hold discards copies and preserves newer hold.
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let release = Arc::new(std::sync::Barrier::new(2));
+        let _hook = held_attachments::install_test_hook(
+            &held_dir,
+            held_attachments::TestHook::PauseAfterCopy {
+                after_copies: 1,
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+            },
+        );
+        report_held_sync_tasks(
+            &mut writer,
+            "woken-mid-copy",
+            FromPlugin::HeldTaskAttachments(HeldTaskAttachmentSnapshot {
+                base_revision: 1,
+                task: unreported_cand.task.clone(),
+                files: vec![ready("good.txt")],
+                snapshot: snapshot(2, vec![team.clone(), unreported_cand]),
+            }),
+        );
+        entered.wait();
+        assert_eq!(held_count(), 1);
+        let home = store.home_of("lab/main").unwrap().unwrap();
+        let mut concurrent = held_task_fixture("t_woken_fail", "Concurrent hold");
+        concurrent.decision_owner = Some(DecisionOwner::Team);
+        concurrent.revision = enclos_protocol::HeldTaskRevision::new("rev-concurrent").unwrap();
+        store
+            .project_held_report("lab/main", &home, &[team, concurrent], false, None)
+            .unwrap();
+        let newer = store
+            .held_task("lab/main", "t_woken_fail")
+            .unwrap()
+            .unwrap();
+        release.wait();
+
+        let mut line = Vec::new();
+        reports.read_until(b'\n', &mut line).unwrap();
+        assert!(matches!(
+            decode_from_bridge(&line).unwrap().body,
+            FromBridge::Error(error)
+                if error.of.as_ref().is_some_and(|id| id.as_str() == "woken-mid-copy")
+                    && error.code == ErrorCode::Conflict
+        ));
+        assert_eq!(
+            store
+                .held_task("lab/main", "t_woken_fail")
+                .unwrap()
+                .unwrap(),
+            newer
+        );
+        assert_eq!(held_count(), 0);
+    }
+
+    #[test]
+    fn held_attachment_initial_handover_reconnect_replay() {
+        use enclos_protocol::held_task::{
+            DecisionOwner, HeldTaskAsk, HeldTaskAttachmentSnapshot, HeldTaskFile, HoldEpisode,
+            HoldSnapshot,
+        };
+        use enclos_protocol::plugin::ErrorCode;
+
+        for (committed, team_baseline) in
+            [(true, false), (false, false), (true, true), (false, true)]
+        {
+            let folder = tempfile::tempdir().unwrap();
+            let home = folder.path().join(".enclos-app");
+            let inbox = home.join("media");
+            std::fs::create_dir_all(&inbox).unwrap();
+            std::fs::write(inbox.join("draft.txt"), "Draft").unwrap();
+            let bridge = bridge(&home);
+            let store = Store::open(&bridge.store).unwrap();
+            store.set_host(PERSON).unwrap();
+            let (connected, connection) = std::sync::mpsc::channel();
+            plugin_with_capabilities(
+                &bridge.socket,
+                vec![
+                    Capability::HeldTasks,
+                    Capability::HeldTaskDecisions,
+                    Capability::HoldEpisodes,
+                    Capability::HeldTaskAttachmentsV1,
+                ],
+                move |reader, writer| connected.send((reader, writer)).unwrap(),
+            );
+            let receive = || {
+                let (reader, writer) = connection.recv_timeout(Duration::from_secs(5)).unwrap();
+                reader
+                    .get_ref()
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                (reader, writer)
+            };
+            bridge.hub.plugin("lab/main").unwrap();
+            let (mut reports, mut writer) = receive();
+            let snapshot = |revision, tasks| HoldSnapshot {
+                revision,
+                observed_at: now(),
+                truncated: false,
+                tasks,
+            };
+            let mut base_task = held_task_fixture("t_initial_replay", "Initial replay");
+            base_task.decision_owner = Some(DecisionOwner::Team);
+            base_task.episode = Some(Ok(HoldEpisode {
+                id: base_task.revision.clone(),
+                started_at: now(),
+                reminder_eligible: false,
+            }));
+            report_held_sync_tasks(
+                &mut writer,
+                "base",
+                FromPlugin::HeldTaskSnapshot(snapshot(
+                    1,
+                    if team_baseline {
+                        vec![base_task.clone()]
+                    } else {
+                        vec![]
+                    },
+                )),
+            );
+            expect_held_sync_report_ack(&mut reports, "base");
+
+            let mut promoted = base_task.clone();
+            promoted.decision_owner = Some(DecisionOwner::Person);
+            promoted.ask = Some(HeldTaskAsk {
+                decision: "Initial replay question?".into(),
+                blocked: "Waiting".into(),
+                choices: vec!["Go".into()],
+                recommended: None,
+                settled: false,
+                asked: Some(77),
+                attachments: vec![],
+            });
+            let submission = HeldTaskAttachmentSnapshot {
+                base_revision: 1,
+                task: base_task.task.clone(),
+                files: vec![HeldTaskFile::Ready(OutAttachment {
+                    file: "draft.txt".into(),
+                    mime: "text/plain".into(),
+                    name: "draft.txt".into(),
+                    size: 5,
+                })],
+                snapshot: snapshot(2, vec![promoted]),
+            };
+            if committed {
+                report_held_sync_tasks(
+                    &mut writer,
+                    "initial-req",
+                    FromPlugin::HeldTaskAttachments(submission.clone()),
+                );
+                expect_held_sync_report_ack(&mut reports, "initial-req");
+            }
+            let before = store.held_task("lab/main", "t_initial_replay").unwrap();
+            writer.shutdown(std::net::Shutdown::Both).unwrap();
+            let (mut reports, mut writer) = receive();
+            std::fs::remove_file(inbox.join("draft.txt")).unwrap();
+            report_held_sync_tasks(
+                &mut writer,
+                "initial-req",
+                FromPlugin::HeldTaskAttachments(submission),
+            );
+            if committed {
+                expect_held_sync_report_ack(&mut reports, "initial-req");
+            } else {
+                let mut line = Vec::new();
+                reports.read_until(b'\n', &mut line).unwrap();
+                assert!(matches!(
+                    decode_from_bridge(&line).unwrap().body,
+                    FromBridge::Error(error)
+                        if error.of.as_ref().is_some_and(|id| id.as_str() == "initial-req")
+                            && error.code == ErrorCode::Conflict
+                ));
+            }
+            assert_eq!(
+                store.held_task("lab/main", "t_initial_replay").unwrap(),
+                before
+            );
+        }
+    }
+
+    #[test]
     fn held_tasks_sync_v1_omits_a_card_released_while_offline() {
         use enclos_protocol::held_task::{DecisionOwner, HeldTaskState, HoldSnapshot};
 

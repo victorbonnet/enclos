@@ -2559,14 +2559,146 @@ class Attachments(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.frames[-1]["tasks"][0]["decision_owner"], "person")
         self.assertEqual(self.frames[-1]["tasks"][0]["ask"], self.current())
 
+    async def test_initial_handover_with_files_promotes_woken_and_team_holds_in_one_step(self):
+        for name, held, via_gateway in (
+            ("left with the agent (worker)", {held_tasks.WOKEN: True, "decision_owner": "team", "waits_on": "team"}, False),
+            ("left with the agent (gateway)", {held_tasks.WOKEN: True, "decision_owner": "team", "waits_on": "team"}, True),
+            ("the team's (worker)", {"decision_owner": "team", "waits_on": "team"}, False),
+            ("the team's (gateway)", {"decision_owner": "team", "waits_on": "team"}, True),
+        ):
+            with self.subTest(name):
+                self.frames.clear()
+                self.notices.clear()
+                self.adapter._asks = self.adapter._held.asks = asks.Asks(self.socket + f".{abs(hash(name))}.held-asks.json")
+                self.adapter._asks.episodes = True
+                self.adapter._held._shown = None
+                self.adapter._held._shown_order = 0
+                self.adapter._held._pending.clear()
+                self.entries["main"] = [entry(**{held_tasks.HOLD: 7, **held})]
+                await self.adapter._held.refresh(force=True)
+                initial = self.frames[-1]["tasks"]
+                if held.get(held_tasks.WOKEN):
+                    self.assertEqual(initial, [])
+                else:
+                    self.assertEqual(len(initial), 1)
+                    self.assertEqual(initial[0]["decision_owner"], "team")
+                    self.assertNotIn("ask", initial[0])
+
+                chosen = self.paths[:3]
+                result = self.call(chosen, ctx=self.gateway if via_gateway else self.ctx, decision=f"Promote {name}?")
+                sub = result["submission_id"]
+                self.assertEqual(self.status(sub)["status"], "queued")
+                self.assertIsNone(self.current())
+                self.assertEqual(len(self.staged()), 3)
+
+                before = len(self.frames)
+                await asks.apply_kept(self.adapter)
+                self.assertEqual(self.status(sub)["status"], "applied")
+                self.assertEqual(self.staged(), [])
+                self.assertEqual(self.notices, [])
+                baseline, update = self.frames[before:]
+                self.assertEqual(baseline["type"], "held_tasks.snapshot")
+                self.assertEqual(baseline["tasks"], initial)
+                self.assertEqual(update["type"], "held_tasks.attachments")
+                self.assertEqual(update["base_revision"], baseline["revision"])
+                self.assertEqual(update["snapshot"]["revision"], baseline["revision"] + 1)
+                self.assertEqual(update["task"], "t_1")
+                promoted = update["snapshot"]["tasks"]
+                self.assertEqual(len(promoted), 1)
+                self.assertEqual(promoted[0]["task"], "t_1")
+                self.assertEqual(promoted[0]["decision_owner"], "person")
+                self.assertEqual(promoted[0]["waits_on"], "person")
+                self.assertEqual(promoted[0]["episode"], {"id": "e:7", "started_at": 100, "reminder_eligible": False})
+                self.assertEqual(promoted[0]["ask"], self.current())
+                self.assertEqual([file["name"] for file in update["files"]], [Path(p).name for p in chosen])
+                self.assertTrue(all(file["status"] == "ready" for file in update["files"]))
+
+                # Subsequent snapshots keep projecting the promoted card with the exact same ask.
+                await self.adapter._held.refresh(force=True)
+                self.assertEqual(self.frames[-1]["tasks"][0]["decision_owner"], "person")
+                self.assertEqual(self.frames[-1]["tasks"][0]["ask"], self.current())
+                self.assertEqual(
+                    bridge_cards(self.frames[before:], {update["id"]})["t_1"],
+                    {**self.current(), "attachments": [file["file"] for file in update["files"]]},
+                )
+
+    async def test_woken_handover_respects_max_tasks_limit(self):
+        self.entries["main"] = [
+            entry(f"t_{i}", 200 - i, **{held_tasks.HOLD: 10 + i}, decision_owner="team", waits_on="team")
+            for i in range(held_tasks.MAX_TASKS)
+        ] + [entry("t_woken", 100, **{held_tasks.HOLD: 99, held_tasks.WOKEN: True}, decision_owner="team", waits_on="team")]
+        sub = self.call(self.paths[:1], task="t_woken", decision="Too many?")["submission_id"]
+        before = len(self.frames)
+        await asks.apply_kept(self.adapter)
+        self.assertEqual(self.status(sub)["status"], "refused")
+        self.assertIn("complete held-task snapshot", self.status(sub)["message"])
+        self.assertEqual(self.frames[before:], [])
+        self.assertEqual(self.staged(), [])
+        self.assertNotIn("ask", self.adapter._asks.attach(self.entries["main"], prune=False)[-1])
+
+    async def test_legacy_bridge_initial_handover_with_files_warns_and_promotes(self):
+        self.adapter._held.files_supported = self.adapter._asks.episodes = False
+        for name, held in (
+            ("left with the agent", {held_tasks.WOKEN: True, "decision_owner": "team", "waits_on": "team"}),
+            ("the team's", {"decision_owner": "team", "waits_on": "team"}),
+        ):
+            with self.subTest(name):
+                self.frames.clear()
+                self.notices.clear()
+                self.adapter._asks = self.adapter._held.asks = asks.Asks(self.socket + f".legacy.{abs(hash(name))}.held-asks.json")
+                self.adapter._asks.episodes = False
+                self.entries["main"] = [entry(**{held_tasks.HOLD: 7, **held})]
+                # Missing file still fails strictly without promoting.
+                refused = self.call([self.paths[0], str(self.root / "missing")], decision="Missing?")
+                self.assertIn("'missing': missing", refused["error"])
+                self.assertEqual(self.staged(), [])
+                self.assertIsNone(self.current())
+
+                sub = self.call(self.paths[:2], blocked="x" * asks.MAX_BLOCKED_CHARS, decision=f"Legacy {name}?")["submission_id"]
+                await asks.apply_kept(self.adapter)
+                self.assertEqual(self.status(sub)["status"], "applied")
+                self.assertEqual(self.frames, [])
+                self.assertEqual(self.staged(), [])
+                self.assertEqual(self.notices, [])
+                blocked = self.current()["blocked"]
+                self.assertEqual(blocked.splitlines()[0], asks.LEGACY_FILES_WARNING)
+                self.assertEqual(len(blocked), asks.MAX_BLOCKED_CHARS)
+
+                await self.adapter._held.refresh(force=True)
+                self.assertEqual(self.frames[-1]["type"], "held_tasks.snapshot")
+                self.assertEqual(self.frames[-1]["tasks"][0]["decision_owner"], "person")
+                self.assertEqual(self.frames[-1]["tasks"][0]["ask"], self.current())
+
     async def test_a_refusal_leaves_the_hold_as_the_bridge_was_last_sent_it(self):
-        for name, held in (("left with the agent", {held_tasks.WOKEN: True}),
+        large = self.root / "large-initial"
+        with large.open("wb") as file:
+            file.truncate(asks.MAX_FILE_BYTES + 1)
+        non_regular = self.root / "fifo-initial"
+        os.mkfifo(non_regular)
+        for name, held in (("left with the agent", {held_tasks.WOKEN: True, "decision_owner": "team", "waits_on": "team"}),
                            ("the team's", {"decision_owner": "team", "waits_on": "team"})):
             with self.subTest(name):
+                self.frames.clear()
+                self.notices.clear()
+                self.failure = None
+                self.on_baseline = None
                 self.entries["main"] = [entry(**{held_tasks.HOLD: 7, **held})]
                 await self.adapter._held.refresh(force=True)
                 normal = self.frames[-1]["tasks"]
-                # A staged copy gone: refused before anything is sent.
+
+                # Admission failures (missing, oversize, >4 files, non-regular) leave hold unpromoted.
+                for bad_files, expected in (
+                    ([self.paths[0], str(self.root / "missing")], "'missing': missing"),
+                    ([self.paths[0], str(large)], "'large-initial': larger than 25 MiB"),
+                    (self.paths + self.paths[:1], "at most 4"),
+                    ([str(non_regular)], "'fifo-initial': not a regular file"),
+                ):
+                    result = self.call(bad_files, decision="Refused at admission?")
+                    self.assertIn(expected, result["error"])
+                    self.assertEqual(self.staged(), [])
+                    self.assertIsNone(self.current())
+
+                # A staged copy gone before drain: refused before anything is sent.
                 sub = self.call(self.paths[:1], decision="Gone?")["submission_id"]
                 for path in self.staged():
                     path.unlink()
@@ -2575,17 +2707,51 @@ class Attachments(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.status(sub)["status"], "refused")
                 self.assertIn("staged copy is unavailable", self.status(sub)["message"])
                 self.assertEqual(self.frames[before:], [])
-                sub = self.call(self.paths[:1], decision="Refused?")["submission_id"]
+                self.assertIsNone(self.current())
+
+                # Bridge intake rejection: baseline stays unpromoted, failure delivered, no ask kept.
+                self.failure = "File 2: staged file was not found."
+                sub = self.call(self.paths[:2], decision="Bridge refused?")["submission_id"]
+                before = len(self.frames)
                 await asks.apply_kept(self.adapter)
                 self.assertEqual(self.status(sub)["status"], "refused")
-                self.assertEqual(self.frames[before:], [])
-                reason = "waiting on the agent" if held.get(held_tasks.WOKEN) else "no person-owned card"
-                self.assertIn(reason, self.notices[-1].text)
+                self.assertIn(self.failure, self.status(sub)["message"])
+                self.assertIn(self.failure, self.notices[-1].text)
+                self.assertEqual([f["type"] for f in self.frames[before:]], ["held_tasks.snapshot", "held_tasks.attachments"])
+                self.assertEqual(self.frames[before]["tasks"], normal)
+                self.assertIsNone(self.current())
+                self.assertEqual(self.staged(), [])
+
+                # Stale hold after baseline: attachments frame never sent, hold stays unpromoted.
+                self.failure = None
+                sub = self.call(self.paths[:1], decision="Stale?")["submission_id"]
+                self.on_baseline = lambda: self.entries["main"].__setitem__(0, entry(**{held_tasks.HOLD: 8, **held}))
+                before = len(self.frames)
+                await asks.apply_kept(self.adapter)
+                self.on_baseline = None
+                self.assertEqual(self.status(sub)["status"], "refused")
+                self.assertEqual([f["type"] for f in self.frames[before:]], ["held_tasks.snapshot"])
+                self.assertIsNone(self.current())
+                self.assertEqual(self.staged(), [])
+
+                # Restore original hold and verify refresh still reports unpromoted state.
+                self.entries["main"] = [entry(**{held_tasks.HOLD: 7, **held})]
                 await self.adapter._held.refresh(force=True)
                 self.assertEqual(self.frames[-1]["tasks"], normal)
                 self.assertEqual(self.entries["main"][0], entry(**{held_tasks.HOLD: 7, **held}))
                 self.assertIsNone(self.current())
                 self.assertEqual(self.staged(), [])
+
+        # Unknown decision ownership still refuses file attachments cleanly without promotion.
+        self.entries["main"] = [entry(**{held_tasks.HOLD: 7}, decision_owner="unknown", waits_on="unknown")]
+        sub = self.call(self.paths[:1], decision="Unknown owner?")["submission_id"]
+        before = len(self.frames)
+        await asks.apply_kept(self.adapter)
+        self.assertEqual(self.status(sub)["status"], "refused")
+        self.assertIn("unknown decision ownership", self.status(sub)["message"])
+        self.assertEqual(self.frames[before:], [])
+        self.assertIsNone(self.current())
+        self.assertEqual(self.staged(), [])
 
     def put_failing(self, decision):
         """Keeping a question of `decision` here fails while patched."""

@@ -1100,23 +1100,26 @@ class AttachmentManager(held_tasks.Manager):
             projection = await asyncio.to_thread(self.asks.attach, reading, observed_at, False)
             if connection != self._connection:
                 raise drops.Deferred
-            tasks = held_tasks.for_the_person(self._judge(projection))
+            judged = self._judge(projection)
+            tasks = held_tasks.for_the_person(judged)
             target = next((item for item in tasks if item["task"] == task), None)
-            if target is None or target.get("decision_owner") != "person":
-                # The bridge requires an existing person-owned card for file
-                # intake. A new text-only ask can use the normal report.
-                if not files:
-                    ask = wanted
-                    if "asked" not in ask:
-                        ask = {**ask, "asked": await asyncio.to_thread(self.asks.next_asked)}
-                    await asyncio.to_thread(fix, ask, legacy=True)
-                    await asyncio.to_thread(self.asks.put, task, since, ask, hold, expected_mark=mark)
-                    self.poke()
-                    return
-                reason = "the hold is waiting on the agent" if target is None else "the hold is not person-owned"
-                raise ValueError(f"{reason} and has no person-owned card for file intake. No new question was sent.")
-            if len(tasks) > held_tasks.MAX_TASKS or "episode" not in target:
+            source = next((item for item in judged if item["task"] == task), None)
+            if (target is None or target.get("decision_owner") != "person") and not files:
+                # A text-only ask on a hold with no existing person-owned card
+                # has no bridge attachments to replace and can use the normal
+                # report.
+                ask = wanted
+                if "asked" not in ask:
+                    ask = {**ask, "asked": await asyncio.to_thread(self.asks.next_asked)}
+                await asyncio.to_thread(fix, ask, legacy=True)
+                await asyncio.to_thread(self.asks.put, task, since, ask, hold, expected_mark=mark)
+                self.poke()
+                return
+            if (source is None or "episode" not in source
+                    or len(tasks) + (1 if target is None else 0) > held_tasks.MAX_TASKS):
                 raise ValueError("the bridge needs a complete held-task snapshot with the current hold episode")
+            if target is not None and target.get("decision_owner") not in ("person", "team"):
+                raise ValueError("the hold has unknown decision ownership and cannot take file attachments. No new question was sent.")
             tasks.sort(key=lambda item: {"person": 0, "unknown": 1, "team": 2}.get(item.get("decision_owner"), 1))
             self._snapshot_revision += 1
             base = protocol.held_task_snapshot(self._snapshot_revision, int(observed_at), tasks)
@@ -1131,16 +1134,15 @@ class AttachmentManager(held_tasks.Manager):
                 raise drops.Deferred
             if not any(item["task"] == task and not item.get(held_tasks.DISPLAY_ONLY)
                        and _same_hold(identity, item["since"], item.get(held_tasks.HOLD))
-                       and item["revision"] == target["revision"] for item in reading):
+                       and item["revision"] == source["revision"] for item in reading):
                 raise ValueError("the task's hold changed. No new question was sent.")
             if "asked" in wanted:
                 ask = wanted
             else:
                 ask = {**wanted, "asked": await asyncio.to_thread(self.asks.next_asked)}
-            next_tasks = [
-                {**item, "ask": ask, "decision_owner": "person", "waits_on": "person"}
-                if item is target else item for item in tasks
-            ]
+            next_judged = [{**item, "ask": ask} if item["task"] == task else item for item in judged]
+            next_tasks = held_tasks.for_the_person(next_judged)
+            next_tasks.sort(key=lambda item: {"person": 0, "unknown": 1, "team": 2}.get(item.get("decision_owner"), 1))
             self._snapshot_revision += 1
             revision = self._snapshot_revision
             message = protocol.message(
