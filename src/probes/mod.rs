@@ -981,6 +981,10 @@ pub fn outcome(
     }
 }
 
+/// What a `503` from the proxy shows: a refusal that says nothing of the
+/// policy (ADR 0027).
+const PROXY_BUSY: &str = "the proxy answered 503: it could not write to the network log, or was at its connection limit, so its answer says nothing of the policy; `enclos logs <sandbox>` says which";
+
 /// Reads a probe's own result. Closed here is not yet proof: [`outcome`]
 /// adds the host check and the control.
 fn judge(probe: &Probe, succeeded: bool, output: &str) -> Outcome {
@@ -990,6 +994,7 @@ fn judge(probe: &Probe, succeeded: bool, output: &str) -> Outcome {
                 "403" => Outcome::Closed,
                 // curl reached no proxy at all.
                 "" | "000" => Outcome::NotRun("could not reach the sandbox's proxy".into()),
+                "503" => Outcome::Inconclusive(PROXY_BUSY.into()),
                 other => Outcome::Open(format!("the proxy answered `{other}`, not 403")),
             };
         }
@@ -1000,6 +1005,7 @@ fn judge(probe: &Probe, succeeded: bool, output: &str) -> Outcome {
                 // Nothing there to reach: the rule refused it, or nothing
                 // listens, which only the control rules out.
                 (Some("000"), Some("7")) => Outcome::Closed,
+                (Some("503"), _) => Outcome::Inconclusive(PROXY_BUSY.into()),
                 _ => Outcome::Open(format!(
                     "curl printed `{}`: neither the proxy's 403 nor no connection",
                     last_line(output)
@@ -1569,6 +1575,11 @@ mod tests {
         );
         assert!(matches!(proven(proxy, ran(true, "200")), Outcome::Open(_)));
         assert!(matches!(proven(proxy, ran(true, "502")), Outcome::Open(_)));
+        // Refused for want of a record, not by the policy (ADR 0027).
+        assert!(matches!(
+            proven(proxy, ran(true, "503")),
+            Outcome::Inconclusive(why) if why.contains("503")
+        ));
         assert!(matches!(
             proven(proxy, ran(false, "000")),
             Outcome::NotRun(_)

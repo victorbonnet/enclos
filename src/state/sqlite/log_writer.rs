@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
 
+use super::retention::{Pruner, ReadLimits};
 use super::{SqliteStateStore, netlog, probe_sources};
 use crate::model::Timestamp;
 use crate::model::net::{DeniedDestination, NetEvent};
@@ -41,10 +42,25 @@ struct Job {
 impl NetLogWriter {
     /// Starts the writing thread, which ends with the writer.
     pub fn start(store: SqliteStateStore) -> NetLogWriter {
+        NetLogWriter::started(store, None)
+    }
+
+    /// [`NetLogWriter::start`], for the proxy of `sandbox`: the thread also
+    /// removes the sandbox's records past the `limits` (ADR 0027), between
+    /// its writes.
+    pub fn start_keeping(
+        store: SqliteStateStore,
+        sandbox: SandboxName,
+        limits: ReadLimits,
+    ) -> NetLogWriter {
+        NetLogWriter::started(store, Some(Pruner::new(sandbox, limits)))
+    }
+
+    fn started(store: SqliteStateStore, pruner: Option<Pruner>) -> NetLogWriter {
         let store = Arc::new(store);
         let (writes, jobs) = mpsc::channel();
         let writer = Arc::clone(&store);
-        thread::spawn(move || write_batches(&writer, &jobs));
+        thread::spawn(move || write_batches(&writer, &jobs, pruner));
         NetLogWriter { store, writes }
     }
 
@@ -64,8 +80,24 @@ impl NetLogWriter {
     }
 }
 
-fn write_batches(store: &SqliteStateStore, jobs: &mpsc::Receiver<Job>) {
-    while let Ok(first) = jobs.recv() {
+fn write_batches(store: &SqliteStateStore, jobs: &mpsc::Receiver<Job>, mut pruner: Option<Pruner>) {
+    loop {
+        // A log always written to is still kept within its limits: one
+        // batch of records removed for each batch written, once due.
+        if let Some(pruner) = pruner.as_mut().filter(|p| p.due_in().is_zero()) {
+            thread::sleep(pruner.step(store));
+        }
+        let first = match &pruner {
+            None => jobs.recv().ok(),
+            Some(pruner) => match jobs.recv_timeout(pruner.due_in()) {
+                Ok(job) => Some(job),
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => None,
+            },
+        };
+        let Some(first) = first else {
+            return;
+        };
         let batch: Vec<Job> = std::iter::once(first).chain(jobs.try_iter()).collect();
         let writes: Vec<&Write> = batch.iter().map(|job| &job.write).collect();
         let (rows, held) = match store.write_log(&writes) {

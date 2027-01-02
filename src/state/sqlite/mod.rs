@@ -8,6 +8,7 @@ mod netlog;
 mod pause;
 mod policy;
 mod probe_sources;
+mod retention;
 mod runtime_versions;
 mod schema;
 mod secrets;
@@ -25,6 +26,7 @@ use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags, Row, TransactionBehavior, params};
 
 pub use log_writer::NetLogWriter;
+pub use retention::ReadLimits;
 
 use super::{
     Migration, NetLogStore, Result, StateError, StateLock, StateStore, UnreadableRecord, Wait,

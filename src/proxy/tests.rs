@@ -41,8 +41,9 @@ struct FailingLog;
 
 impl NetLogStore for FailingLog {
     fn record(&self, _: &NetEvent) -> StateResult<i64> {
-        Err(crate::state::StateError::Locked {
-            path: "state.db".into(),
+        Err(crate::state::StateError::Io {
+            path: "/host/enclos/state.db".into(),
+            source: io::ErrorKind::StorageFull.into(),
         })
     }
     fn finish(&self, _: i64, _: &NetEvent) -> StateResult<()> {
@@ -425,9 +426,7 @@ fn an_unreadable_policy_denies_with_its_own_reason_and_nothing_to_allow() {
     assert_eq!(events[0].address, None);
 }
 
-fn an_allowed_tunnel_is_served_even_when_its_record_cannot_be_written() {
-    // Today's behaviour, fail open (design §6). ADR 0027 proposes refusing
-    // it instead; accepting it turns this test around.
+fn a_connection_whose_record_cannot_be_written_is_refused() {
     let (port, received) = upstream(b"pong");
     let proxy = start_with(
         &[format!("allowed.example.com:{port}")],
@@ -435,13 +434,83 @@ fn an_allowed_tunnel_is_served_even_when_its_record_cannot_be_written() {
         loopback_is_global,
         |p| p.log = Box::new(FailingLog),
     );
-    let (mut conn, reply) = send(
-        proxy.addr.clone(),
-        &format!("CONNECT allowed.example.com:{port} HTTP/1.1\r\n\r\n"),
+    // Allowed, as a tunnel and as plain HTTP, or not: refused alike, with
+    // the cause and where to look, and nothing of the host's paths.
+    for request in [
+        format!("CONNECT allowed.example.com:{port} HTTP/1.1\r\n\r\nping"),
+        format!("GET http://allowed.example.com:{port}/ HTTP/1.1\r\n\r\n"),
+        "CONNECT denied.example.com:443 HTTP/1.1\r\n\r\n".to_owned(),
+    ] {
+        let mut conn = proxy.addr.connect();
+        conn.set_read_timeout(Some(PATIENCE)).unwrap();
+        conn.write_all(request.as_bytes()).unwrap();
+        let mut reply = String::new();
+        let _ = conn.read_to_string(&mut reply);
+        assert!(reply.starts_with("HTTP/1.1 503"), "{reply}");
+        assert!(reply.contains("the host's disk is full"), "{reply}");
+        assert!(reply.contains("enclos logs home"), "{reply}");
+        assert!(!reply.contains("state.db"), "{reply}");
+        assert!(!reply.contains("policy allow"), "{reply}");
+    }
+    // The server saw connections opened and closed, and none of the bytes.
+    while let Ok(bytes) = received.recv_timeout(Duration::from_millis(200)) {
+        assert_eq!(bytes, b"");
+    }
+}
+
+/// A database another command writes to for a moment is waited for: the
+/// connection is served, with its record.
+fn a_connection_waits_for_a_log_that_is_busy_for_a_moment() {
+    use crate::model::sandbox::{BackendKind, SandboxRecord, SandboxState};
+    use crate::state::sqlite::{NetLogWriter, SqliteStateStore};
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let store = || {
+        SqliteStateStore::new(
+            &db,
+            dir.path().join("state.lock"),
+            crate::state::Wait::Command,
+        )
+    };
+    let lock = store().lock().unwrap();
+    store().migrate(&lock).unwrap();
+    let home = SandboxRecord {
+        name: "home".parse().unwrap(),
+        instance_id: "inst-home".into(),
+        backend: BackendKind::Seatbelt,
+        created_from: "assistant".parse().unwrap(),
+        proxy_port: 41000,
+        runtime: None,
+        state: SandboxState::Created,
+        created_at: crate::model::now(),
+    };
+    store().put(&lock, &home).unwrap();
+    let (port, _received) = upstream(b"pong");
+    let log = NetLogWriter::start(store());
+    let proxy = start_with(
+        &[format!("allowed.example.com:{port}")],
+        Box::new(FakeResolver(LOCAL)),
+        loopback_is_global,
+        |p| p.log = Box::new(log),
     );
-    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
-    conn.write_all(b"ping").unwrap();
-    assert_eq!(received.recv_timeout(PATIENCE).unwrap(), b"ping");
+    let writer = rusqlite::Connection::open(&db).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let held = Duration::from_millis(500);
+    let ending = std::thread::spawn(move || {
+        std::thread::sleep(held);
+        writer.execute_batch("ROLLBACK").unwrap();
+    });
+    let asked = Instant::now();
+    let mut conn = proxy.addr.connect();
+    conn.set_read_timeout(Some(PATIENCE)).unwrap();
+    write!(conn, "CONNECT allowed.example.com:{port} HTTP/1.1\r\n\r\n").unwrap();
+    let mut reply = [0; 12];
+    conn.read_exact(&mut reply).unwrap();
+    assert_eq!(&reply, b"HTTP/1.1 200");
+    assert!(asked.elapsed() >= held / 2, "it did not wait");
+    ending.join().unwrap();
+    let events = store().events(&home.name, None).unwrap();
+    assert_eq!(events.len(), 1);
 }
 
 fn an_allowed_name_resolving_to_a_blocked_address_is_refused_before_connecting() {
@@ -1798,7 +1867,8 @@ on_both_listeners!(
     an_allowed_tunnel_relays_bytes_and_is_logged,
     an_unlisted_destination_is_denied_at_once_and_logged,
     an_unreadable_policy_denies_with_its_own_reason_and_nothing_to_allow,
-    an_allowed_tunnel_is_served_even_when_its_record_cannot_be_written,
+    a_connection_whose_record_cannot_be_written_is_refused,
+    a_connection_waits_for_a_log_that_is_busy_for_a_moment,
     an_allowed_name_resolving_to_a_blocked_address_is_refused_before_connecting,
     a_name_resolving_to_one_of_the_hosts_own_addresses_is_refused_even_with_the_opt_in,
     plain_http_is_forwarded_in_origin_form,

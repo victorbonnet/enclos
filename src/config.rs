@@ -84,6 +84,57 @@ pub fn looks_up_releases(text: &str) -> Result<bool, String> {
     }
 }
 
+/// How much of each sandbox's network log is kept (ADR 0027): a record goes
+/// once it is older than its days, or once as many newer ones of its kind
+/// are kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NetLogLimits {
+    /// Of the connections the policy allowed.
+    pub days: u32,
+    pub rows: u64,
+    /// Of the connections refused, which are kept longer.
+    pub refusal_days: u32,
+    pub refusal_rows: u64,
+}
+
+impl Default for NetLogLimits {
+    fn default() -> NetLogLimits {
+        NetLogLimits {
+            days: 30,
+            rows: 200_000,
+            refusal_days: 90,
+            refusal_rows: 100_000,
+        }
+    }
+}
+
+/// The limits `text`, a `config.toml`, sets with `network_log_days`,
+/// `network_log_rows`, `network_log_refusal_days` and
+/// `network_log_refusal_rows`, each a whole number from 1, and the default
+/// for each it does not. Why not, when the file does not parse or one is
+/// something else.
+pub fn net_log_limits(text: &str) -> Result<NetLogLimits, String> {
+    let table = text
+        .parse::<toml::Table>()
+        .map_err(|e| format!("config.toml does not parse: {e}"))?;
+    let read = |key: &str, default: u64| match table.get(key) {
+        None => Ok(default),
+        Some(toml::Value::Integer(n)) if *n >= 1 => Ok(*n as u64),
+        Some(other) => Err(format!(
+            "`{key}` in config.toml is {other}, not a whole number from 1"
+        )),
+    };
+    let days =
+        |key, default: u32| read(key, default.into()).map(|n| u32::try_from(n).unwrap_or(u32::MAX));
+    let default = NetLogLimits::default();
+    Ok(NetLogLimits {
+        days: days("network_log_days", default.days)?,
+        rows: read("network_log_rows", default.rows)?,
+        refusal_days: days("network_log_refusal_days", default.refusal_days)?,
+        refusal_rows: read("network_log_refusal_rows", default.refusal_rows)?,
+    })
+}
+
 /// `text` with its placeholder line replaced by `kind`, as [`initial`] would
 /// have written it.
 pub fn with_backend(text: &str, kind: BackendKind) -> String {
@@ -108,6 +159,26 @@ mod tests {
         );
         assert!(looks_up_releases("runtime_releases = 0\n").is_err());
         assert!(looks_up_releases("not toml [").is_err());
+    }
+
+    #[test]
+    fn the_network_logs_limits_are_whole_numbers_from_1_or_the_defaults() {
+        let default = NetLogLimits::default();
+        assert_eq!(net_log_limits(&initial(None)), Ok(default));
+        assert!(default.refusal_days > default.days);
+        assert_eq!(
+            net_log_limits("network_log_days = 7\nnetwork_log_refusal_rows = 5\n"),
+            Ok(NetLogLimits {
+                days: 7,
+                refusal_rows: 5,
+                ..default
+            })
+        );
+        for bad in ["0", "-1", "\"30\"", "1.5"] {
+            let err = net_log_limits(&format!("network_log_days = {bad}\n")).unwrap_err();
+            assert!(err.contains("network_log_days"), "{err}");
+        }
+        assert!(net_log_limits("not toml [").is_err());
     }
 
     #[test]
