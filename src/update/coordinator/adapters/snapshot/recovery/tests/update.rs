@@ -924,6 +924,54 @@ fn a_restore_that_fails_is_told_as_unfinished_and_goes_on_later() {
     s.is_new();
 }
 
+#[test]
+fn persistent_restore_file_sync_failure_keeps_the_snapshot_until_retry() {
+    let healthy = Sim::new();
+    healthy.h.trial();
+    healthy.migrate(&healthy.h.exe, &healthy.h.layout).unwrap();
+    assert!(healthy.migrated());
+    assert_eq!(healthy.run(true), Outcome::Recovered { notes: vec![] });
+    healthy.is_old();
+    healthy.is_clean();
+
+    let mut s = Sim::new();
+    s.h.trial();
+    s.migrate(&s.h.exe, &s.h.layout).unwrap();
+    assert!(s.migrated());
+    let before = s.h.record();
+    let copies = saved_files(&s.h);
+    s.sync_fails = |point, _| point == Point::RestoreFile;
+    for _ in 0..2 {
+        s.h.effects.borrow_mut().clear();
+        let outcome = s.run(true);
+        let Outcome::Unfinished { failure: None, why } = outcome else {
+            panic!("{outcome:?}");
+        };
+        assert!(why.contains("sync failed"), "{why}");
+        let t = s.journal().unwrap();
+        assert!(t.restoring);
+        assert_eq!(t.phase, before.phase);
+        assert_eq!(journaled_phase(&s.h), Some(RestorePhase::RestoringFiles));
+        assert_eq!(saved_files(&s.h), copies);
+        assert_eq!(fs::read(&s.h.exe).unwrap(), b"new");
+        assert!(s.migrated(), "failed file restore changed the database");
+        let staged = fs::read_dir(s.h.layout.data())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .any(|name| name.to_string_lossy().starts_with(".restore-"));
+        assert!(!staged, "failed restore left a staged file");
+        assert!(s.h.units.borrow().values().all(|u| !u.running));
+        let said = s.said();
+        assert!(!said.iter().any(|e| e.starts_with("start ")));
+        assert_eq!(said.last().unwrap(), "note update ended: failed");
+    }
+
+    s.sync_fails = |_, _| false;
+    assert_eq!(s.run(true), Outcome::Recovered { notes: vec![] });
+    s.is_old();
+    s.is_clean();
+}
+
 /// A run that dies at each step of an update, and what `--recover` then
 /// makes of the host: the old enclos until the update is recorded as done,
 /// the new one from then on, and never a mix.
