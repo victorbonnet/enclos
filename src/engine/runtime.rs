@@ -1149,9 +1149,18 @@ impl Engine {
             // says what was done. Not recorded, the install's end is
             // recorded with it, and nothing it allowed is in force.
             Err(e) => {
-                return Err(match runtime_recorded {
-                    true => e,
-                    false => {
+                return Err(match (runtime_recorded, e) {
+                    // The work's own failure, which says what was done.
+                    (true, e @ Error::FailedAfter { .. }) => e,
+                    // The work was done: only its audit entry could not be
+                    // closed.
+                    (true, e) => Error::FailedAfter {
+                        error: Box::new(e),
+                        done: format!(
+                            "recording {kind} as installed in sandbox {name}, with a policy with {kind}'s destinations in force; its version was not asked"
+                        ),
+                    },
+                    (false, e) => {
                         let e = self.with_created_note(name, kind, &fresh, e);
                         let e = with_interrupted_install_guidance(e, name, kind);
                         self.undo_install_after(by, name, kind, &expected_instance_id, e)
