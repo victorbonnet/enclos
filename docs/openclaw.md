@@ -1,6 +1,6 @@
 # OpenClaw on a Mac
 
-This guide requires enclos 0.6.0 or a source build containing the OpenClaw adapter. CI targets OpenClaw 2026.12.24
+This guide requires enclos 0.6.0 or a source build containing the OpenClaw adapter. CI targets OpenClaw 2026.12.27
 for channel SDK tests. Source observations cited for 2026.11.5 remain
 unverified for later releases.
 The steps below create sandbox `claw` with agents `main` and `scout`. Use the Mac
@@ -389,8 +389,8 @@ It also keeps any value you set, `true` included, through `agent add`, imports
 and upgrades. An upgrade runs `openclaw doctor --fix --non-interactive`, which
 may rewrite `openclaw.json`; a probe against OpenClaw 2026.12.4 confirmed that
 release kept `allowLegacyAuth: false` through the rewrite. This behavior remains
-unverified live for OpenClaw 2026.12.8, 2026.12.10, 2026.12.12, 2026.12.13, 2026.12.21 and
-the current tested release, 2026.12.24.
+unverified live for OpenClaw 2026.12.8, 2026.12.10, 2026.12.12, 2026.12.13, 2026.12.21, 2026.12.24 and
+the current tested release, 2026.12.27.
 An export never carries the `browser` section, and one whose shared settings
 do is refused as host-owned configuration. OpenClaw 2026.11.6
 documents `true` as its default for a migration window, to be set to `false`
